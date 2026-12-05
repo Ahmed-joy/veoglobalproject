@@ -157,3 +157,16 @@ export const settings = sqliteTable("settings", {
   key: text("key").primaryKey(),
   value: text("value").notNull().default(""),
 });
+
+// Live SVP API session for one VEO user (Qiwa OTP login). The pending
+// token (issued by POST /svp-login, i.e. the step that sends the OTP to
+// the candidate's email) and the Bearer token (issued by POST /svp-otp)
+// live here server-side only — the client never sees either token, and
+// the candidate's Qiwa password is never stored anywhere.
+export const svpSessions = sqliteTable("svp_sessions", {
+  userId: integer("user_id").primaryKey(),
+  pendingToken: text("pending_token"),
+  token: text("token"),
+  loginEmail: text("login_email"),
+  updatedAt: ts("updated_at"),
+});

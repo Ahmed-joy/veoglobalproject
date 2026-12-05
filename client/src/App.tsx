@@ -61,10 +61,12 @@ function initial(name: string) {
   return (name.trim()[0] ?? "?").toUpperCase();
 }
 
-// Qiwa only sends the OTP from its own site, after a real login there.
-// VEO never sends Qiwa's code — the OTP step links the operator out to
-// the real Qiwa login (which sends the code) and to Yopmail (where the
-// operator reads it), then the code is typed back in here.
+// Real Qiwa OTP: Sign in calls the live SVP API (server/src/actions.ts,
+// qiwaSvpLogin) over its encrypted channel — POST /svp-login is the step
+// that sends the OTP to the candidate's email and returns a pending token
+// kept server-side. Only then does the OTP step appear. The "Send OTP via
+// Qiwa" / "Open Yopmail inbox" buttons stay as a fallback in case the API
+// is down.
 const QIWA_LOGIN_URL =
   "https://svp-international.qiwa.sa/auth/login?role=labor";
 const YOPMAIL_URL = "https://yopmail.com/en/";
@@ -1370,9 +1372,11 @@ function TutorialsAdmin({ token }: { token: string }) {
 //
 // Clone of the real Qiwa SVP labour login flow, verified live 2026-12-05:
 // Email + Password -> manual reCAPTCHA -> 6-digit email OTP -> Account
-// Dashboard. This panel does NOT sign in to Qiwa or submit anything to
-// Qiwa: the operator uses the candidate's real Qiwa account on the real
-// Qiwa site, and reCAPTCHA + OTP stay manual there.
+// Dashboard. Sign in now really triggers the OTP: it calls the live SVP
+// API (POST /svp-login) through the server, which sends the code to the
+// email and returns a pending token kept server-side. The OTP step only
+// appears when the API says a code was sent; a wrong email/password
+// (401) shows an error and no OTP step. reCAPTCHA stays manual here.
 
 const QIWA_STEPS = [
   "Select your occupation",
@@ -1382,10 +1386,12 @@ const QIWA_STEPS = [
 ];
 
 function QiwaLoginPanel({
+  token,
   prefillEmail,
   prefillKey,
   onLoginSuccess,
 }: {
+  token: string;
   prefillEmail?: string;
   prefillKey?: number;
   onLoginSuccess?: (a: { email: string; name: string }) => void;
@@ -1400,6 +1406,8 @@ function QiwaLoginPanel({
   const [secondsLeft, setSecondsLeft] = useState(120);
   const [resendCooldown, setResendCooldown] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [serverDown, setServerDown] = useState(false);
   const [dashTab, setDashTab] = useState<"dashboard" | "transactions">(
     "dashboard",
   );
@@ -1423,6 +1431,14 @@ function QiwaLoginPanel({
     setError(null);
   }, [prefillEmail, prefillKey]);
 
+  // Wake the SVP API while the operator is still typing, so Sign in
+  // does not pay the free-tier cold start. Silent on failure.
+  useEffect(() => {
+    void api.qiwaSvpWarmUp({ token }).catch(() => undefined);
+    // Warm up once when the panel opens.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   useEffect(() => {
     if (step !== "otp" || secondsLeft <= 0) return;
     const t = setInterval(
@@ -1444,9 +1460,39 @@ function QiwaLoginPanel({
   const mmss = (s: number) =>
     `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 
-  const signIn = (ev: FormEvent) => {
+  // Real sign in: POST /svp-login through the server is the step that
+  // sends the OTP to the email. The OTP step only appears when the API
+  // says a code was sent (pending token received). A 401 means wrong
+  // email/password and no code was sent — no OTP step.
+  const requestOtp = async (): Promise<boolean> => {
+    try {
+      const r = await api.qiwaSvpLogin({
+        token,
+        email: email.trim(),
+        password,
+      });
+      if (r.otpSent) {
+        setServerDown(false);
+        return true;
+      }
+      setError(r.message);
+      setServerDown(r.status === 0);
+      return false;
+    } catch (e) {
+      setError(
+        e instanceof Error
+          ? e.message
+          : "Could not reach the SVP server. Try again, or use Send OTP via Qiwa below.",
+      );
+      setServerDown(true);
+      return false;
+    }
+  };
+
+  const signIn = async (ev: FormEvent) => {
     ev.preventDefault();
     setError(null);
+    setServerDown(false);
     if (!/^\S+@\S+\.\S+$/.test(email.trim())) {
       setError("Enter the candidate's Qiwa email address.");
       return;
@@ -1459,13 +1505,20 @@ function QiwaLoginPanel({
       setError("Complete the reCAPTCHA check first.");
       return;
     }
-    setOtp("");
-    setSecondsLeft(120);
-    setResendCooldown(0);
-    setStep("otp");
+    setBusy(true);
+    try {
+      const sent = await requestOtp();
+      if (!sent) return;
+      setOtp("");
+      setSecondsLeft(120);
+      setResendCooldown(0);
+      setStep("otp");
+    } finally {
+      setBusy(false);
+    }
   };
 
-  const verifyOtp = (ev: FormEvent) => {
+  const verifyOtp = async (ev: FormEvent) => {
     ev.preventDefault();
     setError(null);
     if (!/^\d{6}$/.test(otp.trim())) {
@@ -1476,8 +1529,28 @@ function QiwaLoginPanel({
       setError("The code expired. Ask for a new code with Resend code.");
       return;
     }
-    onLoginSuccess?.({ email: email.trim(), name: displayName });
-    setStep("dashboard");
+    setBusy(true);
+    try {
+      const r = await api.qiwaSvpOtp({
+        token,
+        email: email.trim(),
+        otp: otp.trim(),
+      });
+      if (!r.loggedIn) {
+        setError(r.message);
+        return;
+      }
+      onLoginSuccess?.({ email: email.trim(), name: displayName });
+      setStep("dashboard");
+    } catch (e) {
+      setError(
+        e instanceof Error
+          ? e.message
+          : "Could not reach the SVP server. Try again.",
+      );
+    } finally {
+      setBusy(false);
+    }
   };
 
   const openQiwaLogin = () => {
@@ -1487,18 +1560,26 @@ function QiwaLoginPanel({
     window.open(YOPMAIL_URL, "_blank", "noopener,noreferrer");
   };
 
-  const resend = () => {
-    if (resendCooldown > 0) return;
-    // A new code only comes from the real Qiwa site — open its login
-    // again so Qiwa sends a fresh code to the email, then restart the
-    // countdown here. Restarting the countdown alone sends nothing.
-    openQiwaLogin();
-    setSecondsLeft(120);
-    setResendCooldown(60);
-    setError(null);
+  // Resend = a fresh /svp-login through the server, so the SVP server
+  // sends a new code. (The fallback "Send OTP via Qiwa" button below
+  // does the same thing on the real Qiwa site instead.)
+  const resend = async () => {
+    if (resendCooldown > 0 || busy) return;
+    setBusy(true);
+    try {
+      const sent = await requestOtp();
+      if (!sent) return;
+      setOtp("");
+      setSecondsLeft(120);
+      setResendCooldown(60);
+      setError(null);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const signOut = () => {
+    void api.qiwaSvpLogout({ token }).catch(() => undefined);
     setStep("login");
     setPassword("");
     setOtp("");
@@ -1580,11 +1661,25 @@ function QiwaLoginPanel({
             Remember me
           </label>
           <div className="flex flex-wrap items-center gap-3">
-            <PrimaryButton>Sign in</PrimaryButton>
+            <PrimaryButton disabled={busy}>
+              {busy ? "Sending code…" : "Sign in"}
+            </PrimaryButton>
             <span className="text-sm font-bold text-[var(--dim)]">
               Forgot password? · Don&apos;t have an account? Sign up
             </span>
           </div>
+          {serverDown ? (
+            <div className="flex flex-wrap items-center gap-3">
+              <PrimaryButton type="button" onClick={openQiwaLogin}>
+                Send OTP via Qiwa
+              </PrimaryButton>
+              <GhostButton onClick={openYopmail}>
+                <span className="inline-flex items-center gap-1.5">
+                  <Mail size={15} /> Open Yopmail inbox
+                </span>
+              </GhostButton>
+            </div>
+          ) : null}
           <FormError message={error} />
         </form>
       ) : null}
@@ -1603,8 +1698,9 @@ function QiwaLoginPanel({
             {secondsLeft <= 0 ? " — expired, ask for a new code below." : ""}
           </p>
           <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
-            Qiwa sends the code to your email. Complete the login on the real
-            Qiwa site first, then enter the 6-digit code here.
+            The code was sent to your email by the SVP server. Enter the
+            6-digit code here — or get a code from the real Qiwa site with
+            the buttons below.
           </p>
           <div className="flex flex-wrap items-center gap-3">
             <PrimaryButton type="button" onClick={openQiwaLogin}>
@@ -1629,7 +1725,9 @@ function QiwaLoginPanel({
             />
           </Field>
           <div className="flex flex-wrap items-center gap-3">
-            <PrimaryButton>Verify &amp; sign in</PrimaryButton>
+            <PrimaryButton disabled={busy}>
+              {busy ? "Verifying…" : "Verify & sign in"}
+            </PrimaryButton>
             <GhostButton onClick={resend}>
               {resendCooldown > 0
                 ? `Resend code (${resendCooldown}s)`
@@ -1955,6 +2053,7 @@ function EntryView({
       <div>
         <PageTitle>Takamol Entry</PageTitle>
         <QiwaLoginPanel
+          token={token}
           prefillEmail={prefill?.email}
           prefillKey={prefill?.at}
           onLoginSuccess={saveLaborAccount}
@@ -2035,7 +2134,7 @@ type QiwaHomePage =
   | "otp"
   | "dashboard";
 
-function QiwaHomeClone() {
+function QiwaHomeClone({ token }: { token: string }) {
   const [page, setPage] = useState<QiwaHomePage>("home");
   const [role, setRole] = useState<QiwaRole>("labor");
   const [signInOpen, setSignInOpen] = useState(false);
@@ -2050,6 +2149,8 @@ function QiwaHomeClone() {
   const [secondsLeft, setSecondsLeft] = useState(120);
   const [resendCooldown, setResendCooldown] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [serverDown, setServerDown] = useState(false);
   const [dashTab, setDashTab] = useState<"dashboard" | "transactions">(
     "dashboard",
   );
@@ -2096,6 +2197,14 @@ function QiwaHomeClone() {
   const mmss = (s: number) =>
     `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 
+  // Wake the SVP API while the operator is still typing, so Sign in
+  // does not pay the free-tier cold start. Silent on failure.
+  useEffect(() => {
+    void api.qiwaSvpWarmUp({ token }).catch(() => undefined);
+    // Warm up once when the clone opens.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const closeMenus = () => {
     setSignInOpen(false);
     setSignUpOpen(false);
@@ -2119,9 +2228,39 @@ function QiwaHomeClone() {
     setPage("register");
   };
 
-  const signIn = (ev: FormEvent) => {
+  // Real sign in: POST /svp-login through the server is the step that
+  // sends the OTP to the email. The OTP page only appears when the API
+  // says a code was sent (pending token received). A 401 means wrong
+  // email/password and no code was sent — no OTP page.
+  const requestOtp = async (): Promise<boolean> => {
+    try {
+      const r = await api.qiwaSvpLogin({
+        token,
+        email: email.trim(),
+        password,
+      });
+      if (r.otpSent) {
+        setServerDown(false);
+        return true;
+      }
+      setError(r.message);
+      setServerDown(r.status === 0);
+      return false;
+    } catch (e) {
+      setError(
+        e instanceof Error
+          ? e.message
+          : "Could not reach the SVP server. Try again, or use Send OTP via Qiwa below.",
+      );
+      setServerDown(true);
+      return false;
+    }
+  };
+
+  const signIn = async (ev: FormEvent) => {
     ev.preventDefault();
     setError(null);
+    setServerDown(false);
     if (!emailValid) {
       setError("Enter the candidate's Qiwa email address.");
       return;
@@ -2136,13 +2275,20 @@ function QiwaHomeClone() {
       );
       return;
     }
-    setOtp("");
-    setSecondsLeft(120);
-    setResendCooldown(0);
-    setPage("otp");
+    setBusy(true);
+    try {
+      const sent = await requestOtp();
+      if (!sent) return;
+      setOtp("");
+      setSecondsLeft(120);
+      setResendCooldown(0);
+      setPage("otp");
+    } finally {
+      setBusy(false);
+    }
   };
 
-  const verifyOtp = (ev: FormEvent) => {
+  const verifyOtp = async (ev: FormEvent) => {
     ev.preventDefault();
     setError(null);
     if (!/^\d{6}$/.test(otp.trim())) {
@@ -2153,7 +2299,27 @@ function QiwaHomeClone() {
       setError("The code expired. Ask for a new code with Resend code.");
       return;
     }
-    setPage("dashboard");
+    setBusy(true);
+    try {
+      const r = await api.qiwaSvpOtp({
+        token,
+        email: email.trim(),
+        otp: otp.trim(),
+      });
+      if (!r.loggedIn) {
+        setError(r.message);
+        return;
+      }
+      setPage("dashboard");
+    } catch (e) {
+      setError(
+        e instanceof Error
+          ? e.message
+          : "Could not reach the SVP server. Try again.",
+      );
+    } finally {
+      setBusy(false);
+    }
   };
 
   const qiwaLoginUrl = `https://svp-international.qiwa.sa/auth/login?role=${role}`;
@@ -2164,18 +2330,26 @@ function QiwaHomeClone() {
     window.open(YOPMAIL_URL, "_blank", "noopener,noreferrer");
   };
 
-  const resend = () => {
-    if (resendCooldown > 0) return;
-    // A new code only comes from the real Qiwa site — open its login
-    // again so Qiwa sends a fresh code to the email, then restart the
-    // countdown here. Restarting the countdown alone sends nothing.
-    openQiwaLogin();
-    setSecondsLeft(120);
-    setResendCooldown(60);
-    setError(null);
+  // Resend = a fresh /svp-login through the server, so the SVP server
+  // sends a new code. (The fallback "Send OTP via Qiwa" button does the
+  // same thing on the real Qiwa site instead.)
+  const resend = async () => {
+    if (resendCooldown > 0 || busy) return;
+    setBusy(true);
+    try {
+      const sent = await requestOtp();
+      if (!sent) return;
+      setOtp("");
+      setSecondsLeft(120);
+      setResendCooldown(60);
+      setError(null);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const signOut = () => {
+    void api.qiwaSvpLogout({ token }).catch(() => undefined);
     setPage("home");
     setPassword("");
     setOtp("");
@@ -2204,9 +2378,8 @@ function QiwaHomeClone() {
     <section className="mb-5 overflow-hidden rounded-2xl border border-[var(--border)] bg-white shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
       <p className="bg-sky-50 px-4 py-2 text-sm font-semibold text-[var(--accent)]">
         Qiwa home clone — a copy of svp-international.qiwa.sa/home with its
-        Sign In option. This does not sign in to Qiwa and does not submit
-        anything to Qiwa — reCAPTCHA and the OTP stay manual on the real Qiwa
-        site.
+        Sign In option. Sign in now really triggers the OTP through the live
+        SVP server — the code is sent to the email. reCAPTCHA stays manual.
       </p>
 
       {/* teal header, as on the real Qiwa home */}
@@ -2602,7 +2775,21 @@ function QiwaHomeClone() {
                 />
                 Remember me
               </label>
-              <PrimaryButton disabled={!loginValid}>Sign in</PrimaryButton>
+              <PrimaryButton disabled={!loginValid || busy}>
+                {busy ? "Sending code…" : "Sign in"}
+              </PrimaryButton>
+              {serverDown ? (
+                <div className="flex flex-wrap items-center gap-3">
+                  <PrimaryButton type="button" onClick={openQiwaLogin}>
+                    Send OTP via Qiwa
+                  </PrimaryButton>
+                  <GhostButton onClick={openYopmail}>
+                    <span className="inline-flex items-center gap-1.5">
+                      <Mail size={15} /> Open Yopmail inbox
+                    </span>
+                  </GhostButton>
+                </div>
+              ) : null}
               <div className="flex flex-wrap items-center justify-between gap-2 text-sm font-bold">
                 <button
                   type="button"
@@ -2730,8 +2917,9 @@ function QiwaHomeClone() {
               {secondsLeft <= 0 ? " — expired, ask for a new code below." : ""}
             </p>
             <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
-              Qiwa sends the code to your email. Complete the login on the
-              real Qiwa site first, then enter the 6-digit code here.
+              The code was sent to your email by the SVP server. Enter the
+              6-digit code here — or get a code from the real Qiwa site with
+              the buttons below.
             </p>
             <div className="flex flex-wrap items-center gap-3">
               <PrimaryButton type="button" onClick={openQiwaLogin}>
@@ -2756,7 +2944,9 @@ function QiwaHomeClone() {
               />
             </Field>
             <div className="flex flex-wrap items-center gap-3">
-              <PrimaryButton>Verify &amp; sign in</PrimaryButton>
+              <PrimaryButton disabled={busy}>
+                {busy ? "Verifying…" : "Verify & sign in"}
+              </PrimaryButton>
               <GhostButton onClick={resend}>
                 {resendCooldown > 0
                   ? `Resend code (${resendCooldown}s)`
@@ -3004,7 +3194,7 @@ function RegistrationView({
       </PageTitle>
       {adminPanel ? null : (
       <>
-      <QiwaHomeClone />
+      <QiwaHomeClone token={token} />
       <form
         className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
         onSubmit={(ev) => {

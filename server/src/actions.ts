@@ -221,6 +221,365 @@ async function getAgentMenus(db: Db): Promise<string[]> {
   return [...AGENT_MENU_KEYS];
 }
 
+// ---------- live SVP API (real Qiwa OTP) ----------
+//
+// The Qiwa login clone used to show an OTP step without ever sending a
+// code — only Qiwa's own server sends the OTP, so nothing ever arrived.
+// This section ports the proven secure-channel client from the SVP
+// Booking Site (verified live 2026-12-02) so VEO really triggers the
+// OTP: POST /svp-login {email, password} -> pending token (that step is
+// what sends the OTP to the email), POST /svp-otp {otp, email} with the
+// pending token as Bearer -> Bearer token.
+//
+//   base   https://svp-x8ph.onrender.com/api
+//   origin https://svp-ochre.vercel.app (sent as Origin/Referer)
+//   Every call travels over the API's encrypted secure channel: ECDH
+//   P-256 handshake (POST /handshake) -> HKDF-SHA-256 (info
+//   "sv-tk-session-v1") -> AES-GCM-256 key; bodies sent as {p, iv},
+//   X-Session-Id header on every call. Plain requests are refused with
+//   419 SESSION_REQUIRED, so a 419 resets the session, re-handshakes
+//   and retries once — the same recovery the official frontend does.
+//
+// The candidate's Qiwa password is forwarded to the API at login and
+// never stored or logged. The pending token and Bearer token live in
+// the svp_sessions row for that VEO user, server-side only.
+
+const SVP_API_BASE = "https://svp-x8ph.onrender.com/api";
+const SVP_SITE_ORIGIN = "https://svp-ochre.vercel.app";
+// The API runs on a free tier that sleeps; a cold start can take ~60s.
+const SVP_API_TIMEOUT_MS = 95_000;
+
+type SvpApiResult = { status: number; data: unknown };
+
+function svpFindKey(data: unknown, keys: string[]): string | null {
+  if (data === null || typeof data !== "object") return null;
+  const obj = data as Record<string, unknown>;
+  for (const k of keys) {
+    const v = obj[k];
+    if ((typeof v === "string" && v !== "") || typeof v === "number")
+      return String(v);
+  }
+  for (const v of Object.values(obj)) {
+    const r = svpFindKey(v, keys);
+    if (r !== null) return r;
+  }
+  return null;
+}
+
+function svpMessage(data: unknown): string | null {
+  const m = svpFindKey(data, ["message", "error", "msg"]);
+  return m ? m.slice(0, 200) : null;
+}
+
+const SVP_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
+
+type SvpSecureSession = { id: string; key: CryptoKey };
+
+let svpSecureSession: SvpSecureSession | null = null;
+let svpHandshakeInFlight: Promise<SvpSecureSession> | null = null;
+
+function svpB64Encode(buf: ArrayBuffer | Uint8Array): string {
+  const bytes = new Uint8Array(buf);
+  let s = "";
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i] ?? 0);
+  return btoa(s);
+}
+
+function svpB64Decode(s: string): Uint8Array {
+  const bin = atob(s);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+async function svpDoHandshake(): Promise<SvpSecureSession> {
+  const kp = await crypto.subtle.generateKey(
+    { name: "ECDH", namedCurve: "P-256" },
+    true,
+    ["deriveBits"],
+  );
+  const pubRaw = await crypto.subtle.exportKey("raw", kp.publicKey);
+  const res = await fetch(SVP_API_BASE + "/handshake", {
+    method: "POST",
+    headers: {
+      Accept: "application/json, text/plain, */*",
+      "Content-Type": "application/json",
+      Origin: SVP_SITE_ORIGIN,
+      Referer: SVP_SITE_ORIGIN + "/",
+      "User-Agent": SVP_USER_AGENT,
+    },
+    body: JSON.stringify({ publicKey: svpB64Encode(pubRaw) }),
+    signal: AbortSignal.timeout(60_000),
+  });
+  if (!res.ok) throw new Error(`Handshake failed (${res.status})`);
+  const j = (await res.json()) as { sessionId?: unknown; publicKey?: unknown };
+  if (typeof j.sessionId !== "string" || typeof j.publicKey !== "string") {
+    throw new Error("Handshake failed (unexpected response)");
+  }
+  const serverPub = await crypto.subtle.importKey(
+    "raw",
+    svpB64Decode(j.publicKey),
+    { name: "ECDH", namedCurve: "P-256" },
+    false,
+    [],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: "ECDH", public: serverPub },
+    kp.privateKey,
+    256,
+  );
+  const hkdfKey = await crypto.subtle.importKey("raw", bits, "HKDF", false, [
+    "deriveKey",
+  ]);
+  const key = await crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: new Uint8Array(0),
+      info: new TextEncoder().encode("sv-tk-session-v1"),
+    },
+    hkdfKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+  return { id: j.sessionId, key };
+}
+
+function svpEnsureSession(): Promise<SvpSecureSession> {
+  if (svpSecureSession) return Promise.resolve(svpSecureSession);
+  if (!svpHandshakeInFlight) {
+    svpHandshakeInFlight = svpDoHandshake()
+      .then((s) => {
+        svpSecureSession = s;
+        svpMarkUpstream({ status: 200, data: null });
+        return s;
+      })
+      .finally(() => {
+        svpHandshakeInFlight = null;
+      });
+  }
+  return svpHandshakeInFlight;
+}
+
+function svpResetSession(): void {
+  svpSecureSession = null;
+}
+
+async function svpEncryptBody(key: CryptoKey, text: string): Promise<string> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv },
+    key,
+    new TextEncoder().encode(text),
+  );
+  return JSON.stringify({ p: svpB64Encode(ct), iv: svpB64Encode(iv) });
+}
+
+async function svpDecryptData(key: CryptoKey, data: unknown): Promise<unknown> {
+  if (
+    data &&
+    typeof data === "object" &&
+    typeof (data as { p?: unknown }).p === "string" &&
+    typeof (data as { iv?: unknown }).iv === "string"
+  ) {
+    const { p, iv } = data as { p: string; iv: string };
+    const pt = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: svpB64Decode(iv) },
+      key,
+      svpB64Decode(p),
+    );
+    return JSON.parse(new TextDecoder().decode(pt)) as unknown;
+  }
+  return data;
+}
+
+async function svpCallApiOnce(
+  method: string,
+  path: string,
+  body: unknown = null,
+  token: string | null = null,
+  timeoutMs: number = SVP_API_TIMEOUT_MS,
+): Promise<SvpApiResult> {
+  const url = SVP_API_BASE + path;
+  let session: SvpSecureSession;
+  try {
+    session = await svpEnsureSession();
+  } catch (err) {
+    return {
+      status: 0,
+      data: {
+        error: `Could not open a secure session with the SVP server: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      },
+    };
+  }
+  const headers: Record<string, string> = {
+    Accept: "application/json, text/plain, */*",
+    Origin: SVP_SITE_ORIGIN,
+    Referer: SVP_SITE_ORIGIN + "/",
+    "User-Agent": SVP_USER_AGENT,
+    "X-Session-Id": session.id,
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  let payload: string | undefined;
+  if (body !== null) {
+    headers["Content-Type"] = "application/json";
+    try {
+      payload = await svpEncryptBody(session.key, JSON.stringify(body));
+    } catch {
+      return {
+        status: 0,
+        data: { error: "Could not encrypt the request for the SVP server." },
+      };
+    }
+  }
+  try {
+    const res = await fetch(url, {
+      method,
+      headers,
+      body: payload,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const text = await res.text();
+    let data: unknown;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { raw: text };
+    }
+    try {
+      data = await svpDecryptData(session.key, data);
+    } catch {
+      return {
+        status: 419,
+        data: { code: "SESSION_REQUIRED", message: "Session expired." },
+      };
+    }
+    return { status: res.status, data };
+  } catch (err) {
+    const timedOut = err instanceof Error && err.name === "TimeoutError";
+    return {
+      status: 0,
+      data: {
+        error: timedOut
+          ? "The SVP server did not answer in time — it may still be waking up. Wait a moment and try again."
+          : `Could not reach the SVP server: ${err instanceof Error ? err.message : String(err)}`,
+      },
+    };
+  }
+}
+
+let svpLastUpstreamOkAt = 0;
+let svpLastUpstreamStatus = 0;
+
+function svpMarkUpstream(r: SvpApiResult): void {
+  if (r.status > 0) {
+    svpLastUpstreamOkAt = Date.now();
+    svpLastUpstreamStatus = r.status;
+  }
+}
+
+function svpUpstreamWarm(withinMs: number): boolean {
+  return (
+    svpLastUpstreamStatus > 0 &&
+    Date.now() - svpLastUpstreamOkAt < withinMs
+  );
+}
+
+async function svpCallApi(
+  method: string,
+  path: string,
+  body: unknown = null,
+  token: string | null = null,
+  opts: { timeoutMs?: number; retryOnce?: boolean } = {},
+): Promise<SvpApiResult> {
+  const timeoutMs = opts.timeoutMs ?? SVP_API_TIMEOUT_MS;
+  let r = await svpCallApiOnce(method, path, body, token, timeoutMs);
+  svpMarkUpstream(r);
+  if (r.status === 419) {
+    svpResetSession();
+    r = await svpCallApiOnce(method, path, body, token, timeoutMs);
+    svpMarkUpstream(r);
+  }
+  if (opts.retryOnce && r.status === 0) {
+    await svpWakeApi().catch(() => undefined);
+    r = await svpCallApiOnce(method, path, body, token, timeoutMs);
+    svpMarkUpstream(r);
+  }
+  return r;
+}
+
+async function svpWakeApi(): Promise<SvpApiResult> {
+  if (svpSecureSession && svpUpstreamWarm(30_000)) {
+    return { status: svpLastUpstreamStatus, data: { warm: true } };
+  }
+  try {
+    await svpEnsureSession();
+    return { status: 200, data: { warm: true } };
+  } catch (err) {
+    return {
+      status: 0,
+      data: { error: err instanceof Error ? err.message : String(err) },
+    };
+  }
+}
+
+async function svpEnsureWarmBeforeAuth(): Promise<void> {
+  if (svpUpstreamWarm(60_000)) return;
+  await svpWakeApi().catch(() => undefined);
+}
+
+type SvpSessionRow = typeof schema.svpSessions.$inferSelect;
+
+async function svpLoadSession(
+  ctx: Ctx,
+  userId: number,
+): Promise<SvpSessionRow | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.svpSessions)
+    .where(eq(schema.svpSessions.userId, userId))
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+async function svpSaveSession(
+  ctx: Ctx,
+  userId: number,
+  patch: Partial<
+    Pick<SvpSessionRow, "pendingToken" | "token" | "loginEmail">
+  >,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const existing = await svpLoadSession(ctx, userId);
+  const values = {
+    userId,
+    pendingToken:
+      patch.pendingToken !== undefined
+        ? patch.pendingToken
+        : (existing?.pendingToken ?? null),
+    token:
+      patch.token !== undefined ? patch.token : (existing?.token ?? null),
+    loginEmail:
+      patch.loginEmail !== undefined
+        ? patch.loginEmail
+        : (existing?.loginEmail ?? null),
+    updatedAt: new Date(),
+  };
+  if (existing) {
+    await db
+      .update(schema.svpSessions)
+      .set(values)
+      .where(eq(schema.svpSessions.userId, userId));
+  } else {
+    await db.insert(schema.svpSessions).values(values);
+  }
+}
+
 // ---------- actions ----------
 
 export const Actions = {
@@ -319,6 +678,172 @@ export const Actions = {
       await db
         .delete(schema.sessions)
         .where(eq(schema.sessions.token, args.token));
+      return { ok: true };
+    },
+  }),
+
+  // ---------- Real Qiwa OTP (live SVP API) ----------
+
+  qiwaSvpWarmUp: defineAction({
+    description:
+      "Wakes the upstream SVP API (its free-tier server sleeps when idle) by opening the encrypted handshake session, so the following login/OTP request is fast. Safe to call repeatedly: a no-op while the server is already warm.",
+    request: z.object({ token: tokenArg }),
+    response: z.object({
+      ok: z.boolean(),
+      httpStatus: z.number(),
+      alreadyWarm: z.boolean(),
+      ms: z.number(),
+    }),
+    async handler(ctx, args) {
+      await requireUser(ctx, args.token);
+      const started = Date.now();
+      const alreadyWarm =
+        svpSecureSession !== null && svpUpstreamWarm(30_000);
+      const r = alreadyWarm
+        ? { status: svpLastUpstreamStatus, data: { warm: true } }
+        : await svpWakeApi();
+      return {
+        ok: r.status > 0,
+        httpStatus: r.status,
+        alreadyWarm,
+        ms: Date.now() - started,
+      };
+    },
+  }),
+
+  qiwaSvpLogin: defineAction({
+    description:
+      "Starts a real Qiwa SVP login: forwards the candidate's email and password to the live SVP API over the encrypted channel. That call is what sends the OTP to the email and returns a pending token kept server-side. Returns otpSent=true only when a pending token was received; a 401 means wrong email/password and no code was sent. The password is never stored or logged.",
+    request: z.object({
+      token: tokenArg,
+      email: z.string().trim().min(1).max(200),
+      password: z.string().min(1).max(200),
+    }),
+    response: z.object({
+      status: z.number(),
+      otpSent: z.boolean(),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      // Clean start: drop any previous SVP tokens for this user BEFORE
+      // the call, so a stale session can never leak into a fresh login.
+      await svpSaveSession(ctx, user.id, {
+        pendingToken: null,
+        token: null,
+        loginEmail: args.email,
+      });
+      await svpEnsureWarmBeforeAuth();
+      const r = await svpCallApi(
+        "POST",
+        "/svp-login",
+        { email: args.email, password: args.password },
+        null,
+        { retryOnce: true },
+      );
+      const pending = svpFindKey(r.data, [
+        "token",
+        "access_token",
+        "accessToken",
+        "temp_token",
+        "jwt",
+      ]);
+      await svpSaveSession(ctx, user.id, { pendingToken: pending });
+      if (r.status === 401) {
+        return {
+          status: 401,
+          otpSent: false,
+          message:
+            "Wrong email or password — no code was sent. Check the email and password and try again.",
+        };
+      }
+      if (pending) {
+        return {
+          status: r.status,
+          otpSent: true,
+          message:
+            "Code sent to the email. Enter the 6-digit code below.",
+        };
+      }
+      return {
+        status: r.status,
+        otpSent: false,
+        message:
+          svpMessage(r.data) ??
+          (r.status === 0
+            ? "Could not reach the SVP server — it may still be waking up. Wait a moment and try again, or use Send OTP via Qiwa below."
+            : `The SVP server answered ${r.status} and did not send a code. Try again, or use Send OTP via Qiwa below.`),
+      };
+    },
+  }),
+
+  qiwaSvpOtp: defineAction({
+    description:
+      "Submits the 6-digit OTP for the pending SVP login. On success the Bearer token is stored server-side and the account is signed in.",
+    request: z.object({
+      token: tokenArg,
+      email: z.string().trim().min(1).max(200),
+      otp: z.string().trim().min(1).max(12),
+    }),
+    response: z.object({
+      status: z.number(),
+      loggedIn: z.boolean(),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const s = await svpLoadSession(ctx, user.id);
+      if (!s?.pendingToken || (s.loginEmail ?? "") !== args.email) {
+        return {
+          status: 400,
+          loggedIn: false,
+          message:
+            "No login in progress for this email. Go back and sign in again so a fresh code is sent.",
+        };
+      }
+      await svpEnsureWarmBeforeAuth();
+      const r = await svpCallApi(
+        "POST",
+        "/svp-otp",
+        { otp: args.otp, email: args.email },
+        s.pendingToken,
+        { retryOnce: true },
+      );
+      const token = svpFindKey(r.data, [
+        "token",
+        "access_token",
+        "accessToken",
+        "jwt",
+      ]);
+      if (token) {
+        await svpSaveSession(ctx, user.id, { token, pendingToken: null });
+        return {
+          status: r.status,
+          loggedIn: true,
+          message: "Signed in.",
+        };
+      }
+      return {
+        status: r.status,
+        loggedIn: false,
+        message:
+          svpMessage(r.data) ??
+          "Wrong or expired code. Check the latest code in the inbox and try again, or ask for a new code with Resend.",
+      };
+    },
+  }),
+
+  qiwaSvpLogout: defineAction({
+    description:
+      "Clears the stored SVP session (pending and Bearer tokens) for the logged-in user.",
+    request: z.object({ token: tokenArg }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      const user = await requireUser(ctx, args.token);
+      await db
+        .delete(schema.svpSessions)
+        .where(eq(schema.svpSessions.userId, user.id));
       return { ok: true };
     },
   }),
