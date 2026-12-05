@@ -14,6 +14,7 @@ ChevronDown,
 ClipboardList,
 CreditCard,
 FileText,
+Globe,
 HandCoins,
 Home,
 KeyRound,
@@ -76,6 +77,10 @@ function Field({
 
 const inputCls =
   "w-full rounded-xl border border-[var(--border)] bg-white px-3 py-2 text-[15px] font-semibold text-[var(--text)] outline-none focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent-soft)]";
+
+// Pill inputs for the VEO GLOBAL login / create-account card.
+const authInputCls =
+  "w-full rounded-full border border-[var(--border)] bg-white px-5 py-3 text-[15px] font-semibold text-[var(--text)] outline-none transition focus:border-[#0b2a5b] focus:ring-2 focus:ring-[#c9a227]/50";
 
 function PrimaryButton({
   children,
@@ -236,18 +241,30 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
   const busy = login.isPending || register.isPending;
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-[var(--bg)] px-4 py-10">
-      <div className="w-full max-w-md">
+    <div className="relative flex min-h-screen items-center justify-center overflow-hidden px-4 py-10 [background:linear-gradient(135deg,#0a1f45_0%,#0b2a5b_55%,#123a75_100%)]">
+      {/* decorative gold glow + shapes */}
+      <div aria-hidden="true" className="pointer-events-none absolute -left-24 -top-24 h-80 w-80 rounded-full bg-[#c9a227]/25 blur-3xl" />
+      <div aria-hidden="true" className="pointer-events-none absolute -bottom-32 -right-20 h-96 w-96 rounded-full bg-[#c9a227]/20 blur-3xl" />
+      <div aria-hidden="true" className="pointer-events-none absolute right-[12%] top-[10%] hidden h-24 w-24 rounded-[22px] bg-white/10 ring-1 ring-white/20 sm:block" />
+      <div aria-hidden="true" className="pointer-events-none absolute bottom-[12%] left-[10%] hidden h-16 w-16 rounded-full border-[10px] border-[#c9a227]/30 sm:block" />
+
+      <div className="relative z-10 w-full max-w-md">
         <div className="mb-6 text-center">
-          <p className="text-[34px] font-black tracking-tight text-[var(--text)]">
-            Takamol <span className="text-[var(--accent)]">SVP</span>
+          <span className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-[#c9a227] text-[#0a1f45] shadow-lg ring-4 ring-white/25">
+            <Globe size={30} strokeWidth={2.2} />
+          </span>
+          <p className="text-[36px] font-black leading-none tracking-tight text-white">
+            VEO <span className="text-[#c9a227]">GLOBAL</span>
           </p>
-          <p className="mt-1 text-[15px] font-semibold text-[var(--dim)]">
+          <p className="mt-2 text-[11px] font-extrabold uppercase tracking-[0.28em] text-[#c9a227]">
+            Connecting Talent, Building Futures
+          </p>
+          <p className="mt-2 text-[15px] font-semibold text-white/75">
             Agent dashboard — sign in to continue
           </p>
         </div>
 
-        <div className="rounded-3xl bg-white p-6 shadow-[0_10px_40px_rgba(11,110,93,0.10)]">
+        <div className="rounded-[28px] bg-white/95 p-6 shadow-[0_24px_60px_rgba(4,12,32,0.45)] ring-1 ring-white/40 backdrop-blur sm:p-8">
           <div
             role="tablist"
             aria-label="Login or create account"
@@ -263,9 +280,9 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
                   setMode(m);
                   setError(null);
                 }}
-                className={`rounded-xl px-3 py-2 text-[15px] font-extrabold transition ${
+                className={`rounded-full px-3 py-2 text-[15px] font-extrabold transition ${
                   mode === m
-                    ? "bg-[var(--amber)] text-[#231a00] shadow"
+                    ? "bg-[#0b2a5b] text-white shadow"
                     : "text-[var(--dim)]"
                 }`}
               >
@@ -279,7 +296,7 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
               <Field label="Full name">
                 <input
                   {...FIELDS.register.name}
-                  className={inputCls}
+                  className={authInputCls}
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder="e.g. Md Rahim Uddin"
@@ -291,7 +308,7 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
               {mode === "register" ? (
                 <input
                   {...FIELDS.register.username}
-                  className={inputCls}
+                  className={authInputCls}
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                   placeholder="Your username"
@@ -300,7 +317,7 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
               ) : (
                 <input
                   {...FIELDS.login.username}
-                  className={inputCls}
+                  className={authInputCls}
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                   placeholder="Your username"
@@ -312,7 +329,7 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
               {mode === "register" ? (
                 <input
                   {...FIELDS.register.password}
-                  className={inputCls}
+                  className={authInputCls}
                   type="password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
@@ -322,7 +339,7 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
               ) : (
                 <input
                   {...FIELDS.login.password}
-                  className={inputCls}
+                  className={authInputCls}
                   type="password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
@@ -335,7 +352,7 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
             <button
               type="submit"
               disabled={busy}
-              className="w-full rounded-xl bg-[var(--accent)] px-4 py-3 text-base font-black text-white shadow transition hover:brightness-110 disabled:opacity-50"
+              className="w-full rounded-full bg-[#0b2a5b] px-4 py-3.5 text-base font-black text-white shadow-lg shadow-[#0b2a5b]/30 transition hover:bg-[#0a1f45] disabled:opacity-50"
             >
               {busy
                 ? "Please wait…"
@@ -345,6 +362,7 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
             </button>
           </form>
 
+          <div aria-hidden="true" className="mx-auto mt-5 h-[3px] w-16 rounded-full bg-[#c9a227]" />
           <p className="mt-4 text-center text-[13px] font-semibold text-[var(--dim)]">
             {mode === "login"
               ? "New here? Switch to Create Account — the first account created becomes the admin."
@@ -373,7 +391,7 @@ function StatCard({
 }) {
   return (
     <div
-      className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+      className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
       style={{ borderLeft: `4px solid ${rail}` }}
     >
       <p className="text-xs font-extrabold uppercase tracking-wider text-[var(--dim)]">
@@ -421,7 +439,7 @@ function NoticesAdmin({ token }: { token: string }) {
   });
 
   return (
-    <section className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]">
+    <section className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]">
       <h3 className="mb-3 flex items-center gap-2 text-lg font-black text-[var(--text)]">
         <Megaphone size={19} className="text-[var(--amber)]" /> Publish a Notice
       </h3>
@@ -499,7 +517,7 @@ function DashboardHome({ stats }: { stats: Stats }) {
           sub={
             stats.loanBalance > 0 ? "Outstanding loan" : "No outstanding loan"
           }
-          rail="#f5a800"
+          rail="#C9A227"
         />
         <StatCard
           label="Total Billed"
@@ -528,7 +546,7 @@ function DashboardHome({ stats }: { stats: Stats }) {
 
       <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
         <div
-          className="flex overflow-hidden rounded-2xl bg-white shadow-[0_2px_14px_rgba(11,110,93,0.06)] sm:col-span-2"
+          className="flex overflow-hidden rounded-2xl bg-white shadow-[0_2px_14px_rgba(11,42,91,0.06)] sm:col-span-2"
           style={{ borderLeft: "4px solid #f87171" }}
         >
           <div className="flex-1 p-5">
@@ -566,7 +584,7 @@ function DashboardHome({ stats }: { stats: Stats }) {
           label="My Work"
           value={fmt(stats.entriesCount + stats.registrationsCount)}
           sub={`${stats.entriesCount} Takamol entries · ${stats.registrationsCount} SVP registrations`}
-          rail="#0b6e5d"
+          rail="#0B2A5B"
         />
       </div>
 
@@ -664,7 +682,7 @@ function CentersView({
       </PageTitle>
       {manage ? (
         <form
-          className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+          className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
           onSubmit={(ev) => {
             ev.preventDefault();
             setError(null);
@@ -747,7 +765,7 @@ function CentersView({
           {centers.data?.centers.map((c) => (
             <article
               key={c.id}
-              className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+              className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
             >
               <div className="flex items-start justify-between gap-2">
                 <h3 className="flex items-center gap-2 text-[17px] font-black text-[var(--text)]">
@@ -849,7 +867,7 @@ function PricesView({ token, manage }: { token: string; manage: boolean }) {
       </PageTitle>
       {manage ? (
         <form
-          className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+          className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
           onSubmit={(ev) => {
             ev.preventDefault();
             setError(null);
@@ -931,7 +949,7 @@ function PricesView({ token, manage }: { token: string; manage: boolean }) {
           }
         />
       ) : (
-        <div className="overflow-hidden rounded-2xl bg-white shadow-[0_2px_14px_rgba(11,110,93,0.06)]">
+        <div className="overflow-hidden rounded-2xl bg-white shadow-[0_2px_14px_rgba(11,42,91,0.06)]">
           <table className="w-full text-left text-[15px]">
             <thead>
               <tr className="border-b border-[var(--border)] text-xs uppercase tracking-wider text-[var(--dim)]">
@@ -1028,7 +1046,7 @@ function TutorialView({ token }: { token: string }) {
             {adminTutorials.map((t) => (
               <article
                 key={t.id}
-                className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+                className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
               >
                 <h4 className="flex items-center gap-2 text-[17px] font-black text-[var(--text)]">
                   <PlayCircle size={19} className="shrink-0 text-[var(--amber)]" />
@@ -1061,7 +1079,7 @@ function TutorialView({ token }: { token: string }) {
         {steps.map((s) => (
           <article
             key={s.title}
-            className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+            className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
           >
             <h3 className="flex items-center gap-2 text-[17px] font-black text-[var(--text)]">
               <PlayCircle size={19} className="shrink-0 text-[var(--accent)]" />
@@ -1121,7 +1139,7 @@ function TutorialsAdmin({ token }: { token: string }) {
         Manage Tutorials
       </PageTitle>
       <form
-        className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+        className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
         onSubmit={(ev) => {
           ev.preventDefault();
           setError(null);
@@ -1201,7 +1219,7 @@ function TutorialsAdmin({ token }: { token: string }) {
           {tutorials.data?.tutorials.map((t) => (
             <article
               key={t.id}
-              className="rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+              className="rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
             >
               <h3 className="flex items-center gap-2 text-[16px] font-black">
                 <PlayCircle size={18} className="shrink-0 text-[var(--accent)]" />
@@ -1322,7 +1340,7 @@ function EntryView({
       </PageTitle>
       {adminPanel ? null : (
       <form
-        className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+        className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
         onSubmit={(ev) => {
           ev.preventDefault();
           setError(null);
@@ -1418,7 +1436,7 @@ function EntryView({
           {entries.data?.entries.map((e) => (
             <article
               key={e.id}
-              className="rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+              className="rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-[16px] font-black">{e.candidateName}</h3>
@@ -1532,7 +1550,7 @@ function RegistrationView({
       </PageTitle>
       {adminPanel ? null : (
       <form
-        className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+        className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
         onSubmit={(ev) => {
           ev.preventDefault();
           setError(null);
@@ -1613,7 +1631,7 @@ function RegistrationView({
           {regs.data?.registrations.map((r) => (
             <article
               key={r.id}
-              className="rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+              className="rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-[16px] font-black">{r.candidateName}</h3>
@@ -1675,7 +1693,7 @@ function LogsView({ token }: { token: string }) {
           {logs.data?.logs.map((l) => (
             <li
               key={l.id}
-              className="flex gap-3 rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+              className="flex gap-3 rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
             >
               <ScrollText size={18} className="mt-0.5 shrink-0 text-[var(--accent)]" />
               <div className="min-w-0">
@@ -1787,7 +1805,7 @@ function WorksView({
       </PageTitle>
       {isAdmin ? (
         <form
-          className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+          className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
           onSubmit={(ev) => {
             ev.preventDefault();
             setError(null);
@@ -1869,7 +1887,7 @@ function WorksView({
           {works.data?.works.map((w) => (
             <article
               key={w.id}
-              className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+              className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
             >
               <div className="flex items-start justify-between gap-2">
                 <h3 className="text-[16px] font-black">{w.title}</h3>
@@ -1979,7 +1997,7 @@ function PaymentsView({ token }: { token: string }) {
         Payments Request
       </PageTitle>
       <form
-        className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+        className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
         onSubmit={(ev) => {
           ev.preventDefault();
           setError(null);
@@ -2056,7 +2074,7 @@ function PaymentsView({ token }: { token: string }) {
           {requests.data?.requests.map((r) => (
             <article
               key={r.id}
-              className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
             >
               <div>
                 <p className="text-[16px] font-black">
@@ -2139,7 +2157,7 @@ function TransactionsView({
         />
       ) : (
         <>
-          <div className="overflow-hidden rounded-2xl bg-white shadow-[0_2px_14px_rgba(11,110,93,0.06)]">
+          <div className="overflow-hidden rounded-2xl bg-white shadow-[0_2px_14px_rgba(11,42,91,0.06)]">
             <table className="w-full text-left text-[15px]">
               <thead>
                 <tr className="border-b border-[var(--border)] text-xs uppercase tracking-wider text-[var(--dim)]">
@@ -2238,7 +2256,7 @@ function CardsView({ token }: { token: string }) {
         Card Management
       </PageTitle>
 
-      <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]">
+      <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]">
         <div>
           <p className="text-[16px] font-black">SVP Auto Payment</p>
           <p className="text-sm font-semibold text-[var(--dim)]">
@@ -2266,7 +2284,7 @@ function CardsView({ token }: { token: string }) {
       </div>
 
       <form
-        className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+        className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
         onSubmit={(ev) => {
           ev.preventDefault();
           setError(null);
@@ -2325,7 +2343,7 @@ function CardsView({ token }: { token: string }) {
           {cards.data?.cards.map((c) => (
             <article
               key={c.id}
-              className="flex items-center justify-between gap-3 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+              className="flex items-center justify-between gap-3 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
             >
               <p className="flex items-center gap-3 text-[16px] font-black">
                 <CreditCard size={20} className="text-[var(--accent)]" />
@@ -2386,7 +2404,7 @@ function MonitorView({
   const renderRow = (r: (typeof rows)[number]) => (
     <article
       key={r.id}
-      className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+      className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
     >
       <div>
         <p className="text-[16px] font-black">
@@ -2587,7 +2605,7 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
       </PageTitle>
 
       <form
-        className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+        className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
         onSubmit={(ev) => {
           ev.preventDefault();
           setError(null);
@@ -2877,10 +2895,10 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
           {users.data?.users.map((u) => (
             <article
               key={u.id}
-              className="rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+              className="rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
             >
               <div className="flex flex-wrap items-center gap-3">
-                <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[var(--amber)] text-lg font-black text-[#231a00]">
+                <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[var(--amber)] text-lg font-black text-[#0A1F45]">
                   {initial(u.name)}
                 </span>
                 <div className="min-w-0 flex-1">
@@ -2954,7 +2972,7 @@ function SubView({ token }: { token: string }) {
             ].map((s) => (
               <div
                 key={s.label}
-                className="rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+                className="rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
               >
                 <p className="text-[11px] font-extrabold uppercase tracking-wider text-[var(--dim)]">
                   {s.label}
@@ -2966,7 +2984,7 @@ function SubView({ token }: { token: string }) {
           {d.agents.length === 0 ? (
             <EmptyState text="No agent accounts yet. Create them in Staff Users (Admin Panel) — or agents can create their own account from the login screen." />
           ) : (
-            <div className="overflow-x-auto rounded-2xl bg-white shadow-[0_2px_14px_rgba(11,110,93,0.06)]">
+            <div className="overflow-x-auto rounded-2xl bg-white shadow-[0_2px_14px_rgba(11,42,91,0.06)]">
               <table className="w-full min-w-[640px] text-left text-[15px]">
                 <thead>
                   <tr className="border-b border-[var(--border)] text-xs uppercase tracking-wider text-[var(--dim)]">
@@ -3060,7 +3078,7 @@ function MenuToggles({
   return (
     <div>
       <PageTitle sub={sub}>{title}</PageTitle>
-      <div className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]">
+      <div className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]">
         <p className="mb-4 text-[15px] font-semibold text-[var(--dim)]">
           Dashboard is always visible. Admin menus (Staff Users, Menu Manager,
           Roles &amp; Permissions, DakBox Api) are admin-only and cannot be
@@ -3080,7 +3098,7 @@ function MenuToggles({
               >
                 <input
                   type="checkbox"
-                  className="h-5 w-5 accent-[#0b6e5d]"
+                  className="h-5 w-5 accent-[#0B2A5B]"
                   checked={on}
                   onChange={() => {
                     setDirty(true);
@@ -3166,7 +3184,7 @@ function DakboxView({ token }: { token: string }) {
         DakBox Api
       </PageTitle>
       <form
-        className="max-w-xl rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+        className="max-w-xl rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
         onSubmit={(ev) => {
           ev.preventDefault();
           setError(null);
@@ -3242,9 +3260,9 @@ function ProfileView({ token, user }: { token: string; user: SessionUser }) {
     <div>
       <PageTitle sub="Your account details and password.">My Profile</PageTitle>
       <div className="grid gap-4 lg:grid-cols-2">
-        <div className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]">
+        <div className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]">
           <div className="flex items-center gap-3">
-            <span className="flex h-14 w-14 items-center justify-center rounded-full bg-[var(--amber)] text-[22px] font-black text-[#231a00]">
+            <span className="flex h-14 w-14 items-center justify-center rounded-full bg-[var(--amber)] text-[22px] font-black text-[#0A1F45]">
               {initial(user.name)}
             </span>
             <div>
@@ -3274,7 +3292,7 @@ function ProfileView({ token, user }: { token: string; user: SessionUser }) {
           </dl>
         </div>
         <form
-          className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+          className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
           onSubmit={(ev) => {
             ev.preventDefault();
             setError(null);
@@ -3676,7 +3694,7 @@ function PanelShell({
     <div className="flex h-full flex-col bg-white">
       <div className="flex items-center justify-between px-5 pb-2 pt-5">
         <p className="text-[24px] font-black tracking-tight text-[var(--text)]">
-          Takamol <span className="text-[var(--accent)]">SVP</span>
+          VEO <span className="text-[#c9a227]">GLOBAL</span>
         </p>
         <button
           type="button"
@@ -3697,7 +3715,7 @@ function PanelShell({
           className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-lg font-black ${
             adminPanel
               ? "bg-[var(--teal-deep)] text-white"
-              : "bg-[var(--amber)] text-[#231a00]"
+              : "bg-[var(--amber)] text-[#0A1F45]"
           }`}
         >
           {initial(user.name)}
@@ -3763,8 +3781,8 @@ function PanelShell({
                         view === item.key
                           ? adminPanel
                             ? "bg-[var(--teal-deep)] text-white shadow-sm"
-                            : "bg-[var(--amber)] text-[#231a00] shadow-sm"
-                          : "text-[#43564e] hover:bg-[var(--surface-soft)]"
+                            : "bg-[var(--amber)] text-[#0A1F45] shadow-sm"
+                          : "text-[#43536B] hover:bg-[var(--surface-soft)]"
                       }`}
                     >
                       <span className="shrink-0">{item.icon}</span>
@@ -3877,7 +3895,7 @@ function PanelShell({
             type="button"
             aria-label="My profile"
             onClick={() => go("profile")}
-            className="flex h-10 w-10 items-center justify-center rounded-full bg-[#1e2b27] text-[15px] font-black text-white"
+            className="flex h-10 w-10 items-center justify-center rounded-full bg-[#0A1F45] text-[15px] font-black text-white"
           >
             {initial(user.name)}
           </button>
@@ -3893,15 +3911,15 @@ function PanelShell({
 
         <p className="pb-6 text-center text-[13px] font-bold text-[var(--dim)]">
           {adminPanel
-            ? "Takamol SVP — Admin Panel"
-            : "Takamol SVP — Agent Panel"}
+            ? "VEO GLOBAL — Admin Panel"
+            : "VEO GLOBAL — Agent Panel"}
         </p>
       </div>
 
       {/* notice ticker */}
       {notices.length > 0 ? (
-        <div className="fixed inset-x-0 bottom-0 z-30 flex items-stretch bg-white shadow-[0_-2px_16px_rgba(11,110,93,0.12)] lg:left-[290px]">
-          <span className="flex shrink-0 items-center gap-1.5 bg-[var(--amber)] px-3 py-2.5 text-[13px] font-black uppercase tracking-wide text-[#231a00]">
+        <div className="fixed inset-x-0 bottom-0 z-30 flex items-stretch bg-white shadow-[0_-2px_16px_rgba(11,42,91,0.12)] lg:left-[290px]">
+          <span className="flex shrink-0 items-center gap-1.5 bg-[var(--amber)] px-3 py-2.5 text-[13px] font-black uppercase tracking-wide text-[#0A1F45]">
             <Megaphone size={15} /> Notice
           </span>
           <div className="relative flex-1 overflow-hidden">
@@ -4007,7 +4025,7 @@ function AdminRolesView({
   return (
     <div>
       <div className="mb-5 grid gap-4 md:grid-cols-2">
-        <div className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]">
+        <div className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]">
           <h3 className="flex items-center gap-2 text-[17px] font-black">
             <ShieldCheck size={19} className="text-[var(--accent)]" />
             Admin
@@ -4021,7 +4039,7 @@ function AdminRolesView({
             Change who is an admin in Staff Users.
           </p>
         </div>
-        <div className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]">
+        <div className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]">
           <h3 className="flex items-center gap-2 text-[17px] font-black">
             <Users size={19} className="text-[var(--amber)]" />
             Agent

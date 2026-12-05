@@ -2,6 +2,13 @@
 
 Standalone (Railway-ready) build of the Takamol SVP Dashboard, published from Muse on 2026-12-05.
 
+## Branding — VEO GLOBAL
+
+- Name: **VEO GLOBAL**, tagline *"Connecting Talent, Building Futures"*.
+- Mandatory logo colours: dark navy blue **#0B2A5B** (primary) and deep navy **#0A1F45**, with gold **#C9A227** as the accent. These replace the old teal/amber theme everywhere — login page, dashboard header, buttons, tabs and cards.
+- Login page: full-page navy gradient with gold glow, centred white glass card, gold-ringed globe mark, "VEO GLOBAL" wordmark (navy + gold) and tagline, Log In / Create Account tabs, rounded pill inputs and a navy primary button.
+- The logo is rendered as text/SVG in code (no image file is bundled).
+
 ## What this is
 
 - Agent Panel and Admin Panel are fully separate — no switcher between them.
