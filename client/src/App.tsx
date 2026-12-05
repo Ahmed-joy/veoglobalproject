@@ -10,6 +10,7 @@ Bell,
 Briefcase,
 Building2,
 CheckCircle2,
+ChevronDown,
 ChevronsLeft,
 ChevronsRight,
 ClipboardList,
@@ -1972,6 +1973,892 @@ function EntryView({
 
 // ---------- svp registration ----------
 
+// ---------- qiwa home clone (svp registration) ----------
+
+type QiwaRole = "labor" | "assessor";
+type QiwaHomePage =
+  | "home"
+  | "cert"
+  | "result"
+  | "assessors"
+  | "login"
+  | "register"
+  | "otp"
+  | "dashboard";
+
+function QiwaHomeClone() {
+  const [page, setPage] = useState<QiwaHomePage>("home");
+  const [role, setRole] = useState<QiwaRole>("labor");
+  const [signInOpen, setSignInOpen] = useState(false);
+  const [signUpOpen, setSignUpOpen] = useState(false);
+  const [joinOpen, setJoinOpen] = useState(false);
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [rememberMe, setRememberMe] = useState(false);
+  const [captchaDone, setCaptchaDone] = useState(false);
+  const [otp, setOtp] = useState("");
+  const [secondsLeft, setSecondsLeft] = useState(120);
+  const [resendCooldown, setResendCooldown] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  const [dashTab, setDashTab] = useState<"dashboard" | "transactions">(
+    "dashboard",
+  );
+  const [bookingsTab, setBookingsTab] = useState<"bookings" | "requests">(
+    "bookings",
+  );
+  const [certNo, setCertNo] = useState("");
+  const [certPassport, setCertPassport] = useState("");
+  const [certMsg, setCertMsg] = useState<string | null>(null);
+  const [resPassport, setResPassport] = useState("");
+  const [resNationality, setResNationality] = useState("Bangladesh");
+  const [resOccupation, setResOccupation] = useState("");
+  const [resMsg, setResMsg] = useState<string | null>(null);
+  const [regName, setRegName] = useState("");
+  const [regMsg, setRegMsg] = useState<string | null>(null);
+
+  const roleLabel = role === "assessor" ? "Assessor" : "Labor";
+  const displayName =
+    (email.split("@")[0] ?? "")
+      .replace(/[._-]+/g, " ")
+      .trim()
+      .toUpperCase() || "LABOR";
+  const emailValid = /^\S+@\S+\.\S+$/.test(email.trim());
+  const loginValid = emailValid && password.length >= 6 && captchaDone;
+
+  useEffect(() => {
+    if (page !== "otp" || secondsLeft <= 0) return;
+    const t = setInterval(
+      () => setSecondsLeft((s) => Math.max(0, s - 1)),
+      1000,
+    );
+    return () => clearInterval(t);
+  }, [page, secondsLeft]);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const t = setInterval(
+      () => setResendCooldown((s) => Math.max(0, s - 1)),
+      1000,
+    );
+    return () => clearInterval(t);
+  }, [resendCooldown]);
+
+  const mmss = (s: number) =>
+    `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+
+  const closeMenus = () => {
+    setSignInOpen(false);
+    setSignUpOpen(false);
+    setJoinOpen(false);
+  };
+  const go = (p: QiwaHomePage) => {
+    closeMenus();
+    setError(null);
+    setPage(p);
+  };
+  const openLogin = (r: QiwaRole) => {
+    setRole(r);
+    setError(null);
+    closeMenus();
+    setPage("login");
+  };
+  const openRegister = (r: QiwaRole) => {
+    setRole(r);
+    setRegMsg(null);
+    closeMenus();
+    setPage("register");
+  };
+
+  const signIn = (ev: FormEvent) => {
+    ev.preventDefault();
+    setError(null);
+    if (!emailValid) {
+      setError("Enter the candidate's Qiwa email address.");
+      return;
+    }
+    if (password.length < 6) {
+      setError("Enter the candidate's Qiwa password.");
+      return;
+    }
+    if (!captchaDone) {
+      setError(
+        "Complete the reCAPTCHA check first — it is manual, on the real Qiwa site.",
+      );
+      return;
+    }
+    setOtp("");
+    setSecondsLeft(120);
+    setResendCooldown(0);
+    setPage("otp");
+  };
+
+  const verifyOtp = (ev: FormEvent) => {
+    ev.preventDefault();
+    setError(null);
+    if (!/^\d{6}$/.test(otp.trim())) {
+      setError("Enter the 6-digit code sent to the email above.");
+      return;
+    }
+    if (secondsLeft <= 0) {
+      setError("The code expired. Ask for a new code with Resend code.");
+      return;
+    }
+    setPage("dashboard");
+  };
+
+  const resend = () => {
+    if (resendCooldown > 0) return;
+    setSecondsLeft(120);
+    setResendCooldown(60);
+    setError(null);
+  };
+
+  const signOut = () => {
+    setPage("home");
+    setPassword("");
+    setOtp("");
+    setCaptchaDone(false);
+    setError(null);
+    setDashTab("dashboard");
+    setBookingsTab("bookings");
+  };
+
+  const navBtn = (p: QiwaHomePage, label: string) => (
+    <button
+      key={p}
+      type="button"
+      onClick={() => go(p)}
+      className={`rounded-full px-3 py-1.5 text-sm font-extrabold ${
+        page === p
+          ? "bg-white/15 text-white underline decoration-white underline-offset-4"
+          : "text-white/85 hover:bg-white/10 hover:text-white"
+      }`}
+    >
+      {label}
+    </button>
+  );
+
+  return (
+    <section className="mb-5 overflow-hidden rounded-2xl border border-[var(--border)] bg-white shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
+      <p className="bg-sky-50 px-4 py-2 text-sm font-semibold text-[var(--accent)]">
+        Qiwa home clone — a copy of svp-international.qiwa.sa/home with its
+        Sign In option. This does not sign in to Qiwa and does not submit
+        anything to Qiwa — reCAPTCHA and the OTP stay manual on the real Qiwa
+        site.
+      </p>
+
+      {/* teal header, as on the real Qiwa home */}
+      <header className="bg-[#0f766e] px-4 py-3 text-white">
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={() => go("home")}
+            className="flex items-center gap-2"
+            aria-label="SVP home"
+          >
+            <span className="flex h-9 w-9 items-center justify-center rounded-full bg-white text-[#0f766e]">
+              <Globe size={20} />
+            </span>
+            <span className="text-left leading-tight">
+              <span className="block text-[16px] font-black">SVP</span>
+              <span className="block text-[11px] font-bold text-white/80">
+                Skills Verification Program
+              </span>
+            </span>
+          </button>
+          <nav className="ml-2 flex flex-wrap items-center gap-1">
+            {navBtn("home", "Home")}
+            {navBtn("cert", "Certificate Verification")}
+            {navBtn("result", "Applicant Result")}
+            {navBtn("assessors", "Assessors")}
+          </nav>
+          <div className="ml-auto flex flex-wrap items-center gap-2">
+            <span className="text-sm font-bold text-white/85">العربية</span>
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setSignInOpen((v) => !v);
+                  setSignUpOpen(false);
+                  setJoinOpen(false);
+                }}
+                className="flex items-center gap-1 rounded-full border border-white/70 px-4 py-2 text-sm font-extrabold text-white hover:bg-white/10"
+                aria-haspopup="true"
+                aria-expanded={signInOpen}
+              >
+                Sign In <ChevronDown size={16} />
+              </button>
+              {signInOpen ? (
+                <div className="absolute right-0 z-20 mt-2 w-48 overflow-hidden rounded-xl bg-white text-[var(--text)] shadow-xl ring-1 ring-black/10">
+                  <button
+                    type="button"
+                    onClick={() => openLogin("labor")}
+                    className="block w-full px-4 py-2.5 text-left text-sm font-extrabold hover:bg-teal-50"
+                  >
+                    Applicants
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openLogin("assessor")}
+                    className="block w-full px-4 py-2.5 text-left text-sm font-extrabold hover:bg-teal-50"
+                  >
+                    Assessors
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openLogin("labor")}
+                    className="block w-full px-4 py-2.5 text-left text-sm font-extrabold hover:bg-teal-50"
+                  >
+                    Partners
+                  </button>
+                  <p className="border-t border-[var(--border)] px-4 py-2 text-xs font-semibold text-[var(--dim)]">
+                    On the real site Partners uses the same login as
+                    Applicants.
+                  </p>
+                </div>
+              ) : null}
+            </div>
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setSignUpOpen((v) => !v);
+                  setSignInOpen(false);
+                  setJoinOpen(false);
+                }}
+                className="flex items-center gap-1 rounded-full bg-white px-4 py-2 text-sm font-extrabold text-[#0f766e] hover:bg-teal-50"
+                aria-haspopup="true"
+                aria-expanded={signUpOpen}
+              >
+                Sign Up <ChevronDown size={16} />
+              </button>
+              {signUpOpen ? (
+                <div className="absolute right-0 z-20 mt-2 w-48 overflow-hidden rounded-xl bg-white text-[var(--text)] shadow-xl ring-1 ring-black/10">
+                  <button
+                    type="button"
+                    onClick={() => openRegister("labor")}
+                    className="block w-full px-4 py-2.5 text-left text-sm font-extrabold hover:bg-teal-50"
+                  >
+                    Applicants
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openRegister("assessor")}
+                    className="block w-full px-4 py-2.5 text-left text-sm font-extrabold hover:bg-teal-50"
+                  >
+                    Assessors
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      </header>
+
+      {page === "home" ? (
+        <div className="bg-gradient-to-br from-[#14b8a6] to-[#0f766e] px-5 py-10 text-white">
+          <h3 className="text-[28px] font-black leading-tight">
+            Skills Verification Program
+          </h3>
+          <p className="mt-3 max-w-2xl text-[15px] font-semibold text-white/90">
+            The Skills Verification Program aims at verifying that
+            professional workers possess the qualifications and skills
+            required to perform their jobs in Saudi Arabia, which contributes
+            to raising the quality of skill level in the labor market and
+            raising productivity.
+          </p>
+          <div className="relative mt-5 inline-block">
+            <button
+              type="button"
+              onClick={() => {
+                setJoinOpen((v) => !v);
+                setSignInOpen(false);
+                setSignUpOpen(false);
+              }}
+              className="flex items-center gap-2 rounded-full bg-white px-5 py-2.5 text-sm font-extrabold text-[#0f766e]"
+              aria-haspopup="true"
+              aria-expanded={joinOpen}
+            >
+              Join the program <ChevronDown size={16} />
+            </button>
+            {joinOpen ? (
+              <div className="absolute left-0 z-20 mt-2 w-48 overflow-hidden rounded-xl bg-white text-[var(--text)] shadow-xl ring-1 ring-black/10">
+                <button
+                  type="button"
+                  onClick={() => openRegister("labor")}
+                  className="block w-full px-4 py-2.5 text-left text-sm font-extrabold hover:bg-teal-50"
+                >
+                  Applicants
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openRegister("assessor")}
+                  className="block w-full px-4 py-2.5 text-left text-sm font-extrabold hover:bg-teal-50"
+                >
+                  Assessors
+                </button>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      <div className="p-5">
+        {page === "cert" ? (
+          <div>
+            <h3 className="text-[18px] font-black text-[var(--accent)]">
+              Verify your certificate
+            </h3>
+            <p className="mt-0.5 text-sm font-semibold text-[var(--dim)]">
+              Enter the certificate and passport numbers to check a
+              certificate.
+            </p>
+            <form
+              className="mt-4 grid gap-3 sm:grid-cols-2"
+              onSubmit={(ev) => {
+                ev.preventDefault();
+                setCertMsg(
+                  "This is a clone — it does not verify with Qiwa. Check the certificate on the real Qiwa site.",
+                );
+              }}
+            >
+              <Field label="Certificate No.*">
+                <input
+                  className={inputCls}
+                  value={certNo}
+                  onChange={(e) => setCertNo(e.target.value)}
+                  placeholder="Certificate number"
+                />
+              </Field>
+              <Field label="Passport No.*">
+                <input
+                  className={inputCls}
+                  value={certPassport}
+                  onChange={(e) => setCertPassport(e.target.value)}
+                  placeholder="Passport number"
+                />
+              </Field>
+              <div className="sm:col-span-2">
+                <PrimaryButton
+                  disabled={
+                    certNo.trim().length < 2 || certPassport.trim().length < 4
+                  }
+                >
+                  Verify
+                </PrimaryButton>
+                {certMsg ? (
+                  <p className="mt-2 text-sm font-bold text-[var(--accent)]">
+                    {certMsg}
+                  </p>
+                ) : null}
+              </div>
+            </form>
+          </div>
+        ) : null}
+
+        {page === "result" ? (
+          <div>
+            <h3 className="text-[18px] font-black text-[var(--accent)]">
+              Check Your Applicant Result
+            </h3>
+            <p className="mt-0.5 text-sm font-semibold text-[var(--dim)]">
+              Enter the passport, nationality and occupation to check a
+              result.
+            </p>
+            <form
+              className="mt-4 grid gap-3 sm:grid-cols-3"
+              onSubmit={(ev) => {
+                ev.preventDefault();
+                setResMsg(
+                  "This is a clone — it does not check results with Qiwa. Check the result on the real Qiwa site.",
+                );
+              }}
+            >
+              <Field label="Passport No.*">
+                <input
+                  className={inputCls}
+                  value={resPassport}
+                  onChange={(e) => setResPassport(e.target.value)}
+                  placeholder="Passport number"
+                />
+              </Field>
+              <Field label="Nationality*">
+                <select
+                  className={inputCls}
+                  value={resNationality}
+                  onChange={(e) => setResNationality(e.target.value)}
+                >
+                  {[
+                    "Bangladesh",
+                    "India",
+                    "Pakistan",
+                    "Nepal",
+                    "Sri Lanka",
+                    "Philippines",
+                    "Egypt",
+                    "Sudan",
+                  ].map((n) => (
+                    <option key={n} value={n}>
+                      {n}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <Field label="Occupation*">
+                <select
+                  className={inputCls}
+                  value={resOccupation}
+                  onChange={(e) => setResOccupation(e.target.value)}
+                >
+                  <option value="">Select occupation</option>
+                  {[
+                    "Car Driver",
+                    "Offices and Facilities Cleaning Worker",
+                    "Farm Worker",
+                    "Welder",
+                    "Plumber",
+                    "Electrician",
+                    "Mason",
+                    "Cook",
+                  ].map((o) => (
+                    <option key={o} value={o}>
+                      {o}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <div className="sm:col-span-3">
+                <PrimaryButton
+                  disabled={
+                    resPassport.trim().length < 4 || resOccupation === ""
+                  }
+                >
+                  Verify
+                </PrimaryButton>
+                {resMsg ? (
+                  <p className="mt-2 text-sm font-bold text-[var(--accent)]">
+                    {resMsg}
+                  </p>
+                ) : null}
+              </div>
+            </form>
+          </div>
+        ) : null}
+
+        {page === "assessors" ? (
+          <div>
+            <h3 className="text-[18px] font-black text-[var(--accent)]">
+              Assessors Program
+            </h3>
+            <p className="mt-0.5 text-sm font-semibold text-[var(--dim)]">
+              Assessors verify the skills of professional workers. Join the
+              program or sign in with an assessor account.
+            </p>
+            <div className="mt-4 flex flex-wrap gap-3">
+              <PrimaryButton onClick={() => openRegister("assessor")}>
+                Sign up as Assessor
+              </PrimaryButton>
+              <GhostButton onClick={() => openLogin("assessor")}>
+                Sign in as Assessor
+              </GhostButton>
+            </div>
+          </div>
+        ) : null}
+
+        {page === "login" ? (
+          <div className="mx-auto max-w-md">
+            <div className="text-center">
+              <h3 className="text-[20px] font-black text-[var(--accent)]">
+                Welcome back
+              </h3>
+              <p className="mt-0.5 text-sm font-semibold text-[var(--dim)]">
+                Please login to your account
+              </p>
+              <span className="mt-2 inline-block rounded-full bg-sky-100 px-2.5 py-1 text-xs font-extrabold text-sky-700">
+                Role: {roleLabel}
+              </span>
+            </div>
+            <form className="mt-4 space-y-3" onSubmit={signIn}>
+              <Field label="Email*">
+                <input
+                  type="email"
+                  className={inputCls}
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="Enter your email"
+                  autoComplete="email"
+                />
+              </Field>
+              <Field label="Password*">
+                <div className="relative">
+                  <input
+                    type={showPassword ? "text" : "password"}
+                    className={`${inputCls} pr-12`}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Enter your password"
+                    autoComplete="current-password"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((v) => !v)}
+                    aria-label={
+                      showPassword ? "Hide password" : "Show password"
+                    }
+                    title={showPassword ? "Hide password" : "Show password"}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-[var(--dim)] hover:text-[var(--accent)]"
+                  >
+                    {showPassword ? <EyeOff size={20} /> : <Eye size={20} />}
+                  </button>
+                </div>
+              </Field>
+              <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-soft)] p-3">
+                <input
+                  type="checkbox"
+                  checked={captchaDone}
+                  onChange={(e) => setCaptchaDone(e.target.checked)}
+                  className="mt-0.5 h-5 w-5 accent-[#0b2a5b]"
+                />
+                <span>
+                  <span className="flex items-center gap-2 text-[15px] font-extrabold text-[var(--text)]">
+                    <ShieldCheck size={18} className="text-[#0ea5e9]" />
+                    I&apos;m not a robot
+                  </span>
+                  <span className="mt-0.5 block text-sm font-semibold text-[var(--dim)]">
+                    Manual reCAPTCHA — the operator completes the image
+                    challenge on the real Qiwa site. It is never
+                    auto-bypassed here.
+                  </span>
+                </span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-sm font-bold text-[var(--dim)]">
+                <input
+                  type="checkbox"
+                  checked={rememberMe}
+                  onChange={(e) => setRememberMe(e.target.checked)}
+                  className="h-4 w-4 accent-[#0b2a5b]"
+                />
+                Remember me
+              </label>
+              <PrimaryButton disabled={!loginValid}>Sign in</PrimaryButton>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-sm font-bold">
+                <button
+                  type="button"
+                  className="text-[var(--accent)] underline"
+                  onClick={() =>
+                    setError(
+                      "Use Forgot password on the real Qiwa site to reset a Qiwa password.",
+                    )
+                  }
+                >
+                  Forgot password?
+                </button>
+                <button
+                  type="button"
+                  className="text-[var(--accent)] underline"
+                  onClick={() => openRegister(role)}
+                >
+                  Don&apos;t have an account? Sign up
+                </button>
+              </div>
+              <FormError message={error} />
+            </form>
+          </div>
+        ) : null}
+
+        {page === "register" ? (
+          <div className="mx-auto max-w-md">
+            <div className="text-center">
+              <h3 className="text-[20px] font-black text-[var(--accent)]">
+                Create your account
+              </h3>
+              <p className="mt-0.5 text-sm font-semibold text-[var(--dim)]">
+                Sign up as {roleLabel}
+              </p>
+            </div>
+            <form
+              className="mt-4 space-y-3"
+              onSubmit={(ev) => {
+                ev.preventDefault();
+                setRegMsg(
+                  "Registration is completed on the real Qiwa site — this clone does not create a Qiwa account.",
+                );
+              }}
+            >
+              <Field label="Full name*">
+                <input
+                  className={inputCls}
+                  value={regName}
+                  onChange={(e) => setRegName(e.target.value)}
+                  placeholder="Full name as on passport"
+                />
+              </Field>
+              <Field label="Email*">
+                <input
+                  type="email"
+                  className={inputCls}
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="Enter your email"
+                  autoComplete="email"
+                />
+              </Field>
+              <Field label="Password*">
+                <div className="relative">
+                  <input
+                    type={showPassword ? "text" : "password"}
+                    className={`${inputCls} pr-12`}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Enter your password"
+                    autoComplete="new-password"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((v) => !v)}
+                    aria-label={
+                      showPassword ? "Hide password" : "Show password"
+                    }
+                    title={showPassword ? "Hide password" : "Show password"}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-[var(--dim)] hover:text-[var(--accent)]"
+                  >
+                    {showPassword ? <EyeOff size={20} /> : <Eye size={20} />}
+                  </button>
+                </div>
+              </Field>
+              <PrimaryButton
+                disabled={
+                  regName.trim().length < 2 ||
+                  !emailValid ||
+                  password.length < 6
+                }
+              >
+                Sign up
+              </PrimaryButton>
+              <button
+                type="button"
+                className="block w-full text-center text-sm font-bold text-[var(--accent)] underline"
+                onClick={() => openLogin(role)}
+              >
+                Already have an account? Sign in
+              </button>
+              {regMsg ? (
+                <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
+                  {regMsg}
+                </p>
+              ) : null}
+            </form>
+          </div>
+        ) : null}
+
+        {page === "otp" ? (
+          <form
+            className="mx-auto max-w-md space-y-3"
+            onSubmit={verifyOtp}
+          >
+            <div className="flex items-center gap-2 text-[15px] font-extrabold text-[var(--text)]">
+              <KeyRound size={18} className="text-[#0ea5e9]" />
+              Please enter the verification code sent to {email.trim()}
+            </div>
+            <p className="text-sm font-semibold text-[var(--dim)]">
+              Code expires in{" "}
+              <span className="font-black text-[var(--accent)]">
+                {mmss(secondsLeft)}
+              </span>
+              {secondsLeft <= 0 ? " — expired, ask for a new code below." : ""}
+            </p>
+            <Field label="Verification code (6 digits)">
+              <input
+                className={`${inputCls} tracking-[0.4em]`}
+                value={otp}
+                onChange={(e) =>
+                  setOtp(e.target.value.replace(/\D/g, "").slice(0, 6))
+                }
+                placeholder="••••••"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+              />
+            </Field>
+            <div className="flex flex-wrap items-center gap-3">
+              <PrimaryButton>Verify &amp; sign in</PrimaryButton>
+              <GhostButton onClick={resend}>
+                {resendCooldown > 0
+                  ? `Resend code (${resendCooldown}s)`
+                  : "Resend code"}
+              </GhostButton>
+              <GhostButton onClick={() => openLogin(role)}>
+                Back to login
+              </GhostButton>
+            </div>
+            <p className="text-sm font-semibold text-[var(--dim)]">
+              The code comes from the real Qiwa email — the operator reads it
+              from the inbox and types it here. It is never auto-fetched.
+            </p>
+            <FormError message={error} />
+          </form>
+        ) : null}
+
+        {page === "dashboard" ? (
+          <div>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-soft)] px-3 py-2">
+              <div className="flex items-center gap-2">
+                <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[#0b2a5b] text-sm font-black text-white">
+                  {initial(displayName)}
+                </span>
+                <span className="text-[15px] font-black text-[var(--text)]">
+                  {displayName}{" "}
+                  <span className="font-bold text-[var(--dim)]">
+                    / {roleLabel}
+                  </span>
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-bold text-[var(--dim)]">
+                  العربية
+                </span>
+                <span className="relative rounded-full border border-[var(--border)] bg-white p-2">
+                  <Bell size={16} />
+                  <span className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-[#0ea5e9] text-[10px] font-black text-white">
+                    2
+                  </span>
+                </span>
+                <GhostButton onClick={signOut}>Sign out</GhostButton>
+              </div>
+            </div>
+            <div className="mt-3 flex flex-wrap gap-2">
+              {(
+                [
+                  ["dashboard", "Account Dashboard"],
+                  ["transactions", "Transactions History"],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setDashTab(key)}
+                  className={`rounded-full px-4 py-2 text-sm font-extrabold ${
+                    dashTab === key
+                      ? "bg-[#0b2a5b] text-white"
+                      : "bg-white text-[var(--text)] ring-1 ring-[var(--border)]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {dashTab === "dashboard" ? (
+              <div className="mt-3">
+                <div className="rounded-xl bg-[#0b2a5b] p-4 text-white">
+                  <p className="text-[16px] font-black">
+                    Advance your career through professional accreditation
+                  </p>
+                  <p className="mt-1 text-sm font-semibold text-white/80">
+                    Start Verification — 4 steps
+                  </p>
+                  <ol className="mt-3 space-y-1 text-sm font-bold">
+                    {QIWA_STEPS.map((s, i) => (
+                      <li key={s}>
+                        <span className="mr-2 inline-flex h-5 w-5 items-center justify-center rounded-full bg-[#0ea5e9] text-xs font-black">
+                          {i + 1}
+                        </span>
+                        {s}
+                      </li>
+                    ))}
+                  </ol>
+                  <div className="mt-3">
+                    <button
+                      type="button"
+                      className="rounded-xl bg-[#0ea5e9] px-4 py-2 text-sm font-extrabold text-white"
+                    >
+                      Start Verification
+                    </button>
+                  </div>
+                </div>
+                <div className="mt-3 flex gap-2">
+                  {(
+                    [
+                      ["bookings", "Bookings"],
+                      ["requests", "Requests"],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setBookingsTab(key)}
+                      className={`rounded-full px-4 py-2 text-sm font-extrabold ${
+                        bookingsTab === key
+                          ? "bg-[#0b2a5b] text-white"
+                          : "bg-white text-[var(--text)] ring-1 ring-[var(--border)]"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                {bookingsTab === "bookings" ? (
+                  <div className="mt-3 overflow-x-auto rounded-xl border border-[var(--border)] bg-white">
+                    <table className="w-full min-w-[720px] text-left text-sm">
+                      <thead>
+                        <tr className="border-b border-[var(--border)] text-[var(--dim)]">
+                          {[
+                            "Occupation",
+                            "Booking No.",
+                            "Occupation Code",
+                            "Booking Status",
+                            "Methodology",
+                            "Online",
+                            "Test Date",
+                            "",
+                          ].map((h) => (
+                            <th key={h} className="px-3 py-2 font-extrabold">
+                              {h}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr>
+                          <td
+                            colSpan={8}
+                            className="px-3 py-6 text-center font-semibold text-[var(--dim)]"
+                          >
+                            No bookings yet for this account. Bookings from
+                            the real Qiwa account show here after verification.
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <EmptyState text="No requests available at the moment." />
+                )}
+              </div>
+            ) : (
+              <div className="mt-3">
+                <EmptyState text="You don't have any transactions yet." />
+              </div>
+            )}
+          </div>
+        ) : null}
+      </div>
+
+      <footer className="border-t border-[var(--border)] bg-white px-4 py-3">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm font-bold text-[var(--dim)]">
+          <span>PACC Program</span>
+          <span>Knowledge center</span>
+          <span>Privacy Policy</span>
+          <span>Terms Of Use</span>
+          <span className="ml-auto">All Rights Reserved For PACC © 2026</span>
+        </div>
+        <p className="mt-1 text-xs font-semibold text-[var(--dim)]">
+          Takamol · HRSD
+        </p>
+      </footer>
+    </section>
+  );
+}
+
 function RegistrationView({
   token,
   user,
@@ -2045,6 +2932,8 @@ function RegistrationView({
         {adminPanel ? "All SVP Registrations" : "SVP Registration"}
       </PageTitle>
       {adminPanel ? null : (
+      <>
+      <QiwaHomeClone />
       <form
         className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
         onSubmit={(ev) => {
@@ -2110,6 +2999,7 @@ function RegistrationView({
           <FormOk message={ok} />
         </div>
       </form>
+      </>
       )}
 
       {regs.isPending ? (
