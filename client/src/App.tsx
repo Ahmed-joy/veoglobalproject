@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
 useMutation,
 useQuery,
@@ -64,14 +64,18 @@ function initial(name: string) {
 // Real Qiwa OTP: Sign in tries Qiwa's OWN login API first
 // (server/src/actions.ts, qiwaRealLogin — POST /sessions/login on
 // svp-international-api.pacc.sa), which is the step that sends the OTP
-// to the candidate's email and works for real Qiwa labor accounts. Only
-// then does the OTP step appear. If Qiwa demands a reCAPTCHA (VEO cannot
-// mint one), or the real API does not send a code, the SVP panel API
-// (qiwaSvpLogin, POST /svp-login) is tried as fallback — and if that
-// answers 401 for a real Qiwa labor account it does not know, the
-// manual-OTP fallback opens the OTP step for a code the operator got
-// from the real Qiwa site instead. The "Send OTP via Qiwa" / "Open
-// Yopmail inbox" buttons stay as a fallback in case the APIs are down.
+// to the candidate's email and works for real Qiwa labor accounts. The
+// operator solves Qiwa's real Google reCAPTCHA manually on VEO first
+// (QiwaRecaptcha, Qiwa's sitekey) and the token goes with the login as
+// recaptcha_response. Only then does the OTP step appear. If Qiwa still
+// demands a reCAPTCHA (for example the token was rejected because it
+// was generated on VEO's domain), or the real API does not send a code,
+// the SVP panel API (qiwaSvpLogin, POST /svp-login) is tried as
+// fallback — and if that answers 401 for a real Qiwa labor account it
+// does not know, the manual-OTP fallback opens the OTP step for a code
+// the operator got from the real Qiwa site instead. The "Send OTP via
+// Qiwa" / "Open Yopmail inbox" buttons stay as a fallback in case the
+// APIs are down.
 const QIWA_LOGIN_URL =
   "https://svp-international.qiwa.sa/auth/login?role=labor";
 const YOPMAIL_URL = "https://yopmail.com/en/";
@@ -1405,12 +1409,13 @@ function TutorialsAdmin({ token }: { token: string }) {
 // ---------- qiwa login clone (inside Takamol Entry) ----------
 //
 // Clone of the real Qiwa SVP labour login flow, verified live 2026-12-05:
-// Email + Password -> manual reCAPTCHA -> 6-digit email OTP -> Account
-// Dashboard. Sign in now really triggers the OTP: it calls the live SVP
-// API (POST /svp-login) through the server, which sends the code to the
-// email and returns a pending token kept server-side. The OTP step only
-// appears when the API says a code was sent; a wrong email/password
-// (401) shows an error and no OTP step. reCAPTCHA stays manual here.
+// Email + Password -> real Google reCAPTCHA solved manually on VEO
+// (Qiwa's sitekey, token sent as recaptcha_response) -> 6-digit email
+// OTP -> Account Dashboard. Sign in really triggers the OTP: it calls
+// Qiwa's own API (POST /sessions/login) through the server, which sends
+// the code to the email and returns a pending token kept server-side.
+// The OTP step only appears when the API says a code was sent; a wrong
+// email/password (401) shows an error and no OTP step.
 
 const QIWA_STEPS = [
   "Select your occupation",
@@ -1418,6 +1423,126 @@ const QIWA_STEPS = [
   "Review and confirm your information",
   "Pay for the verification",
 ];
+
+// ---------- real Google reCAPTCHA (manual solve, on VEO) ----------
+//
+// Qiwa's own login shows a Google reCAPTCHA v2 "I'm not a robot"
+// checkbox that the operator solves manually, and sends the token as
+// `recaptcha_response` with POST /sessions/login. This widget is the
+// same thing, rendered here on VEO, so the operator can solve the
+// captcha here instead of on the real Qiwa site.
+//
+// QIWA_RECAPTCHA_SITEKEY is Qiwa's own sitekey, read 2026-12-05 from
+// the rendered reCAPTCHA widget on the real Qiwa login page
+// (svp-international.qiwa.sa/auth/login?role=labor). It is NOT in
+// Qiwa's public JS bundles — there it is a server env var
+// (RECAPTCHA_KEY) passed to the widget as `recaptchaSecret` at runtime.
+//
+// Honest limit: Google binds a reCAPTCHA token to the sitekey's
+// allowed domains, and this token is generated on VEO's domain rather
+// than Qiwa's. Qiwa may still reject it — if it does, the login shows
+// the honest error and the manual OTP fallback stays available.
+const QIWA_RECAPTCHA_SITEKEY = "6Ld_AwktAAAAAKAPK-1BGolix7oeSFA7ibXEhYQy";
+
+// Loads Google's reCAPTCHA script once (explicit render mode) and
+// resolves with window.grecaptcha, or null when it cannot be loaded.
+let recaptchaScriptPromise: Promise<Grecaptcha | null> | null = null;
+function loadRecaptchaScript(): Promise<Grecaptcha | null> {
+  if (typeof window === "undefined") return Promise.resolve(null);
+  if (window.grecaptcha) return Promise.resolve(window.grecaptcha);
+  if (recaptchaScriptPromise) return recaptchaScriptPromise;
+  recaptchaScriptPromise = new Promise((resolve) => {
+    let done = false;
+    const finish = (g: Grecaptcha | null) => {
+      if (done) return;
+      done = true;
+      resolve(g);
+    };
+    const s = document.createElement("script");
+    s.id = "veo-recaptcha-script";
+    s.src = "https://www.google.com/recaptcha/api.js?render=explicit";
+    s.async = true;
+    s.defer = true;
+    s.onload = () => finish(window.grecaptcha ?? null);
+    s.onerror = () => finish(null);
+    document.head.appendChild(s);
+    // Do not hang the login forever if Google is unreachable.
+    setTimeout(() => finish(window.grecaptcha ?? null), 8000);
+  });
+  return recaptchaScriptPromise;
+}
+
+// The reCAPTCHA box for a Qiwa login form. The operator solves the
+// Google check manually here; onSolved receives the token to send as
+// recaptcha_response, onCleared runs when the token expires or the
+// check is reset. Sign in stays disabled until the check is solved.
+// If Google's script cannot load, an honest note is shown and the
+// operator falls back to solving the captcha on the real Qiwa site.
+function QiwaRecaptcha({
+  onSolved,
+  onCleared,
+}: {
+  onSolved: (token: string) => void;
+  onCleared: () => void;
+}) {
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const widgetIdRef = useRef<number | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadRecaptchaScript().then((g) => {
+      if (cancelled) return;
+      if (!g || !boxRef.current || widgetIdRef.current !== null) {
+        if (!g) setLoadFailed(true);
+        return;
+      }
+      try {
+        widgetIdRef.current = g.render(boxRef.current, {
+          sitekey: QIWA_RECAPTCHA_SITEKEY,
+          callback: (t: string) => onSolved(t),
+          "expired-callback": () => onCleared(),
+          "error-callback": () => {
+            setLoadFailed(true);
+            onCleared();
+          },
+        });
+      } catch {
+        setLoadFailed(true);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+    // Render the widget once per mount; onSolved/onCleared only call
+    // the panels' stable setState functions.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  if (loadFailed) {
+    return (
+      <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-soft)] p-3">
+        <p className="text-sm font-bold text-[var(--accent)]">
+          reCAPTCHA failed to load — check the connection and refresh, or
+          solve the check on the real Qiwa site and get the code there.
+        </p>
+        <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
+          Sign in stays disabled until the check is solved. Use &ldquo;Send
+          OTP via Qiwa&rdquo; below to open the real Qiwa login instead.
+        </p>
+      </div>
+    );
+  }
+  return (
+    <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-soft)] p-3">
+      <div ref={boxRef} />
+      <p className="mt-2 text-sm font-semibold text-[var(--dim)]">
+        Solve the check above — the code is sent only after it is solved,
+        exactly like on the real Qiwa login page.
+      </p>
+    </div>
+  );
+}
 
 // Booking flow opened by the signed-in dashboard's Start Booking button.
 // It walks the same 4 steps as the real Qiwa site, using the signed-in
@@ -1567,6 +1692,11 @@ function QiwaLoginPanel({
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(false);
   const [captchaDone, setCaptchaDone] = useState(false);
+  // Token from the real reCAPTCHA widget solved manually on VEO; sent
+  // as recaptcha_response to Qiwa's own API. Null until solved (or
+  // when the widget could not load, in which case sign-in stays
+  // disabled and the operator uses the real Qiwa site instead).
+  const [captchaToken, setCaptchaToken] = useState<string | null>(null);
   const [otp, setOtp] = useState("");
   const [secondsLeft, setSecondsLeft] = useState(120);
   const [resendCooldown, setResendCooldown] = useState(0);
@@ -1605,6 +1735,7 @@ function QiwaLoginPanel({
     setStep("login");
     setPassword("");
     setCaptchaDone(false);
+    setCaptchaToken(null);
     setError(null);
   }, [prefillEmail, prefillKey]);
 
@@ -1640,16 +1771,19 @@ function QiwaLoginPanel({
   // Real sign in, Qiwa's own API first: POST /sessions/login through
   // the server is the step that sends the OTP to the email — and unlike
   // the SVP panel API, Qiwa's own API knows real Qiwa labor accounts.
-  // The OTP step only appears when a code was sent. If Qiwa demands a
-  // reCAPTCHA (VEO cannot mint one), the operator is told to get the
-  // code from the real Qiwa site instead. Any other failure falls
-  // through to the SVP panel API below.
+  // The operator's reCAPTCHA token (solved manually on VEO) goes with
+  // it as recaptcha_response, exactly like Qiwa's own login page. The
+  // OTP step only appears when a code was sent. If Qiwa still demands
+  // a reCAPTCHA (for example the token was rejected), the operator is
+  // told to get the code from the real Qiwa site instead. Any other
+  // failure falls through to the SVP panel API below.
   const requestOtp = async (): Promise<boolean> => {
     try {
       const real = await api.qiwaRealLogin({
         token,
         email: email.trim(),
         password,
+        recaptchaToken: captchaToken ?? undefined,
       });
       if (real.otpSent) {
         setRealLogin(true);
@@ -1823,12 +1957,15 @@ function QiwaLoginPanel({
       return;
     }
     // Real Qiwa login in progress: ask Qiwa for a new code directly.
+    // The reCAPTCHA token is sent again if the operator solved the
+    // check here (it is short-lived, so it may already be spent).
     if (realLogin) {
       setBusy(true);
       try {
         const r = await api.qiwaRealResend({
           token,
           email: email.trim(),
+          recaptchaToken: captchaToken ?? undefined,
         });
         if (!r.otpSent) {
           setError(r.message);
@@ -1865,6 +2002,7 @@ function QiwaLoginPanel({
     setBookingOpen(false);
     setOtp("");
     setCaptchaDone(false);
+    setCaptchaToken(null);
     setError(null);
     setManualOtp(false);
     setRealLogin(false);
@@ -1930,20 +2068,16 @@ function QiwaLoginPanel({
               autoComplete="off"
             />
           </Field>
-          <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-soft)] p-3">
-            <input
-              type="checkbox"
-              checked={captchaDone}
-              onChange={(e) => setCaptchaDone(e.target.checked)}
-              className="mt-0.5 h-5 w-5 accent-[#0b2a5b]"
-            />
-            <span>
-              <span className="flex items-center gap-2 text-[15px] font-extrabold text-[var(--text)]">
-                <ShieldCheck size={18} className="text-[#0ea5e9]" />
-                I&apos;m not a robot
-              </span>
-            </span>
-          </label>
+          <QiwaRecaptcha
+            onSolved={(t) => {
+              setCaptchaToken(t);
+              setCaptchaDone(true);
+            }}
+            onCleared={() => {
+              setCaptchaToken(null);
+              setCaptchaDone(false);
+            }}
+          />
           <label className="flex cursor-pointer items-center gap-2 text-sm font-bold text-[var(--dim)]">
             <input
               type="checkbox"
@@ -2508,6 +2642,9 @@ function QiwaHomeClone({ token }: { token: string }) {
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(false);
   const [captchaDone, setCaptchaDone] = useState(false);
+  // Token from the real reCAPTCHA widget solved manually on VEO; sent
+  // as recaptcha_response to Qiwa's own API. Null until solved.
+  const [captchaToken, setCaptchaToken] = useState<string | null>(null);
   const [otp, setOtp] = useState("");
   const [secondsLeft, setSecondsLeft] = useState(120);
   const [resendCooldown, setResendCooldown] = useState(0);
@@ -2606,10 +2743,12 @@ function QiwaHomeClone({ token }: { token: string }) {
   // Real sign in, Qiwa's own API first: POST /sessions/login through
   // the server is the step that sends the OTP to the email — and unlike
   // the SVP panel API, Qiwa's own API knows real Qiwa labor accounts.
-  // The OTP page only appears when a code was sent. If Qiwa demands a
-  // reCAPTCHA (VEO cannot mint one), the operator is told to get the
-  // code from the real Qiwa site instead. Any other failure falls
-  // through to the SVP panel API below.
+  // The operator's reCAPTCHA token (solved manually on VEO) goes with
+  // it as recaptcha_response, exactly like Qiwa's own login page. The
+  // OTP page only appears when a code was sent. If Qiwa still demands
+  // a reCAPTCHA (for example the token was rejected), the operator is
+  // told to get the code from the real Qiwa site instead. Any other
+  // failure falls through to the SVP panel API below.
   const requestOtp = async (): Promise<boolean> => {
     try {
       const real = await api.qiwaRealLogin({
@@ -2617,6 +2756,7 @@ function QiwaHomeClone({ token }: { token: string }) {
         email: email.trim(),
         password,
         role,
+        recaptchaToken: captchaToken ?? undefined,
       });
       if (real.otpSent) {
         setRealLogin(true);
@@ -2692,7 +2832,7 @@ function QiwaHomeClone({ token }: { token: string }) {
     }
     if (!captchaDone) {
       setError(
-        "Complete the reCAPTCHA check first — it is manual, on the real Qiwa site.",
+        "Complete the reCAPTCHA check first — solve it in the box above.",
       );
       return;
     }
@@ -2789,12 +2929,15 @@ function QiwaHomeClone({ token }: { token: string }) {
       return;
     }
     // Real Qiwa login in progress: ask Qiwa for a new code directly.
+    // The reCAPTCHA token is sent again if the operator solved the
+    // check here (it is short-lived, so it may already be spent).
     if (realLogin) {
       setBusy(true);
       try {
         const r = await api.qiwaRealResend({
           token,
           email: email.trim(),
+          recaptchaToken: captchaToken ?? undefined,
         });
         if (!r.otpSent) {
           setError(r.message);
@@ -2831,6 +2974,7 @@ function QiwaHomeClone({ token }: { token: string }) {
     setBookingOpen(false);
     setOtp("");
     setCaptchaDone(false);
+    setCaptchaToken(null);
     setError(null);
     setManualOtp(false);
     setRealLogin(false);
@@ -2860,7 +3004,8 @@ function QiwaHomeClone({ token }: { token: string }) {
         Qiwa home clone — a copy of svp-international.qiwa.sa/home with its
         Sign In option. Sign in now really triggers the OTP through Qiwa's
         own API first (SVP panel as fallback) — the code is sent to the
-        email. reCAPTCHA stays manual.
+        email. reCAPTCHA is a real Google check solved manually here, on
+        this page.
       </p>
 
       {/* teal header, as on the real Qiwa home */}
@@ -3237,25 +3382,16 @@ function QiwaHomeClone({ token }: { token: string }) {
                   autoComplete="off"
                 />
               </Field>
-              <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-soft)] p-3">
-                <input
-                  type="checkbox"
-                  checked={captchaDone}
-                  onChange={(e) => setCaptchaDone(e.target.checked)}
-                  className="mt-0.5 h-5 w-5 accent-[#0b2a5b]"
-                />
-                <span>
-                  <span className="flex items-center gap-2 text-[15px] font-extrabold text-[var(--text)]">
-                    <ShieldCheck size={18} className="text-[#0ea5e9]" />
-                    I&apos;m not a robot
-                  </span>
-                  <span className="mt-0.5 block text-sm font-semibold text-[var(--dim)]">
-                    Manual reCAPTCHA — the operator completes the image
-                    challenge on the real Qiwa site. It is never
-                    auto-bypassed here.
-                  </span>
-                </span>
-              </label>
+              <QiwaRecaptcha
+                onSolved={(t) => {
+                  setCaptchaToken(t);
+                  setCaptchaDone(true);
+                }}
+                onCleared={() => {
+                  setCaptchaToken(null);
+                  setCaptchaDone(false);
+                }}
+              />
               <label className="flex cursor-pointer items-center gap-2 text-sm font-bold text-[var(--dim)]">
                 <input
                   type="checkbox"

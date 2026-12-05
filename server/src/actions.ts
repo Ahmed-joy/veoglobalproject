@@ -1165,12 +1165,13 @@ export const Actions = {
 
   qiwaRealLogin: defineAction({
     description:
-      "Starts a real Qiwa login through Qiwa's own API (POST /sessions/login). That call is what sends the OTP to the email — it works for real Qiwa labor accounts, which the SVP panel API does not know. Tried without a reCAPTCHA token first (VEO cannot mint one); if Qiwa demands a captcha, recaptchaRequired=true and the operator must get the code from the real Qiwa site. The password is kept server-side only until the code is verified, then cleared — never stored in logs or returned to the client.",
+      "Starts a real Qiwa login through Qiwa's own API (POST /sessions/login). That call is what sends the OTP to the email — it works for real Qiwa labor accounts, which the SVP panel API does not know. The operator's reCAPTCHA token, solved manually on VEO with Qiwa's sitekey, is sent as recaptcha_response when one was solved; without one Qiwa may demand a captcha and recaptchaRequired=true. The password is kept server-side only until the code is verified, then cleared — never stored in logs or returned to the client.",
     request: z.object({
       token: tokenArg,
       email: z.string().trim().min(1).max(200),
       password: z.string().min(1).max(200),
       role: z.enum(["labor", "assessor"]).optional(),
+      recaptchaToken: z.string().trim().min(1).max(2000).optional(),
     }),
     response: z.object({
       status: z.number(),
@@ -1190,6 +1191,13 @@ export const Actions = {
           otp_method: "email",
           fe_app: "legislator",
           ...(args.role === "assessor" ? { role: "assessor" } : {}),
+          // Token from the real reCAPTCHA widget the operator solved
+          // manually on VEO. Google binds the token to the sitekey's
+          // allowed domains, so Qiwa may still reject a token made on
+          // VEO's domain — that comes back as recaptchaRequired.
+          ...(args.recaptchaToken
+            ? { recaptcha_response: args.recaptchaToken }
+            : {}),
         },
       });
       if (r.status >= 200 && r.status < 300) {
@@ -1293,10 +1301,11 @@ export const Actions = {
 
   qiwaRealResend: defineAction({
     description:
-      "Asks Qiwa for a new code for the pending real Qiwa login (POST /sessions/resend_otp). Only works while a login is in progress.",
+      "Asks Qiwa for a new code for the pending real Qiwa login (POST /sessions/resend_otp). Only works while a login is in progress. The operator's reCAPTCHA token is sent again when one was solved on VEO — it is short-lived, so it may already be spent.",
     request: z.object({
       token: tokenArg,
       email: z.string().trim().min(1).max(200),
+      recaptchaToken: z.string().trim().min(1).max(2000).optional(),
     }),
     response: z.object({
       status: z.number(),
@@ -1322,7 +1331,11 @@ export const Actions = {
       const r = await qiwaCallApi(
         "POST",
         "/sessions/resend_otp",
-        qiwaRealUserBody(s, {}),
+        qiwaRealUserBody(s, {
+          ...(args.recaptchaToken
+            ? { recaptcha_response: args.recaptchaToken }
+            : {}),
+        }),
       );
       if (r.status >= 200 && r.status < 300) {
         await qiwaRealSaveSession(ctx, user.id, {
