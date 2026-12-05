@@ -1416,6 +1416,135 @@ const QIWA_STEPS = [
   "Pay for the verification",
 ];
 
+// Booking flow opened by the signed-in dashboard's Start Booking button.
+// It walks the same 4 steps as the real Qiwa site, using the signed-in
+// candidate's own data — but it never places a booking or takes a payment
+// here: booking and payment happen on the real Qiwa site.
+function QiwaBookingFlow({
+  name,
+  passportNo,
+  email,
+  roleLabel,
+}: {
+  name: string;
+  passportNo: string;
+  email: string;
+  roleLabel: string;
+}) {
+  const [step, setStep] = useState(1);
+  const [occupation, setOccupation] = useState("");
+  const occupations = [
+    "Car Driver",
+    "Offices and Facilities Cleaning Worker",
+    "Farm Worker",
+    "Welder",
+    "Plumber",
+    "Electrician",
+    "Mason",
+    "Cook",
+    "Vehicle Cleaner",
+  ];
+  return (
+    <div className="mt-3 rounded-xl border border-[var(--border)] bg-white p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h4 className="text-[16px] font-black text-[var(--accent)]">
+          Start Booking — Verification
+        </h4>
+        <span className="text-sm font-bold text-[var(--dim)]">
+          Step {step} of 4
+        </span>
+      </div>
+      <ol className="mt-3 flex flex-wrap gap-2">
+        {QIWA_STEPS.map((s, i) => (
+          <li key={s}>
+            <button
+              type="button"
+              onClick={() => setStep(i + 1)}
+              className={`rounded-full px-3 py-1.5 text-xs font-extrabold ${
+                step === i + 1
+                  ? "bg-[#0b2a5b] text-white"
+                  : "bg-[var(--surface-soft)] text-[var(--text)] ring-1 ring-[var(--border)]"
+              }`}
+            >
+              {i + 1}. {s}
+            </button>
+          </li>
+        ))}
+      </ol>
+      {step === 1 ? (
+        <div className="mt-3">
+          <Field label="Occupation*">
+            <select
+              className={inputCls}
+              value={occupation}
+              onChange={(e) => setOccupation(e.target.value)}
+            >
+              <option value="">Select your occupation</option>
+              {occupations.map((o) => (
+                <option key={o} value={o}>
+                  {o}
+                </option>
+              ))}
+            </select>
+          </Field>
+        </div>
+      ) : null}
+      {step === 2 ? (
+        <p className="mt-3 truncate text-[15px] font-black text-[var(--text)]">
+          {name} — Passport: {passportNo.trim() || "—"}
+          <span className="block truncate text-sm font-bold text-[var(--dim)]">
+            {email} · {roleLabel}
+          </span>
+        </p>
+      ) : null}
+      {step === 3 ? (
+        <p className="mt-3 text-sm font-semibold text-[var(--dim)]">
+          Review: {name} — Passport: {passportNo.trim() || "—"} ·{" "}
+          {occupation || "No occupation selected yet"} · {email} ·{" "}
+          {roleLabel}. Check the details, then continue to pay on the real
+          Qiwa site.
+        </p>
+      ) : null}
+      {step === 4 ? (
+        <p className="mt-3 text-sm font-semibold text-[var(--dim)]">
+          Payment happens on the real Qiwa site — no payment is taken here.
+        </p>
+      ) : null}
+      <div className="mt-3 flex flex-wrap items-center gap-3">
+        {step > 1 ? (
+          <GhostButton onClick={() => setStep(step - 1)}>Back</GhostButton>
+        ) : null}
+        {step < 4 ? (
+          <PrimaryButton
+            type="button"
+            disabled={step === 1 && occupation === ""}
+            onClick={() => setStep(step + 1)}
+          >
+            Next
+          </PrimaryButton>
+        ) : (
+          <PrimaryButton
+            type="button"
+            onClick={() =>
+              window.open(
+                "https://svp-international.qiwa.sa/labor/account-dashboard",
+                "_blank",
+                "noopener,noreferrer",
+              )
+            }
+          >
+            Continue booking on Qiwa site
+          </PrimaryButton>
+        )}
+      </div>
+      <p className="mt-2 text-xs font-semibold text-[var(--dim)]">
+        This is a clone — it does not place a booking or take a payment.
+        Booking and payment happen on the real Qiwa site.
+      </p>
+    </div>
+  );
+}
+
 function QiwaLoginPanel({
   token,
   prefillEmail,
@@ -1430,6 +1559,8 @@ function QiwaLoginPanel({
   const [step, setStep] = useState<"login" | "otp" | "dashboard">("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [passportNo, setPassportNo] = useState("");
+  const [bookingOpen, setBookingOpen] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(false);
   const [captchaDone, setCaptchaDone] = useState(false);
@@ -1663,6 +1794,8 @@ function QiwaLoginPanel({
     void api.qiwaSvpLogout({ token }).catch(() => undefined);
     setStep("login");
     setPassword("");
+    setPassportNo("");
+    setBookingOpen(false);
     setOtp("");
     setCaptchaDone(false);
     setError(null);
@@ -1720,6 +1853,15 @@ function QiwaLoginPanel({
               </div>
             </Field>
           </div>
+          <Field label="Passport No. (optional — shown on the dashboard)">
+            <input
+              className={inputCls}
+              value={passportNo}
+              onChange={(e) => setPassportNo(e.target.value)}
+              placeholder="e.g. A01234567"
+              autoComplete="off"
+            />
+          </Field>
           <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-soft)] p-3">
             <input
               type="checkbox"
@@ -1870,8 +2012,22 @@ function QiwaLoginPanel({
                   2
                 </span>
               </span>
-              <GhostButton onClick={signOut}>Sign out</GhostButton>
+              <GhostButton onClick={signOut}>Log out</GhostButton>
             </div>
+          </div>
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-white px-3 py-2">
+            <span className="truncate text-[15px] font-black text-[var(--text)]">
+              {displayName} — Passport: {passportNo.trim() || "—"}
+            </span>
+            <span className="flex flex-wrap items-center gap-2 text-sm font-bold text-[var(--dim)]">
+              ID: {email.trim()}
+              <span>
+                Status:{" "}
+                <span className="rounded-full bg-emerald-100 px-2.5 py-1 text-xs font-extrabold text-emerald-700">
+                  Active
+                </span>
+              </span>
+            </span>
           </div>
           {manualOtp ? (
             <p className="mt-3 rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
@@ -1924,12 +2080,21 @@ function QiwaLoginPanel({
                 <div className="mt-3">
                   <button
                     type="button"
+                    onClick={() => setBookingOpen((v) => !v)}
                     className="rounded-xl bg-[#0ea5e9] px-4 py-2 text-sm font-extrabold text-white"
                   >
-                    Start Verification
+                    {bookingOpen ? "Close booking" : "Start Booking"}
                   </button>
                 </div>
               </div>
+              {bookingOpen ? (
+                <QiwaBookingFlow
+                  name={displayName}
+                  passportNo={passportNo}
+                  email={email.trim()}
+                  roleLabel="Labor"
+                />
+              ) : null}
 
               <div className="mt-3 flex gap-2">
                 {(
@@ -2258,6 +2423,8 @@ function QiwaHomeClone({ token }: { token: string }) {
   const [joinOpen, setJoinOpen] = useState(false);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [passportNo, setPassportNo] = useState("");
+  const [bookingOpen, setBookingOpen] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(false);
   const [captchaDone, setCaptchaDone] = useState(false);
@@ -2516,8 +2683,10 @@ function QiwaHomeClone({ token }: { token: string }) {
 
   const signOut = () => {
     void api.qiwaSvpLogout({ token }).catch(() => undefined);
-    setPage("home");
+    setPage("login");
     setPassword("");
+    setPassportNo("");
+    setBookingOpen(false);
     setOtp("");
     setCaptchaDone(false);
     setError(null);
@@ -2915,6 +3084,15 @@ function QiwaHomeClone({ token }: { token: string }) {
                   </button>
                 </div>
               </Field>
+              <Field label="Passport No. (optional — shown on the dashboard)">
+                <input
+                  className={inputCls}
+                  value={passportNo}
+                  onChange={(e) => setPassportNo(e.target.value)}
+                  placeholder="e.g. A01234567"
+                  autoComplete="off"
+                />
+              </Field>
               <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-soft)] p-3">
                 <input
                   type="checkbox"
@@ -3179,8 +3357,22 @@ function QiwaHomeClone({ token }: { token: string }) {
                     2
                   </span>
                 </span>
-                <GhostButton onClick={signOut}>Sign out</GhostButton>
+                <GhostButton onClick={signOut}>Log out</GhostButton>
               </div>
+            </div>
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-white px-3 py-2">
+              <span className="truncate text-[15px] font-black text-[var(--text)]">
+                {displayName} — Passport: {passportNo.trim() || "—"}
+              </span>
+              <span className="flex flex-wrap items-center gap-2 text-sm font-bold text-[var(--dim)]">
+                ID: {email.trim()}
+                <span>
+                  Status:{" "}
+                  <span className="rounded-full bg-emerald-100 px-2.5 py-1 text-xs font-extrabold text-emerald-700">
+                    Active
+                  </span>
+                </span>
+              </span>
             </div>
             {manualOtp ? (
               <p className="mt-3 rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
@@ -3231,12 +3423,21 @@ function QiwaHomeClone({ token }: { token: string }) {
                   <div className="mt-3">
                     <button
                       type="button"
+                      onClick={() => setBookingOpen((v) => !v)}
                       className="rounded-xl bg-[#0ea5e9] px-4 py-2 text-sm font-extrabold text-white"
                     >
-                      Start Verification
+                      {bookingOpen ? "Close booking" : "Start Booking"}
                     </button>
                   </div>
                 </div>
+                {bookingOpen ? (
+                  <QiwaBookingFlow
+                    name={displayName}
+                    passportNo={passportNo}
+                    email={email.trim()}
+                    roleLabel={roleLabel}
+                  />
+                ) : null}
                 <div className="mt-3 flex gap-2">
                   {(
                     [
