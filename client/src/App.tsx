@@ -64,12 +64,43 @@ function initial(name: string) {
 // Real Qiwa OTP: Sign in calls the live SVP API (server/src/actions.ts,
 // qiwaSvpLogin) over its encrypted channel — POST /svp-login is the step
 // that sends the OTP to the candidate's email and returns a pending token
-// kept server-side. Only then does the OTP step appear. The "Send OTP via
-// Qiwa" / "Open Yopmail inbox" buttons stay as a fallback in case the API
-// is down.
+// kept server-side. Only then does the OTP step appear — unless the API
+// answers 401 for a real Qiwa labor account it does not know, in which
+// case the manual-OTP fallback opens the OTP step for a code the operator
+// got from the real Qiwa site instead. The "Send OTP via Qiwa" / "Open
+// Yopmail inbox" buttons stay as a fallback in case the API is down.
 const QIWA_LOGIN_URL =
   "https://svp-international.qiwa.sa/auth/login?role=labor";
 const YOPMAIL_URL = "https://yopmail.com/en/";
+
+// Manual-OTP fallback: the SVP panel API only knows SVP-panel accounts,
+// so a real Qiwa labor account gets a 401 from /svp-login even though the
+// same email + password work on the real Qiwa site. In that case the
+// operator gets the code from the real Qiwa site and enters it here
+// manually. The code is NOT verified by the SVP server — it is recorded
+// only as a manual entry after a real Qiwa login. Both login panels use
+// this same browser store, which is what the Takamol Entry Labor Listing
+// reads, so a manual login in either place shows up in the listing.
+function saveLaborAccountLocal(email: string, name: string) {
+  try {
+    const parsed = JSON.parse(
+      localStorage.getItem("veo-labor-accounts") ?? "[]",
+    ) as LaborAccount[];
+    const prev = Array.isArray(parsed) ? parsed : [];
+    const next = [
+      {
+        email,
+        name,
+        role: "Labor",
+        lastLogin: new Date().toISOString(),
+      },
+      ...prev.filter((p) => p.email.toLowerCase() !== email.toLowerCase()),
+    ];
+    localStorage.setItem("veo-labor-accounts", JSON.stringify(next));
+  } catch {
+    // Storage unavailable — the list just won't persist.
+  }
+}
 
 // ---------- shared UI ----------
 
@@ -1408,6 +1439,13 @@ function QiwaLoginPanel({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [serverDown, setServerDown] = useState(false);
+  // Manual-OTP fallback: true when the SVP API answered 401 for a real
+  // Qiwa labor account (it is not an SVP-panel account, so the API cannot
+  // send its code). The operator then gets the code from the real Qiwa
+  // site and enters it here manually — the code is never verified by the
+  // SVP server in that case.
+  const [apiRejected, setApiRejected] = useState(false);
+  const [manualOtp, setManualOtp] = useState(false);
   const [dashTab, setDashTab] = useState<"dashboard" | "transactions">(
     "dashboard",
   );
@@ -1473,9 +1511,16 @@ function QiwaLoginPanel({
       });
       if (r.otpSent) {
         setServerDown(false);
+        setApiRejected(false);
         return true;
       }
       setError(r.message);
+      // A 401 does not always mean the credentials are wrong: the SVP
+      // panel API only knows SVP-panel accounts, so a real Qiwa labor
+      // account gets a 401 even though it logs in fine on the real Qiwa
+      // site. Offer the manual-OTP fallback instead of leaving the
+      // operator stuck.
+      setApiRejected(r.status === 401);
       // Show the "Send OTP via Qiwa" fallback buttons not only when
       // the SVP server is unreachable, but also when it answered with
       // its own failure (5xx) — otherwise the operator is stuck with
@@ -1493,10 +1538,23 @@ function QiwaLoginPanel({
     }
   };
 
+  // Manual-OTP fallback: open the OTP step without a pending SVP token.
+  // The operator already has a code from the real Qiwa site.
+  const openManualOtp = () => {
+    setOtp("");
+    setSecondsLeft(120);
+    setResendCooldown(0);
+    setManualOtp(true);
+    setError(null);
+    setStep("otp");
+  };
+
   const signIn = async (ev: FormEvent) => {
     ev.preventDefault();
     setError(null);
     setServerDown(false);
+    setApiRejected(false);
+    setManualOtp(false);
     if (!/^\S+@\S+\.\S+$/.test(email.trim())) {
       setError("Enter the candidate's Qiwa email address.");
       return;
@@ -1531,6 +1589,15 @@ function QiwaLoginPanel({
     }
     if (secondsLeft <= 0) {
       setError("The code expired. Ask for a new code with Resend code.");
+      return;
+    }
+    // Manual-OTP fallback: the code came from the real Qiwa site, not
+    // from the SVP server, so there is no pending SVP token to verify
+    // against. Record it honestly as a manual entry after a real Qiwa
+    // login — never claim the SVP server verified it.
+    if (manualOtp) {
+      onLoginSuccess?.({ email: email.trim(), name: displayName });
+      setStep("dashboard");
       return;
     }
     setBusy(true);
@@ -1569,6 +1636,16 @@ function QiwaLoginPanel({
   // does the same thing on the real Qiwa site instead.)
   const resend = async () => {
     if (resendCooldown > 0 || busy) return;
+    // Manual-OTP fallback: the SVP server cannot send a code for this
+    // account, so Resend re-opens the real Qiwa login for a fresh code.
+    if (manualOtp) {
+      openQiwaLogin();
+      setOtp("");
+      setSecondsLeft(120);
+      setResendCooldown(60);
+      setError(null);
+      return;
+    }
     setBusy(true);
     try {
       const sent = await requestOtp();
@@ -1589,6 +1666,8 @@ function QiwaLoginPanel({
     setOtp("");
     setCaptchaDone(false);
     setError(null);
+    setManualOtp(false);
+    setApiRejected(false);
     setDashTab("dashboard");
     setBookingsTab("bookings");
   };
@@ -1685,6 +1764,23 @@ function QiwaLoginPanel({
             </div>
           ) : null}
           <FormError message={error} />
+          {apiRejected ? (
+            <div className="rounded-xl bg-sky-50 px-3 py-3">
+              <p className="text-sm font-bold text-[var(--accent)]">
+                This account logs in on the real Qiwa site, but the SVP
+                server does not know it, so it could not send a code. Get
+                the code from the real Qiwa site, then enter it here.
+              </p>
+              <div className="mt-3 flex flex-wrap items-center gap-3">
+                <PrimaryButton type="button" onClick={openQiwaLogin}>
+                  Get the code from the real Qiwa site
+                </PrimaryButton>
+                <GhostButton onClick={openManualOtp}>
+                  I already have the code
+                </GhostButton>
+              </div>
+            </div>
+          ) : null}
         </form>
       ) : null}
 
@@ -1701,11 +1797,21 @@ function QiwaLoginPanel({
             </span>
             {secondsLeft <= 0 ? " — expired, ask for a new code below." : ""}
           </p>
-          <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
-            The code was sent to your email by the SVP server. Enter the
-            6-digit code here — or get a code from the real Qiwa site with
-            the buttons below.
-          </p>
+          {manualOtp ? (
+            <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
+              Manual entry — the SVP server does not know this Qiwa labor
+              account, so it could not send the code. You signed in on the
+              real Qiwa site and Qiwa sent the code to your email. Enter
+              that 6-digit code here. This code is not verified by the SVP
+              server.
+            </p>
+          ) : (
+            <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
+              The code was sent to your email by the SVP server. Enter the
+              6-digit code here — or get a code from the real Qiwa site with
+              the buttons below.
+            </p>
+          )}
           <div className="flex flex-wrap items-center gap-3">
             <PrimaryButton type="button" onClick={openQiwaLogin}>
               Send OTP via Qiwa
@@ -1767,6 +1873,12 @@ function QiwaLoginPanel({
               <GhostButton onClick={signOut}>Sign out</GhostButton>
             </div>
           </div>
+          {manualOtp ? (
+            <p className="mt-3 rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
+              Signed in manually — the code was entered after a real Qiwa
+              login and was not verified by the SVP server.
+            </p>
+          ) : null}
 
           <div className="mt-3 flex flex-wrap gap-2">
             {(
@@ -2155,6 +2267,13 @@ function QiwaHomeClone({ token }: { token: string }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [serverDown, setServerDown] = useState(false);
+  // Manual-OTP fallback: true when the SVP API answered 401 for a real
+  // Qiwa labor account (it is not an SVP-panel account, so the API cannot
+  // send its code). The operator then gets the code from the real Qiwa
+  // site and enters it here manually — the code is never verified by the
+  // SVP server in that case.
+  const [apiRejected, setApiRejected] = useState(false);
+  const [manualOtp, setManualOtp] = useState(false);
   const [dashTab, setDashTab] = useState<"dashboard" | "transactions">(
     "dashboard",
   );
@@ -2234,8 +2353,11 @@ function QiwaHomeClone({ token }: { token: string }) {
 
   // Real sign in: POST /svp-login through the server is the step that
   // sends the OTP to the email. The OTP page only appears when the API
-  // says a code was sent (pending token received). A 401 means wrong
-  // email/password and no code was sent — no OTP page.
+  // says a code was sent (pending token received). A 401 usually means
+  // wrong email/password and no code was sent — but it can also mean the
+  // account is a real Qiwa labor account the SVP panel does not know, so
+  // the manual-OTP fallback is offered instead of leaving the operator
+  // stuck.
   const requestOtp = async (): Promise<boolean> => {
     try {
       const r = await api.qiwaSvpLogin({
@@ -2245,9 +2367,11 @@ function QiwaHomeClone({ token }: { token: string }) {
       });
       if (r.otpSent) {
         setServerDown(false);
+        setApiRejected(false);
         return true;
       }
       setError(r.message);
+      setApiRejected(r.status === 401);
       // Show the "Send OTP via Qiwa" fallback buttons not only when
       // the SVP server is unreachable, but also when it answered with
       // its own failure (5xx) — otherwise the operator is stuck with
@@ -2265,10 +2389,23 @@ function QiwaHomeClone({ token }: { token: string }) {
     }
   };
 
+  // Manual-OTP fallback: open the OTP page without a pending SVP token.
+  // The operator already has a code from the real Qiwa site.
+  const openManualOtp = () => {
+    setOtp("");
+    setSecondsLeft(120);
+    setResendCooldown(0);
+    setManualOtp(true);
+    setError(null);
+    setPage("otp");
+  };
+
   const signIn = async (ev: FormEvent) => {
     ev.preventDefault();
     setError(null);
     setServerDown(false);
+    setApiRejected(false);
+    setManualOtp(false);
     if (!emailValid) {
       setError("Enter the candidate's Qiwa email address.");
       return;
@@ -2307,6 +2444,16 @@ function QiwaHomeClone({ token }: { token: string }) {
       setError("The code expired. Ask for a new code with Resend code.");
       return;
     }
+    // Manual-OTP fallback: the code came from the real Qiwa site, not
+    // from the SVP server, so there is no pending SVP token to verify
+    // against. Record it honestly as a manual entry after a real Qiwa
+    // login — never claim the SVP server verified it. The account is
+    // saved to the same store the Takamol Entry Labor Listing reads.
+    if (manualOtp) {
+      saveLaborAccountLocal(email.trim(), displayName);
+      setPage("dashboard");
+      return;
+    }
     setBusy(true);
     try {
       const r = await api.qiwaSvpOtp({
@@ -2343,6 +2490,17 @@ function QiwaHomeClone({ token }: { token: string }) {
   // same thing on the real Qiwa site instead.)
   const resend = async () => {
     if (resendCooldown > 0 || busy) return;
+    // Manual-OTP fallback: the SVP server cannot send a code for this
+    // account, so Resend re-opens the real Qiwa login (role-appropriate)
+    // for a fresh code.
+    if (manualOtp) {
+      openQiwaLogin();
+      setOtp("");
+      setSecondsLeft(120);
+      setResendCooldown(60);
+      setError(null);
+      return;
+    }
     setBusy(true);
     try {
       const sent = await requestOtp();
@@ -2363,6 +2521,8 @@ function QiwaHomeClone({ token }: { token: string }) {
     setOtp("");
     setCaptchaDone(false);
     setError(null);
+    setManualOtp(false);
+    setApiRejected(false);
     setDashTab("dashboard");
     setBookingsTab("bookings");
   };
@@ -2819,6 +2979,23 @@ function QiwaHomeClone({ token }: { token: string }) {
                 </button>
               </div>
               <FormError message={error} />
+              {apiRejected ? (
+                <div className="rounded-xl bg-sky-50 px-3 py-3">
+                  <p className="text-sm font-bold text-[var(--accent)]">
+                    This account logs in on the real Qiwa site, but the SVP
+                    server does not know it, so it could not send a code. Get
+                    the code from the real Qiwa site, then enter it here.
+                  </p>
+                  <div className="mt-3 flex flex-wrap items-center gap-3">
+                    <PrimaryButton type="button" onClick={openQiwaLogin}>
+                      Get the code from the real Qiwa site
+                    </PrimaryButton>
+                    <GhostButton onClick={openManualOtp}>
+                      I already have the code
+                    </GhostButton>
+                  </div>
+                </div>
+              ) : null}
             </form>
           </div>
         ) : null}
@@ -2924,11 +3101,21 @@ function QiwaHomeClone({ token }: { token: string }) {
               </span>
               {secondsLeft <= 0 ? " — expired, ask for a new code below." : ""}
             </p>
-            <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
-              The code was sent to your email by the SVP server. Enter the
-              6-digit code here — or get a code from the real Qiwa site with
-              the buttons below.
-            </p>
+            {manualOtp ? (
+              <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
+                Manual entry — the SVP server does not know this Qiwa labor
+                account, so it could not send the code. You signed in on the
+                real Qiwa site and Qiwa sent the code to your email. Enter
+                that 6-digit code here. This code is not verified by the SVP
+                server.
+              </p>
+            ) : (
+              <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
+                The code was sent to your email by the SVP server. Enter the
+                6-digit code here — or get a code from the real Qiwa site with
+                the buttons below.
+              </p>
+            )}
             <div className="flex flex-wrap items-center gap-3">
               <PrimaryButton type="button" onClick={openQiwaLogin}>
                 Send OTP via Qiwa
@@ -2995,6 +3182,12 @@ function QiwaHomeClone({ token }: { token: string }) {
                 <GhostButton onClick={signOut}>Sign out</GhostButton>
               </div>
             </div>
+            {manualOtp ? (
+              <p className="mt-3 rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
+                Signed in manually — the code was entered after a real Qiwa
+                login and was not verified by the SVP server.
+              </p>
+            ) : null}
             <div className="mt-3 flex flex-wrap gap-2">
               {(
                 [
