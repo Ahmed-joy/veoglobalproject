@@ -81,7 +81,7 @@ const inputCls =
 
 // Pill inputs for the VEO GLOBAL login / create-account card.
 const authInputCls =
-  "w-full rounded-full border border-[var(--border)] bg-white px-5 py-3 text-[15px] font-semibold text-[var(--text)] outline-none transition focus:border-[#0b2a5b] focus:ring-2 focus:ring-[#0ea5e9]/60";
+  "w-full rounded-full border border-[var(--border)] bg-white px-5 py-3 text-[15px] font-semibold text-[var(--text)] outline-none transition focus:border-[#0b2a5b] focus:ring-2 focus:ring-[#0b2a5b]/30";
 
 function PrimaryButton({
   children,
@@ -363,7 +363,7 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
             </button>
           </form>
 
-          <div aria-hidden="true" className="mx-auto mt-5 h-[3px] w-16 rounded-full bg-[#0ea5e9]" />
+          <div aria-hidden="true" className="mx-auto mt-5 h-[3px] w-16 rounded-full bg-[#0b2a5b]" />
           <p className="mt-4 text-center text-[13px] font-semibold text-[var(--dim)]">
             {mode === "login"
               ? "New here? Switch to Create Account — the first account created becomes the admin."
