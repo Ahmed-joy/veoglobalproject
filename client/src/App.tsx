@@ -33,10 +33,7 @@ Wallet,
 X,
 } from "lucide-react";
 import { api, type ApiResponse } from "./api";
-import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
-import type { Actions } from "../../server/src/actions";
-
-const FIELDS = actionFields<typeof Actions>();
+import { FIELDS } from "./fields";
 const TOKEN_KEY = "takamol_svp_token";
 
 type Bootstrap = ApiResponse<typeof api, "getBootstrap">;

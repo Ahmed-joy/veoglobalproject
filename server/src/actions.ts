@@ -12,11 +12,12 @@
 // adjustments and loans. Every movement writes a transactions row, which
 // powers the Transaction Report and Bill Report.
 
-import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
+import { defineAction, z, type ActionsModule, type Ctx } from "./sdk";
 import { and, desc, eq, sql } from "drizzle-orm";
+import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import * as schema from "./schema";
 
-type Db = ReturnType<Ctx["db"]>;
+type Db = BunSQLiteDatabase<typeof schema>;
 
 // ---------- helpers ----------
 
