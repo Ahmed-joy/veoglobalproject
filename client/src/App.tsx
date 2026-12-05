@@ -1759,7 +1759,6 @@ function QiwaLoginPanel() {
 function EntryView({
   token,
   user,
-  stats,
   adminPanel = false,
 }: {
   token: string;
@@ -1769,52 +1768,21 @@ function EntryView({
 }) {
   const queryClient = useQueryClient();
   const isAdmin = adminPanel && user.role === "admin";
-  const [candidateName, setCandidateName] = useState("");
-  const [passportNo, setPassportNo] = useState("");
-  const [occupation, setOccupation] = useState("");
-  const [center, setCenter] = useState("");
-  const [phone, setPhone] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [ok, setOk] = useState<string | null>(null);
 
+  // Admin view only: the list of every agent's entries, for status updates.
+  // The agent view is only the Qiwa login system — the candidate entry form
+  // (Candidate name, Passport number, Occupation, Center, Phone, Submit Entry)
+  // and its entries list were removed at the user's request.
   const entries = useQuery({
     queryKey: ["entries", token, adminPanel ? "all" : "mine"],
     queryFn: () =>
       api.listEntries({ token, scope: adminPanel ? "all" : "mine" }),
-  });
-  const centers = useQuery({
-    queryKey: ["centers", token],
-    queryFn: () => api.listCenters({ token }),
+    enabled: adminPanel,
   });
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: ["entries"] });
     void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
   };
-
-  const create = useMutation({
-    mutationFn: async () =>
-      await api.createEntry({
-        token,
-        candidateName,
-        passportNo,
-        occupation,
-        center,
-        phone,
-      }),
-    onSuccess: (res) => {
-      setOk(
-        res.fee > 0
-          ? `Entry saved. Fee ${taka(res.fee)} charged from your balance.`
-          : "Entry saved. No fee charged — your rate is ৳ 0. Ask the admin to set your rate.",
-      );
-      setCandidateName("");
-      setPassportNo("");
-      setOccupation("");
-      setPhone("");
-      refresh();
-    },
-    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
-  });
   const setStatus = useMutation({
     mutationFn: async (v: {
       id: number;
@@ -1823,111 +1791,27 @@ function EntryView({
     onSuccess: refresh,
   });
 
+  if (!adminPanel) {
+    return (
+      <div>
+        <PageTitle sub="Sign in to a candidate's Qiwa SVP account — email + password, reCAPTCHA, then the 6-digit code.">
+          Takamol Entry
+        </PageTitle>
+        <QiwaLoginPanel />
+      </div>
+    );
+  }
+
   return (
     <div>
-      <PageTitle
-        sub={
-          adminPanel
-            ? "Admin Panel — every agent's Takamol entries. Update a status as the work moves."
-            : `New entries charge your rate (${taka(stats.rate)}) as the entry fee.`
-        }
-      >
-        {adminPanel ? "All Takamol Entries" : "Takamol Entry"}
+      <PageTitle sub="Admin Panel — every agent's Takamol entries. Update a status as the work moves.">
+        All Takamol Entries
       </PageTitle>
-      {adminPanel ? null : (
-      <form
-        className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
-        onSubmit={(ev) => {
-          ev.preventDefault();
-          setError(null);
-          setOk(null);
-          if (candidateName.trim().length < 2) {
-            setError("Enter the candidate's full name.");
-            return;
-          }
-          if (passportNo.trim().length < 4) {
-            setError("Enter the passport number.");
-            return;
-          }
-          create.mutate();
-        }}
-      >
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          <Field label="Candidate name">
-            <input
-              {...FIELDS.createEntry.candidateName}
-              className={inputCls}
-              value={candidateName}
-              onChange={(e) => setCandidateName(e.target.value)}
-              placeholder="Full name as on passport"
-            />
-          </Field>
-          <Field label="Passport number">
-            <input
-              {...FIELDS.createEntry.passportNo}
-              className={inputCls}
-              value={passportNo}
-              onChange={(e) => setPassportNo(e.target.value)}
-              placeholder="e.g. A01234567"
-            />
-          </Field>
-          <Field label="Occupation">
-            <input
-              {...FIELDS.createEntry.occupation}
-              className={inputCls}
-              value={occupation}
-              onChange={(e) => setOccupation(e.target.value)}
-              placeholder="e.g. Car Driver"
-            />
-          </Field>
-          <Field label="Center">
-            <input
-              {...FIELDS.createEntry.center}
-              className={inputCls}
-              list="center-options"
-              value={center}
-              onChange={(e) => setCenter(e.target.value)}
-              placeholder="Pick or type a center"
-            />
-            <datalist id="center-options">
-              {(centers.data?.centers ?? []).map((c) => (
-                <option key={c.id} value={c.name} />
-              ))}
-            </datalist>
-          </Field>
-          <Field label="Phone">
-            <input
-              {...FIELDS.createEntry.phone}
-              className={inputCls}
-              value={phone}
-              onChange={(e) => setPhone(e.target.value)}
-              placeholder="Candidate phone"
-            />
-          </Field>
-        </div>
-        <div className="mt-4">
-          <PrimaryButton disabled={create.isPending}>
-            Submit Entry
-          </PrimaryButton>
-        </div>
-        <div className="mt-2 space-y-2">
-          <FormError message={error} />
-          <FormOk message={ok} />
-        </div>
-      </form>
-      )}
-      {adminPanel ? null : <QiwaLoginPanel />}
 
       {entries.isPending ? (
         <p className="font-semibold text-[var(--dim)]">Loading entries…</p>
       ) : (entries.data?.entries.length ?? 0) === 0 ? (
-        <EmptyState
-          text={
-            adminPanel
-              ? "No Takamol entries from any agent yet."
-              : "No Takamol entries yet. Submit the form above and your entries will be listed here."
-          }
-        />
+        <EmptyState text="No Takamol entries from any agent yet." />
       ) : (
         <div className="space-y-3">
           {entries.data?.entries.map((e) => (
