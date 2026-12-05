@@ -4179,7 +4179,7 @@ function PanelShell({
   const adminPanel = variant === "admin";
   const [drawer, setDrawer] = useState(false);
   const [bellOpen, setBellOpen] = useState(false);
-  // Thor-style collapsible sidebar: expanded = icon + label, collapsed =
+  // Muse-style collapsible sidebar: expanded = icon + label, collapsed =
   // icons only with hover tooltips. Desktop only; the mobile drawer is
   // always expanded. Persisted so it survives reloads.
   const [collapsed, setCollapsed] = useState<boolean>(() => {
@@ -4213,51 +4213,51 @@ function PanelShell({
   };
 
   const sidebar = (
-    <div className="flex h-full flex-col bg-white">
-      {/* Thor-style compact header: wordmark only, flat bottom border. */}
+    <div className="flex h-full flex-col bg-[#0a1f45] text-white">
+      {/* Muse-style compact header: wordmark only, flat bottom border. */}
       <div
-        className={`flex items-center border-b border-[var(--border)] ${
+        className={`flex items-center border-b border-white/10 ${
           collapsed ? "justify-center px-2 py-4" : "justify-between px-5 py-4"
         }`}
       >
         {collapsed ? (
           <span
             title="VEO GLOBAL"
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#0b2a5b] text-white shadow-[0_4px_14px_rgba(11,42,91,0.35)] ring-2 ring-[#0ea5e9]/70"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#0ea5e9] text-[#0a1f45] shadow-[0_4px_14px_rgba(0,0,0,0.35)]"
           >
             <Globe size={20} />
           </span>
         ) : (
-          <p className="text-[20px] font-black leading-none tracking-tight text-[#0a1f45]">
+          <p className="text-[20px] font-black leading-none tracking-tight text-white">
             VEO <span className="text-[#0ea5e9]">GLOBAL</span>
           </p>
         )}
         <button
           type="button"
           aria-label="Close menu"
-          className="rounded-lg p-1.5 text-[var(--dim)] hover:bg-[var(--surface-soft)] lg:hidden"
+          className="rounded-lg p-1.5 text-[#b8c4d8] hover:bg-white/10 hover:text-white lg:hidden"
           onClick={() => setDrawer(false)}
         >
           <X size={20} />
         </button>
       </div>
 
-      {/* Thor-style compact profile row: flat, no card, no description box. */}
+      {/* Muse-style compact profile row: flat, no card, no description box. */}
       <div
-        className={`flex items-center gap-2.5 border-b border-[var(--border)] ${
+        className={`flex items-center gap-2.5 border-b border-white/10 ${
           collapsed ? "justify-center px-2 py-3" : "px-5 py-3"
         }`}
         title={collapsed ? `${user.name} — ${adminPanel ? "Admin" : "Active Agent"}` : undefined}
       >
-        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#0b2a5b] text-[15px] font-black text-white">
+        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#0ea5e9] text-[15px] font-black text-[#0a1f45]">
           {initial(user.name)}
         </span>
         {collapsed ? null : (
           <div className="min-w-0 flex-1">
-            <p className="truncate text-sm font-black text-[#0a1f45]">
+            <p className="truncate text-sm font-black text-white">
               {user.name}
             </p>
-            <p className="flex items-center gap-1.5 text-xs font-bold text-[var(--dim)]">
+            <p className="flex items-center gap-1.5 text-xs font-bold text-[#8fa0b8]">
               <span className="h-1.5 w-1.5 rounded-full bg-[var(--green)]" />
               {adminPanel ? "Admin" : "Active Agent"}
             </p>
@@ -4265,7 +4265,7 @@ function PanelShell({
         )}
       </div>
 
-      {/* Thor-style flat nav: plain section labels + dividers, no collapsible
+      {/* Muse-style flat nav: plain section labels + dividers, no collapsible
           headers, no profile card, no description box. */}
       <nav
         aria-label={adminPanel ? "Admin panel menu" : "Agent panel menu"}
@@ -4276,9 +4276,9 @@ function PanelShell({
           return (
             <div key={section.title} className="mb-4">
               {collapsed ? (
-                <div className="mx-2 mb-2 border-t border-[var(--border)]" aria-hidden="true" />
+                <div className="mx-2 mb-2 border-t border-white/10" aria-hidden="true" />
               ) : (
-                <p className="mb-1.5 px-3 text-[10px] font-extrabold uppercase tracking-[0.14em] text-[var(--dim)]">
+                <p className="mb-1.5 px-3 text-[10px] font-extrabold uppercase tracking-[0.14em] text-[#6b7d99]">
                   {section.title}
                 </p>
               )}
@@ -4296,14 +4296,14 @@ function PanelShell({
                           collapsed ? "justify-center px-0" : ""
                         } ${
                           active
-                            ? "bg-[#0b2a5b] text-white shadow-[0_4px_14px_rgba(11,42,91,0.35)]"
-                            : "text-[#43536b] hover:bg-[#eef2f7]"
+                            ? "bg-white/10 text-white"
+                            : "text-[#b8c4d8] hover:bg-white/[0.06] hover:text-white"
                         }`}
                       >
                         <span className="relative shrink-0">
                           {item.icon}
                           {collapsed && item.key === "adminPayments" ? (
-                            <span className="absolute -right-1 -top-1 h-2.5 w-2.5 rounded-full bg-[var(--red)] ring-2 ring-white" aria-hidden="true" />
+                            <span className="absolute -right-1 -top-1 h-2.5 w-2.5 rounded-full bg-[var(--red)] ring-2 ring-[#0a1f45]" aria-hidden="true" />
                           ) : null}
                         </span>
                         {collapsed ? null : (
@@ -4321,7 +4321,7 @@ function PanelShell({
                         )}
                       </button>
                       {collapsed ? (
-                        <span className="pointer-events-none absolute left-full top-1/2 z-50 ml-3 -translate-y-1/2 whitespace-nowrap rounded-lg bg-[#0a1f45] px-2.5 py-1.5 text-xs font-bold text-white opacity-0 shadow-lg transition-opacity group-hover:opacity-100">
+                        <span className="pointer-events-none absolute left-full top-1/2 z-50 ml-3 -translate-y-1/2 whitespace-nowrap rounded-lg bg-white px-2.5 py-1.5 text-xs font-bold text-[#0a1f45] opacity-0 shadow-lg transition-opacity group-hover:opacity-100">
                           {item.label}
                         </span>
                       ) : null}
@@ -4334,9 +4334,9 @@ function PanelShell({
         })}
       </nav>
 
-      {/* Thor-style bottom: flat Log Out + Collapse rows above a divider. */}
+      {/* Muse-style bottom: flat Log Out + Collapse rows above a divider. */}
       <div
-        className={`border-t border-[var(--border)] ${
+        className={`border-t border-white/10 ${
           collapsed ? "px-2 py-2" : "px-3 py-2"
         }`}
       >
@@ -4345,7 +4345,7 @@ function PanelShell({
             type="button"
             onClick={onLogout}
             title={collapsed ? "Log Out" : undefined}
-            className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-bold text-[var(--red)] transition hover:bg-red-50 ${
+            className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-bold text-[#f87171] transition hover:bg-white/[0.06] ${
               collapsed ? "justify-center px-0" : "text-left"
             }`}
           >
@@ -4353,7 +4353,7 @@ function PanelShell({
             {collapsed ? null : "Log Out"}
           </button>
           {collapsed ? (
-            <span className="pointer-events-none absolute left-full top-1/2 z-50 ml-3 -translate-y-1/2 whitespace-nowrap rounded-lg bg-[#0a1f45] px-2.5 py-1.5 text-xs font-bold text-white opacity-0 shadow-lg transition-opacity group-hover:opacity-100">
+            <span className="pointer-events-none absolute left-full top-1/2 z-50 ml-3 -translate-y-1/2 whitespace-nowrap rounded-lg bg-white px-2.5 py-1.5 text-xs font-bold text-[#0a1f45] opacity-0 shadow-lg transition-opacity group-hover:opacity-100">
               Log Out
             </span>
           ) : null}
@@ -4364,7 +4364,7 @@ function PanelShell({
             onClick={toggleCollapsed}
             aria-expanded={!collapsed}
             title={collapsed ? "Expand Sidebar" : "Collapse Sidebar"}
-            className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-bold text-[#43536b] transition hover:bg-[#eef2f7] ${
+            className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-bold text-[#b8c4d8] transition hover:bg-white/[0.06] hover:text-white ${
               collapsed ? "justify-center px-0" : "text-left"
             }`}
           >
@@ -4376,7 +4376,7 @@ function PanelShell({
             {collapsed ? null : "Collapse Sidebar"}
           </button>
           {collapsed ? (
-            <span className="pointer-events-none absolute left-full top-1/2 z-50 ml-3 -translate-y-1/2 whitespace-nowrap rounded-lg bg-[#0a1f45] px-2.5 py-1.5 text-xs font-bold text-white opacity-0 shadow-lg transition-opacity group-hover:opacity-100">
+            <span className="pointer-events-none absolute left-full top-1/2 z-50 ml-3 -translate-y-1/2 whitespace-nowrap rounded-lg bg-white px-2.5 py-1.5 text-xs font-bold text-[#0a1f45] opacity-0 shadow-lg transition-opacity group-hover:opacity-100">
               Expand Sidebar
             </span>
           ) : null}
@@ -4387,9 +4387,9 @@ function PanelShell({
 
   return (
     <div className="min-h-screen bg-[var(--bg)]">
-      {/* desktop sidebar — Thor-style, collapsible to an icon rail */}
+      {/* desktop sidebar — Muse-style dark, collapsible to an icon rail */}
       <aside
-        className={`veo-sidebar fixed inset-y-0 left-0 z-30 hidden border-r border-[var(--border)] shadow-[2px_0_16px_rgba(11,42,91,0.06)] lg:block ${sideW}`}
+        className={`veo-sidebar fixed inset-y-0 left-0 z-30 hidden border-r border-white/10 lg:block ${sideW}`}
       >
         {sidebar}
       </aside>

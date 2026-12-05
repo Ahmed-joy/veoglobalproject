@@ -36,12 +36,12 @@
   --teal-deep-soft: #dce4f2;
   --green: #12a150;
   --red: #e5484d;
-  /* Thor-style vertical navbar: white background, Veo navy active pill,
-     navy-grey inactive text, sky-blue accent. */
-  --nav-bg: #ffffff;
-  --nav-text: #43536b;
-  --nav-hover: #eef2f7;
-  --nav-active: #0b2a5b;
+  /* Muse-style vertical navbar: dark navy background, white text,
+     soft white active pill, sky-blue accent only. */
+  --nav-bg: #0a1f45;
+  --nav-text: #b8c4d8;
+  --nav-hover: rgba(255, 255, 255, 0.06);
+  --nav-active: rgba(255, 255, 255, 0.10);
   --nav-accent: #0ea5e9;
   --sky: #0ea5e9;
   --sky-deep: #0ea5e9;
