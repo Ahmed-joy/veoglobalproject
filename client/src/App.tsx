@@ -265,36 +265,32 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
           >
             <defs>
               <clipPath id="veo-globe-clip">
-                <circle cx="400" cy="60" r="35" />
+                <circle cx="367" cy="60" r="24" />
               </clipPath>
             </defs>
-            {/* V with sky-blue triangle in its notch, as in the original */}
+            {/* V with sky-blue triangle in its notch, as in the original.
+                V, E and globe share the same cap height: top y=24, bottom y=96. */}
             <polygon
-              points="6,24 56,24 86,64 116,24 166,24 102,96 70,96"
+              points="77,24 127,24 157,64 187,24 237,24 173,96 141,96"
               fill="#ffffff"
             />
-            <polygon points="56,24 116,24 86,64" fill="#0ea5e9" />
-            {/* E */}
-            <text
-              x="176"
-              y="96"
-              fontFamily="Nunito, sans-serif"
-              fontSize="90"
-              fontWeight="900"
+            <polygon points="127,24 187,24 157,64" fill="#0ea5e9" />
+            {/* E drawn as a path (not text) so its cap height matches V exactly */}
+            <path
+              d="M247,24 H317 V42 H265 V51 H303 V69 H265 V78 H317 V96 H247 Z"
               fill="#ffffff"
-            >
-              E
-            </text>
-            {/* O: ring + globe disc with graticule and two people */}
-            <circle cx="400" cy="60" r="48" fill="none" stroke="#ffffff" strokeWidth="12" />
-            <circle cx="400" cy="60" r="35" fill="#ffffff" />
-            <g clipPath="url(#veo-globe-clip)" stroke="#0b2a5b" strokeWidth="1.5" fill="none">
+            />
+            {/* O: ring + globe disc, 72 tall like V and E (top y=24, bottom y=96),
+                centred x=367 so the whole VEO row is centred on x=240. */}
+            <circle cx="367" cy="60" r="30" fill="none" stroke="#ffffff" strokeWidth="12" />
+            <circle cx="367" cy="60" r="24" fill="#ffffff" />
+            <g clipPath="url(#veo-globe-clip)" transform="translate(367 60) scale(0.686) translate(-400 -60)" stroke="#0b2a5b" strokeWidth="1.5" fill="none">
               <line x1="400" y1="25" x2="400" y2="95" />
               <line x1="365" y1="60" x2="435" y2="60" />
               <ellipse cx="400" cy="60" rx="13" ry="35" />
               <ellipse cx="400" cy="60" rx="35" ry="13" />
             </g>
-            <g clipPath="url(#veo-globe-clip)">
+            <g clipPath="url(#veo-globe-clip)" transform="translate(367 60) scale(0.686) translate(-400 -60)">
               <circle cx="386" cy="70" r="5" fill="#0ea5e9" />
               <path
                 d="M376,88 C378,76 394,76 396,88"
@@ -312,9 +308,9 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
                 fill="none"
               />
             </g>
-            {/* swoosh wrapping under the O */}
+            {/* swoosh wrapping under the O, inside its 72-tall bounds */}
             <path
-              d="M358,92 Q400,112 444,90"
+              d="M333,88 Q367,106 401,88"
               stroke="#0ea5e9"
               strokeWidth="5"
               strokeLinecap="round"
