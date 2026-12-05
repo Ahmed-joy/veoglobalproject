@@ -34,17 +34,18 @@
   --accent-soft: #e6ebf5;
   --teal-deep: #0a1f45;
   --teal-deep-soft: #dce4f2;
-  --amber: #c9a227;
-  --amber-soft: #f7efd6;
   --green: #12a150;
   --red: #e5484d;
   /* Thor-style vertical navbar: white background, Veo navy active pill,
-     navy-grey inactive text, gold only as a small accent dot. */
+     navy-grey inactive text, sky-blue accent. */
   --nav-bg: #ffffff;
   --nav-text: #43536b;
   --nav-hover: #eef2f7;
   --nav-active: #0b2a5b;
-  --nav-accent: #c9a227;
+  --nav-accent: #38bdf8;
+  --sky: #38bdf8;
+  --sky-deep: #0ea5e9;
+  --sky-soft: #e0f2fe;
   --radius: 14px;
   --space-surface: var(--surface);
   --space-surface-alt: var(--surface-soft);

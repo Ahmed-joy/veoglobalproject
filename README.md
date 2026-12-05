@@ -5,8 +5,8 @@ Standalone (Railway-ready) build of the VEO GLOBAL Dashboard, published from Mus
 ## Branding — VEO GLOBAL
 
 - Name: **VEO GLOBAL**, tagline *"Connecting Talent, Building Futures"*.
-- Mandatory logo colours: dark navy blue **#0B2A5B** (primary) and deep navy **#0A1F45**, with gold **#C9A227** as the accent. These replace the old teal/amber theme everywhere — login page, dashboard header, buttons, tabs and cards.
-- Login page: full-page navy gradient with gold glow, centred white glass card, gold-ringed globe mark, "VEO GLOBAL" wordmark (navy + gold) and tagline, Log In / Create Account tabs, rounded pill inputs and a navy primary button.
+- Main colours: dark navy blue **#0B2A5B** (primary) and deep navy **#0A1F45**, with sky blue **#38BDF8** (deep **#0EA5E9** for text/icons on white) as the accent. Font: Nunito for now — a different font is to be confirmed by the user.
+- Login page: full-page navy gradient with sky-blue glow, centred white glass card, sky-blue globe mark, "VEO GLOBAL" wordmark (white + sky blue) and tagline, Log In / Create Account tabs, rounded pill inputs and a navy primary button.
 - The logo is rendered as text/SVG in code (no image file is bundled).
 
 ## What this is

@@ -10,7 +10,6 @@ Bell,
 Briefcase,
 Building2,
 CheckCircle2,
-ChevronDown,
 ChevronsLeft,
 ChevronsRight,
 ClipboardList,
@@ -82,7 +81,7 @@ const inputCls =
 
 // Pill inputs for the VEO GLOBAL login / create-account card.
 const authInputCls =
-  "w-full rounded-full border border-[var(--border)] bg-white px-5 py-3 text-[15px] font-semibold text-[var(--text)] outline-none transition focus:border-[#0b2a5b] focus:ring-2 focus:ring-[#c9a227]/50";
+  "w-full rounded-full border border-[var(--border)] bg-white px-5 py-3 text-[15px] font-semibold text-[var(--text)] outline-none transition focus:border-[#0b2a5b] focus:ring-2 focus:ring-[#38bdf8]/60";
 
 function PrimaryButton({
   children,
@@ -168,8 +167,8 @@ function StatusPill({ status }: { status: string }) {
     done: "bg-green-100 text-green-700",
     open: "bg-green-100 text-green-700",
     ready: "bg-sky-100 text-sky-700",
-    processing: "bg-amber-100 text-amber-700",
-    pending: "bg-amber-100 text-amber-700",
+    processing: "bg-sky-100 text-sky-700",
+    pending: "bg-sky-100 text-sky-700",
     submitted: "bg-sky-100 text-sky-700",
     claimed: "bg-sky-100 text-sky-700",
     suspended: "bg-red-100 text-red-600",
@@ -189,7 +188,7 @@ function PageTitle({ children, sub }: { children: ReactNode; sub?: string }) {
   return (
     <div className="mb-5">
       <h2 className="text-[26px] font-black leading-tight text-[var(--accent)]">
-        <span className="underline decoration-[var(--amber)] decoration-4 underline-offset-4">
+        <span className="underline decoration-[#38bdf8] decoration-4 underline-offset-4">
           {children}
         </span>
       </h2>
@@ -244,21 +243,21 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
 
   return (
     <div className="relative flex min-h-screen items-center justify-center overflow-hidden px-4 py-10 [background:linear-gradient(135deg,#0a1f45_0%,#0b2a5b_55%,#123a75_100%)]">
-      {/* decorative gold glow + shapes */}
-      <div aria-hidden="true" className="pointer-events-none absolute -left-24 -top-24 h-80 w-80 rounded-full bg-[#c9a227]/25 blur-3xl" />
-      <div aria-hidden="true" className="pointer-events-none absolute -bottom-32 -right-20 h-96 w-96 rounded-full bg-[#c9a227]/20 blur-3xl" />
+      {/* decorative navy glow + shapes */}
+      <div aria-hidden="true" className="pointer-events-none absolute -left-24 -top-24 h-80 w-80 rounded-full bg-[#38bdf8]/30 blur-3xl" />
+      <div aria-hidden="true" className="pointer-events-none absolute -bottom-32 -right-20 h-96 w-96 rounded-full bg-[#38bdf8]/25 blur-3xl" />
       <div aria-hidden="true" className="pointer-events-none absolute right-[12%] top-[10%] hidden h-24 w-24 rounded-[22px] bg-white/10 ring-1 ring-white/20 sm:block" />
-      <div aria-hidden="true" className="pointer-events-none absolute bottom-[12%] left-[10%] hidden h-16 w-16 rounded-full border-[10px] border-[#c9a227]/30 sm:block" />
+      <div aria-hidden="true" className="pointer-events-none absolute bottom-[12%] left-[10%] hidden h-16 w-16 rounded-full border-[10px] border-[#38bdf8]/40 sm:block" />
 
       <div className="relative z-10 w-full max-w-md">
         <div className="mb-6 text-center">
-          <span className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-[#c9a227] text-[#0a1f45] shadow-lg ring-4 ring-white/25">
+          <span className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-[#38bdf8] text-white shadow-lg ring-4 ring-white/25">
             <Globe size={30} strokeWidth={2.2} />
           </span>
           <p className="text-[36px] font-black leading-none tracking-tight text-white">
-            VEO <span className="text-[#c9a227]">GLOBAL</span>
+            VEO <span className="text-[#38bdf8]">GLOBAL</span>
           </p>
-          <p className="mt-2 text-[11px] font-extrabold uppercase tracking-[0.28em] text-[#c9a227]">
+          <p className="mt-2 text-[11px] font-extrabold uppercase tracking-[0.28em] text-[#38bdf8]">
             Connecting Talent, Building Futures
           </p>
           <p className="mt-2 text-[15px] font-semibold text-white/75">
@@ -364,7 +363,7 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
             </button>
           </form>
 
-          <div aria-hidden="true" className="mx-auto mt-5 h-[3px] w-16 rounded-full bg-[#c9a227]" />
+          <div aria-hidden="true" className="mx-auto mt-5 h-[3px] w-16 rounded-full bg-[#38bdf8]" />
           <p className="mt-4 text-center text-[13px] font-semibold text-[var(--dim)]">
             {mode === "login"
               ? "New here? Switch to Create Account — the first account created becomes the admin."
@@ -443,7 +442,7 @@ function NoticesAdmin({ token }: { token: string }) {
   return (
     <section className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
       <h3 className="mb-3 flex items-center gap-2 text-lg font-black text-[var(--text)]">
-        <Megaphone size={19} className="text-[var(--amber)]" /> Publish a Notice
+        <Megaphone size={19} className="text-[#0ea5e9]" /> Publish a Notice
       </h3>
       <form
         className="flex flex-col gap-2 sm:flex-row"
@@ -519,7 +518,7 @@ function DashboardHome({ stats }: { stats: Stats }) {
           sub={
             stats.loanBalance > 0 ? "Outstanding loan" : "No outstanding loan"
           }
-          rail="#C9A227"
+          rail="#38bdf8"
         />
         <StatCard
           label="Total Billed"
@@ -1051,7 +1050,7 @@ function TutorialView({ token }: { token: string }) {
                 className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
               >
                 <h4 className="flex items-center gap-2 text-[17px] font-black text-[var(--text)]">
-                  <PlayCircle size={19} className="shrink-0 text-[var(--amber)]" />
+                  <PlayCircle size={19} className="shrink-0 text-[#0ea5e9]" />
                   {t.title}
                 </h4>
                 {t.body ? (
@@ -2686,7 +2685,7 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
 
       {editing ? (
         <form
-          className="mb-5 rounded-2xl border-2 border-[var(--amber)] bg-white p-5"
+          className="mb-5 rounded-2xl border-2 border-[#38bdf8] bg-white p-5"
           onSubmit={(ev) => {
             ev.preventDefault();
             setError(null);
@@ -2900,7 +2899,7 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
               className="rounded-2xl border border-[var(--border)] bg-white p-4 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
             >
               <div className="flex flex-wrap items-center gap-3">
-                <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[var(--amber)] text-lg font-black text-[#0A1F45]">
+                <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[#0b2a5b] text-lg font-black text-white">
                   {initial(u.name)}
                 </span>
                 <div className="min-w-0 flex-1">
@@ -3264,7 +3263,7 @@ function ProfileView({ token, user }: { token: string; user: SessionUser }) {
       <div className="grid gap-4 lg:grid-cols-2">
         <div className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
           <div className="flex items-center gap-3">
-            <span className="flex h-14 w-14 items-center justify-center rounded-full bg-[var(--amber)] text-[22px] font-black text-[#0A1F45]">
+            <span className="flex h-14 w-14 items-center justify-center rounded-full bg-[#0b2a5b] text-[22px] font-black text-white">
               {initial(user.name)}
             </span>
             <div>
@@ -3685,7 +3684,6 @@ function PanelShell({
   const adminPanel = variant === "admin";
   const [drawer, setDrawer] = useState(false);
   const [bellOpen, setBellOpen] = useState(false);
-  const [closedSections, setClosedSections] = useState<string[]>([]);
   // Thor-style collapsible sidebar: expanded = icon + label, collapsed =
   // icons only with hover tooltips. Desktop only; the mobile drawer is
   // always expanded. Persisted so it survives reloads.
@@ -3721,21 +3719,22 @@ function PanelShell({
 
   const sidebar = (
     <div className="flex h-full flex-col bg-white">
+      {/* Thor-style compact header: wordmark only, flat bottom border. */}
       <div
-        className={`flex items-center pb-2 pt-5 ${
-          collapsed ? "justify-center px-2" : "justify-between px-5"
+        className={`flex items-center border-b border-[var(--border)] ${
+          collapsed ? "justify-center px-2 py-4" : "justify-between px-5 py-4"
         }`}
       >
         {collapsed ? (
           <span
             title="VEO GLOBAL"
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#0b2a5b] text-white shadow-[0_4px_14px_rgba(11,42,91,0.35)] ring-2 ring-[#c9a227]/60"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#0b2a5b] text-white shadow-[0_4px_14px_rgba(11,42,91,0.35)] ring-2 ring-[#38bdf8]/70"
           >
-            <Globe size={22} />
+            <Globe size={20} />
           </span>
         ) : (
-          <p className="text-[24px] font-black tracking-tight text-[var(--text)]">
-            VEO <span className="text-[#c9a227]">GLOBAL</span>
+          <p className="text-[20px] font-black leading-none tracking-tight text-[#0a1f45]">
+            VEO <span className="text-[#0ea5e9]">GLOBAL</span>
           </p>
         )}
         <button
@@ -3748,125 +3747,102 @@ function PanelShell({
         </button>
       </div>
 
-      {/* User card — full when expanded, avatar only when collapsed. */}
+      {/* Thor-style compact profile row: flat, no card, no description box. */}
       <div
-        className={`mb-2 flex items-center gap-3 rounded-2xl ${
-          collapsed
-            ? "mx-2 justify-center bg-transparent px-0 py-2"
-            : "mx-4 bg-[var(--accent-soft)] px-3.5 py-3"
+        className={`flex items-center gap-2.5 border-b border-[var(--border)] ${
+          collapsed ? "justify-center px-2 py-3" : "px-5 py-3"
         }`}
         title={collapsed ? `${user.name} — ${adminPanel ? "Admin" : "Active Agent"}` : undefined}
       >
-        <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[#0b2a5b] text-lg font-black text-white ring-2 ring-[#c9a227]/50">
+        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#0b2a5b] text-[15px] font-black text-white">
           {initial(user.name)}
         </span>
         {collapsed ? null : (
-          <div className="min-w-0">
-            <p className="truncate text-[15px] font-black text-[var(--text)]">
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-sm font-black text-[#0a1f45]">
               {user.name}
             </p>
-            <p className="flex items-center gap-1.5 text-[13px] font-bold text-[var(--dim)]">
-              <span className="h-2 w-2 rounded-full bg-[var(--green)]" />
+            <p className="flex items-center gap-1.5 text-xs font-bold text-[var(--dim)]">
+              <span className="h-1.5 w-1.5 rounded-full bg-[var(--green)]" />
               {adminPanel ? "Admin" : "Active Agent"}
             </p>
           </div>
         )}
       </div>
 
-      {collapsed ? null : (
-        <p className="mx-4 mb-3 rounded-xl bg-[var(--surface-soft)] px-3 py-2 text-[12px] font-bold leading-snug text-[var(--dim)]">
-          {adminPanel
-            ? "Admin Panel — manage all agents, their work, and everything agents see."
-            : "Agent Panel — your own work only. Admin controls live in the separate Admin Panel."}
-        </p>
-      )}
-
+      {/* Thor-style flat nav: plain section labels + dividers, no collapsible
+          headers, no profile card, no description box. */}
       <nav
         aria-label={adminPanel ? "Admin panel menu" : "Agent panel menu"}
-        className={`flex-1 overflow-y-auto pb-3 ${collapsed ? "px-2" : "px-3"}`}
+        className={`flex-1 overflow-y-auto ${collapsed ? "px-2 py-3" : "px-3 py-3"}`}
       >
         {sections.map((section) => {
           if (section.items.length === 0) return null;
-          const closed = closedSections.includes(section.title);
           return (
-            <div key={section.title} className="mt-3">
+            <div key={section.title} className="mb-4">
               {collapsed ? (
-                <div className="mx-3 mb-2 border-t border-[var(--border)]" aria-hidden="true" />
+                <div className="mx-2 mb-2 border-t border-[var(--border)]" aria-hidden="true" />
               ) : (
-                <button
-                  type="button"
-                  aria-expanded={!closed}
-                  onClick={() =>
-                    setClosedSections((prev) =>
-                      closed
-                        ? prev.filter((t) => t !== section.title)
-                        : [...prev, section.title],
-                    )
-                  }
-                  className="flex w-full items-center justify-between px-2 py-1 text-[11px] font-extrabold uppercase tracking-widest text-[var(--dim)]"
-                >
+                <p className="mb-1.5 px-3 text-[10px] font-extrabold uppercase tracking-[0.14em] text-[var(--dim)]">
                   {section.title}
-                  <ChevronDown
-                    size={14}
-                    className={`transition ${closed ? "-rotate-90" : ""}`}
-                  />
-                </button>
+                </p>
               )}
-              {!closed
-                ? section.items.map((item) => {
-                    const active = view === item.key;
-                    return (
-                      <div key={item.key} className="group relative mt-1">
-                        <button
-                          type="button"
-                          aria-current={active ? "page" : undefined}
-                          title={collapsed ? item.label : undefined}
-                          onClick={() => go(item.key)}
-                          className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-[15px] font-bold transition ${
-                            collapsed ? "justify-center px-0" : ""
-                          } ${
-                            active
-                              ? "bg-[#0b2a5b] text-white shadow-[0_4px_14px_rgba(11,42,91,0.35)]"
-                              : "text-[#43536b] hover:bg-[#eef2f7]"
-                          }`}
-                        >
-                          <span className="relative shrink-0">
-                            {item.icon}
-                            {collapsed && item.key === "adminPayments" ? (
-                              <span className="absolute -right-1 -top-1 h-2.5 w-2.5 rounded-full bg-[var(--red)] ring-2 ring-white" aria-hidden="true" />
+              <ul className="space-y-0.5">
+                {section.items.map((item) => {
+                  const active = view === item.key;
+                  return (
+                    <li key={item.key} className="group relative">
+                      <button
+                        type="button"
+                        aria-current={active ? "page" : undefined}
+                        title={collapsed ? item.label : undefined}
+                        onClick={() => go(item.key)}
+                        className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm font-bold transition ${
+                          collapsed ? "justify-center px-0" : ""
+                        } ${
+                          active
+                            ? "bg-[#0b2a5b] text-white shadow-[0_4px_14px_rgba(11,42,91,0.35)]"
+                            : "text-[#43536b] hover:bg-[#eef2f7]"
+                        }`}
+                      >
+                        <span className="relative shrink-0">
+                          {item.icon}
+                          {collapsed && item.key === "adminPayments" ? (
+                            <span className="absolute -right-1 -top-1 h-2.5 w-2.5 rounded-full bg-[var(--red)] ring-2 ring-white" aria-hidden="true" />
+                          ) : null}
+                        </span>
+                        {collapsed ? null : (
+                          <>
+                            <span className="min-w-0 flex-1 truncate">
+                              {item.label}
+                            </span>
+                            {active ? (
+                              <span className="h-2 w-2 shrink-0 rounded-full bg-[#38bdf8]" aria-hidden="true" />
                             ) : null}
-                          </span>
-                          {collapsed ? null : (
-                            <>
-                              <span className="min-w-0 flex-1 truncate">
-                                {item.label}
-                              </span>
-                              {active ? (
-                                <span className="h-2 w-2 shrink-0 rounded-full bg-[#c9a227]" aria-hidden="true" />
-                              ) : null}
-                              {item.key === "adminPayments" ? (
-                                <PendingBadge token={token} />
-                              ) : null}
-                            </>
-                          )}
-                        </button>
-                        {collapsed ? (
-                          <span className="pointer-events-none absolute left-full top-1/2 z-50 ml-3 -translate-y-1/2 whitespace-nowrap rounded-lg bg-[#0a1f45] px-2.5 py-1.5 text-xs font-bold text-white opacity-0 shadow-lg transition-opacity group-hover:opacity-100">
-                            {item.label}
-                          </span>
-                        ) : null}
-                      </div>
-                    );
-                  })
-                : null}
+                            {item.key === "adminPayments" ? (
+                              <PendingBadge token={token} />
+                            ) : null}
+                          </>
+                        )}
+                      </button>
+                      {collapsed ? (
+                        <span className="pointer-events-none absolute left-full top-1/2 z-50 ml-3 -translate-y-1/2 whitespace-nowrap rounded-lg bg-[#0a1f45] px-2.5 py-1.5 text-xs font-bold text-white opacity-0 shadow-lg transition-opacity group-hover:opacity-100">
+                          {item.label}
+                        </span>
+                      ) : null}
+                    </li>
+                  );
+                })}
+              </ul>
             </div>
           );
         })}
       </nav>
 
+      {/* Thor-style bottom: flat Log Out + Collapse rows above a divider. */}
       <div
         className={`border-t border-[var(--border)] ${
-          collapsed ? "space-y-1 p-2" : "space-y-1 p-3"
+          collapsed ? "px-2 py-2" : "px-3 py-2"
         }`}
       >
         <div className="group relative">
@@ -3874,11 +3850,11 @@ function PanelShell({
             type="button"
             onClick={onLogout}
             title={collapsed ? "Log Out" : undefined}
-            className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-[15px] font-bold text-[var(--red)] transition hover:bg-red-50 ${
+            className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-bold text-[var(--red)] transition hover:bg-red-50 ${
               collapsed ? "justify-center px-0" : "text-left"
             }`}
           >
-            <LogOut size={19} className="shrink-0" />
+            <LogOut size={18} className="shrink-0" />
             {collapsed ? null : "Log Out"}
           </button>
           {collapsed ? (
@@ -3893,14 +3869,14 @@ function PanelShell({
             onClick={toggleCollapsed}
             aria-expanded={!collapsed}
             title={collapsed ? "Expand Sidebar" : "Collapse Sidebar"}
-            className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-[15px] font-bold text-[#43536b] transition hover:bg-[#eef2f7] ${
+            className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-bold text-[#43536b] transition hover:bg-[#eef2f7] ${
               collapsed ? "justify-center px-0" : "text-left"
             }`}
           >
             {collapsed ? (
-              <ChevronsRight size={19} className="shrink-0" />
+              <ChevronsRight size={18} className="shrink-0" />
             ) : (
-              <ChevronsLeft size={19} className="shrink-0" />
+              <ChevronsLeft size={18} className="shrink-0" />
             )}
             {collapsed ? null : "Collapse Sidebar"}
           </button>
@@ -3948,12 +3924,12 @@ function PanelShell({
             <MenuIcon size={22} />
           </button>
           <span className="flex items-center gap-2 rounded-full bg-[#0b2a5b] px-3 py-1.5 text-[13px] font-black text-white shadow-sm">
-            <span className="h-2 w-2 rounded-full bg-[#c9a227]" aria-hidden="true" />
+            <span className="h-2 w-2 rounded-full bg-[#38bdf8]" aria-hidden="true" />
             {adminPanel ? "Admin Panel" : "Agent Panel"}
           </span>
           <div className="flex-1" />
           <span className="flex items-center gap-1.5 rounded-full bg-[var(--accent-soft)] px-3.5 py-1.5 text-sm font-black text-[#0b2a5b] ring-1 ring-[#0b2a5b]/10">
-            <Wallet size={15} className="text-[#c9a227]" /> Balance: {taka(stats.balance)}
+            <Wallet size={15} className="text-[#0ea5e9]" /> Balance: {taka(stats.balance)}
           </span>
           <div className="relative">
             <button
@@ -4142,7 +4118,7 @@ function AdminRolesView({
         </div>
         <div className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
           <h3 className="flex items-center gap-2 text-[17px] font-black">
-            <Users size={19} className="text-[var(--amber)]" />
+            <Users size={19} className="text-[#0ea5e9]" />
             Agent
           </h3>
           <p className="mt-2 text-[15px] font-semibold leading-relaxed text-[var(--dim)]">
