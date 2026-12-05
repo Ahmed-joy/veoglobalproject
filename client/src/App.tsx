@@ -14,6 +14,8 @@ ChevronsLeft,
 ChevronsRight,
 ClipboardList,
 CreditCard,
+Eye,
+EyeOff,
 FileText,
 Globe,
 HandCoins,
@@ -206,6 +208,7 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
   const [name, setName] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const login = useMutation({
@@ -327,27 +330,39 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
               )}
             </Field>
             <Field label="Password">
-              {mode === "register" ? (
-                <input
-                  {...FIELDS.register.password}
-                  className={authInputCls}
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Your password"
-                  autoComplete="new-password"
-                />
-              ) : (
-                <input
-                  {...FIELDS.login.password}
-                  className={authInputCls}
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Your password"
-                  autoComplete="current-password"
-                />
-              )}
+              <div className="relative">
+                {mode === "register" ? (
+                  <input
+                    {...FIELDS.register.password}
+                    className={`${authInputCls} pr-12`}
+                    type={showPassword ? "text" : "password"}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Your password"
+                    autoComplete="new-password"
+                  />
+                ) : (
+                  <input
+                    {...FIELDS.login.password}
+                    className={`${authInputCls} pr-12`}
+                    type={showPassword ? "text" : "password"}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Your password"
+                    autoComplete="current-password"
+                  />
+                )}
+                <button
+                  type="button"
+                  aria-label={showPassword ? "Hide password" : "Show password"}
+                  title={showPassword ? "Hide password" : "Show password"}
+                  onClick={() => setShowPassword((v) => !v)}
+                  onMouseDown={(e) => e.preventDefault()}
+                  className="absolute right-4 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full text-[#5a6b84] transition hover:text-[#0b2a5b]"
+                >
+                  {showPassword ? <EyeOff size={20} /> : <Eye size={20} />}
+                </button>
+              </div>
             </Field>
             <FormError message={error} />
             <button
