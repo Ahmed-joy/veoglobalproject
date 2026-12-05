@@ -1,6 +1,6 @@
-# Veo Global — Takamol SVP Dashboard
+# VEO GLOBAL Dashboard
 
-Standalone (Railway-ready) build of the Takamol SVP Dashboard, published from Muse on 2026-12-05.
+Standalone (Railway-ready) build of the VEO GLOBAL Dashboard, published from Muse on 2026-12-05.
 
 ## Branding — VEO GLOBAL
 

@@ -1,4 +1,4 @@
-// Standalone SQLite database for the Takamol SVP Dashboard.
+// Standalone SQLite database for the VEO GLOBAL Dashboard.
 //
 // Uses Bun's built-in SQLite (`bun:sqlite`) through drizzle-orm. The file
 // lives at `./data/app.db` by default, or at `$DATABASE_PATH` when set.

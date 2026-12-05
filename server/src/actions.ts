@@ -1,4 +1,4 @@
-// Actions for the Takamol SVP Dashboard.
+// Actions for the VEO GLOBAL Dashboard.
 //
 // Auth model: users register with name + username + password (salted
 // SHA-256, never stored in plain text). The FIRST account created becomes

@@ -1,4 +1,4 @@
-// Drizzle schema for the Takamol SVP Dashboard space.
+// Drizzle schema for the VEO GLOBAL Dashboard.
 //
 // Tables: user accounts (admin/agent) with salted password hashes, login
 // sessions, and the operational data behind every dashboard page — centers,

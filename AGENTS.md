@@ -1,4 +1,4 @@
-# Veo Global — Takamol SVP Dashboard (standalone)
+# VEO GLOBAL Dashboard (standalone)
 
 This is a standalone Bun app, ready for Railway — not a Muse space anymore.
 

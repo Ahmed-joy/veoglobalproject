@@ -245,26 +245,6 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
       {/* decorative gold glow + shapes */}
       <div aria-hidden="true" className="pointer-events-none absolute -left-24 -top-24 h-80 w-80 rounded-full bg-[#c9a227]/25 blur-3xl" />
       <div aria-hidden="true" className="pointer-events-none absolute -bottom-32 -right-20 h-96 w-96 rounded-full bg-[#c9a227]/20 blur-3xl" />
-      {/* 3D animated cube — top-left corner */}
-      <div aria-hidden="true" className="veo-corner-float pointer-events-none absolute left-3 top-3 z-0 sm:left-10 sm:top-10">
-        <div className="veo-cube-scene">
-          <div className="veo-cube">
-            <div className="veo-cube-face veo-cube-face-front" />
-            <div className="veo-cube-face veo-cube-face-back" />
-            <div className="veo-cube-face veo-cube-face-right" />
-            <div className="veo-cube-face veo-cube-face-left" />
-            <div className="veo-cube-face veo-cube-face-top" />
-            <div className="veo-cube-face veo-cube-face-bottom" />
-          </div>
-        </div>
-      </div>
-      {/* 3D animated gold ring + sphere — bottom-right corner */}
-      <div aria-hidden="true" className="veo-corner-float veo-corner-float-slow pointer-events-none absolute bottom-3 right-3 z-0 sm:bottom-10 sm:right-10">
-        <div className="veo-ring-scene">
-          <div className="veo-ring" />
-          <div className="veo-sphere" />
-        </div>
-      </div>
       <div aria-hidden="true" className="pointer-events-none absolute right-[12%] top-[10%] hidden h-24 w-24 rounded-[22px] bg-white/10 ring-1 ring-white/20 sm:block" />
       <div aria-hidden="true" className="pointer-events-none absolute bottom-[12%] left-[10%] hidden h-16 w-16 rounded-full border-[10px] border-[#c9a227]/30 sm:block" />
 

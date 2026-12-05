@@ -1,4 +1,4 @@
-// Standalone server for the Takamol SVP Dashboard (Railway / Bun).
+// Standalone server for the VEO GLOBAL Dashboard (Railway / Bun).
 //
 // - Serves the built client from `client/dist` (SPA fallback to index.html).
 // - POST /api/actions dispatches `{action, args}` to the action registry in
