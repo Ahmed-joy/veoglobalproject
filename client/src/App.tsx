@@ -24,6 +24,7 @@ Home,
 KeyRound,
 LayoutGrid,
 LogOut,
+Mail,
 Megaphone,
 Menu as MenuIcon,
 MonitorSmartphone,
@@ -59,6 +60,14 @@ const fmtDate = (iso: string) =>
 function initial(name: string) {
   return (name.trim()[0] ?? "?").toUpperCase();
 }
+
+// Qiwa only sends the OTP from its own site, after a real login there.
+// VEO never sends Qiwa's code — the OTP step links the operator out to
+// the real Qiwa login (which sends the code) and to Yopmail (where the
+// operator reads it), then the code is typed back in here.
+const QIWA_LOGIN_URL =
+  "https://svp-international.qiwa.sa/auth/login?role=labor";
+const YOPMAIL_URL = "https://yopmail.com/en/";
 
 // ---------- shared UI ----------
 
@@ -1471,8 +1480,19 @@ function QiwaLoginPanel({
     setStep("dashboard");
   };
 
+  const openQiwaLogin = () => {
+    window.open(QIWA_LOGIN_URL, "_blank", "noopener,noreferrer");
+  };
+  const openYopmail = () => {
+    window.open(YOPMAIL_URL, "_blank", "noopener,noreferrer");
+  };
+
   const resend = () => {
     if (resendCooldown > 0) return;
+    // A new code only comes from the real Qiwa site — open its login
+    // again so Qiwa sends a fresh code to the email, then restart the
+    // countdown here. Restarting the countdown alone sends nothing.
+    openQiwaLogin();
     setSecondsLeft(120);
     setResendCooldown(60);
     setError(null);
@@ -1582,6 +1602,20 @@ function QiwaLoginPanel({
             </span>
             {secondsLeft <= 0 ? " — expired, ask for a new code below." : ""}
           </p>
+          <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
+            Qiwa sends the code to your email. Complete the login on the real
+            Qiwa site first, then enter the 6-digit code here.
+          </p>
+          <div className="flex flex-wrap items-center gap-3">
+            <PrimaryButton type="button" onClick={openQiwaLogin}>
+              Send OTP via Qiwa
+            </PrimaryButton>
+            <GhostButton onClick={openYopmail}>
+              <span className="inline-flex items-center gap-1.5">
+                <Mail size={15} /> Open Yopmail inbox
+              </span>
+            </GhostButton>
+          </div>
           <Field label="Verification code (6 digits)">
             <input
               className={`${inputCls} tracking-[0.4em]`}
@@ -2122,8 +2156,20 @@ function QiwaHomeClone() {
     setPage("dashboard");
   };
 
+  const qiwaLoginUrl = `https://svp-international.qiwa.sa/auth/login?role=${role}`;
+  const openQiwaLogin = () => {
+    window.open(qiwaLoginUrl, "_blank", "noopener,noreferrer");
+  };
+  const openYopmail = () => {
+    window.open(YOPMAIL_URL, "_blank", "noopener,noreferrer");
+  };
+
   const resend = () => {
     if (resendCooldown > 0) return;
+    // A new code only comes from the real Qiwa site — open its login
+    // again so Qiwa sends a fresh code to the email, then restart the
+    // countdown here. Restarting the countdown alone sends nothing.
+    openQiwaLogin();
     setSecondsLeft(120);
     setResendCooldown(60);
     setError(null);
@@ -2683,6 +2729,20 @@ function QiwaHomeClone() {
               </span>
               {secondsLeft <= 0 ? " — expired, ask for a new code below." : ""}
             </p>
+            <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
+              Qiwa sends the code to your email. Complete the login on the
+              real Qiwa site first, then enter the 6-digit code here.
+            </p>
+            <div className="flex flex-wrap items-center gap-3">
+              <PrimaryButton type="button" onClick={openQiwaLogin}>
+                Send OTP via Qiwa
+              </PrimaryButton>
+              <GhostButton onClick={openYopmail}>
+                <span className="inline-flex items-center gap-1.5">
+                  <Mail size={15} /> Open Yopmail inbox
+                </span>
+              </GhostButton>
+            </div>
             <Field label="Verification code (6 digits)">
               <input
                 className={`${inputCls} tracking-[0.4em]`}
@@ -2706,10 +2766,6 @@ function QiwaHomeClone() {
                 Back to login
               </GhostButton>
             </div>
-            <p className="text-sm font-semibold text-[var(--dim)]">
-              The code comes from the real Qiwa email — the operator reads it
-              from the inbox and types it here. It is never auto-fetched.
-            </p>
             <FormError message={error} />
           </form>
         ) : null}
