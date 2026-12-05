@@ -1,0 +1,159 @@
+// Drizzle schema for the Takamol SVP Dashboard space.
+//
+// Tables: user accounts (admin/agent) with salted password hashes, login
+// sessions, and the operational data behind every dashboard page — centers,
+// price list, Takamol entries, SVP registrations, choice works + claims,
+// payment requests, transactions, cards, notices, activity logs, settings.
+
+import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+
+const ts = (name: string) =>
+  integer(name, { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date());
+
+export const users = sqliteTable("users", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull(),
+  username: text("username").notNull().unique(),
+  passwordHash: text("password_hash").notNull(),
+  passwordSalt: text("password_salt").notNull(),
+  role: text("role", { enum: ["admin", "agent"] }).notNull().default("agent"),
+  status: text("status", { enum: ["active", "suspended"] })
+    .notNull()
+    .default("active"),
+  balance: integer("balance").notNull().default(0),
+  rate: integer("rate").notNull().default(0),
+  loanBalance: integer("loan_balance").notNull().default(0),
+  autoPaymentEnabled: integer("auto_payment_enabled").notNull().default(0),
+  createdAt: ts("created_at"),
+});
+
+export const sessions = sqliteTable("sessions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  token: text("token").notNull().unique(),
+  userId: integer("user_id").notNull(),
+  createdAt: ts("created_at"),
+});
+
+export const centers = sqliteTable("centers", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull(),
+  city: text("city").notNull().default(""),
+  address: text("address").notNull().default(""),
+  active: integer("active").notNull().default(1),
+  createdAt: ts("created_at"),
+});
+
+export const priceItems = sqliteTable("price_items", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  service: text("service").notNull(),
+  price: integer("price").notNull().default(0),
+  note: text("note").notNull().default(""),
+  createdAt: ts("created_at"),
+});
+
+export const takamolEntries = sqliteTable("takamol_entries", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").notNull(),
+  candidateName: text("candidate_name").notNull(),
+  passportNo: text("passport_no").notNull(),
+  occupation: text("occupation").notNull().default(""),
+  center: text("center").notNull().default(""),
+  phone: text("phone").notNull().default(""),
+  fee: integer("fee").notNull().default(0),
+  status: text("status").notNull().default("submitted"),
+  createdAt: ts("created_at"),
+});
+
+export const registrations = sqliteTable("registrations", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").notNull(),
+  candidateName: text("candidate_name").notNull(),
+  passportNo: text("passport_no").notNull(),
+  nationality: text("nationality").notNull().default("Bangladesh"),
+  occupation: text("occupation").notNull().default(""),
+  email: text("email").notNull().default(""),
+  status: text("status").notNull().default("processing"),
+  confirmationId: text("confirmation_id").notNull().default(""),
+  createdAt: ts("created_at"),
+});
+
+export const works = sqliteTable("works", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  title: text("title").notNull(),
+  center: text("center").notNull().default(""),
+  rate: integer("rate").notNull().default(0),
+  slots: integer("slots").notNull().default(0),
+  status: text("status", { enum: ["open", "closed"] })
+    .notNull()
+    .default("open"),
+  createdAt: ts("created_at"),
+});
+
+export const workClaims = sqliteTable("work_claims", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  workId: integer("work_id").notNull(),
+  userId: integer("user_id").notNull(),
+  status: text("status").notNull().default("claimed"),
+  billedAmount: integer("billed_amount").notNull().default(0),
+  createdAt: ts("created_at"),
+});
+
+export const paymentRequests = sqliteTable("payment_requests", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").notNull(),
+  amount: integer("amount").notNull(),
+  method: text("method").notNull().default("bKash"),
+  txnId: text("txn_id").notNull().default(""),
+  note: text("note").notNull().default(""),
+  status: text("status", { enum: ["pending", "approved", "rejected"] })
+    .notNull()
+    .default("pending"),
+  createdAt: ts("created_at"),
+});
+
+export const transactions = sqliteTable("transactions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").notNull(),
+  type: text("type").notNull(),
+  amount: integer("amount").notNull(),
+  note: text("note").notNull().default(""),
+  createdAt: ts("created_at"),
+});
+
+export const cards = sqliteTable("cards", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").notNull(),
+  label: text("label").notNull(),
+  last4: text("last4").notNull(),
+  createdAt: ts("created_at"),
+});
+
+export const tutorials = sqliteTable("tutorials", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  title: text("title").notNull(),
+  body: text("body").notNull().default(""),
+  link: text("link").notNull().default(""),
+  createdAt: ts("created_at"),
+});
+
+export const notices = sqliteTable("notices", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  text: text("text").notNull(),
+  active: integer("active").notNull().default(1),
+  createdAt: ts("created_at"),
+});
+
+export const activityLogs = sqliteTable("activity_logs", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").notNull(),
+  action: text("action").notNull(),
+  detail: text("detail").notNull().default(""),
+  createdAt: ts("created_at"),
+});
+
+export const settings = sqliteTable("settings", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull().default(""),
+});

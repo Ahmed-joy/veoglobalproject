@@ -1,0 +1,4245 @@
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import {
+useMutation,
+useQuery,
+useQueryClient,
+} from "@tanstack/react-query";
+import {
+ArrowLeftRight,
+Bell,
+Briefcase,
+Building2,
+CheckCircle2,
+ChevronDown,
+ClipboardList,
+CreditCard,
+FileText,
+HandCoins,
+Home,
+KeyRound,
+LayoutGrid,
+LogOut,
+Megaphone,
+Menu as MenuIcon,
+MonitorSmartphone,
+PlayCircle,
+ReceiptText,
+ScrollText,
+ShieldCheck,
+Tags,
+UserPlus,
+Users,
+Wallet,
+X,
+} from "lucide-react";
+import { api, type ApiResponse } from "./api";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../server/src/actions";
+
+const FIELDS = actionFields<typeof Actions>();
+const TOKEN_KEY = "takamol_svp_token";
+
+type Bootstrap = ApiResponse<typeof api, "getBootstrap">;
+type SessionUser = Bootstrap["user"];
+type Stats = Bootstrap["stats"];
+
+const fmt = (n: number) => n.toLocaleString("en-US");
+const taka = (n: number) => `৳ ${fmt(n)}`;
+const fmtDate = (iso: string) =>
+  new Date(iso).toLocaleString("en-GB", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+
+function initial(name: string) {
+  return (name.trim()[0] ?? "?").toUpperCase();
+}
+
+// ---------- shared UI ----------
+
+function Field({
+  label,
+  children,
+}: {
+  label: string;
+  children: ReactNode;
+}) {
+  return (
+    <label className="block">
+      <span className="mb-1 block text-[13px] font-bold text-[var(--dim)]">
+        {label}
+      </span>
+      {children}
+    </label>
+  );
+}
+
+const inputCls =
+  "w-full rounded-xl border border-[var(--border)] bg-white px-3 py-2 text-[15px] font-semibold text-[var(--text)] outline-none focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent-soft)]";
+
+function PrimaryButton({
+  children,
+  disabled,
+  type = "submit",
+  onClick,
+}: {
+  children: ReactNode;
+  disabled?: boolean;
+  type?: "submit" | "button";
+  onClick?: () => void;
+}) {
+  return (
+    <button
+      type={type}
+      disabled={disabled}
+      onClick={onClick}
+      className="rounded-xl bg-[var(--accent)] px-4 py-2 text-[15px] font-extrabold text-white shadow-sm transition hover:brightness-110 disabled:opacity-50"
+    >
+      {children}
+    </button>
+  );
+}
+
+function GhostButton({
+  children,
+  onClick,
+  danger,
+  ariaLabel,
+}: {
+  children: ReactNode;
+  onClick: () => void;
+  danger?: boolean;
+  ariaLabel?: string;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={ariaLabel}
+      onClick={onClick}
+      className={`rounded-lg border px-3 py-1.5 text-[13px] font-bold transition hover:bg-[var(--surface-soft)] ${
+        danger
+          ? "border-red-200 text-[var(--red)]"
+          : "border-[var(--border)] text-[var(--text)]"
+      }`}
+    >
+      {children}
+    </button>
+  );
+}
+
+function FormError({ message }: { message: string | null }) {
+  if (!message) return null;
+  return (
+    <p role="alert" className="rounded-xl bg-red-50 px-3 py-2 text-sm font-bold text-[var(--red)]">
+      {message}
+    </p>
+  );
+}
+
+function FormOk({ message }: { message: string | null }) {
+  if (!message) return null;
+  return (
+    <p role="status" className="flex items-center gap-2 rounded-xl bg-[var(--accent-soft)] px-3 py-2 text-sm font-bold text-[var(--accent)]">
+      <CheckCircle2 size={16} /> {message}
+    </p>
+  );
+}
+
+function EmptyState({ text }: { text: string }) {
+  return (
+    <div className="rounded-2xl border border-dashed border-[var(--border)] bg-white px-4 py-10 text-center text-[15px] font-semibold text-[var(--dim)]">
+      {text}
+    </div>
+  );
+}
+
+function StatusPill({ status }: { status: string }) {
+  const styles: Record<string, string> = {
+    active: "bg-green-100 text-green-700",
+    approved: "bg-green-100 text-green-700",
+    completed: "bg-green-100 text-green-700",
+    done: "bg-green-100 text-green-700",
+    open: "bg-green-100 text-green-700",
+    ready: "bg-sky-100 text-sky-700",
+    processing: "bg-amber-100 text-amber-700",
+    pending: "bg-amber-100 text-amber-700",
+    submitted: "bg-sky-100 text-sky-700",
+    claimed: "bg-sky-100 text-sky-700",
+    suspended: "bg-red-100 text-red-600",
+    rejected: "bg-red-100 text-red-600",
+    closed: "bg-slate-200 text-slate-600",
+  };
+  return (
+    <span
+      className={`inline-block rounded-full px-2.5 py-0.5 text-xs font-extrabold capitalize ${styles[status] ?? "bg-slate-100 text-slate-600"}`}
+    >
+      {status}
+    </span>
+  );
+}
+
+function PageTitle({ children, sub }: { children: ReactNode; sub?: string }) {
+  return (
+    <div className="mb-5">
+      <h2 className="text-[26px] font-black leading-tight text-[var(--accent)]">
+        <span className="underline decoration-[var(--amber)] decoration-4 underline-offset-4">
+          {children}
+        </span>
+      </h2>
+      {sub ? (
+        <p className="mt-1 text-sm font-semibold text-[var(--dim)]">{sub}</p>
+      ) : null}
+    </div>
+  );
+}
+
+// ---------- auth screen ----------
+
+function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
+  const [mode, setMode] = useState<"login" | "register">("login");
+  const [name, setName] = useState("");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const login = useMutation({
+    mutationFn: async () => await api.login({ username, password }),
+    onSuccess: (res) => onAuthed(res.token),
+    onError: (e) => setError(e instanceof Error ? e.message : "Login failed."),
+  });
+  const register = useMutation({
+    mutationFn: async () => await api.register({ name, username, password }),
+    onSuccess: (res) => onAuthed(res.token),
+    onError: (e) =>
+      setError(e instanceof Error ? e.message : "Could not create the account."),
+  });
+
+  const submit = (ev: FormEvent) => {
+    ev.preventDefault();
+    setError(null);
+    if (mode === "register" && name.trim().length < 2) {
+      setError("Please enter your full name.");
+      return;
+    }
+    if (username.trim().length < 3) {
+      setError("Username must be at least 3 characters.");
+      return;
+    }
+    if (password.length < 6) {
+      setError("Password must be at least 6 characters.");
+      return;
+    }
+    if (mode === "login") login.mutate();
+    else register.mutate();
+  };
+
+  const busy = login.isPending || register.isPending;
+
+  return (
+    <div className="flex min-h-screen items-center justify-center bg-[var(--bg)] px-4 py-10">
+      <div className="w-full max-w-md">
+        <div className="mb-6 text-center">
+          <p className="text-[34px] font-black tracking-tight text-[var(--text)]">
+            Takamol <span className="text-[var(--accent)]">SVP</span>
+          </p>
+          <p className="mt-1 text-[15px] font-semibold text-[var(--dim)]">
+            Agent dashboard — sign in to continue
+          </p>
+        </div>
+
+        <div className="rounded-3xl bg-white p-6 shadow-[0_10px_40px_rgba(11,110,93,0.10)]">
+          <div
+            role="tablist"
+            aria-label="Login or create account"
+            className="mb-5 grid grid-cols-2 gap-1 rounded-2xl bg-[var(--surface-soft)] p-1"
+          >
+            {(["login", "register"] as const).map((m) => (
+              <button
+                key={m}
+                role="tab"
+                aria-selected={mode === m}
+                type="button"
+                onClick={() => {
+                  setMode(m);
+                  setError(null);
+                }}
+                className={`rounded-xl px-3 py-2 text-[15px] font-extrabold transition ${
+                  mode === m
+                    ? "bg-[var(--amber)] text-[#231a00] shadow"
+                    : "text-[var(--dim)]"
+                }`}
+              >
+                {m === "login" ? "Log In" : "Create Account"}
+              </button>
+            ))}
+          </div>
+
+          <form onSubmit={submit} className="space-y-4">
+            {mode === "register" ? (
+              <Field label="Full name">
+                <input
+                  {...FIELDS.register.name}
+                  className={inputCls}
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="e.g. Md Rahim Uddin"
+                  autoComplete="name"
+                />
+              </Field>
+            ) : null}
+            <Field label="Username">
+              {mode === "register" ? (
+                <input
+                  {...FIELDS.register.username}
+                  className={inputCls}
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="Your username"
+                  autoComplete="username"
+                />
+              ) : (
+                <input
+                  {...FIELDS.login.username}
+                  className={inputCls}
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="Your username"
+                  autoComplete="username"
+                />
+              )}
+            </Field>
+            <Field label="Password">
+              {mode === "register" ? (
+                <input
+                  {...FIELDS.register.password}
+                  className={inputCls}
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Your password"
+                  autoComplete="new-password"
+                />
+              ) : (
+                <input
+                  {...FIELDS.login.password}
+                  className={inputCls}
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Your password"
+                  autoComplete="current-password"
+                />
+              )}
+            </Field>
+            <FormError message={error} />
+            <button
+              type="submit"
+              disabled={busy}
+              className="w-full rounded-xl bg-[var(--accent)] px-4 py-3 text-base font-black text-white shadow transition hover:brightness-110 disabled:opacity-50"
+            >
+              {busy
+                ? "Please wait…"
+                : mode === "login"
+                  ? "Log In & Open Dashboard"
+                  : "Create Account & Open Dashboard"}
+            </button>
+          </form>
+
+          <p className="mt-4 text-center text-[13px] font-semibold text-[var(--dim)]">
+            {mode === "login"
+              ? "New here? Switch to Create Account — the first account created becomes the admin."
+              : "After creating your account you go straight into the dashboard."}
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------- dashboard home ----------
+
+function StatCard({
+  label,
+  value,
+  sub,
+  rail,
+  valueClass = "text-[var(--text)]",
+}: {
+  label: string;
+  value: string;
+  sub: ReactNode;
+  rail: string;
+  valueClass?: string;
+}) {
+  return (
+    <div
+      className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+      style={{ borderLeft: `4px solid ${rail}` }}
+    >
+      <p className="text-xs font-extrabold uppercase tracking-wider text-[var(--dim)]">
+        {label}
+      </p>
+      <p className={`mt-1 text-[34px] font-black leading-none ${valueClass}`}>
+        {value}
+      </p>
+      <div className="mt-2 text-sm font-semibold text-[var(--dim)]">{sub}</div>
+    </div>
+  );
+}
+
+function NoticesAdmin({ token }: { token: string }) {
+  const queryClient = useQueryClient();
+  const [text, setText] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const notices = useQuery({
+    queryKey: ["notices-all", token],
+    queryFn: () => api.listAllNotices({ token }),
+  });
+  const add = useMutation({
+    mutationFn: async () => await api.addNotice({ token, text }),
+    onSuccess: () => {
+      setText("");
+      void queryClient.invalidateQueries({ queryKey: ["notices-all"] });
+      void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+  const toggle = useMutation({
+    mutationFn: async (v: { id: number; active: boolean }) =>
+      await api.setNoticeActive({ token, id: v.id, active: v.active }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["notices-all"] });
+      void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
+    },
+  });
+  const del = useMutation({
+    mutationFn: async (id: number) => await api.deleteNotice({ token, id }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["notices-all"] });
+      void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
+    },
+  });
+
+  return (
+    <section className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]">
+      <h3 className="mb-3 flex items-center gap-2 text-lg font-black text-[var(--text)]">
+        <Megaphone size={19} className="text-[var(--amber)]" /> Publish a Notice
+      </h3>
+      <form
+        className="flex flex-col gap-2 sm:flex-row"
+        onSubmit={(ev) => {
+          ev.preventDefault();
+          setError(null);
+          if (text.trim().length < 3) {
+            setError("Write a notice first (at least 3 characters).");
+            return;
+          }
+          add.mutate();
+        }}
+      >
+        <input
+          {...FIELDS.addNotice.text}
+          aria-label="New notice text"
+          className={inputCls}
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          placeholder="Write a notice for all agents…"
+        />
+        <PrimaryButton disabled={add.isPending}>Publish</PrimaryButton>
+      </form>
+      <FormError message={error} />
+      <ul className="mt-3 divide-y divide-[var(--border)]">
+        {(notices.data?.notices ?? []).map((n) => (
+          <li key={n.id} className="flex items-center gap-3 py-2.5">
+            <span className="min-w-0 flex-1 text-[15px] font-semibold text-[var(--text)]">
+              {n.text}
+            </span>
+            <GhostButton
+              onClick={() => toggle.mutate({ id: n.id, active: !n.active })}
+            >
+              {n.active ? "Hide" : "Show"}
+            </GhostButton>
+            <GhostButton danger onClick={() => del.mutate(n.id)}>
+              Delete
+            </GhostButton>
+          </li>
+        ))}
+      </ul>
+      {notices.data && notices.data.notices.length === 0 ? (
+        <p className="mt-2 text-sm font-semibold text-[var(--dim)]">
+          No notices yet. Published notices scroll in the notice bar at the
+          bottom of the dashboard.
+        </p>
+      ) : null}
+    </section>
+  );
+}
+
+function DashboardHome({ stats }: { stats: Stats }) {
+  return (
+    <div>
+      <PageTitle>Agent Dashboard</PageTitle>
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
+        <StatCard
+          label="Balance"
+          value={taka(stats.balance)}
+          sub="Available"
+          rail="#12a150"
+          valueClass="text-[var(--green)]"
+        />
+        <StatCard
+          label="Rate"
+          value={taka(stats.rate)}
+          sub={`Last Work: ${stats.lastWork}`}
+          rail="#38bdf8"
+        />
+        <StatCard
+          label="Loan Balance"
+          value={taka(stats.loanBalance)}
+          sub={
+            stats.loanBalance > 0 ? "Outstanding loan" : "No outstanding loan"
+          }
+          rail="#f5a800"
+        />
+        <StatCard
+          label="Total Billed"
+          value={fmt(stats.totalBilled)}
+          sub="All-time bill (BDT)"
+          rail="#a78bfa"
+        />
+        <StatCard
+          label="Total Paid"
+          value={fmt(stats.totalPaid)}
+          sub="Payments received"
+          rail="#14b8a6"
+        />
+        <StatCard
+          label="Balance Due"
+          value={fmt(stats.balanceDue)}
+          sub="Outstanding amount"
+          rail="#f87171"
+          valueClass={
+            stats.balanceDue > 0
+              ? "text-[var(--red)]"
+              : "text-[var(--green)]"
+          }
+        />
+      </div>
+
+      <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
+        <div
+          className="flex overflow-hidden rounded-2xl bg-white shadow-[0_2px_14px_rgba(11,110,93,0.06)] sm:col-span-2"
+          style={{ borderLeft: "4px solid #f87171" }}
+        >
+          <div className="flex-1 p-5">
+            <p className="text-xs font-extrabold uppercase tracking-wider text-[var(--dim)]">
+              SVP Auto Payment
+            </p>
+            <p className="mt-1 text-[26px] font-black leading-none text-[var(--text)]">
+              {taka(stats.autoPaymentAmount)}
+            </p>
+            <span
+              className={`mt-2 inline-block rounded-full px-2.5 py-0.5 text-xs font-extrabold ${
+                stats.autoPaymentEnabled
+                  ? "bg-green-100 text-green-700"
+                  : "bg-slate-200 text-slate-600"
+              }`}
+            >
+              {stats.autoPaymentEnabled ? "Enabled" : "Disabled"}
+            </span>
+          </div>
+          <div className="flex-1 border-l border-[var(--border)] p-5">
+            <p className="text-xs font-extrabold uppercase tracking-wider text-[var(--dim)]">
+              Pax Ready
+            </p>
+            <p className="mt-1 text-[26px] font-black leading-none text-[var(--red)]">
+              {stats.paxReady}
+            </p>
+            <p className="mt-2 text-sm font-semibold text-[var(--dim)]">
+              {stats.paxReady > 0
+                ? "Registrations ready"
+                : "No pax available right now"}
+            </p>
+          </div>
+        </div>
+        <StatCard
+          label="My Work"
+          value={fmt(stats.entriesCount + stats.registrationsCount)}
+          sub={`${stats.entriesCount} Takamol entries · ${stats.registrationsCount} SVP registrations`}
+          rail="#0b6e5d"
+        />
+      </div>
+
+    </div>
+  );
+}
+
+function NoticesPage({ token }: { token: string }) {
+  return (
+    <div>
+      <PageTitle sub="Notices you publish here scroll in the notice bar on every agent's dashboard.">
+        Notice Manager
+      </PageTitle>
+      <NoticesAdmin token={token} />
+    </div>
+  );
+}
+
+// ---------- centers ----------
+
+type CenterRow = ApiResponse<typeof api, "listCenters">["centers"][number];
+
+function CentersView({
+  token,
+  manage,
+}: {
+  token: string;
+  manage: boolean;
+}) {
+  const queryClient = useQueryClient();
+  const [name, setName] = useState("");
+  const [city, setCity] = useState("");
+  const [address, setAddress] = useState("");
+  const [editing, setEditing] = useState<CenterRow | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [ok, setOk] = useState<string | null>(null);
+
+  const centers = useQuery({
+    queryKey: ["centers", token],
+    queryFn: () => api.listCenters({ token }),
+  });
+
+  const refresh = () =>
+    void queryClient.invalidateQueries({ queryKey: ["centers"] });
+
+  const save = useMutation({
+    mutationFn: async () =>
+      editing
+        ? await api.updateCenter({
+            token,
+            id: editing.id,
+            name,
+            city,
+            address,
+            active: editing.active,
+          })
+        : await api.addCenter({ token, name, city, address }),
+    onSuccess: () => {
+      setOk(editing ? "Center updated." : "Center added.");
+      setEditing(null);
+      setName("");
+      setCity("");
+      setAddress("");
+      refresh();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+  const del = useMutation({
+    mutationFn: async (id: number) => await api.deleteCenter({ token, id }),
+    onSuccess: refresh,
+  });
+  const toggleActive = useMutation({
+    mutationFn: async (c: CenterRow) =>
+      await api.updateCenter({
+        token,
+        id: c.id,
+        name: c.name,
+        city: c.city,
+        address: c.address,
+        active: !c.active,
+      }),
+    onSuccess: refresh,
+  });
+
+  return (
+    <div>
+      <PageTitle
+        sub={
+          manage
+            ? "Admin Panel — add and manage the centers agents see in their dashboard."
+            : "Takamol test centers you can book work against."
+        }
+      >
+        {manage ? "Manage Centers" : "Takamol Center"}
+      </PageTitle>
+      {manage ? (
+        <form
+          className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            setError(null);
+            setOk(null);
+            if (name.trim().length < 2) {
+              setError("Enter the center name.");
+              return;
+            }
+            save.mutate();
+          }}
+        >
+          <h3 className="mb-3 text-base font-black">
+            {editing ? "Edit Center" : "Add Center"}
+          </h3>
+          <div className="grid gap-3 sm:grid-cols-3">
+            <Field label="Center name">
+              <input
+                {...FIELDS.addCenter.name}
+                className={inputCls}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="Center name"
+              />
+            </Field>
+            <Field label="City">
+              <input
+                {...FIELDS.addCenter.city}
+                className={inputCls}
+                value={city}
+                onChange={(e) => setCity(e.target.value)}
+                placeholder="City"
+              />
+            </Field>
+            <Field label="Address">
+              <input
+                {...FIELDS.addCenter.address}
+                className={inputCls}
+                value={address}
+                onChange={(e) => setAddress(e.target.value)}
+                placeholder="Address"
+              />
+            </Field>
+          </div>
+          <div className="mt-3 flex items-center gap-2">
+            <PrimaryButton disabled={save.isPending}>
+              {editing ? "Save Changes" : "Add Center"}
+            </PrimaryButton>
+            {editing ? (
+              <GhostButton
+                onClick={() => {
+                  setEditing(null);
+                  setName("");
+                  setCity("");
+                  setAddress("");
+                }}
+              >
+                Cancel
+              </GhostButton>
+            ) : null}
+          </div>
+          <div className="mt-2 space-y-2">
+            <FormError message={error} />
+            <FormOk message={ok} />
+          </div>
+        </form>
+      ) : null}
+
+      {centers.isPending ? (
+        <p className="font-semibold text-[var(--dim)]">Loading centers…</p>
+      ) : (centers.data?.centers.length ?? 0) === 0 ? (
+        <EmptyState
+          text={
+            manage
+              ? "No centers yet. Add the first center with the form above — it appears in every agent's dashboard."
+              : "No centers yet. Centers the admin adds in the Admin Panel appear here."
+          }
+        />
+      ) : (
+        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+          {centers.data?.centers.map((c) => (
+            <article
+              key={c.id}
+              className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <h3 className="flex items-center gap-2 text-[17px] font-black text-[var(--text)]">
+                  <Building2 size={18} className="shrink-0 text-[var(--accent)]" />
+                  {c.name}
+                </h3>
+                <StatusPill status={c.active ? "active" : "closed"} />
+              </div>
+              {c.city ? (
+                <p className="mt-1.5 text-sm font-bold text-[var(--dim)]">{c.city}</p>
+              ) : null}
+              {c.address ? (
+                <p className="text-sm font-semibold text-[var(--dim)]">{c.address}</p>
+              ) : null}
+              {manage ? (
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <GhostButton
+                    onClick={() => {
+                      setEditing(c);
+                      setName(c.name);
+                      setCity(c.city);
+                      setAddress(c.address);
+                    }}
+                  >
+                    Edit
+                  </GhostButton>
+                  <GhostButton onClick={() => toggleActive.mutate(c)}>
+                    {c.active ? "Deactivate" : "Activate"}
+                  </GhostButton>
+                  <GhostButton danger onClick={() => del.mutate(c.id)}>
+                    Delete
+                  </GhostButton>
+                </div>
+              ) : null}
+            </article>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------- price list ----------
+
+type PriceRow = ApiResponse<typeof api, "listPrices">["items"][number];
+
+function PricesView({ token, manage }: { token: string; manage: boolean }) {
+  const queryClient = useQueryClient();
+  const [service, setService] = useState("");
+  const [price, setPrice] = useState("");
+  const [note, setNote] = useState("");
+  const [editing, setEditing] = useState<PriceRow | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const prices = useQuery({
+    queryKey: ["prices", token],
+    queryFn: () => api.listPrices({ token }),
+  });
+  const refresh = () =>
+    void queryClient.invalidateQueries({ queryKey: ["prices"] });
+
+  const save = useMutation({
+    mutationFn: async () => {
+      const amount = Number(price);
+      return editing
+        ? await api.updatePrice({
+            token,
+            id: editing.id,
+            service,
+            price: amount,
+            note,
+          })
+        : await api.addPrice({ token, service, price: amount, note });
+    },
+    onSuccess: () => {
+      setEditing(null);
+      setService("");
+      setPrice("");
+      setNote("");
+      refresh();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+  const del = useMutation({
+    mutationFn: async (id: number) => await api.deletePrice({ token, id }),
+    onSuccess: refresh,
+  });
+
+  return (
+    <div>
+      <PageTitle
+        sub={
+          manage
+            ? "Admin Panel — add and manage the rates agents see in their Price List."
+            : "Service rates for your work."
+        }
+      >
+        {manage ? "Manage Price List" : "Price List"}
+      </PageTitle>
+      {manage ? (
+        <form
+          className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            setError(null);
+            if (service.trim().length < 2) {
+              setError("Enter the service name.");
+              return;
+            }
+            if (!/^\d+$/.test(price.trim())) {
+              setError("Enter the price in BDT (numbers only).");
+              return;
+            }
+            save.mutate();
+          }}
+        >
+          <h3 className="mb-3 text-base font-black">
+            {editing ? "Edit Price Item" : "Add Price Item"}
+          </h3>
+          <div className="grid gap-3 sm:grid-cols-3">
+            <Field label="Service">
+              <input
+                {...FIELDS.addPrice.service}
+                className={inputCls}
+                value={service}
+                onChange={(e) => setService(e.target.value)}
+                placeholder="e.g. SVP Registration"
+              />
+            </Field>
+            <Field label="Price (BDT)">
+              <input
+                {...FIELDS.addPrice.price}
+                className={inputCls}
+                inputMode="numeric"
+                value={price}
+                onChange={(e) => setPrice(e.target.value.replace(/[^\d]/g, ""))}
+                placeholder="0"
+              />
+            </Field>
+            <Field label="Note (optional)">
+              <input
+                {...FIELDS.addPrice.note}
+                className={inputCls}
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+                placeholder="Note"
+              />
+            </Field>
+          </div>
+          <div className="mt-3 flex gap-2">
+            <PrimaryButton disabled={save.isPending}>
+              {editing ? "Save Changes" : "Add Item"}
+            </PrimaryButton>
+            {editing ? (
+              <GhostButton
+                onClick={() => {
+                  setEditing(null);
+                  setService("");
+                  setPrice("");
+                  setNote("");
+                }}
+              >
+                Cancel
+              </GhostButton>
+            ) : null}
+          </div>
+          <div className="mt-2">
+            <FormError message={error} />
+          </div>
+        </form>
+      ) : null}
+
+      {prices.isPending ? (
+        <p className="font-semibold text-[var(--dim)]">Loading price list…</p>
+      ) : (prices.data?.items.length ?? 0) === 0 ? (
+        <EmptyState
+          text={
+            manage
+              ? "The price list is empty. Add the first service and rate with the form above."
+              : "The price list is empty. Prices the admin adds in the Admin Panel appear here."
+          }
+        />
+      ) : (
+        <div className="overflow-hidden rounded-2xl bg-white shadow-[0_2px_14px_rgba(11,110,93,0.06)]">
+          <table className="w-full text-left text-[15px]">
+            <thead>
+              <tr className="border-b border-[var(--border)] text-xs uppercase tracking-wider text-[var(--dim)]">
+                <th className="px-4 py-3 font-extrabold">Service</th>
+                <th className="px-4 py-3 font-extrabold">Price</th>
+                <th className="hidden px-4 py-3 font-extrabold sm:table-cell">Note</th>
+                {manage ? <th className="px-4 py-3 font-extrabold">Action</th> : null}
+              </tr>
+            </thead>
+            <tbody>
+              {prices.data?.items.map((p) => (
+                <tr key={p.id} className="border-b border-[var(--border)] last:border-0">
+                  <td className="px-4 py-3 font-bold">{p.service}</td>
+                  <td className="px-4 py-3 font-black text-[var(--accent)]">
+                    {taka(p.price)}
+                  </td>
+                  <td className="hidden px-4 py-3 font-semibold text-[var(--dim)] sm:table-cell">
+                    {p.note || "—"}
+                  </td>
+                  {manage ? (
+                    <td className="px-4 py-3">
+                      <div className="flex gap-2">
+                        <GhostButton
+                          onClick={() => {
+                            setEditing(p);
+                            setService(p.service);
+                            setPrice(String(p.price));
+                            setNote(p.note);
+                          }}
+                        >
+                          Edit
+                        </GhostButton>
+                        <GhostButton danger onClick={() => del.mutate(p.id)}>
+                          Delete
+                        </GhostButton>
+                      </div>
+                    </td>
+                  ) : null}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------- tutorial ----------
+
+type TutorialRow = ApiResponse<typeof api, "listTutorials">["tutorials"][number];
+
+function TutorialView({ token }: { token: string }) {
+  const published = useQuery({
+    queryKey: ["tutorials", token],
+    queryFn: () => api.listTutorials({ token }),
+  });
+  const adminTutorials = published.data?.tutorials ?? [];
+  const steps = [
+    {
+      title: "1. Top up your balance",
+      body: "Go to Payments Request, send money by bKash / Nagad / bank, and submit the amount with the transaction ID. Once the admin approves it, the money lands in your Balance on the dashboard.",
+    },
+    {
+      title: "2. Make a Takamol Entry",
+      body: "Open Takamol Entry and fill in the candidate's name, passport number, occupation, center and phone. Your per-entry rate is charged as the fee and shows up in your Bill Report.",
+    },
+    {
+      title: "3. Register a candidate for SVP",
+      body: "Open SVP Registration and enter the candidate's passport details. The system prepares the candidate email from the passport number. When the work is done, the registration moves to Ready and then Completed with a Confirmation ID.",
+    },
+    {
+      title: "4. Take Choice Works",
+      body: "Choice Works are extra jobs published by the admin. Claim a slot, finish the job, then mark it complete — the work rate is billed to your account and your dashboard Rate card shows your last work.",
+    },
+    {
+      title: "5. Set up SVP Auto Payment",
+      body: "In Card Management, save your Visa / MasterCard (only the last 4 digits are kept) and switch Auto Payment on so SVP fees can be charged automatically.",
+    },
+    {
+      title: "6. Track everything",
+      body: "Transaction Report shows every taka in and out, Bill Report shows only bills, and My Logs keeps a history of what you did and when.",
+    },
+  ];
+  return (
+    <div>
+      <PageTitle sub="How this dashboard works, step by step.">Tutorial</PageTitle>
+      {adminTutorials.length > 0 ? (
+        <section className="mb-6">
+          <h3 className="mb-3 text-base font-black text-[var(--text)]">
+            Tutorials from the admin
+          </h3>
+          <div className="grid gap-4 md:grid-cols-2">
+            {adminTutorials.map((t) => (
+              <article
+                key={t.id}
+                className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+              >
+                <h4 className="flex items-center gap-2 text-[17px] font-black text-[var(--text)]">
+                  <PlayCircle size={19} className="shrink-0 text-[var(--amber)]" />
+                  {t.title}
+                </h4>
+                {t.body ? (
+                  <p className="mt-2 whitespace-pre-line text-[15px] font-semibold leading-relaxed text-[var(--dim)]">
+                    {t.body}
+                  </p>
+                ) : null}
+                {t.link ? (
+                  <a
+                    href={t.link}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="mt-3 inline-block rounded-lg bg-[var(--accent-soft)] px-3 py-1.5 text-[13px] font-extrabold text-[var(--accent)]"
+                  >
+                    Open tutorial link
+                  </a>
+                ) : null}
+              </article>
+            ))}
+          </div>
+        </section>
+      ) : null}
+      <h3 className="mb-3 text-base font-black text-[var(--text)]">
+        Getting started guide
+      </h3>
+      <div className="grid gap-4 md:grid-cols-2">
+        {steps.map((s) => (
+          <article
+            key={s.title}
+            className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+          >
+            <h3 className="flex items-center gap-2 text-[17px] font-black text-[var(--text)]">
+              <PlayCircle size={19} className="shrink-0 text-[var(--accent)]" />
+              {s.title}
+            </h3>
+            <p className="mt-2 text-[15px] font-semibold leading-relaxed text-[var(--dim)]">
+              {s.body}
+            </p>
+          </article>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ---------- tutorials admin (Admin Panel) ----------
+
+function TutorialsAdmin({ token }: { token: string }) {
+  const queryClient = useQueryClient();
+  const [title, setTitle] = useState("");
+  const [body, setBody] = useState("");
+  const [link, setLink] = useState("");
+  const [editing, setEditing] = useState<TutorialRow | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [ok, setOk] = useState<string | null>(null);
+
+  const tutorials = useQuery({
+    queryKey: ["tutorials", token],
+    queryFn: () => api.listTutorials({ token }),
+  });
+  const refresh = () =>
+    void queryClient.invalidateQueries({ queryKey: ["tutorials"] });
+
+  const save = useMutation({
+    mutationFn: async () =>
+      editing
+        ? await api.updateTutorial({ token, id: editing.id, title, body, link })
+        : await api.addTutorial({ token, title, body, link }),
+    onSuccess: () => {
+      setOk(editing ? "Tutorial updated." : "Tutorial published — agents can see it now.");
+      setEditing(null);
+      setTitle("");
+      setBody("");
+      setLink("");
+      refresh();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+  const del = useMutation({
+    mutationFn: async (id: number) => await api.deleteTutorial({ token, id }),
+    onSuccess: refresh,
+  });
+
+  return (
+    <div>
+      <PageTitle sub="Admin Panel — add tutorials here and they appear on the Tutorial page of every agent.">
+        Manage Tutorials
+      </PageTitle>
+      <form
+        className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+        onSubmit={(ev) => {
+          ev.preventDefault();
+          setError(null);
+          setOk(null);
+          if (title.trim().length < 2) {
+            setError("Enter the tutorial title.");
+            return;
+          }
+          if (link.trim() && !/^https?:\/\//i.test(link.trim())) {
+            setError("The link must start with http:// or https://");
+            return;
+          }
+          save.mutate();
+        }}
+      >
+        <h3 className="mb-3 text-base font-black">
+          {editing ? "Edit Tutorial" : "Add Tutorial"}
+        </h3>
+        <div className="grid gap-3">
+          <Field label="Title">
+            <input
+              {...FIELDS.addTutorial.title}
+              className={inputCls}
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="e.g. How to submit a Takamol entry"
+            />
+          </Field>
+          <Field label="Details">
+            <textarea
+              {...FIELDS.addTutorial.body}
+              className={`${inputCls} min-h-24`}
+              value={body}
+              onChange={(e) => setBody(e.target.value)}
+              placeholder="Write the steps the agent should follow…"
+            />
+          </Field>
+          <Field label="Video / page link (optional)">
+            <input
+              {...FIELDS.addTutorial.link}
+              className={inputCls}
+              value={link}
+              onChange={(e) => setLink(e.target.value)}
+              placeholder="https://…"
+            />
+          </Field>
+        </div>
+        <div className="mt-3 flex gap-2">
+          <PrimaryButton disabled={save.isPending}>
+            {editing ? "Save Changes" : "Publish Tutorial"}
+          </PrimaryButton>
+          {editing ? (
+            <GhostButton
+              onClick={() => {
+                setEditing(null);
+                setTitle("");
+                setBody("");
+                setLink("");
+              }}
+            >
+              Cancel
+            </GhostButton>
+          ) : null}
+        </div>
+        <div className="mt-2 space-y-2">
+          <FormError message={error} />
+          <FormOk message={ok} />
+        </div>
+      </form>
+
+      {tutorials.isPending ? (
+        <p className="font-semibold text-[var(--dim)]">Loading tutorials…</p>
+      ) : (tutorials.data?.tutorials.length ?? 0) === 0 ? (
+        <EmptyState text="No tutorials published yet. Add the first one with the form above." />
+      ) : (
+        <div className="space-y-3">
+          {tutorials.data?.tutorials.map((t) => (
+            <article
+              key={t.id}
+              className="rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+            >
+              <h3 className="flex items-center gap-2 text-[16px] font-black">
+                <PlayCircle size={18} className="shrink-0 text-[var(--accent)]" />
+                {t.title}
+              </h3>
+              {t.body ? (
+                <p className="mt-1 whitespace-pre-line text-sm font-semibold text-[var(--dim)]">
+                  {t.body}
+                </p>
+              ) : null}
+              {t.link ? (
+                <p className="mt-1 truncate text-sm font-bold text-[var(--accent)]">
+                  {t.link}
+                </p>
+              ) : null}
+              <div className="mt-2 flex gap-2">
+                <GhostButton
+                  onClick={() => {
+                    setEditing(t);
+                    setTitle(t.title);
+                    setBody(t.body);
+                    setLink(t.link);
+                  }}
+                >
+                  Edit
+                </GhostButton>
+                <GhostButton danger onClick={() => del.mutate(t.id)}>
+                  Delete
+                </GhostButton>
+              </div>
+            </article>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------- takamol entry ----------
+
+function EntryView({
+  token,
+  user,
+  stats,
+  adminPanel = false,
+}: {
+  token: string;
+  user: SessionUser;
+  stats: Stats;
+  adminPanel?: boolean;
+}) {
+  const queryClient = useQueryClient();
+  const isAdmin = adminPanel && user.role === "admin";
+  const [candidateName, setCandidateName] = useState("");
+  const [passportNo, setPassportNo] = useState("");
+  const [occupation, setOccupation] = useState("");
+  const [center, setCenter] = useState("");
+  const [phone, setPhone] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [ok, setOk] = useState<string | null>(null);
+
+  const entries = useQuery({
+    queryKey: ["entries", token, adminPanel ? "all" : "mine"],
+    queryFn: () =>
+      api.listEntries({ token, scope: adminPanel ? "all" : "mine" }),
+  });
+  const centers = useQuery({
+    queryKey: ["centers", token],
+    queryFn: () => api.listCenters({ token }),
+  });
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: ["entries"] });
+    void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
+  };
+
+  const create = useMutation({
+    mutationFn: async () =>
+      await api.createEntry({
+        token,
+        candidateName,
+        passportNo,
+        occupation,
+        center,
+        phone,
+      }),
+    onSuccess: (res) => {
+      setOk(
+        res.fee > 0
+          ? `Entry saved. Fee ${taka(res.fee)} charged from your balance.`
+          : "Entry saved. No fee charged — your rate is ৳ 0. Ask the admin to set your rate.",
+      );
+      setCandidateName("");
+      setPassportNo("");
+      setOccupation("");
+      setPhone("");
+      refresh();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+  const setStatus = useMutation({
+    mutationFn: async (v: {
+      id: number;
+      status: "submitted" | "processing" | "done" | "rejected";
+    }) => await api.updateEntryStatus({ token, id: v.id, status: v.status }),
+    onSuccess: refresh,
+  });
+
+  return (
+    <div>
+      <PageTitle
+        sub={
+          adminPanel
+            ? "Admin Panel — every agent's Takamol entries. Update a status as the work moves."
+            : `New entries charge your rate (${taka(stats.rate)}) as the entry fee.`
+        }
+      >
+        {adminPanel ? "All Takamol Entries" : "Takamol Entry"}
+      </PageTitle>
+      {adminPanel ? null : (
+      <form
+        className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+        onSubmit={(ev) => {
+          ev.preventDefault();
+          setError(null);
+          setOk(null);
+          if (candidateName.trim().length < 2) {
+            setError("Enter the candidate's full name.");
+            return;
+          }
+          if (passportNo.trim().length < 4) {
+            setError("Enter the passport number.");
+            return;
+          }
+          create.mutate();
+        }}
+      >
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <Field label="Candidate name">
+            <input
+              {...FIELDS.createEntry.candidateName}
+              className={inputCls}
+              value={candidateName}
+              onChange={(e) => setCandidateName(e.target.value)}
+              placeholder="Full name as on passport"
+            />
+          </Field>
+          <Field label="Passport number">
+            <input
+              {...FIELDS.createEntry.passportNo}
+              className={inputCls}
+              value={passportNo}
+              onChange={(e) => setPassportNo(e.target.value)}
+              placeholder="e.g. A01234567"
+            />
+          </Field>
+          <Field label="Occupation">
+            <input
+              {...FIELDS.createEntry.occupation}
+              className={inputCls}
+              value={occupation}
+              onChange={(e) => setOccupation(e.target.value)}
+              placeholder="e.g. Car Driver"
+            />
+          </Field>
+          <Field label="Center">
+            <input
+              {...FIELDS.createEntry.center}
+              className={inputCls}
+              list="center-options"
+              value={center}
+              onChange={(e) => setCenter(e.target.value)}
+              placeholder="Pick or type a center"
+            />
+            <datalist id="center-options">
+              {(centers.data?.centers ?? []).map((c) => (
+                <option key={c.id} value={c.name} />
+              ))}
+            </datalist>
+          </Field>
+          <Field label="Phone">
+            <input
+              {...FIELDS.createEntry.phone}
+              className={inputCls}
+              value={phone}
+              onChange={(e) => setPhone(e.target.value)}
+              placeholder="Candidate phone"
+            />
+          </Field>
+        </div>
+        <div className="mt-4">
+          <PrimaryButton disabled={create.isPending}>
+            Submit Entry
+          </PrimaryButton>
+        </div>
+        <div className="mt-2 space-y-2">
+          <FormError message={error} />
+          <FormOk message={ok} />
+        </div>
+      </form>
+      )}
+
+      {entries.isPending ? (
+        <p className="font-semibold text-[var(--dim)]">Loading entries…</p>
+      ) : (entries.data?.entries.length ?? 0) === 0 ? (
+        <EmptyState
+          text={
+            adminPanel
+              ? "No Takamol entries from any agent yet."
+              : "No Takamol entries yet. Submit the form above and your entries will be listed here."
+          }
+        />
+      ) : (
+        <div className="space-y-3">
+          {entries.data?.entries.map((e) => (
+            <article
+              key={e.id}
+              className="rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-[16px] font-black">{e.candidateName}</h3>
+                <StatusPill status={e.status} />
+              </div>
+              <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
+                Passport {e.passportNo}
+                {e.occupation ? ` · ${e.occupation}` : ""}
+                {e.center ? ` · ${e.center}` : ""}
+                {e.phone ? ` · ${e.phone}` : ""}
+              </p>
+              <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
+                Fee {taka(e.fee)} · {fmtDate(e.createdAt)}
+                {isAdmin ? ` · Agent: ${e.agentName}` : ""}
+              </p>
+              {isAdmin ? (
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {(
+                    ["submitted", "processing", "done", "rejected"] as const
+                  ).map((s) => (
+                    <GhostButton
+                      key={s}
+                      onClick={() => setStatus.mutate({ id: e.id, status: s })}
+                    >
+                      Mark {s}
+                    </GhostButton>
+                  ))}
+                </div>
+              ) : null}
+            </article>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------- svp registration ----------
+
+function RegistrationView({
+  token,
+  user,
+  adminPanel = false,
+}: {
+  token: string;
+  user: SessionUser;
+  adminPanel?: boolean;
+}) {
+  const queryClient = useQueryClient();
+  const isAdmin = adminPanel && user.role === "admin";
+  const [candidateName, setCandidateName] = useState("");
+  const [passportNo, setPassportNo] = useState("");
+  const [nationality, setNationality] = useState("Bangladesh");
+  const [occupation, setOccupation] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [ok, setOk] = useState<string | null>(null);
+
+  const regs = useQuery({
+    queryKey: ["registrations", token, adminPanel ? "all" : "mine"],
+    queryFn: () =>
+      api.listRegistrations({ token, scope: adminPanel ? "all" : "mine" }),
+  });
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: ["registrations"] });
+    void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
+  };
+
+  const create = useMutation({
+    mutationFn: async () =>
+      await api.createRegistration({
+        token,
+        candidateName,
+        passportNo,
+        nationality,
+        occupation,
+      }),
+    onSuccess: (res) => {
+      setOk(
+        `Registration saved. Candidate email prepared: ${res.email}. Status starts as Processing — it becomes Ready, then Completed with a Confirmation ID.`,
+      );
+      setCandidateName("");
+      setPassportNo("");
+      setOccupation("");
+      refresh();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+  const setStatus = useMutation({
+    mutationFn: async (v: {
+      id: number;
+      status: "processing" | "ready" | "completed" | "rejected";
+    }) =>
+      await api.updateRegistrationStatus({
+        token,
+        id: v.id,
+        status: v.status,
+      }),
+    onSuccess: refresh,
+  });
+
+  return (
+    <div>
+      <PageTitle
+        sub={
+          adminPanel
+            ? "Admin Panel — every agent's SVP registrations. Move each one through Processing → Ready → Completed."
+            : "Prepare Qiwa SVP registrations from passport data. The candidate email is generated from the passport number."
+        }
+      >
+        {adminPanel ? "All SVP Registrations" : "SVP Registration"}
+      </PageTitle>
+      {adminPanel ? null : (
+      <form
+        className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+        onSubmit={(ev) => {
+          ev.preventDefault();
+          setError(null);
+          setOk(null);
+          if (candidateName.trim().length < 2) {
+            setError("Enter the candidate's full name.");
+            return;
+          }
+          if (passportNo.trim().length < 4) {
+            setError("Enter the passport number.");
+            return;
+          }
+          create.mutate();
+        }}
+      >
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <Field label="Candidate name">
+            <input
+              {...FIELDS.createRegistration.candidateName}
+              className={inputCls}
+              value={candidateName}
+              onChange={(e) => setCandidateName(e.target.value)}
+              placeholder="Full name as on passport"
+            />
+          </Field>
+          <Field label="Passport number">
+            <input
+              {...FIELDS.createRegistration.passportNo}
+              className={inputCls}
+              value={passportNo}
+              onChange={(e) => setPassportNo(e.target.value)}
+              placeholder="e.g. A01234567"
+            />
+          </Field>
+          <Field label="Nationality / residence">
+            <input
+              {...FIELDS.createRegistration.nationality}
+              className={inputCls}
+              aria-label="Nationality"
+              value={nationality}
+              onChange={(e) => setNationality(e.target.value)}
+            />
+          </Field>
+          <Field label="Occupation">
+            <input
+              {...FIELDS.createRegistration.occupation}
+              className={inputCls}
+              value={occupation}
+              onChange={(e) => setOccupation(e.target.value)}
+              placeholder="e.g. Farm Worker"
+            />
+          </Field>
+        </div>
+        <div className="mt-4">
+          <PrimaryButton disabled={create.isPending}>
+            Create Registration
+          </PrimaryButton>
+        </div>
+        <div className="mt-2 space-y-2">
+          <FormError message={error} />
+          <FormOk message={ok} />
+        </div>
+      </form>
+      )}
+
+      {regs.isPending ? (
+        <p className="font-semibold text-[var(--dim)]">Loading registrations…</p>
+      ) : (regs.data?.registrations.length ?? 0) === 0 ? (
+        <EmptyState
+          text={
+            adminPanel
+              ? "No SVP registrations from any agent yet."
+              : "No SVP registrations yet. Create the first one with the form above."
+          }
+        />
+      ) : (
+        <div className="space-y-3">
+          {regs.data?.registrations.map((r) => (
+            <article
+              key={r.id}
+              className="rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-[16px] font-black">{r.candidateName}</h3>
+                <StatusPill status={r.status} />
+              </div>
+              <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
+                Passport {r.passportNo} · {r.nationality}
+                {r.occupation ? ` · ${r.occupation}` : ""} · {fmtDate(r.createdAt)}
+                {isAdmin ? ` · Agent: ${r.agentName}` : ""}
+              </p>
+              <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
+                Email: <span className="font-bold text-[var(--text)]">{r.email}</span>
+              </p>
+              {r.confirmationId ? (
+                <p className="mt-2 inline-flex items-center gap-2 rounded-xl bg-[var(--accent-soft)] px-3 py-1.5 text-sm font-black text-[var(--accent)]">
+                  <CheckCircle2 size={16} /> Confirmation ID: {r.confirmationId}
+                </p>
+              ) : null}
+              {isAdmin ? (
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {(["processing", "ready", "completed", "rejected"] as const).map(
+                    (s) => (
+                      <GhostButton
+                        key={s}
+                        onClick={() => setStatus.mutate({ id: r.id, status: s })}
+                      >
+                        Mark {s}
+                      </GhostButton>
+                    ),
+                  )}
+                </div>
+              ) : null}
+            </article>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------- my logs ----------
+
+function LogsView({ token }: { token: string }) {
+  const logs = useQuery({
+    queryKey: ["logs", token],
+    queryFn: () => api.listLogs({ token }),
+  });
+  return (
+    <div>
+      <PageTitle sub="Everything you did in this dashboard, newest first.">
+        My Logs
+      </PageTitle>
+      {logs.isPending ? (
+        <p className="font-semibold text-[var(--dim)]">Loading logs…</p>
+      ) : (logs.data?.logs.length ?? 0) === 0 ? (
+        <EmptyState text="No activity yet. Your actions — entries, registrations, payments — will be logged here." />
+      ) : (
+        <ol className="space-y-2.5">
+          {logs.data?.logs.map((l) => (
+            <li
+              key={l.id}
+              className="flex gap-3 rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+            >
+              <ScrollText size={18} className="mt-0.5 shrink-0 text-[var(--accent)]" />
+              <div className="min-w-0">
+                <p className="text-[15px] font-black text-[var(--text)]">
+                  {l.action}
+                  {l.detail ? (
+                    <span className="font-semibold text-[var(--dim)]">
+                      {" "}
+                      — {l.detail}
+                    </span>
+                  ) : null}
+                </p>
+                <p className="text-[13px] font-semibold text-[var(--dim)]">
+                  {fmtDate(l.createdAt)}
+                </p>
+              </div>
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
+  );
+}
+
+// ---------- choice works ----------
+
+function WorksView({
+  token,
+  manage,
+}: {
+  token: string;
+  manage: boolean;
+}) {
+  const queryClient = useQueryClient();
+  const isAdmin = manage;
+  const [title, setTitle] = useState("");
+  const [center, setCenter] = useState("");
+  const [rate, setRate] = useState("");
+  const [slots, setSlots] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [ok, setOk] = useState<string | null>(null);
+
+  const works = useQuery({
+    queryKey: ["works", token],
+    queryFn: () => api.listWorks({ token }),
+  });
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: ["works"] });
+    void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
+  };
+
+  const add = useMutation({
+    mutationFn: async () =>
+      await api.addWork({
+        token,
+        title,
+        center,
+        rate: Number(rate),
+        slots: Number(slots),
+      }),
+    onSuccess: () => {
+      setOk("Choice work published.");
+      setTitle("");
+      setCenter("");
+      setRate("");
+      setSlots("");
+      refresh();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+  const claim = useMutation({
+    mutationFn: async (workId: number) => await api.claimWork({ token, workId }),
+    onSuccess: () => {
+      setOk("Work claimed. Finish the job, then mark it complete to bill it.");
+      refresh();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+  const complete = useMutation({
+    mutationFn: async (workId: number) =>
+      await api.completeWork({ token, workId }),
+    onSuccess: (res) => {
+      setOk(`Work completed. ${taka(res.billed)} billed to your account.`);
+      refresh();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+  const setStatus = useMutation({
+    mutationFn: async (v: { id: number; status: "open" | "closed" }) =>
+      await api.setWorkStatus({ token, id: v.id, status: v.status }),
+    onSuccess: refresh,
+  });
+  const del = useMutation({
+    mutationFn: async (id: number) => await api.deleteWork({ token, id }),
+    onSuccess: refresh,
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+
+  return (
+    <div>
+      <PageTitle
+        sub={
+          manage
+            ? "Admin Panel — publish choice works here and agents can claim them in their dashboard."
+            : "Extra jobs published by the admin. Claim a slot, complete it, and the work rate is billed."
+        }
+      >
+        {manage ? "Manage Choice Works" : "Choice Works"}
+      </PageTitle>
+      {isAdmin ? (
+        <form
+          className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            setError(null);
+            setOk(null);
+            if (title.trim().length < 2) {
+              setError("Enter the work title.");
+              return;
+            }
+            if (!/^\d+$/.test(rate.trim()) || !/^\d+$/.test(slots.trim())) {
+              setError("Rate and slots must be numbers.");
+              return;
+            }
+            add.mutate();
+          }}
+        >
+          <h3 className="mb-3 text-base font-black">Publish a Choice Work</h3>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <Field label="Title">
+              <input
+                {...FIELDS.addWork.title}
+                className={inputCls}
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="e.g. No Choice Work — Dhaka"
+              />
+            </Field>
+            <Field label="Center">
+              <input
+                {...FIELDS.addWork.center}
+                className={inputCls}
+                value={center}
+                onChange={(e) => setCenter(e.target.value)}
+                placeholder="Center"
+              />
+            </Field>
+            <Field label="Rate (BDT)">
+              <input
+                {...FIELDS.addWork.rate}
+                className={inputCls}
+                inputMode="numeric"
+                value={rate}
+                onChange={(e) => setRate(e.target.value.replace(/[^\d]/g, ""))}
+                placeholder="150"
+              />
+            </Field>
+            <Field label="Slots">
+              <input
+                {...FIELDS.addWork.slots}
+                className={inputCls}
+                inputMode="numeric"
+                value={slots}
+                onChange={(e) => setSlots(e.target.value.replace(/[^\d]/g, ""))}
+                placeholder="10"
+              />
+            </Field>
+          </div>
+          <div className="mt-3">
+            <PrimaryButton disabled={add.isPending}>Publish Work</PrimaryButton>
+          </div>
+        </form>
+      ) : null}
+      <div className="mb-3 space-y-2">
+        <FormError message={error} />
+        <FormOk message={ok} />
+      </div>
+
+      {works.isPending ? (
+        <p className="font-semibold text-[var(--dim)]">Loading works…</p>
+      ) : (works.data?.works.length ?? 0) === 0 ? (
+        <EmptyState
+          text={
+            manage
+              ? "No choice works yet. Publish the first one with the form above."
+              : "No choice works right now. When the admin publishes one in the Admin Panel, it appears here for claiming."
+          }
+        />
+      ) : (
+        <div className="grid gap-3 md:grid-cols-2">
+          {works.data?.works.map((w) => (
+            <article
+              key={w.id}
+              className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <h3 className="text-[16px] font-black">{w.title}</h3>
+                <StatusPill status={w.status} />
+              </div>
+              <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
+                {w.center ? `${w.center} · ` : ""}Rate {taka(w.rate)} · Slots{" "}
+                {w.taken}/{w.slots} taken
+              </p>
+              {w.myClaim ? (
+                <p className="mt-1 text-sm font-bold text-[var(--accent)]">
+                  Your claim: {w.myClaim}
+                </p>
+              ) : null}
+              <div className="mt-3 flex flex-wrap gap-2">
+                {!manage && !w.myClaim && w.status === "open" ? (
+                  <PrimaryButton
+                    type="button"
+                    disabled={claim.isPending}
+                    onClick={() => {
+                      setError(null);
+                      setOk(null);
+                      claim.mutate(w.id);
+                    }}
+                  >
+                    Claim Work
+                  </PrimaryButton>
+                ) : null}
+                {!manage && w.myClaim === "claimed" ? (
+                  <PrimaryButton
+                    type="button"
+                    disabled={complete.isPending}
+                    onClick={() => {
+                      setError(null);
+                      setOk(null);
+                      complete.mutate(w.id);
+                    }}
+                  >
+                    Mark Complete & Bill
+                  </PrimaryButton>
+                ) : null}
+                {isAdmin ? (
+                  <>
+                    <GhostButton
+                      onClick={() =>
+                        setStatus.mutate({
+                          id: w.id,
+                          status: w.status === "open" ? "closed" : "open",
+                        })
+                      }
+                    >
+                      {w.status === "open" ? "Close" : "Reopen"}
+                    </GhostButton>
+                    <GhostButton danger onClick={() => del.mutate(w.id)}>
+                      Delete
+                    </GhostButton>
+                  </>
+                ) : null}
+              </div>
+            </article>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------- payments request ----------
+
+function PaymentsView({ token }: { token: string }) {
+  const queryClient = useQueryClient();
+  const [amount, setAmount] = useState("");
+  const [method, setMethod] = useState<"bKash" | "Nagad" | "Bank" | "Cash">(
+    "bKash",
+  );
+  const [txnId, setTxnId] = useState("");
+  const [note, setNote] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [ok, setOk] = useState<string | null>(null);
+
+  const requests = useQuery({
+    queryKey: ["my-payments", token],
+    queryFn: () => api.listPaymentRequests({ token, scope: "mine" }),
+  });
+  const create = useMutation({
+    mutationFn: async () =>
+      await api.createPaymentRequest({
+        token,
+        amount: Number(amount),
+        method,
+        txnId,
+        note,
+      }),
+    onSuccess: () => {
+      setOk("Request sent. Your balance is credited as soon as the admin approves it.");
+      setAmount("");
+      setTxnId("");
+      setNote("");
+      void queryClient.invalidateQueries({ queryKey: ["my-payments"] });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+
+  return (
+    <div>
+      <PageTitle sub="Send money, submit the details, and the admin credits your balance on approval.">
+        Payments Request
+      </PageTitle>
+      <form
+        className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+        onSubmit={(ev) => {
+          ev.preventDefault();
+          setError(null);
+          setOk(null);
+          if (!/^\d+$/.test(amount.trim()) || Number(amount) < 10) {
+            setError("Enter an amount of at least ৳ 10.");
+            return;
+          }
+          create.mutate();
+        }}
+      >
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <Field label="Amount (BDT)">
+            <input
+              {...FIELDS.createPaymentRequest.amount}
+              className={inputCls}
+              inputMode="numeric"
+              value={amount}
+              onChange={(e) => setAmount(e.target.value.replace(/[^\d]/g, ""))}
+              placeholder="1000"
+            />
+          </Field>
+          <Field label="Method">
+            <select
+              aria-label="Payment method"
+              className={inputCls}
+              value={method}
+              onChange={(e) =>
+                setMethod(e.target.value as "bKash" | "Nagad" | "Bank" | "Cash")
+              }
+            >
+              <option value="bKash">bKash</option>
+              <option value="Nagad">Nagad</option>
+              <option value="Bank">Bank</option>
+              <option value="Cash">Cash</option>
+            </select>
+          </Field>
+          <Field label="Transaction ID">
+            <input
+              {...FIELDS.createPaymentRequest.txnId}
+              className={inputCls}
+              value={txnId}
+              onChange={(e) => setTxnId(e.target.value)}
+              placeholder="bKash TrxID"
+            />
+          </Field>
+          <Field label="Note (optional)">
+            <input
+              {...FIELDS.createPaymentRequest.note}
+              className={inputCls}
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              placeholder="Note"
+            />
+          </Field>
+        </div>
+        <div className="mt-4">
+          <PrimaryButton disabled={create.isPending}>
+            Submit Request
+          </PrimaryButton>
+        </div>
+        <div className="mt-2 space-y-2">
+          <FormError message={error} />
+          <FormOk message={ok} />
+        </div>
+      </form>
+
+      {requests.isPending ? (
+        <p className="font-semibold text-[var(--dim)]">Loading requests…</p>
+      ) : (requests.data?.requests.length ?? 0) === 0 ? (
+        <EmptyState text="You have not made a payment request yet." />
+      ) : (
+        <div className="space-y-3">
+          {requests.data?.requests.map((r) => (
+            <article
+              key={r.id}
+              className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+            >
+              <div>
+                <p className="text-[16px] font-black">
+                  {taka(r.amount)}{" "}
+                  <span className="text-sm font-bold text-[var(--dim)]">
+                    via {r.method}
+                    {r.txnId ? ` · Txn ${r.txnId}` : ""}
+                  </span>
+                </p>
+                <p className="text-[13px] font-semibold text-[var(--dim)]">
+                  {fmtDate(r.createdAt)}
+                  {r.note ? ` · ${r.note}` : ""}
+                </p>
+              </div>
+              <StatusPill status={r.status} />
+            </article>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------- transaction & bill reports ----------
+
+function TransactionsView({
+  token,
+  billsOnly,
+  scope = "mine",
+}: {
+  token: string;
+  billsOnly: boolean;
+  scope?: "mine" | "all";
+}) {
+  const isAdmin = scope === "all";
+  const tx = useQuery({
+    queryKey: ["transactions", token, billsOnly ? "bill" : "all", scope],
+    queryFn: () =>
+      api.listTransactions({
+        token,
+        type: billsOnly ? "bill" : "all",
+        scope,
+      }),
+  });
+  const rows = tx.data?.transactions ?? [];
+  const total = rows.reduce((s, t) => s + t.amount, 0);
+  const typeLabel: Record<string, string> = {
+    bill: "Bill",
+    payment: "Payment",
+    loan: "Loan",
+    adjustment: "Adjustment",
+    auto_payment: "SVP Auto Payment",
+  };
+  return (
+    <div>
+      <PageTitle
+        sub={
+          isAdmin
+            ? "Admin Panel — every agent's balance movements, newest first."
+            : billsOnly
+              ? "Every bill charged to the account — entry fees and completed choice works."
+              : "Every balance movement on the account, newest first."
+        }
+      >
+        {isAdmin
+          ? "All Transactions"
+          : billsOnly
+            ? "Bill Report"
+            : "Transaction Report"}
+      </PageTitle>
+      {tx.isPending ? (
+        <p className="font-semibold text-[var(--dim)]">Loading…</p>
+      ) : rows.length === 0 ? (
+        <EmptyState
+          text={
+            billsOnly
+              ? "No bills yet. Entry fees and completed choice works will appear here."
+              : "No transactions yet. Payments, bills and adjustments will appear here."
+          }
+        />
+      ) : (
+        <>
+          <div className="overflow-hidden rounded-2xl bg-white shadow-[0_2px_14px_rgba(11,110,93,0.06)]">
+            <table className="w-full text-left text-[15px]">
+              <thead>
+                <tr className="border-b border-[var(--border)] text-xs uppercase tracking-wider text-[var(--dim)]">
+                  <th className="px-4 py-3 font-extrabold">Details</th>
+                  {isAdmin ? (
+                    <th className="hidden px-4 py-3 font-extrabold md:table-cell">Agent</th>
+                  ) : null}
+                  <th className="px-4 py-3 font-extrabold">Type</th>
+                  <th className="px-4 py-3 text-right font-extrabold">Amount</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((t) => (
+                  <tr key={t.id} className="border-b border-[var(--border)] last:border-0">
+                    <td className="px-4 py-3">
+                      <p className="font-bold">{t.note || typeLabel[t.type] || t.type}</p>
+                      <p className="text-[13px] font-semibold text-[var(--dim)]">
+                        {fmtDate(t.createdAt)}
+                      </p>
+                    </td>
+                    {isAdmin ? (
+                      <td className="hidden px-4 py-3 font-semibold text-[var(--dim)] md:table-cell">
+                        {t.agentName}
+                      </td>
+                    ) : null}
+                    <td className="px-4 py-3">
+                      <StatusPill status={t.type === "bill" ? "processing" : "completed"} />
+                      <span className="ml-1 hidden text-[13px] font-bold text-[var(--dim)] sm:inline">
+                        {typeLabel[t.type] ?? t.type}
+                      </span>
+                    </td>
+                    <td
+                      className={`px-4 py-3 text-right font-black ${
+                        t.type === "bill" ? "text-[var(--red)]" : "text-[var(--green)]"
+                      }`}
+                    >
+                      {t.type === "bill" ? "−" : "+"}
+                      {taka(t.amount)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="mt-3 text-right text-[15px] font-black text-[var(--text)]">
+            Total shown: {taka(total)}
+          </p>
+        </>
+      )}
+    </div>
+  );
+}
+
+// ---------- card management ----------
+
+function CardsView({ token }: { token: string }) {
+  const queryClient = useQueryClient();
+  const [label, setLabel] = useState("");
+  const [cardNumber, setCardNumber] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [ok, setOk] = useState<string | null>(null);
+
+  const cards = useQuery({
+    queryKey: ["cards", token],
+    queryFn: () => api.listCards({ token }),
+  });
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: ["cards"] });
+    void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
+  };
+  const add = useMutation({
+    mutationFn: async () => await api.addCard({ token, label, cardNumber }),
+    onSuccess: (res) => {
+      setOk(`Card saved (•••• ${res.last4}). Only the label and last 4 digits are stored.`);
+      setLabel("");
+      setCardNumber("");
+      refresh();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+  const del = useMutation({
+    mutationFn: async (id: number) => await api.deleteCard({ token, id }),
+    onSuccess: refresh,
+  });
+  const toggle = useMutation({
+    mutationFn: async (enabled: boolean) =>
+      await api.setAutoPayment({ token, enabled }),
+    onSuccess: refresh,
+  });
+
+  const enabled = cards.data?.autoPaymentEnabled ?? false;
+
+  return (
+    <div>
+      <PageTitle sub="Cards used for SVP auto payment. Only the label and last 4 digits are ever stored.">
+        Card Management
+      </PageTitle>
+
+      <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]">
+        <div>
+          <p className="text-[16px] font-black">SVP Auto Payment</p>
+          <p className="text-sm font-semibold text-[var(--dim)]">
+            {enabled
+              ? "On — SVP fees can be charged to your saved card."
+              : "Off — turn it on to pay SVP fees automatically."}
+          </p>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={enabled}
+          aria-label="Toggle SVP auto payment"
+          onClick={() => toggle.mutate(!enabled)}
+          className={`relative h-8 w-14 shrink-0 rounded-full transition ${
+            enabled ? "bg-[var(--green)]" : "bg-slate-300"
+          }`}
+        >
+          <span
+            className={`absolute top-1 h-6 w-6 rounded-full bg-white shadow transition-all ${
+              enabled ? "left-7" : "left-1"
+            }`}
+          />
+        </button>
+      </div>
+
+      <form
+        className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+        onSubmit={(ev) => {
+          ev.preventDefault();
+          setError(null);
+          setOk(null);
+          if (label.trim().length < 2) {
+            setError("Give the card a label, e.g. My Visa Card.");
+            return;
+          }
+          if (!/^\d{12,19}$/.test(cardNumber.replace(/\s/g, ""))) {
+            setError("Enter the card number (12–19 digits).");
+            return;
+          }
+          add.mutate();
+        }}
+      >
+        <h3 className="mb-3 text-base font-black">Add Card</h3>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label="Card label">
+            <input
+              {...FIELDS.addCard.label}
+              className={inputCls}
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+              placeholder="e.g. My Visa Card"
+            />
+          </Field>
+          <Field label="Card number">
+            <input
+              {...FIELDS.addCard.cardNumber}
+              className={inputCls}
+              inputMode="numeric"
+              autoComplete="cc-number"
+              value={cardNumber}
+              onChange={(e) =>
+                setCardNumber(e.target.value.replace(/[^\d]/g, ""))
+              }
+              placeholder="Card number digits"
+            />
+          </Field>
+        </div>
+        <div className="mt-3">
+          <PrimaryButton disabled={add.isPending}>Save Card</PrimaryButton>
+        </div>
+        <div className="mt-2 space-y-2">
+          <FormError message={error} />
+          <FormOk message={ok} />
+        </div>
+      </form>
+
+      {cards.isPending ? (
+        <p className="font-semibold text-[var(--dim)]">Loading cards…</p>
+      ) : (cards.data?.cards.length ?? 0) === 0 ? (
+        <EmptyState text="No saved cards yet. Add one above to use SVP auto payment." />
+      ) : (
+        <div className="grid gap-3 sm:grid-cols-2">
+          {cards.data?.cards.map((c) => (
+            <article
+              key={c.id}
+              className="flex items-center justify-between gap-3 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+            >
+              <p className="flex items-center gap-3 text-[16px] font-black">
+                <CreditCard size={20} className="text-[var(--accent)]" />
+                {c.label}
+                <span className="text-sm font-bold text-[var(--dim)]">
+                  •••• {c.last4}
+                </span>
+              </p>
+              <GhostButton danger onClick={() => del.mutate(c.id)}>
+                Remove
+              </GhostButton>
+            </article>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------- payment monitor (admin) ----------
+
+function MonitorView({
+  token,
+  user,
+  adminPanel = false,
+}: {
+  token: string;
+  user: SessionUser;
+  adminPanel?: boolean;
+}) {
+  const queryClient = useQueryClient();
+  const isAdmin = adminPanel && user.role === "admin";
+  const [error, setError] = useState<string | null>(null);
+  const requests = useQuery({
+    queryKey: ["monitor-payments", token, adminPanel ? "all" : "mine"],
+    queryFn: () =>
+      api.listPaymentRequests({ token, scope: adminPanel ? "all" : "mine" }),
+  });
+  const decide = useMutation({
+    mutationFn: async (v: { id: number; decision: "approved" | "rejected" }) =>
+      await api.decidePaymentRequest({
+        token,
+        id: v.id,
+        decision: v.decision,
+      }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["monitor-payments"] });
+      void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
+      void queryClient.invalidateQueries({ queryKey: ["admin-overview"] });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+
+  const rows = requests.data?.requests ?? [];
+  const pending = rows.filter((r) => r.status === "pending");
+  const decided = rows.filter((r) => r.status !== "pending");
+
+  const renderRow = (r: (typeof rows)[number]) => (
+    <article
+      key={r.id}
+      className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+    >
+      <div>
+        <p className="text-[16px] font-black">
+          {taka(r.amount)}{" "}
+          <span className="text-sm font-bold text-[var(--dim)]">
+            {isAdmin ? `${r.agentName} · ` : ""}via {r.method}
+            {r.txnId ? ` · Txn ${r.txnId}` : ""}
+          </span>
+        </p>
+        <p className="text-[13px] font-semibold text-[var(--dim)]">
+          {fmtDate(r.createdAt)}
+          {r.note ? ` · ${r.note}` : ""}
+        </p>
+      </div>
+      <div className="flex items-center gap-2">
+        <StatusPill status={r.status} />
+        {isAdmin && r.status === "pending" ? (
+          <>
+            <GhostButton
+              onClick={() => decide.mutate({ id: r.id, decision: "approved" })}
+            >
+              Approve
+            </GhostButton>
+            <GhostButton
+              danger
+              onClick={() => decide.mutate({ id: r.id, decision: "rejected" })}
+            >
+              Reject
+            </GhostButton>
+          </>
+        ) : null}
+      </div>
+    </article>
+  );
+
+  return (
+    <div>
+      <PageTitle
+        sub={
+          isAdmin
+            ? "Admin Panel — approve payment requests to credit agent balances. Approving records a payment transaction automatically."
+            : "Your payment requests and their status."
+        }
+      >
+        {isAdmin ? "Payment Approvals" : "Payment Monitor"}
+      </PageTitle>
+      <div className="mb-3">
+        <FormError message={error} />
+      </div>
+      {requests.isPending ? (
+        <p className="font-semibold text-[var(--dim)]">Loading…</p>
+      ) : rows.length === 0 ? (
+        <EmptyState text="No payment requests yet." />
+      ) : (
+        <div className="space-y-6">
+          <section>
+            <h3 className="mb-2 text-base font-black text-[var(--text)]">
+              Pending ({pending.length})
+            </h3>
+            {pending.length === 0 ? (
+              <p className="font-semibold text-[var(--dim)]">
+                Nothing waiting for a decision.
+              </p>
+            ) : (
+              <div className="space-y-3">{pending.map(renderRow)}</div>
+            )}
+          </section>
+          {decided.length > 0 ? (
+            <section>
+              <h3 className="mb-2 text-base font-black text-[var(--text)]">
+                Decided ({decided.length})
+              </h3>
+              <div className="space-y-3">{decided.map(renderRow)}</div>
+            </section>
+          ) : null}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------- staff users (admin) ----------
+
+type UserRow = SessionUser;
+
+function StaffView({ token, me }: { token: string; me: SessionUser }) {
+  const queryClient = useQueryClient();
+  const [name, setName] = useState("");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [role, setRole] = useState<"admin" | "agent">("agent");
+  const [rate, setRate] = useState("0");
+  const [editing, setEditing] = useState<UserRow | null>(null);
+  const [adjusting, setAdjusting] = useState<UserRow | null>(null);
+  const [adjAmount, setAdjAmount] = useState("");
+  const [adjKind, setAdjKind] = useState<
+    "payment" | "loan" | "adjustment" | "auto_payment"
+  >("adjustment");
+  const [adjNote, setAdjNote] = useState("");
+  const [resetting, setResetting] = useState<UserRow | null>(null);
+  const [newPassword, setNewPassword] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [ok, setOk] = useState<string | null>(null);
+
+  const users = useQuery({
+    queryKey: ["users", token],
+    queryFn: () => api.listUsers({ token }),
+  });
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: ["users"] });
+    void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
+    void queryClient.invalidateQueries({ queryKey: ["admin-overview"] });
+  };
+  const fail = (e: unknown) =>
+    setError(e instanceof Error ? e.message : "Failed.");
+
+  const create = useMutation({
+    mutationFn: async () =>
+      await api.createStaffUser({
+        token,
+        name,
+        username,
+        password,
+        role,
+        rate: Number(rate),
+      }),
+    onSuccess: () => {
+      setOk(`Account created for ${username}. They can log in right away.`);
+      setName("");
+      setUsername("");
+      setPassword("");
+      setRate("0");
+      refresh();
+    },
+    onError: fail,
+  });
+  const update = useMutation({
+    mutationFn: async () => {
+      if (!editing) throw new Error("Nothing selected.");
+      return await api.updateUser({
+        token,
+        userId: editing.id,
+        name: editing.name,
+        role: editing.role,
+        status: editing.status,
+        rate: editing.rate,
+        loanBalance: editing.loanBalance,
+      });
+    },
+    onSuccess: () => {
+      setOk("Account updated.");
+      setEditing(null);
+      refresh();
+    },
+    onError: fail,
+  });
+  const adjust = useMutation({
+    mutationFn: async () => {
+      if (!adjusting) throw new Error("Nothing selected.");
+      return await api.adjustBalance({
+        token,
+        userId: adjusting.id,
+        amount: Number(adjAmount),
+        kind: adjKind,
+        note: adjNote,
+      });
+    },
+    onSuccess: (res) => {
+      setOk(`Balance adjusted. New balance: ${taka(res.balance)}.`);
+      setAdjusting(null);
+      setAdjAmount("");
+      setAdjNote("");
+      refresh();
+    },
+    onError: fail,
+  });
+  const reset = useMutation({
+    mutationFn: async () => {
+      if (!resetting) throw new Error("Nothing selected.");
+      return await api.resetUserPassword({
+        token,
+        userId: resetting.id,
+        newPassword,
+      });
+    },
+    onSuccess: () => {
+      setOk(`Password reset for ${resetting?.username ?? "user"}.`);
+      setResetting(null);
+      setNewPassword("");
+    },
+    onError: fail,
+  });
+
+  return (
+    <div>
+      <PageTitle sub="All accounts. Create staff, set rates, suspend accounts, adjust balances.">
+        Staff Users
+      </PageTitle>
+
+      <form
+        className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+        onSubmit={(ev) => {
+          ev.preventDefault();
+          setError(null);
+          setOk(null);
+          if (name.trim().length < 2) return setError("Enter the full name.");
+          if (username.trim().length < 3)
+            return setError("Username must be at least 3 characters.");
+          if (password.length < 6)
+            return setError("Password must be at least 6 characters.");
+          create.mutate();
+        }}
+      >
+        <h3 className="mb-3 text-base font-black">Create Account</h3>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          <Field label="Full name">
+            <input
+              {...FIELDS.createStaffUser.name}
+              className={inputCls}
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="Full name"
+            />
+          </Field>
+          <Field label="Username">
+            <input
+              {...FIELDS.createStaffUser.username}
+              className={inputCls}
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              placeholder="username"
+            />
+          </Field>
+          <Field label="Password">
+            <input
+              {...FIELDS.createStaffUser.password}
+              className={inputCls}
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="Password"
+            />
+          </Field>
+          <Field label="Role">
+            <select
+              aria-label="Role for new account"
+              className={inputCls}
+              value={role}
+              onChange={(e) => setRole(e.target.value as "admin" | "agent")}
+            >
+              <option value="agent">Agent</option>
+              <option value="admin">Admin</option>
+            </select>
+          </Field>
+          <Field label="Rate (BDT per entry)">
+            <input
+              {...FIELDS.createStaffUser.rate}
+              className={inputCls}
+              inputMode="numeric"
+              value={rate}
+              onChange={(e) => setRate(e.target.value.replace(/[^\d]/g, ""))}
+              placeholder="150"
+            />
+          </Field>
+        </div>
+        <div className="mt-3">
+          <PrimaryButton disabled={create.isPending}>
+            Create Account
+          </PrimaryButton>
+        </div>
+      </form>
+
+      <div className="mb-3 space-y-2">
+        <FormError message={error} />
+        <FormOk message={ok} />
+      </div>
+
+      {editing ? (
+        <form
+          className="mb-5 rounded-2xl border-2 border-[var(--amber)] bg-white p-5"
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            setError(null);
+            setOk(null);
+            update.mutate();
+          }}
+        >
+          <h3 className="mb-3 text-base font-black">
+            Edit — {editing.username}
+          </h3>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+            <Field label="Full name">
+              <input
+                {...FIELDS.updateUser.name}
+                className={inputCls}
+                aria-label="Full name"
+                value={editing.name}
+                onChange={(e) =>
+                  setEditing({ ...editing, name: e.target.value })
+                }
+              />
+            </Field>
+            <Field label="Role">
+              <select
+                aria-label="Role"
+                className={inputCls}
+                value={editing.role}
+                onChange={(e) =>
+                  setEditing({
+                    ...editing,
+                    role: e.target.value as "admin" | "agent",
+                  })
+                }
+              >
+                <option value="agent">Agent</option>
+                <option value="admin">Admin</option>
+              </select>
+            </Field>
+            <Field label="Status">
+              <select
+                aria-label="Status"
+                className={inputCls}
+                value={editing.status}
+                onChange={(e) =>
+                  setEditing({
+                    ...editing,
+                    status: e.target.value as "active" | "suspended",
+                  })
+                }
+              >
+                <option value="active">Active</option>
+                <option value="suspended">Suspended</option>
+              </select>
+            </Field>
+            <Field label="Rate (BDT)">
+              <input
+                {...FIELDS.updateUser.rate}
+                className={inputCls}
+                aria-label="Rate (BDT)"
+                inputMode="numeric"
+                value={String(editing.rate)}
+                onChange={(e) =>
+                  setEditing({
+                    ...editing,
+                    rate: Number(e.target.value.replace(/[^\d]/g, "") || 0),
+                  })
+                }
+              />
+            </Field>
+            <Field label="Loan balance (BDT)">
+              <input
+                {...FIELDS.updateUser.loanBalance}
+                className={inputCls}
+                aria-label="Loan balance (BDT)"
+                inputMode="numeric"
+                value={String(editing.loanBalance)}
+                onChange={(e) =>
+                  setEditing({
+                    ...editing,
+                    loanBalance: Number(
+                      e.target.value.replace(/[^\d]/g, "") || 0,
+                    ),
+                  })
+                }
+              />
+            </Field>
+          </div>
+          <div className="mt-3 flex gap-2">
+            <PrimaryButton disabled={update.isPending}>Save</PrimaryButton>
+            <GhostButton onClick={() => setEditing(null)}>Cancel</GhostButton>
+          </div>
+        </form>
+      ) : null}
+
+      {adjusting ? (
+        <form
+          className="mb-5 rounded-2xl border-2 border-[var(--accent)] bg-white p-5"
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            setError(null);
+            setOk(null);
+            if (!/^-?\d+$/.test(adjAmount.trim()) || Number(adjAmount) === 0) {
+              setError("Enter a non-zero amount. Use a minus sign to deduct.");
+              return;
+            }
+            adjust.mutate();
+          }}
+        >
+          <h3 className="mb-3 text-base font-black">
+            Adjust Balance — {adjusting.name} (now {taka(adjusting.balance)})
+          </h3>
+          <div className="grid gap-3 sm:grid-cols-3">
+            <Field label="Amount (BDT, − to deduct)">
+              <input
+                {...FIELDS.adjustBalance.amount}
+                className={inputCls}
+                inputMode="numeric"
+                value={adjAmount}
+                onChange={(e) =>
+                  setAdjAmount(e.target.value.replace(/[^\d-]/g, ""))
+                }
+                placeholder="500 or -200"
+              />
+            </Field>
+            <Field label="Record as">
+              <select
+                aria-label="Adjustment kind"
+                className={inputCls}
+                value={adjKind}
+                onChange={(e) =>
+                  setAdjKind(
+                    e.target.value as
+                      | "payment"
+                      | "loan"
+                      | "adjustment"
+                      | "auto_payment",
+                  )
+                }
+              >
+                <option value="adjustment">Adjustment</option>
+                <option value="payment">Payment</option>
+                <option value="loan">Loan</option>
+                <option value="auto_payment">SVP Auto Payment</option>
+              </select>
+            </Field>
+            <Field label="Note (optional)">
+              <input
+                {...FIELDS.adjustBalance.note}
+                className={inputCls}
+                value={adjNote}
+                onChange={(e) => setAdjNote(e.target.value)}
+                placeholder="Reason"
+              />
+            </Field>
+          </div>
+          <div className="mt-3 flex gap-2">
+            <PrimaryButton disabled={adjust.isPending}>
+              Apply Adjustment
+            </PrimaryButton>
+            <GhostButton onClick={() => setAdjusting(null)}>Cancel</GhostButton>
+          </div>
+        </form>
+      ) : null}
+
+      {resetting ? (
+        <form
+          className="mb-5 rounded-2xl border-2 border-red-300 bg-white p-5"
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            setError(null);
+            setOk(null);
+            if (newPassword.length < 6) {
+              setError("New password must be at least 6 characters.");
+              return;
+            }
+            reset.mutate();
+          }}
+        >
+          <h3 className="mb-3 text-base font-black">
+            Reset Password — {resetting.username}
+          </h3>
+          <div className="flex flex-col gap-3 sm:flex-row">
+            <input
+              {...FIELDS.resetUserPassword.newPassword}
+              className={inputCls}
+              type="password"
+              aria-label="New password"
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              placeholder="New password"
+            />
+            <div className="flex gap-2">
+              <PrimaryButton disabled={reset.isPending}>
+                Set Password
+              </PrimaryButton>
+              <GhostButton onClick={() => setResetting(null)}>
+                Cancel
+              </GhostButton>
+            </div>
+          </div>
+        </form>
+      ) : null}
+
+      {users.isPending ? (
+        <p className="font-semibold text-[var(--dim)]">Loading accounts…</p>
+      ) : (
+        <div className="space-y-3">
+          {users.data?.users.map((u) => (
+            <article
+              key={u.id}
+              className="rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+            >
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[var(--amber)] text-lg font-black text-[#231a00]">
+                  {initial(u.name)}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p className="text-[16px] font-black">
+                    {u.name}{" "}
+                    <span className="text-sm font-bold text-[var(--dim)]">
+                      @{u.username}
+                      {u.id === me.id ? " (you)" : ""}
+                    </span>
+                  </p>
+                  <p className="text-[13px] font-semibold text-[var(--dim)]">
+                    Balance {taka(u.balance)} · Rate {taka(u.rate)} · Loan{" "}
+                    {taka(u.loanBalance)} · Joined {fmtDate(u.createdAt)}
+                  </p>
+                </div>
+                <span
+                  className={`rounded-full px-2.5 py-0.5 text-xs font-extrabold capitalize ${
+                    u.role === "admin"
+                      ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "bg-slate-100 text-slate-600"
+                  }`}
+                >
+                  {u.role === "admin" ? "Admin" : "Agent"}
+                </span>
+                <StatusPill status={u.status} />
+              </div>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <GhostButton onClick={() => setEditing(u)}>Edit</GhostButton>
+                <GhostButton onClick={() => setAdjusting(u)}>
+                  Adjust Balance
+                </GhostButton>
+                <GhostButton onClick={() => setResetting(u)}>
+                  Reset Password
+                </GhostButton>
+              </div>
+            </article>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------- sub management (admin) ----------
+
+function SubView({ token }: { token: string }) {
+  const overview = useQuery({
+    queryKey: ["admin-overview", token],
+    queryFn: () => api.getAdminOverview({ token }),
+  });
+  const d = overview.data;
+  return (
+    <div>
+      <PageTitle sub="Admin Panel overview — every agent under your management, with their workload and money position.">
+        Overview &amp; Sub Agents
+      </PageTitle>
+      {overview.isPending ? (
+        <p className="font-semibold text-[var(--dim)]">Loading…</p>
+      ) : !d ? (
+        <EmptyState text="Could not load the overview." />
+      ) : (
+        <>
+          <div className="mb-5 grid grid-cols-2 gap-4 lg:grid-cols-3 xl:grid-cols-6">
+            {[
+              { label: "Accounts", value: fmt(d.totalUsers) },
+              { label: "Agents", value: fmt(d.totalAgents) },
+              { label: "Pending Payments", value: fmt(d.pendingPayments) },
+              { label: "Takamol Entries", value: fmt(d.totalEntries) },
+              { label: "SVP Registrations", value: fmt(d.totalRegistrations) },
+              { label: "Billed / Paid", value: `${fmt(d.totalBilledAll)} / ${fmt(d.totalPaidAll)}` },
+            ].map((s) => (
+              <div
+                key={s.label}
+                className="rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+              >
+                <p className="text-[11px] font-extrabold uppercase tracking-wider text-[var(--dim)]">
+                  {s.label}
+                </p>
+                <p className="mt-1 text-[22px] font-black leading-none">{s.value}</p>
+              </div>
+            ))}
+          </div>
+          {d.agents.length === 0 ? (
+            <EmptyState text="No agent accounts yet. Create them in Staff Users (Admin Panel) — or agents can create their own account from the login screen." />
+          ) : (
+            <div className="overflow-x-auto rounded-2xl bg-white shadow-[0_2px_14px_rgba(11,110,93,0.06)]">
+              <table className="w-full min-w-[640px] text-left text-[15px]">
+                <thead>
+                  <tr className="border-b border-[var(--border)] text-xs uppercase tracking-wider text-[var(--dim)]">
+                    <th className="px-4 py-3 font-extrabold">Agent</th>
+                    <th className="px-4 py-3 font-extrabold">Status</th>
+                    <th className="px-4 py-3 font-extrabold">Balance</th>
+                    <th className="px-4 py-3 font-extrabold">Entries</th>
+                    <th className="px-4 py-3 font-extrabold">Registrations</th>
+                    <th className="px-4 py-3 font-extrabold">Billed</th>
+                    <th className="px-4 py-3 font-extrabold">Paid</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {d.agents.map((a) => (
+                    <tr key={a.id} className="border-b border-[var(--border)] last:border-0">
+                      <td className="px-4 py-3 font-bold">
+                        {a.name}
+                        <span className="block text-[13px] font-semibold text-[var(--dim)]">
+                          @{a.username} · Rate {taka(a.rate)}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3">
+                        <StatusPill status={a.status} />
+                      </td>
+                      <td className="px-4 py-3 font-black">{taka(a.balance)}</td>
+                      <td className="px-4 py-3 font-bold">{a.entries}</td>
+                      <td className="px-4 py-3 font-bold">{a.registrations}</td>
+                      <td className="px-4 py-3 font-bold">{fmt(a.billed)}</td>
+                      <td className="px-4 py-3 font-bold">{fmt(a.paid)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+// ---------- menu manager & roles ----------
+
+const MENU_DEFS: { key: string; label: string; section: string }[] = [
+  { key: "centers", label: "Takamol Center", section: "Main" },
+  { key: "prices", label: "Price List", section: "Main" },
+  { key: "tutorial", label: "Tutorial", section: "Main" },
+  { key: "entry", label: "Takamol Entry", section: "SVP Work" },
+  { key: "registration", label: "SVP Registration", section: "SVP Work" },
+  { key: "logs", label: "My Logs", section: "SVP Work" },
+  { key: "works", label: "Choice Works", section: "Works" },
+  { key: "bills", label: "Bill Report", section: "Works" },
+  { key: "payments", label: "Payments Request", section: "Balance" },
+  { key: "transactions", label: "Transaction Report", section: "Balance" },
+  { key: "cards", label: "Card Management", section: "Auto Payment" },
+  { key: "monitor", label: "Payment Monitor", section: "Auto Payment" },
+  { key: "sub", label: "Sub Management", section: "Sub Management" },
+];
+
+function MenuToggles({
+  token,
+  agentMenus,
+  title,
+  sub,
+}: {
+  token: string;
+  agentMenus: string[];
+  title: string;
+  sub: string;
+}) {
+  const queryClient = useQueryClient();
+  const [selected, setSelected] = useState<string[]>(agentMenus);
+  const [dirty, setDirty] = useState(false);
+  const [ok, setOk] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!dirty) setSelected(agentMenus);
+  }, [agentMenus, dirty]);
+
+  const save = useMutation({
+    mutationFn: async () => await api.setAgentMenus({ token, menus: selected }),
+    onSuccess: () => {
+      setOk("Saved. Agent sidebars update on their next page load.");
+      setDirty(false);
+      void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+
+  return (
+    <div>
+      <PageTitle sub={sub}>{title}</PageTitle>
+      <div className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]">
+        <p className="mb-4 text-[15px] font-semibold text-[var(--dim)]">
+          Dashboard is always visible. Admin menus (Staff Users, Menu Manager,
+          Roles &amp; Permissions, DakBox Api) are admin-only and cannot be
+          given to agents. Tick the menus agent accounts may use:
+        </p>
+        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+          {MENU_DEFS.map((m) => {
+            const on = selected.includes(m.key);
+            return (
+              <label
+                key={m.key}
+                className={`flex cursor-pointer items-center gap-3 rounded-xl border px-3 py-2.5 ${
+                  on
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                    : "border-[var(--border)]"
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  className="h-5 w-5 accent-[#0b6e5d]"
+                  checked={on}
+                  onChange={() => {
+                    setDirty(true);
+                    setOk(null);
+                    setSelected((prev) =>
+                      on
+                        ? prev.filter((k) => k !== m.key)
+                        : [...prev, m.key],
+                    );
+                  }}
+                />
+                <span className="text-[15px] font-bold">
+                  {m.label}
+                  <span className="block text-xs font-semibold text-[var(--dim)]">
+                    {m.section}
+                  </span>
+                </span>
+              </label>
+            );
+          })}
+        </div>
+        <div className="mt-4 flex items-center gap-3">
+          <PrimaryButton
+            type="button"
+            disabled={save.isPending || !dirty}
+            onClick={() => {
+              setError(null);
+              save.mutate();
+            }}
+          >
+            Save Menu Access
+          </PrimaryButton>
+          {!dirty && !ok ? (
+            <span className="text-sm font-semibold text-[var(--dim)]">
+              No changes yet.
+            </span>
+          ) : null}
+        </div>
+        <div className="mt-2 space-y-2">
+          <FormError message={error} />
+          <FormOk message={ok} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------- dakbox api ----------
+
+function DakboxView({ token }: { token: string }) {
+  const queryClient = useQueryClient();
+  const settings = useQuery({
+    queryKey: ["settings", token],
+    queryFn: () => api.getSettings({ token }),
+  });
+  const [url, setUrl] = useState("");
+  const [key, setKey] = useState("");
+  const [loaded, setLoaded] = useState(false);
+  const [ok, setOk] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (settings.data && !loaded) {
+      setUrl(settings.data.dakboxApiUrl);
+      setLoaded(true);
+    }
+  }, [settings.data, loaded]);
+
+  const save = useMutation({
+    mutationFn: async () =>
+      await api.saveSettings({ token, dakboxApiUrl: url, dakboxApiKey: key }),
+    onSuccess: () => {
+      setOk("DakBox API settings saved.");
+      setKey("");
+      void queryClient.invalidateQueries({ queryKey: ["settings"] });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+
+  return (
+    <div>
+      <PageTitle sub="Connection settings for the DakBox mail API used by SVP registrations.">
+        DakBox Api
+      </PageTitle>
+      <form
+        className="max-w-xl rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+        onSubmit={(ev) => {
+          ev.preventDefault();
+          setError(null);
+          setOk(null);
+          save.mutate();
+        }}
+      >
+        <div className="space-y-3">
+          <Field label="API base URL">
+            <input
+              {...FIELDS.saveSettings.dakboxApiUrl}
+              className={inputCls}
+              value={url}
+              onChange={(e) => setUrl(e.target.value)}
+              placeholder="https://…"
+            />
+          </Field>
+          <Field label="API key">
+            <input
+              {...FIELDS.saveSettings.dakboxApiKey}
+              className={inputCls}
+              type="password"
+              value={key}
+              onChange={(e) => setKey(e.target.value)}
+              placeholder={
+                settings.data?.hasKey
+                  ? `Saved: ${settings.data.dakboxApiKeyMasked} — leave blank to keep`
+                  : "Paste the API key"
+              }
+              autoComplete="off"
+            />
+          </Field>
+        </div>
+        <div className="mt-4">
+          <PrimaryButton disabled={save.isPending}>Save Settings</PrimaryButton>
+        </div>
+        <div className="mt-2 space-y-2">
+          <FormError message={error} />
+          <FormOk message={ok} />
+        </div>
+        <p className="mt-3 text-[13px] font-semibold text-[var(--dim)]">
+          The key is stored on the server and never shown in full — only the
+          last 4 characters. Candidate emails in SVP Registration are generated
+          as passport-number@dakbox.net.
+        </p>
+      </form>
+    </div>
+  );
+}
+
+// ---------- profile / change password ----------
+
+function ProfileView({ token, user }: { token: string; user: SessionUser }) {
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [ok, setOk] = useState<string | null>(null);
+  const change = useMutation({
+    mutationFn: async () =>
+      await api.changePassword({
+        token,
+        currentPassword: current,
+        newPassword: next,
+      }),
+    onSuccess: () => {
+      setOk("Password changed.");
+      setCurrent("");
+      setNext("");
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+  return (
+    <div>
+      <PageTitle sub="Your account details and password.">My Profile</PageTitle>
+      <div className="grid gap-4 lg:grid-cols-2">
+        <div className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]">
+          <div className="flex items-center gap-3">
+            <span className="flex h-14 w-14 items-center justify-center rounded-full bg-[var(--amber)] text-[22px] font-black text-[#231a00]">
+              {initial(user.name)}
+            </span>
+            <div>
+              <p className="text-lg font-black">{user.name}</p>
+              <p className="text-sm font-bold text-[var(--dim)]">
+                @{user.username} · {user.role === "admin" ? "Admin" : "Active Agent"}
+              </p>
+            </div>
+          </div>
+          <dl className="mt-4 space-y-2 text-[15px] font-semibold">
+            <div className="flex justify-between">
+              <dt className="text-[var(--dim)]">Balance</dt>
+              <dd className="font-black">{taka(user.balance)}</dd>
+            </div>
+            <div className="flex justify-between">
+              <dt className="text-[var(--dim)]">Rate</dt>
+              <dd className="font-black">{taka(user.rate)}</dd>
+            </div>
+            <div className="flex justify-between">
+              <dt className="text-[var(--dim)]">Loan balance</dt>
+              <dd className="font-black">{taka(user.loanBalance)}</dd>
+            </div>
+            <div className="flex justify-between">
+              <dt className="text-[var(--dim)]">Member since</dt>
+              <dd className="font-black">{fmtDate(user.createdAt)}</dd>
+            </div>
+          </dl>
+        </div>
+        <form
+          className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]"
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            setError(null);
+            setOk(null);
+            if (next.length < 6) {
+              setError("New password must be at least 6 characters.");
+              return;
+            }
+            change.mutate();
+          }}
+        >
+          <h3 className="mb-3 flex items-center gap-2 text-base font-black">
+            <KeyRound size={17} className="text-[var(--accent)]" /> Change
+            Password
+          </h3>
+          <div className="space-y-3">
+            <Field label="Current password">
+              <input
+                {...FIELDS.changePassword.currentPassword}
+                className={inputCls}
+                type="password"
+                value={current}
+                onChange={(e) => setCurrent(e.target.value)}
+                autoComplete="current-password"
+              />
+            </Field>
+            <Field label="New password">
+              <input
+                {...FIELDS.changePassword.newPassword}
+                className={inputCls}
+                type="password"
+                value={next}
+                onChange={(e) => setNext(e.target.value)}
+                autoComplete="new-password"
+              />
+            </Field>
+          </div>
+          <div className="mt-4">
+            <PrimaryButton disabled={change.isPending}>
+              Change Password
+            </PrimaryButton>
+          </div>
+          <div className="mt-2 space-y-2">
+            <FormError message={error} />
+            <FormOk message={ok} />
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+// ---------- shell ----------
+
+type ViewKey =
+  | "dashboard"
+  | "centers"
+  | "prices"
+  | "tutorial"
+  | "entry"
+  | "registration"
+  | "logs"
+  | "works"
+  | "bills"
+  | "payments"
+  | "transactions"
+  | "cards"
+  | "monitor"
+  | "profile"
+  // Admin Panel → My Agent Work (the admin's own agent-side work, kept
+  // inside the Admin Panel — there is no switch into the Agent Panel)
+  | "myEntry"
+  | "myRegistration"
+  | "myPayments"
+  | "myTransactions"
+  // Admin Panel (separate from the Agent Dashboard)
+  | "sub"
+  | "adminEntries"
+  | "adminRegistrations"
+  | "adminPayments"
+  | "adminTransactions"
+  | "adminCenters"
+  | "adminPrices"
+  | "adminTutorials"
+  | "adminWorks"
+  | "noticesAdmin"
+  | "staff"
+  | "menus"
+  | "roles"
+  | "dakbox";
+
+type NavItem = {
+  key: ViewKey;
+  label: string;
+  icon: ReactNode;
+  menuKey?: string;
+  adminOnly?: boolean;
+};
+
+// Agent Dashboard navigation — the agent's own work only. No add/manage
+// controls for shared content live here; those are in the Admin Panel.
+const AGENT_NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
+  {
+    title: "Main",
+    items: [
+      { key: "dashboard", label: "Dashboard", icon: <Home size={19} /> },
+      {
+        key: "centers",
+        label: "Takamol Center",
+        icon: <Building2 size={19} />,
+        menuKey: "centers",
+      },
+      {
+        key: "prices",
+        label: "Price List",
+        icon: <Tags size={19} />,
+        menuKey: "prices",
+      },
+      {
+        key: "tutorial",
+        label: "Tutorial",
+        icon: <PlayCircle size={19} />,
+        menuKey: "tutorial",
+      },
+    ],
+  },
+  {
+    title: "SVP Work",
+    items: [
+      {
+        key: "entry",
+        label: "Takamol Entry",
+        icon: <ClipboardList size={19} />,
+        menuKey: "entry",
+      },
+      {
+        key: "registration",
+        label: "SVP Registration",
+        icon: <FileText size={19} />,
+        menuKey: "registration",
+      },
+      {
+        key: "logs",
+        label: "My Logs",
+        icon: <ScrollText size={19} />,
+        menuKey: "logs",
+      },
+    ],
+  },
+  {
+    title: "Works",
+    items: [
+      {
+        key: "works",
+        label: "Choice Works",
+        icon: <Briefcase size={19} />,
+        menuKey: "works",
+      },
+      {
+        key: "bills",
+        label: "Bill Report",
+        icon: <ReceiptText size={19} />,
+        menuKey: "bills",
+      },
+    ],
+  },
+  {
+    title: "Balance",
+    items: [
+      {
+        key: "payments",
+        label: "Payments Request",
+        icon: <HandCoins size={19} />,
+        menuKey: "payments",
+      },
+      {
+        key: "transactions",
+        label: "Transaction Report",
+        icon: <ArrowLeftRight size={19} />,
+        menuKey: "transactions",
+      },
+    ],
+  },
+  {
+    title: "Auto Payment",
+    items: [
+      {
+        key: "cards",
+        label: "Card Management",
+        icon: <CreditCard size={19} />,
+        menuKey: "cards",
+      },
+      {
+        key: "monitor",
+        label: "Payment Monitor",
+        icon: <MonitorSmartphone size={19} />,
+        menuKey: "monitor",
+      },
+    ],
+  },
+  {
+    title: "Account",
+    items: [
+      {
+        key: "profile",
+        label: "My Profile",
+        icon: <KeyRound size={19} />,
+      },
+    ],
+  },
+];
+
+// Admin Panel navigation — completely separate from the Agent Dashboard.
+// Everything the admin manages for agents lives here: all agents' work,
+// plus adding/managing centers, price list, tutorials, choice works,
+// notices, users and settings.
+const ADMIN_NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
+  {
+    title: "Overview",
+    items: [
+      {
+        key: "sub",
+        label: "Overview & Sub Agents",
+        icon: <UserPlus size={19} />,
+        adminOnly: true,
+      },
+      {
+        key: "staff",
+        label: "Staff Users",
+        icon: <Users size={19} />,
+        adminOnly: true,
+      },
+    ],
+  },
+  {
+    title: "Agent Work",
+    items: [
+      {
+        key: "adminEntries",
+        label: "All Takamol Entries",
+        icon: <ClipboardList size={19} />,
+        adminOnly: true,
+      },
+      {
+        key: "adminRegistrations",
+        label: "All SVP Registrations",
+        icon: <FileText size={19} />,
+        adminOnly: true,
+      },
+      {
+        key: "adminPayments",
+        label: "Payment Approvals",
+        icon: <MonitorSmartphone size={19} />,
+        adminOnly: true,
+      },
+      {
+        key: "adminTransactions",
+        label: "All Transactions",
+        icon: <ArrowLeftRight size={19} />,
+        adminOnly: true,
+      },
+    ],
+  },
+  {
+    title: "Manage for Agents",
+    items: [
+      {
+        key: "adminCenters",
+        label: "Manage Centers",
+        icon: <Building2 size={19} />,
+        adminOnly: true,
+      },
+      {
+        key: "adminPrices",
+        label: "Manage Price List",
+        icon: <Tags size={19} />,
+        adminOnly: true,
+      },
+      {
+        key: "adminTutorials",
+        label: "Manage Tutorials",
+        icon: <PlayCircle size={19} />,
+        adminOnly: true,
+      },
+      {
+        key: "adminWorks",
+        label: "Manage Choice Works",
+        icon: <Briefcase size={19} />,
+        adminOnly: true,
+      },
+      {
+        key: "noticesAdmin",
+        label: "Notice Manager",
+        icon: <Megaphone size={19} />,
+        adminOnly: true,
+      },
+    ],
+  },
+  {
+    title: "My Agent Work",
+    items: [
+      {
+        key: "myEntry",
+        label: "My Takamol Entries",
+        icon: <ClipboardList size={19} />,
+        adminOnly: true,
+      },
+      {
+        key: "myRegistration",
+        label: "My SVP Registrations",
+        icon: <FileText size={19} />,
+        adminOnly: true,
+      },
+      {
+        key: "myPayments",
+        label: "My Payments",
+        icon: <HandCoins size={19} />,
+        adminOnly: true,
+      },
+      {
+        key: "myTransactions",
+        label: "My Transactions",
+        icon: <ArrowLeftRight size={19} />,
+        adminOnly: true,
+      },
+    ],
+  },
+  {
+    title: "Settings",
+    items: [
+      {
+        key: "menus",
+        label: "Menu Manager",
+        icon: <LayoutGrid size={19} />,
+        adminOnly: true,
+      },
+      {
+        key: "roles",
+        label: "Roles & Permissions",
+        icon: <ShieldCheck size={19} />,
+        adminOnly: true,
+      },
+      {
+        key: "dakbox",
+        label: "DakBox Api",
+        icon: <KeyRound size={19} />,
+        adminOnly: true,
+      },
+    ],
+  },
+];
+
+// ---------- panels ----------
+//
+// The Agent Panel and the Admin Panel are two fully separate workspaces:
+// separate sidebars, separate navigation, separate accent colour. Which
+// one a signed-in user gets is decided by their account role in App —
+// there is no panel switcher anywhere. An agent-role user only ever
+// renders the Agent Panel and never sees an admin surface; an admin only
+// ever renders the Admin Panel, and does their own agent-side work from
+// its "My Agent Work" section. The server enforces the same split:
+// admin-only actions call requireAdmin, and "all" data scopes are
+// honoured only for admin accounts.
+
+function PanelShell({
+  variant,
+  token,
+  user,
+  stats,
+  notices,
+  sections,
+  view,
+  onNavigate,
+  onLogout,
+  children,
+}: {
+  variant: "agent" | "admin";
+  token: string;
+  user: SessionUser;
+  stats: Stats;
+  notices: Bootstrap["notices"];
+  sections: { title: string; items: NavItem[] }[];
+  view: ViewKey;
+  onNavigate: (key: ViewKey) => void;
+  onLogout: () => void;
+  children: ReactNode;
+}) {
+  const adminPanel = variant === "admin";
+  const [drawer, setDrawer] = useState(false);
+  const [bellOpen, setBellOpen] = useState(false);
+  const [closedSections, setClosedSections] = useState<string[]>([]);
+
+  const go = (key: ViewKey) => {
+    onNavigate(key);
+    setDrawer(false);
+  };
+
+  const sidebar = (
+    <div className="flex h-full flex-col bg-white">
+      <div className="flex items-center justify-between px-5 pb-2 pt-5">
+        <p className="text-[24px] font-black tracking-tight text-[var(--text)]">
+          Takamol <span className="text-[var(--accent)]">SVP</span>
+        </p>
+        <button
+          type="button"
+          aria-label="Close menu"
+          className="rounded-lg p-1.5 text-[var(--dim)] hover:bg-[var(--surface-soft)] lg:hidden"
+          onClick={() => setDrawer(false)}
+        >
+          <X size={20} />
+        </button>
+      </div>
+
+      <div
+        className={`mx-4 mb-2 flex items-center gap-3 rounded-2xl px-3.5 py-3 ${
+          adminPanel ? "bg-[var(--teal-deep-soft)]" : "bg-[var(--amber-soft)]"
+        }`}
+      >
+        <span
+          className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-lg font-black ${
+            adminPanel
+              ? "bg-[var(--teal-deep)] text-white"
+              : "bg-[var(--amber)] text-[#231a00]"
+          }`}
+        >
+          {initial(user.name)}
+        </span>
+        <div className="min-w-0">
+          <p className="truncate text-[15px] font-black text-[var(--text)]">
+            {user.name}
+          </p>
+          <p className="flex items-center gap-1.5 text-[13px] font-bold text-[var(--dim)]">
+            <span className="h-2 w-2 rounded-full bg-[var(--green)]" />
+            {adminPanel ? "Admin" : "Active Agent"}
+          </p>
+        </div>
+      </div>
+
+      <p
+        className={`mx-4 mb-3 rounded-xl px-3 py-2 text-[12px] font-bold leading-snug ${
+          adminPanel
+            ? "bg-[var(--teal-deep)] text-white"
+            : "bg-[var(--surface-soft)] text-[var(--dim)]"
+        }`}
+      >
+        {adminPanel
+          ? "Admin Panel — manage all agents, their work, and everything agents see."
+          : "Agent Panel — your own work only. Admin controls live in the separate Admin Panel."}
+      </p>
+
+      <nav
+        aria-label={adminPanel ? "Admin panel menu" : "Agent panel menu"}
+        className="flex-1 overflow-y-auto px-3 pb-3"
+      >
+        {sections.map((section) => {
+          if (section.items.length === 0) return null;
+          const closed = closedSections.includes(section.title);
+          return (
+            <div key={section.title} className="mt-3">
+              <button
+                type="button"
+                aria-expanded={!closed}
+                onClick={() =>
+                  setClosedSections((prev) =>
+                    closed
+                      ? prev.filter((t) => t !== section.title)
+                      : [...prev, section.title],
+                  )
+                }
+                className="flex w-full items-center justify-between px-2 py-1 text-[11px] font-extrabold uppercase tracking-widest text-[var(--dim)]"
+              >
+                {section.title}
+                <ChevronDown
+                  size={14}
+                  className={`transition ${closed ? "-rotate-90" : ""}`}
+                />
+              </button>
+              {!closed
+                ? section.items.map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      aria-current={view === item.key ? "page" : undefined}
+                      onClick={() => go(item.key)}
+                      className={`mt-0.5 flex w-full items-center gap-3 rounded-full px-3.5 py-2.5 text-left text-[15px] font-bold transition ${
+                        view === item.key
+                          ? adminPanel
+                            ? "bg-[var(--teal-deep)] text-white shadow-sm"
+                            : "bg-[var(--amber)] text-[#231a00] shadow-sm"
+                          : "text-[#43564e] hover:bg-[var(--surface-soft)]"
+                      }`}
+                    >
+                      <span className="shrink-0">{item.icon}</span>
+                      {item.label}
+                      {item.key === "adminPayments" ? (
+                        <PendingBadge token={token} />
+                      ) : null}
+                    </button>
+                  ))
+                : null}
+            </div>
+          );
+        })}
+      </nav>
+
+      <div className="border-t border-[var(--border)] p-3">
+        <button
+          type="button"
+          onClick={onLogout}
+          className="flex w-full items-center gap-3 rounded-full px-3.5 py-2.5 text-left text-[15px] font-bold text-[var(--red)] transition hover:bg-red-50"
+        >
+          <LogOut size={19} /> Log Out
+        </button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen bg-[var(--bg)]">
+      {/* desktop sidebar */}
+      <aside className="fixed inset-y-0 left-0 z-30 hidden w-[290px] border-r border-[var(--border)] lg:block">
+        {sidebar}
+      </aside>
+      {/* mobile drawer */}
+      {drawer ? (
+        <div className="fixed inset-0 z-40 lg:hidden">
+          <div
+            className="absolute inset-0 bg-black/35"
+            onClick={() => setDrawer(false)}
+            aria-hidden="true"
+          />
+          <aside className="absolute inset-y-0 left-0 w-[290px] max-w-[85vw] shadow-2xl">
+            {sidebar}
+          </aside>
+        </div>
+      ) : null}
+
+      <div className="lg:pl-[290px]">
+        {/* top bar */}
+        <header className="sticky top-0 z-20 flex items-center gap-3 border-b border-[var(--border)] bg-white/90 px-4 py-3 backdrop-blur pt-safe">
+          <button
+            type="button"
+            aria-label="Open menu"
+            className="rounded-lg p-2 text-[var(--text)] hover:bg-[var(--surface-soft)] lg:hidden"
+            onClick={() => setDrawer(true)}
+          >
+            <MenuIcon size={22} />
+          </button>
+          <span
+            className={`rounded-full px-3 py-1.5 text-[13px] font-black ${
+              adminPanel
+                ? "bg-[var(--teal-deep)] text-white"
+                : "bg-[var(--amber-soft)] text-[#7a5200]"
+            }`}
+          >
+            {adminPanel ? "Admin Panel" : "Agent Panel"}
+          </span>
+          <div className="flex-1" />
+          <span className="flex items-center gap-1.5 rounded-full bg-[var(--amber-soft)] px-3.5 py-1.5 text-sm font-black text-[#7a5200]">
+            <Wallet size={15} /> Balance: {taka(stats.balance)}
+          </span>
+          <div className="relative">
+            <button
+              type="button"
+              aria-label="Notices"
+              aria-expanded={bellOpen}
+              onClick={() => setBellOpen((v) => !v)}
+              className="relative rounded-full p-2 text-[var(--text)] hover:bg-[var(--surface-soft)]"
+            >
+              <Bell size={20} />
+              {notices.length > 0 ? (
+                <span className="absolute right-1 top-1 flex h-4 w-4 items-center justify-center rounded-full bg-[var(--red)] text-[10px] font-black text-white">
+                  {notices.length}
+                </span>
+              ) : null}
+            </button>
+            {bellOpen ? (
+              <div className="absolute right-0 top-12 w-[300px] max-w-[85vw] rounded-2xl bg-white p-3 shadow-xl ring-1 ring-black/5">
+                <p className="mb-2 px-1 text-sm font-black">Notices</p>
+                {notices.length === 0 ? (
+                  <p className="px-1 pb-1 text-sm font-semibold text-[var(--dim)]">
+                    No notices right now.
+                  </p>
+                ) : (
+                  <ul className="max-h-64 space-y-2 overflow-y-auto">
+                    {notices.map((n) => (
+                      <li
+                        key={n.id}
+                        className="rounded-xl bg-[var(--surface-soft)] px-3 py-2 text-sm font-semibold text-[var(--text)]"
+                      >
+                        {n.text}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            ) : null}
+          </div>
+          <button
+            type="button"
+            aria-label="My profile"
+            onClick={() => go("profile")}
+            className="flex h-10 w-10 items-center justify-center rounded-full bg-[#1e2b27] text-[15px] font-black text-white"
+          >
+            {initial(user.name)}
+          </button>
+        </header>
+
+        <main
+          className={`mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 ${
+            notices.length > 0 ? "pb-20" : "pb-10"
+          }`}
+        >
+          {children}
+        </main>
+
+        <p className="pb-6 text-center text-[13px] font-bold text-[var(--dim)]">
+          {adminPanel
+            ? "Takamol SVP — Admin Panel"
+            : "Takamol SVP — Agent Panel"}
+        </p>
+      </div>
+
+      {/* notice ticker */}
+      {notices.length > 0 ? (
+        <div className="fixed inset-x-0 bottom-0 z-30 flex items-stretch bg-white shadow-[0_-2px_16px_rgba(11,110,93,0.12)] lg:left-[290px]">
+          <span className="flex shrink-0 items-center gap-1.5 bg-[var(--amber)] px-3 py-2.5 text-[13px] font-black uppercase tracking-wide text-[#231a00]">
+            <Megaphone size={15} /> Notice
+          </span>
+          <div className="relative flex-1 overflow-hidden">
+            <div className="ticker-track flex h-full w-max items-center gap-10 whitespace-nowrap px-4">
+              {[...notices, ...notices].map((n, i) => (
+                <span
+                  key={`${n.id}-${i}`}
+                  className="text-sm font-bold text-[var(--red)]"
+                >
+                  ⚠ {n.text}
+                </span>
+              ))}
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+// ---------- Agent Panel ----------
+// Rendered only for agent-role accounts. Shows the signed-in agent's own
+// work; shared content (centers, price list, tutorials) is view-only here
+// because it is managed from the Admin Panel.
+
+function AgentPanel({
+  token,
+  boot,
+  onLogout,
+}: {
+  token: string;
+  boot: Bootstrap;
+  onLogout: () => void;
+}) {
+  const { user, stats, notices, agentMenus } = boot;
+  const [view, setView] = useState<ViewKey>("dashboard");
+
+  const sections = AGENT_NAV_SECTIONS.map((section) => ({
+    title: section.title,
+    items: section.items.filter(
+      (item) => !item.menuKey || agentMenus.includes(item.menuKey),
+    ),
+  })).filter((section) => section.items.length > 0);
+
+  return (
+    <PanelShell
+      variant="agent"
+      token={token}
+      user={user}
+      stats={stats}
+      notices={notices}
+      sections={sections}
+      view={view}
+      onNavigate={setView}
+      onLogout={onLogout}
+    >
+      {view === "dashboard" ? (
+        <DashboardHome stats={stats} />
+      ) : view === "centers" ? (
+        <CentersView token={token} manage={false} />
+      ) : view === "prices" ? (
+        <PricesView token={token} manage={false} />
+      ) : view === "tutorial" ? (
+        <TutorialView token={token} />
+      ) : view === "entry" ? (
+        <EntryView token={token} user={user} stats={stats} />
+      ) : view === "registration" ? (
+        <RegistrationView token={token} user={user} />
+      ) : view === "logs" ? (
+        <LogsView token={token} />
+      ) : view === "works" ? (
+        <WorksView token={token} manage={false} />
+      ) : view === "bills" ? (
+        <TransactionsView token={token} billsOnly />
+      ) : view === "payments" ? (
+        <PaymentsView token={token} />
+      ) : view === "transactions" ? (
+        <TransactionsView token={token} billsOnly={false} />
+      ) : view === "cards" ? (
+        <CardsView token={token} />
+      ) : view === "monitor" ? (
+        <MonitorView token={token} user={user} />
+      ) : (
+        <ProfileView token={token} user={user} />
+      )}
+    </PanelShell>
+  );
+}
+
+// ---------- Admin Panel ----------
+// Rendered only for admin-role accounts. Everything the admin manages
+// for agents lives here, plus a "My Agent Work" section for the admin's
+// own entries, registrations and payments — the admin never needs (and
+// never gets) the Agent Panel.
+
+function AdminRolesView({
+  token,
+  agentMenus,
+}: {
+  token: string;
+  agentMenus: string[];
+}) {
+  return (
+    <div>
+      <div className="mb-5 grid gap-4 md:grid-cols-2">
+        <div className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]">
+          <h3 className="flex items-center gap-2 text-[17px] font-black">
+            <ShieldCheck size={19} className="text-[var(--accent)]" />
+            Admin
+          </h3>
+          <p className="mt-2 text-[15px] font-semibold leading-relaxed text-[var(--dim)]">
+            Works only in this Admin Panel: all agents' entries and
+            registrations, payment approvals, balance adjustments, staff
+            accounts, and managing everything agents see — centers, price
+            list, tutorials, choice works and notices. The admin's own
+            agent work is in the My Agent Work section of this panel.
+            Change who is an admin in Staff Users.
+          </p>
+        </div>
+        <div className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,110,93,0.06)]">
+          <h3 className="flex items-center gap-2 text-[17px] font-black">
+            <Users size={19} className="text-[var(--amber)]" />
+            Agent
+          </h3>
+          <p className="mt-2 text-[15px] font-semibold leading-relaxed text-[var(--dim)]">
+            Sees only the separate Agent Panel: their own balance,
+            entries, registrations, bills and payments, plus the price
+            list, centers and tutorials the admin publishes — and only
+            the menus you allow below. Agents never see the Admin Panel
+            or other agents' data.
+          </p>
+        </div>
+      </div>
+      <MenuToggles
+        token={token}
+        agentMenus={agentMenus}
+        title="Roles & Permissions"
+        sub="Agent menu permissions. Admins always keep full access."
+      />
+    </div>
+  );
+}
+
+function AdminPanel({
+  token,
+  boot,
+  onLogout,
+}: {
+  token: string;
+  boot: Bootstrap;
+  onLogout: () => void;
+}) {
+  const { user, stats, notices, agentMenus } = boot;
+  const [view, setView] = useState<ViewKey>("sub");
+
+  return (
+    <PanelShell
+      variant="admin"
+      token={token}
+      user={user}
+      stats={stats}
+      notices={notices}
+      sections={ADMIN_NAV_SECTIONS}
+      view={view}
+      onNavigate={setView}
+      onLogout={onLogout}
+    >
+      {view === "sub" ? (
+        <SubView token={token} />
+      ) : view === "staff" ? (
+        <StaffView token={token} me={user} />
+      ) : view === "adminEntries" ? (
+        <EntryView token={token} user={user} stats={stats} adminPanel />
+      ) : view === "adminRegistrations" ? (
+        <RegistrationView token={token} user={user} adminPanel />
+      ) : view === "adminPayments" ? (
+        <MonitorView token={token} user={user} adminPanel />
+      ) : view === "adminTransactions" ? (
+        <TransactionsView token={token} billsOnly={false} scope="all" />
+      ) : view === "adminCenters" ? (
+        <CentersView token={token} manage />
+      ) : view === "adminPrices" ? (
+        <PricesView token={token} manage />
+      ) : view === "adminTutorials" ? (
+        <TutorialsAdmin token={token} />
+      ) : view === "adminWorks" ? (
+        <WorksView token={token} manage />
+      ) : view === "noticesAdmin" ? (
+        <NoticesPage token={token} />
+      ) : view === "myEntry" ? (
+        <EntryView token={token} user={user} stats={stats} />
+      ) : view === "myRegistration" ? (
+        <RegistrationView token={token} user={user} />
+      ) : view === "myPayments" ? (
+        <PaymentsView token={token} />
+      ) : view === "myTransactions" ? (
+        <TransactionsView token={token} billsOnly={false} />
+      ) : view === "menus" ? (
+        <MenuToggles
+          token={token}
+          agentMenus={agentMenus}
+          title="Menu Manager"
+          sub="Choose which menus agent accounts see in their Agent Panel sidebar."
+        />
+      ) : view === "roles" ? (
+        <AdminRolesView token={token} agentMenus={agentMenus} />
+      ) : view === "dakbox" ? (
+        <DakboxView token={token} />
+      ) : (
+        <ProfileView token={token} user={user} />
+      )}
+    </PanelShell>
+  );
+}
+
+function PendingBadge({ token }: { token: string }) {
+  const q = useQuery({
+    queryKey: ["monitor-payments", token, "all"],
+    queryFn: () => api.listPaymentRequests({ token, scope: "all" }),
+  });
+  const count = (q.data?.requests ?? []).filter(
+    (r) => r.status === "pending",
+  ).length;
+  if (count === 0) return null;
+  return (
+    <span className="ml-auto flex h-5 min-w-5 items-center justify-center rounded-full bg-[var(--red)] px-1 text-[11px] font-black text-white">
+      {count}
+    </span>
+  );
+}
+
+// ---------- root ----------
+
+export function App() {
+  const queryClient = useQueryClient();
+  const [token, setToken] = useState<string | null>(() => {
+    try {
+      return window.localStorage.getItem(TOKEN_KEY);
+    } catch {
+      return null;
+    }
+  });
+
+  const boot = useQuery({
+    queryKey: ["bootstrap", token],
+    queryFn: () => api.getBootstrap({ token: token ?? "" }),
+    enabled: !!token,
+    retry: false,
+  });
+
+  const logout = useMutation({
+    mutationFn: async () =>
+      token ? await api.logout({ token }) : { ok: true as const },
+    onSettled: () => {
+      try {
+        window.localStorage.removeItem(TOKEN_KEY);
+      } catch {
+        /* ignore */
+      }
+      setToken(null);
+      queryClient.clear();
+    },
+  });
+
+  if (!token) {
+    return (
+      <AuthScreen
+        onAuthed={(t) => {
+          try {
+            window.localStorage.setItem(TOKEN_KEY, t);
+          } catch {
+            /* ignore */
+          }
+          setToken(t);
+        }}
+      />
+    );
+  }
+
+  if (boot.isPending) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[var(--bg)] px-4">
+        <p className="text-[16px] font-bold text-[var(--dim)]">
+          Opening your dashboard…
+        </p>
+      </div>
+    );
+  }
+
+  if (boot.isError || !boot.data) {
+    const message =
+      boot.error instanceof Error
+        ? boot.error.message
+        : "Could not open the dashboard.";
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[var(--bg)] px-4">
+        <div className="w-full max-w-sm rounded-3xl bg-white p-6 text-center shadow">
+          <p className="text-lg font-black text-[var(--text)]">
+            Session problem
+          </p>
+          <p className="mt-2 text-[15px] font-semibold text-[var(--dim)]">
+            {message}
+          </p>
+          <button
+            type="button"
+            className="mt-4 w-full rounded-xl bg-[var(--accent)] px-4 py-3 font-black text-white"
+            onClick={() => {
+              try {
+                window.localStorage.removeItem(TOKEN_KEY);
+              } catch {
+                /* ignore */
+              }
+              setToken(null);
+            }}
+          >
+            Back to Login
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // The two panels are fully separate: the account's role decides which
+  // one renders. There is no way to switch between them in the UI.
+  return boot.data.user.role === "admin" ? (
+    <AdminPanel
+      token={token}
+      boot={boot.data}
+      onLogout={() => logout.mutate()}
+    />
+  ) : (
+    <AgentPanel
+      token={token}
+      boot={boot.data}
+      onLogout={() => logout.mutate()}
+    />
+  );
+}

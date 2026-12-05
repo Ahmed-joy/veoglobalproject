@@ -1,0 +1,1908 @@
+// Actions for the Takamol SVP Dashboard.
+//
+// Auth model: users register with name + username + password (salted
+// SHA-256, never stored in plain text). The FIRST account created becomes
+// the admin; later accounts are agents. Login returns a random session
+// token the client keeps and passes back on every call; every action
+// re-validates the token server-side. Admin-only actions check the role.
+//
+// Money model (all BDT integers): an agent's balance changes only through
+// recorded events — approved payment requests (+), Takamol entry fees and
+// completed choice-work bills (−, also counted in Total Billed), admin
+// adjustments and loans. Every movement writes a transactions row, which
+// powers the Transaction Report and Bill Report.
+
+import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
+import { and, desc, eq, sql } from "drizzle-orm";
+import * as schema from "./schema";
+
+type Db = ReturnType<Ctx["db"]>;
+
+// ---------- helpers ----------
+
+function randomHex(bytes: number): string {
+  const buf = new Uint8Array(bytes);
+  crypto.getRandomValues(buf);
+  return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function hashPassword(password: string, salt: string): Promise<string> {
+  const data = new TextEncoder().encode(`${salt}:${password}`);
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  return Array.from(new Uint8Array(digest), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
+type UserRow = typeof schema.users.$inferSelect;
+
+const userShape = z.object({
+  id: z.number(),
+  name: z.string(),
+  username: z.string(),
+  role: z.enum(["admin", "agent"]),
+  status: z.enum(["active", "suspended"]),
+  balance: z.number(),
+  rate: z.number(),
+  loanBalance: z.number(),
+  autoPaymentEnabled: z.boolean(),
+  createdAt: z.string(),
+});
+
+function toUser(u: UserRow): z.infer<typeof userShape> {
+  return {
+    id: u.id,
+    name: u.name,
+    username: u.username,
+    role: u.role,
+    status: u.status,
+    balance: u.balance,
+    rate: u.rate,
+    loanBalance: u.loanBalance,
+    autoPaymentEnabled: u.autoPaymentEnabled === 1,
+    createdAt: u.createdAt.toISOString(),
+  };
+}
+
+async function requireUser(ctx: Ctx, token: string): Promise<UserRow> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.sessions)
+    .where(eq(schema.sessions.token, token))
+    .limit(1);
+  const session = rows[0];
+  if (!session) throw new Error("Session expired. Please log in again.");
+  const users = await db
+    .select()
+    .from(schema.users)
+    .where(eq(schema.users.id, session.userId))
+    .limit(1);
+  const user = users[0];
+  if (!user) throw new Error("Account not found. Please log in again.");
+  if (user.status === "suspended") {
+    throw new Error("This account is suspended. Contact the admin.");
+  }
+  return user;
+}
+
+async function requireAdmin(ctx: Ctx, token: string): Promise<UserRow> {
+  const user = await requireUser(ctx, token);
+  if (user.role !== "admin") throw new Error("Admin access required.");
+  return user;
+}
+
+async function logActivity(
+  db: Db,
+  userId: number,
+  action: string,
+  detail: string,
+) {
+  await db.insert(schema.activityLogs).values({ userId, action, detail });
+}
+
+async function sumTx(
+  db: Db,
+  userId: number,
+  type: string,
+): Promise<number> {
+  const rows = await db
+    .select({
+      total: sql<number>`coalesce(sum(${schema.transactions.amount}), 0)`,
+    })
+    .from(schema.transactions)
+    .where(
+      and(
+        eq(schema.transactions.userId, userId),
+        eq(schema.transactions.type, type),
+      ),
+    );
+  return rows[0]?.total ?? 0;
+}
+
+const statsShape = z.object({
+  balance: z.number(),
+  rate: z.number(),
+  loanBalance: z.number(),
+  totalBilled: z.number(),
+  totalPaid: z.number(),
+  balanceDue: z.number(),
+  paxReady: z.number(),
+  autoPaymentEnabled: z.boolean(),
+  autoPaymentAmount: z.number(),
+  entriesCount: z.number(),
+  registrationsCount: z.number(),
+  lastWork: z.string(),
+});
+
+async function computeStats(
+  db: Db,
+  user: UserRow,
+): Promise<z.infer<typeof statsShape>> {
+  const totalBilled = await sumTx(db, user.id, "bill");
+  const totalPaid = await sumTx(db, user.id, "payment");
+  const autoPaymentAmount = await sumTx(db, user.id, "auto_payment");
+  const regs = await db
+    .select()
+    .from(schema.registrations)
+    .where(eq(schema.registrations.userId, user.id));
+  const entries = await db
+    .select({ total: sql<number>`count(*)` })
+    .from(schema.takamolEntries)
+    .where(eq(schema.takamolEntries.userId, user.id));
+  const claims = await db
+    .select()
+    .from(schema.workClaims)
+    .where(eq(schema.workClaims.userId, user.id))
+    .orderBy(desc(schema.workClaims.id))
+    .limit(1);
+  let lastWork = "No Choice Work yet";
+  const claim = claims[0];
+  if (claim) {
+    const w = await db
+      .select()
+      .from(schema.works)
+      .where(eq(schema.works.id, claim.workId))
+      .limit(1);
+    if (w[0]) lastWork = w[0].title;
+  }
+  return {
+    balance: user.balance,
+    rate: user.rate,
+    loanBalance: user.loanBalance,
+    totalBilled,
+    totalPaid,
+    balanceDue: Math.max(totalBilled - totalPaid, 0),
+    paxReady: regs.filter((r) => r.status === "ready").length,
+    autoPaymentEnabled: user.autoPaymentEnabled === 1,
+    autoPaymentAmount,
+    entriesCount: entries[0]?.total ?? 0,
+    registrationsCount: regs.length,
+    lastWork,
+  };
+}
+
+const tokenArg = z.string().min(10).max(200);
+
+// Menu keys an admin can show/hide for agents (Menu Manager / Roles page).
+export const AGENT_MENU_KEYS = [
+  "centers",
+  "prices",
+  "tutorial",
+  "entry",
+  "registration",
+  "logs",
+  "works",
+  "bills",
+  "payments",
+  "transactions",
+  "cards",
+  "monitor",
+  "sub",
+];
+
+async function getAgentMenus(db: Db): Promise<string[]> {
+  const rows = await db
+    .select()
+    .from(schema.settings)
+    .where(eq(schema.settings.key, "agent_menus"))
+    .limit(1);
+  const raw = rows[0]?.value;
+  if (!raw) return [...AGENT_MENU_KEYS];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((k): k is string => typeof k === "string");
+    }
+  } catch {
+    /* fall through to default */
+  }
+  return [...AGENT_MENU_KEYS];
+}
+
+// ---------- actions ----------
+
+export const Actions = {
+  register: defineAction({
+    description:
+      "Creates a new account (name, username, password). The first account becomes admin, later ones are agents. Returns a session token and the user.",
+    request: z.object({
+      name: z.string().trim().min(2).max(60),
+      username: z
+        .string()
+        .trim()
+        .min(3)
+        .max(30)
+        .regex(/^[a-zA-Z0-9_.-]+$/, "Letters, numbers, dot, dash, underscore only"),
+      password: z.string().min(6).max(72),
+    }),
+    response: z.object({ token: z.string(), user: userShape }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const existing = await db
+        .select()
+        .from(schema.users)
+        .where(eq(schema.users.username, args.username))
+        .limit(1);
+      if (existing[0]) {
+        throw new Error("That username is already taken. Try another one.");
+      }
+      const all = await db
+        .select({ total: sql<number>`count(*)` })
+        .from(schema.users);
+      const isFirst = (all[0]?.total ?? 0) === 0;
+      const salt = randomHex(16);
+      const hash = await hashPassword(args.password, salt);
+      const inserted = await db
+        .insert(schema.users)
+        .values({
+          name: args.name,
+          username: args.username,
+          passwordHash: hash,
+          passwordSalt: salt,
+          role: isFirst ? "admin" : "agent",
+        })
+        .returning();
+      const user = inserted[0];
+      if (!user) throw new Error("Could not create the account. Try again.");
+      const token = randomHex(32);
+      await db.insert(schema.sessions).values({ token, userId: user.id });
+      await logActivity(
+        db,
+        user.id,
+        "Account created",
+        isFirst ? "Admin account" : "Agent account",
+      );
+      ctx.invalidateQueries();
+      return { token, user: toUser(user) };
+    },
+  }),
+
+  login: defineAction({
+    description:
+      "Logs in with username and password. Returns a session token and the user, or an error if the credentials are wrong or the account is suspended.",
+    request: z.object({
+      username: z.string().trim().min(1).max(30),
+      password: z.string().min(1).max(72),
+    }),
+    response: z.object({ token: z.string(), user: userShape }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.users)
+        .where(eq(schema.users.username, args.username))
+        .limit(1);
+      const user = rows[0];
+      if (!user) throw new Error("No account with that username.");
+      const hash = await hashPassword(args.password, user.passwordSalt);
+      if (hash !== user.passwordHash) {
+        throw new Error("Wrong password. Please try again.");
+      }
+      if (user.status === "suspended") {
+        throw new Error("This account is suspended. Contact the admin.");
+      }
+      const token = randomHex(32);
+      await db.insert(schema.sessions).values({ token, userId: user.id });
+      await logActivity(db, user.id, "Logged in", "");
+      return { token, user: toUser(user) };
+    },
+  }),
+
+  logout: defineAction({
+    description: "Logs out by deleting the session token.",
+    request: z.object({ token: tokenArg }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      await db
+        .delete(schema.sessions)
+        .where(eq(schema.sessions.token, args.token));
+      return { ok: true };
+    },
+  }),
+
+  getBootstrap: defineAction({
+    description:
+      "Returns everything the dashboard shell needs for the logged-in user: profile, money stats, active notices, and which menus agents may see.",
+    request: z.object({ token: tokenArg }),
+    response: z.object({
+      user: userShape,
+      stats: statsShape,
+      notices: z.array(z.object({ id: z.number(), text: z.string() })),
+      agentMenus: z.array(z.string()),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const user = await requireUser(ctx, args.token);
+      const stats = await computeStats(db, user);
+      const noticeRows = await db
+        .select()
+        .from(schema.notices)
+        .where(eq(schema.notices.active, 1))
+        .orderBy(desc(schema.notices.id));
+      const agentMenus = await getAgentMenus(db);
+      return {
+        user: toUser(user),
+        stats,
+        notices: noticeRows.map((n) => ({ id: n.id, text: n.text })),
+        agentMenus,
+      };
+    },
+  }),
+
+  changePassword: defineAction({
+    description: "Changes the logged-in user's password after checking the current one.",
+    request: z.object({
+      token: tokenArg,
+      currentPassword: z.string().min(1).max(72),
+      newPassword: z.string().min(6).max(72),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      const user = await requireUser(ctx, args.token);
+      const current = await hashPassword(args.currentPassword, user.passwordSalt);
+      if (current !== user.passwordHash) {
+        throw new Error("Current password is wrong.");
+      }
+      const salt = randomHex(16);
+      const hash = await hashPassword(args.newPassword, salt);
+      await db
+        .update(schema.users)
+        .set({ passwordHash: hash, passwordSalt: salt })
+        .where(eq(schema.users.id, user.id));
+      await logActivity(db, user.id, "Password changed", "");
+      return { ok: true };
+    },
+  }),
+
+  // ---------- Takamol Center ----------
+
+  listCenters: defineAction({
+    description: "Lists Takamol centers (active ones for agents, all for admins).",
+    request: z.object({ token: tokenArg }),
+    response: z.object({
+      centers: z.array(
+        z.object({
+          id: z.number(),
+          name: z.string(),
+          city: z.string(),
+          address: z.string(),
+          active: z.boolean(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const user = await requireUser(ctx, args.token);
+      const rows = await db
+        .select()
+        .from(schema.centers)
+        .orderBy(desc(schema.centers.id));
+      return {
+        centers: rows
+          .filter((c) => user.role === "admin" || c.active === 1)
+          .map((c) => ({
+            id: c.id,
+            name: c.name,
+            city: c.city,
+            address: c.address,
+            active: c.active === 1,
+          })),
+      };
+    },
+  }),
+
+  addCenter: defineAction({
+    description: "Admin: adds a Takamol center.",
+    request: z.object({
+      token: tokenArg,
+      name: z.string().trim().min(2).max(80),
+      city: z.string().trim().max(40),
+      address: z.string().trim().max(160),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = await requireAdmin(ctx, args.token);
+      const inserted = await db
+        .insert(schema.centers)
+        .values({ name: args.name, city: args.city, address: args.address })
+        .returning({ id: schema.centers.id });
+      const row = inserted[0];
+      if (!row) throw new Error("Could not add the center.");
+      await logActivity(db, admin.id, "Center added", args.name);
+      ctx.invalidateQueries();
+      return { id: row.id };
+    },
+  }),
+
+  updateCenter: defineAction({
+    description: "Admin: edits a center or toggles it active/inactive.",
+    request: z.object({
+      token: tokenArg,
+      id: z.number().int().positive(),
+      name: z.string().trim().min(2).max(80),
+      city: z.string().trim().max(40),
+      address: z.string().trim().max(160),
+      active: z.boolean(),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      await requireAdmin(ctx, args.token);
+      await db
+        .update(schema.centers)
+        .set({
+          name: args.name,
+          city: args.city,
+          address: args.address,
+          active: args.active ? 1 : 0,
+        })
+        .where(eq(schema.centers.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  deleteCenter: defineAction({
+    description: "Admin: deletes a center.",
+    request: z.object({ token: tokenArg, id: z.number().int().positive() }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      await requireAdmin(ctx, args.token);
+      await db.delete(schema.centers).where(eq(schema.centers.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  // ---------- Price List ----------
+
+  listPrices: defineAction({
+    description: "Lists the service price list.",
+    request: z.object({ token: tokenArg }),
+    response: z.object({
+      items: z.array(
+        z.object({
+          id: z.number(),
+          service: z.string(),
+          price: z.number(),
+          note: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await requireUser(ctx, args.token);
+      const rows = await db
+        .select()
+        .from(schema.priceItems)
+        .orderBy(desc(schema.priceItems.id));
+      return {
+        items: rows.map((p) => ({
+          id: p.id,
+          service: p.service,
+          price: p.price,
+          note: p.note,
+        })),
+      };
+    },
+  }),
+
+  addPrice: defineAction({
+    description: "Admin: adds a service to the price list.",
+    request: z.object({
+      token: tokenArg,
+      service: z.string().trim().min(2).max(80),
+      price: z.number().int().min(0).max(10000000),
+      note: z.string().trim().max(120),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = await requireAdmin(ctx, args.token);
+      const inserted = await db
+        .insert(schema.priceItems)
+        .values({ service: args.service, price: args.price, note: args.note })
+        .returning({ id: schema.priceItems.id });
+      const row = inserted[0];
+      if (!row) throw new Error("Could not add the price item.");
+      await logActivity(db, admin.id, "Price added", args.service);
+      ctx.invalidateQueries();
+      return { id: row.id };
+    },
+  }),
+
+  updatePrice: defineAction({
+    description: "Admin: edits a price list item.",
+    request: z.object({
+      token: tokenArg,
+      id: z.number().int().positive(),
+      service: z.string().trim().min(2).max(80),
+      price: z.number().int().min(0).max(10000000),
+      note: z.string().trim().max(120),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      await requireAdmin(ctx, args.token);
+      await db
+        .update(schema.priceItems)
+        .set({ service: args.service, price: args.price, note: args.note })
+        .where(eq(schema.priceItems.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  deletePrice: defineAction({
+    description: "Admin: deletes a price list item.",
+    request: z.object({ token: tokenArg, id: z.number().int().positive() }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      await requireAdmin(ctx, args.token);
+      await db
+        .delete(schema.priceItems)
+        .where(eq(schema.priceItems.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  // ---------- Tutorials (managed in the Admin Panel, read by agents) ----------
+
+  listTutorials: defineAction({
+    description:
+      "Lists the tutorials the admin published for agents (title, details, optional link).",
+    request: z.object({ token: tokenArg }),
+    response: z.object({
+      tutorials: z.array(
+        z.object({
+          id: z.number(),
+          title: z.string(),
+          body: z.string(),
+          link: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await requireUser(ctx, args.token);
+      const rows = await db
+        .select()
+        .from(schema.tutorials)
+        .orderBy(desc(schema.tutorials.id));
+      return {
+        tutorials: rows.map((t) => ({
+          id: t.id,
+          title: t.title,
+          body: t.body,
+          link: t.link,
+          createdAt: t.createdAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  addTutorial: defineAction({
+    description: "Admin: publishes a tutorial for agents.",
+    request: z.object({
+      token: tokenArg,
+      title: z.string().trim().min(2).max(120),
+      body: z.string().trim().max(2000),
+      link: z.string().trim().max(300),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = await requireAdmin(ctx, args.token);
+      const inserted = await db
+        .insert(schema.tutorials)
+        .values({ title: args.title, body: args.body, link: args.link })
+        .returning({ id: schema.tutorials.id });
+      const row = inserted[0];
+      if (!row) throw new Error("Could not add the tutorial.");
+      await logActivity(db, admin.id, "Tutorial added", args.title);
+      ctx.invalidateQueries();
+      return { id: row.id };
+    },
+  }),
+
+  updateTutorial: defineAction({
+    description: "Admin: edits a tutorial.",
+    request: z.object({
+      token: tokenArg,
+      id: z.number().int().positive(),
+      title: z.string().trim().min(2).max(120),
+      body: z.string().trim().max(2000),
+      link: z.string().trim().max(300),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      await requireAdmin(ctx, args.token);
+      await db
+        .update(schema.tutorials)
+        .set({ title: args.title, body: args.body, link: args.link })
+        .where(eq(schema.tutorials.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  deleteTutorial: defineAction({
+    description: "Admin: deletes a tutorial.",
+    request: z.object({ token: tokenArg, id: z.number().int().positive() }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      await requireAdmin(ctx, args.token);
+      await db
+        .delete(schema.tutorials)
+        .where(eq(schema.tutorials.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  // ---------- Takamol Entry ----------
+
+  createEntry: defineAction({
+    description:
+      "Creates a Takamol entry for a candidate. The agent's rate is charged as the entry fee: balance decreases and a bill transaction is recorded.",
+    request: z.object({
+      token: tokenArg,
+      candidateName: z.string().trim().min(2).max(80),
+      passportNo: z.string().trim().min(4).max(20),
+      occupation: z.string().trim().max(60),
+      center: z.string().trim().max(80),
+      phone: z.string().trim().max(20),
+    }),
+    response: z.object({ id: z.number(), fee: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const user = await requireUser(ctx, args.token);
+      const fee = user.rate;
+      const inserted = await db
+        .insert(schema.takamolEntries)
+        .values({
+          userId: user.id,
+          candidateName: args.candidateName,
+          passportNo: args.passportNo.toUpperCase(),
+          occupation: args.occupation,
+          center: args.center,
+          phone: args.phone,
+          fee,
+        })
+        .returning({ id: schema.takamolEntries.id });
+      const row = inserted[0];
+      if (!row) throw new Error("Could not save the entry.");
+      if (fee > 0) {
+        await db
+          .update(schema.users)
+          .set({ balance: user.balance - fee })
+          .where(eq(schema.users.id, user.id));
+        await db.insert(schema.transactions).values({
+          userId: user.id,
+          type: "bill",
+          amount: fee,
+          note: `Takamol entry fee — ${args.candidateName}`,
+        });
+      }
+      await logActivity(
+        db,
+        user.id,
+        "Takamol entry created",
+        `${args.candidateName} (${args.passportNo.toUpperCase()})`,
+      );
+      ctx.invalidateQueries();
+      return { id: row.id, fee };
+    },
+  }),
+
+  listEntries: defineAction({
+    description:
+      "Lists Takamol entries. Scope 'mine' (default) returns the caller's own entries — the Agent Dashboard view; scope 'all' (admin only) returns every agent's entries — the Admin Panel view.",
+    request: z.object({
+      token: tokenArg,
+      scope: z.enum(["mine", "all"]).default("mine"),
+    }),
+    response: z.object({
+      entries: z.array(
+        z.object({
+          id: z.number(),
+          agentName: z.string(),
+          candidateName: z.string(),
+          passportNo: z.string(),
+          occupation: z.string(),
+          center: z.string(),
+          phone: z.string(),
+          fee: z.number(),
+          status: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const user = await requireUser(ctx, args.token);
+      const rows =
+        user.role === "admin" && args.scope === "all"
+          ? await db
+              .select()
+              .from(schema.takamolEntries)
+              .orderBy(desc(schema.takamolEntries.id))
+              .limit(200)
+          : await db
+              .select()
+              .from(schema.takamolEntries)
+              .where(eq(schema.takamolEntries.userId, user.id))
+              .orderBy(desc(schema.takamolEntries.id))
+              .limit(200);
+      const userRows = await db.select().from(schema.users);
+      const nameById = new Map(userRows.map((u) => [u.id, u.name]));
+      return {
+        entries: rows.map((e) => ({
+          id: e.id,
+          agentName: nameById.get(e.userId) ?? "",
+          candidateName: e.candidateName,
+          passportNo: e.passportNo,
+          occupation: e.occupation,
+          center: e.center,
+          phone: e.phone,
+          fee: e.fee,
+          status: e.status,
+          createdAt: e.createdAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  updateEntryStatus: defineAction({
+    description: "Admin: updates the status of a Takamol entry.",
+    request: z.object({
+      token: tokenArg,
+      id: z.number().int().positive(),
+      status: z.enum(["submitted", "processing", "done", "rejected"]),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      await requireAdmin(ctx, args.token);
+      await db
+        .update(schema.takamolEntries)
+        .set({ status: args.status })
+        .where(eq(schema.takamolEntries.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  // ---------- SVP Registration ----------
+
+  createRegistration: defineAction({
+    description:
+      "Creates an SVP registration for a candidate. Generates the DakBox-style email from the passport number; a Confirmation ID is issued when an admin completes it.",
+    request: z.object({
+      token: tokenArg,
+      candidateName: z.string().trim().min(2).max(80),
+      passportNo: z.string().trim().min(4).max(20),
+      nationality: z.string().trim().min(2).max(40),
+      occupation: z.string().trim().max(60),
+    }),
+    response: z.object({ id: z.number(), email: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const user = await requireUser(ctx, args.token);
+      const passport = args.passportNo.toUpperCase();
+      const email = `${passport.toLowerCase()}@dakbox.net`;
+      const inserted = await db
+        .insert(schema.registrations)
+        .values({
+          userId: user.id,
+          candidateName: args.candidateName,
+          passportNo: passport,
+          nationality: args.nationality,
+          occupation: args.occupation,
+          email,
+        })
+        .returning({ id: schema.registrations.id });
+      const row = inserted[0];
+      if (!row) throw new Error("Could not save the registration.");
+      await logActivity(
+        db,
+        user.id,
+        "SVP registration created",
+        `${args.candidateName} (${passport})`,
+      );
+      ctx.invalidateQueries();
+      return { id: row.id, email };
+    },
+  }),
+
+  listRegistrations: defineAction({
+    description:
+      "Lists SVP registrations. Scope 'mine' (default) returns the caller's own — the Agent Dashboard view; scope 'all' (admin only) returns every agent's — the Admin Panel view.",
+    request: z.object({
+      token: tokenArg,
+      scope: z.enum(["mine", "all"]).default("mine"),
+    }),
+    response: z.object({
+      registrations: z.array(
+        z.object({
+          id: z.number(),
+          agentName: z.string(),
+          candidateName: z.string(),
+          passportNo: z.string(),
+          nationality: z.string(),
+          occupation: z.string(),
+          email: z.string(),
+          status: z.string(),
+          confirmationId: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const user = await requireUser(ctx, args.token);
+      const rows =
+        user.role === "admin" && args.scope === "all"
+          ? await db
+              .select()
+              .from(schema.registrations)
+              .orderBy(desc(schema.registrations.id))
+              .limit(200)
+          : await db
+              .select()
+              .from(schema.registrations)
+              .where(eq(schema.registrations.userId, user.id))
+              .orderBy(desc(schema.registrations.id))
+              .limit(200);
+      const userRows = await db.select().from(schema.users);
+      const nameById = new Map(userRows.map((u) => [u.id, u.name]));
+      return {
+        registrations: rows.map((r) => ({
+          id: r.id,
+          agentName: nameById.get(r.userId) ?? "",
+          candidateName: r.candidateName,
+          passportNo: r.passportNo,
+          nationality: r.nationality,
+          occupation: r.occupation,
+          email: r.email,
+          status: r.status,
+          confirmationId: r.confirmationId,
+          createdAt: r.createdAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  updateRegistrationStatus: defineAction({
+    description:
+      "Admin: moves an SVP registration through processing → ready → completed (issues a Confirmation ID) or rejected.",
+    request: z.object({
+      token: tokenArg,
+      id: z.number().int().positive(),
+      status: z.enum(["processing", "ready", "completed", "rejected"]),
+    }),
+    response: z.object({ ok: z.literal(true), confirmationId: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = await requireAdmin(ctx, args.token);
+      const rows = await db
+        .select()
+        .from(schema.registrations)
+        .where(eq(schema.registrations.id, args.id))
+        .limit(1);
+      const reg = rows[0];
+      if (!reg) throw new Error("Registration not found.");
+      let confirmationId = reg.confirmationId;
+      if (args.status === "completed" && !confirmationId) {
+        confirmationId = `SVP-${randomHex(4).toUpperCase()}`;
+      }
+      await db
+        .update(schema.registrations)
+        .set({ status: args.status, confirmationId })
+        .where(eq(schema.registrations.id, args.id));
+      await logActivity(
+        db,
+        admin.id,
+        "Registration updated",
+        `${reg.candidateName} → ${args.status}`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true as const, confirmationId };
+    },
+  }),
+
+  // ---------- My Logs ----------
+
+  listLogs: defineAction({
+    description: "Lists the logged-in user's activity log, newest first.",
+    request: z.object({ token: tokenArg }),
+    response: z.object({
+      logs: z.array(
+        z.object({
+          id: z.number(),
+          action: z.string(),
+          detail: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const user = await requireUser(ctx, args.token);
+      const rows = await db
+        .select()
+        .from(schema.activityLogs)
+        .where(eq(schema.activityLogs.userId, user.id))
+        .orderBy(desc(schema.activityLogs.id))
+        .limit(100);
+      return {
+        logs: rows.map((l) => ({
+          id: l.id,
+          action: l.action,
+          detail: l.detail,
+          createdAt: l.createdAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  // ---------- Choice Works ----------
+
+  listWorks: defineAction({
+    description:
+      "Lists choice works with remaining slots and the logged-in user's claim state.",
+    request: z.object({ token: tokenArg }),
+    response: z.object({
+      works: z.array(
+        z.object({
+          id: z.number(),
+          title: z.string(),
+          center: z.string(),
+          rate: z.number(),
+          slots: z.number(),
+          taken: z.number(),
+          status: z.string(),
+          myClaim: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const user = await requireUser(ctx, args.token);
+      const rows = await db
+        .select()
+        .from(schema.works)
+        .orderBy(desc(schema.works.id));
+      const claims = await db.select().from(schema.workClaims);
+      return {
+        works: rows.map((w) => {
+          const forWork = claims.filter((c) => c.workId === w.id);
+          const mine = forWork.find((c) => c.userId === user.id);
+          return {
+            id: w.id,
+            title: w.title,
+            center: w.center,
+            rate: w.rate,
+            slots: w.slots,
+            taken: forWork.length,
+            status: w.status,
+            myClaim: mine ? mine.status : "",
+          };
+        }),
+      };
+    },
+  }),
+
+  addWork: defineAction({
+    description: "Admin: publishes a choice work agents can claim.",
+    request: z.object({
+      token: tokenArg,
+      title: z.string().trim().min(2).max(80),
+      center: z.string().trim().max(80),
+      rate: z.number().int().min(0).max(1000000),
+      slots: z.number().int().min(1).max(1000),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = await requireAdmin(ctx, args.token);
+      const inserted = await db
+        .insert(schema.works)
+        .values({
+          title: args.title,
+          center: args.center,
+          rate: args.rate,
+          slots: args.slots,
+        })
+        .returning({ id: schema.works.id });
+      const row = inserted[0];
+      if (!row) throw new Error("Could not publish the work.");
+      await logActivity(db, admin.id, "Choice work published", args.title);
+      ctx.invalidateQueries();
+      return { id: row.id };
+    },
+  }),
+
+  setWorkStatus: defineAction({
+    description: "Admin: opens or closes a choice work.",
+    request: z.object({
+      token: tokenArg,
+      id: z.number().int().positive(),
+      status: z.enum(["open", "closed"]),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      await requireAdmin(ctx, args.token);
+      await db
+        .update(schema.works)
+        .set({ status: args.status })
+        .where(eq(schema.works.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  deleteWork: defineAction({
+    description: "Admin: deletes a choice work that has no claims.",
+    request: z.object({ token: tokenArg, id: z.number().int().positive() }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      await requireAdmin(ctx, args.token);
+      const claims = await db
+        .select()
+        .from(schema.workClaims)
+        .where(eq(schema.workClaims.workId, args.id));
+      if (claims.length > 0) {
+        throw new Error("This work already has claims and cannot be deleted. Close it instead.");
+      }
+      await db.delete(schema.works).where(eq(schema.works.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  claimWork: defineAction({
+    description: "Claims one slot of an open choice work for the logged-in agent.",
+    request: z.object({ token: tokenArg, workId: z.number().int().positive() }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const user = await requireUser(ctx, args.token);
+      const rows = await db
+        .select()
+        .from(schema.works)
+        .where(eq(schema.works.id, args.workId))
+        .limit(1);
+      const work = rows[0];
+      if (!work) throw new Error("Work not found.");
+      if (work.status !== "open") throw new Error("This work is closed.");
+      const claims = await db
+        .select()
+        .from(schema.workClaims)
+        .where(eq(schema.workClaims.workId, work.id));
+      if (claims.some((c) => c.userId === user.id)) {
+        throw new Error("You already claimed this work.");
+      }
+      if (claims.length >= work.slots) {
+        throw new Error("All slots for this work are taken.");
+      }
+      const inserted = await db
+        .insert(schema.workClaims)
+        .values({ workId: work.id, userId: user.id })
+        .returning({ id: schema.workClaims.id });
+      const row = inserted[0];
+      if (!row) throw new Error("Could not claim the work.");
+      await logActivity(db, user.id, "Choice work claimed", work.title);
+      ctx.invalidateQueries();
+      return { id: row.id };
+    },
+  }),
+
+  completeWork: defineAction({
+    description:
+      "Marks the agent's claimed work as completed and bills the work rate: balance decreases and a bill transaction is recorded.",
+    request: z.object({ token: tokenArg, workId: z.number().int().positive() }),
+    response: z.object({ ok: z.literal(true), billed: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const user = await requireUser(ctx, args.token);
+      const claims = await db
+        .select()
+        .from(schema.workClaims)
+        .where(
+          and(
+            eq(schema.workClaims.workId, args.workId),
+            eq(schema.workClaims.userId, user.id),
+          ),
+        )
+        .limit(1);
+      const claim = claims[0];
+      if (!claim) throw new Error("You have not claimed this work.");
+      if (claim.status === "completed") {
+        throw new Error("This work is already completed.");
+      }
+      const works = await db
+        .select()
+        .from(schema.works)
+        .where(eq(schema.works.id, args.workId))
+        .limit(1);
+      const work = works[0];
+      if (!work) throw new Error("Work not found.");
+      await db
+        .update(schema.workClaims)
+        .set({ status: "completed", billedAmount: work.rate })
+        .where(eq(schema.workClaims.id, claim.id));
+      if (work.rate > 0) {
+        await db
+          .update(schema.users)
+          .set({ balance: user.balance - work.rate })
+          .where(eq(schema.users.id, user.id));
+        await db.insert(schema.transactions).values({
+          userId: user.id,
+          type: "bill",
+          amount: work.rate,
+          note: `Choice work bill — ${work.title}`,
+        });
+      }
+      await logActivity(db, user.id, "Choice work completed", work.title);
+      ctx.invalidateQueries();
+      return { ok: true as const, billed: work.rate };
+    },
+  }),
+
+  // ---------- Payments & transactions ----------
+
+  createPaymentRequest: defineAction({
+    description:
+      "Submits a balance top-up request (bKash/Nagad/bank) for admin approval.",
+    request: z.object({
+      token: tokenArg,
+      amount: z.number().int().min(10).max(10000000),
+      method: z.enum(["bKash", "Nagad", "Bank", "Cash"]),
+      txnId: z.string().trim().max(40),
+      note: z.string().trim().max(160),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const user = await requireUser(ctx, args.token);
+      const inserted = await db
+        .insert(schema.paymentRequests)
+        .values({
+          userId: user.id,
+          amount: args.amount,
+          method: args.method,
+          txnId: args.txnId,
+          note: args.note,
+        })
+        .returning({ id: schema.paymentRequests.id });
+      const row = inserted[0];
+      if (!row) throw new Error("Could not submit the request.");
+      await logActivity(
+        db,
+        user.id,
+        "Payment requested",
+        `৳${args.amount} via ${args.method}`,
+      );
+      ctx.invalidateQueries();
+      return { id: row.id };
+    },
+  }),
+
+  listPaymentRequests: defineAction({
+    description:
+      "Lists payment requests. Scope 'mine' (default) returns the caller's own; scope 'all' (admin only) returns every agent's requests for the Admin Panel Payment Monitor.",
+    request: z.object({
+      token: tokenArg,
+      scope: z.enum(["mine", "all"]).default("mine"),
+    }),
+    response: z.object({
+      requests: z.array(
+        z.object({
+          id: z.number(),
+          agentName: z.string(),
+          amount: z.number(),
+          method: z.string(),
+          txnId: z.string(),
+          note: z.string(),
+          status: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const user = await requireUser(ctx, args.token);
+      const rows =
+        user.role === "admin" && args.scope === "all"
+          ? await db
+              .select()
+              .from(schema.paymentRequests)
+              .orderBy(desc(schema.paymentRequests.id))
+              .limit(200)
+          : await db
+              .select()
+              .from(schema.paymentRequests)
+              .where(eq(schema.paymentRequests.userId, user.id))
+              .orderBy(desc(schema.paymentRequests.id))
+              .limit(200);
+      const userRows = await db.select().from(schema.users);
+      const nameById = new Map(userRows.map((u) => [u.id, u.name]));
+      return {
+        requests: rows.map((r) => ({
+          id: r.id,
+          agentName: nameById.get(r.userId) ?? "",
+          amount: r.amount,
+          method: r.method,
+          txnId: r.txnId,
+          note: r.note,
+          status: r.status,
+          createdAt: r.createdAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  decidePaymentRequest: defineAction({
+    description:
+      "Admin: approves a payment request (credits the agent's balance and records a payment transaction) or rejects it.",
+    request: z.object({
+      token: tokenArg,
+      id: z.number().int().positive(),
+      decision: z.enum(["approved", "rejected"]),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      const admin = await requireAdmin(ctx, args.token);
+      const rows = await db
+        .select()
+        .from(schema.paymentRequests)
+        .where(eq(schema.paymentRequests.id, args.id))
+        .limit(1);
+      const req = rows[0];
+      if (!req) throw new Error("Request not found.");
+      if (req.status !== "pending") {
+        throw new Error("This request was already decided.");
+      }
+      await db
+        .update(schema.paymentRequests)
+        .set({ status: args.decision })
+        .where(eq(schema.paymentRequests.id, args.id));
+      if (args.decision === "approved") {
+        const owners = await db
+          .select()
+          .from(schema.users)
+          .where(eq(schema.users.id, req.userId))
+          .limit(1);
+        const owner = owners[0];
+        if (owner) {
+          await db
+            .update(schema.users)
+            .set({ balance: owner.balance + req.amount })
+            .where(eq(schema.users.id, owner.id));
+        }
+        await db.insert(schema.transactions).values({
+          userId: req.userId,
+          type: "payment",
+          amount: req.amount,
+          note: `${req.method} payment approved${req.txnId ? ` (Txn ${req.txnId})` : ""}`,
+        });
+      }
+      await logActivity(
+        db,
+        admin.id,
+        `Payment ${args.decision}`,
+        `Request #${req.id} — ৳${req.amount}`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  listTransactions: defineAction({
+    description:
+      "Lists transactions for the Transaction Report / Bill Report. Scope 'mine' (default) returns the caller's own; scope 'all' (admin only) returns every agent's transactions for the Admin Panel.",
+    request: z.object({
+      token: tokenArg,
+      type: z.enum(["all", "bill", "payment", "loan", "adjustment", "auto_payment"]).default("all"),
+      scope: z.enum(["mine", "all"]).default("mine"),
+    }),
+    response: z.object({
+      transactions: z.array(
+        z.object({
+          id: z.number(),
+          agentName: z.string(),
+          type: z.string(),
+          amount: z.number(),
+          note: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const user = await requireUser(ctx, args.token);
+      let rows: (typeof schema.transactions.$inferSelect)[];
+      if (user.role === "admin" && args.scope === "all") {
+        rows = await db
+          .select()
+          .from(schema.transactions)
+          .orderBy(desc(schema.transactions.id))
+          .limit(300);
+      } else {
+        rows = await db
+          .select()
+          .from(schema.transactions)
+          .where(eq(schema.transactions.userId, user.id))
+          .orderBy(desc(schema.transactions.id))
+          .limit(300);
+      }
+      const userRows = await db.select().from(schema.users);
+      const nameById = new Map(userRows.map((u) => [u.id, u.name]));
+      return {
+        transactions: rows
+          .filter((t) => args.type === "all" || t.type === args.type)
+          .map((t) => ({
+            id: t.id,
+            agentName: nameById.get(t.userId) ?? "",
+            type: t.type,
+            amount: t.amount,
+            note: t.note,
+            createdAt: t.createdAt.toISOString(),
+          })),
+      };
+    },
+  }),
+
+  // ---------- Card Management / Auto Payment ----------
+
+  listCards: defineAction({
+    description: "Lists the logged-in user's saved payment cards (label and last 4 digits only).",
+    request: z.object({ token: tokenArg }),
+    response: z.object({
+      cards: z.array(
+        z.object({ id: z.number(), label: z.string(), last4: z.string() }),
+      ),
+      autoPaymentEnabled: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const user = await requireUser(ctx, args.token);
+      const rows = await db
+        .select()
+        .from(schema.cards)
+        .where(eq(schema.cards.userId, user.id))
+        .orderBy(desc(schema.cards.id));
+      return {
+        cards: rows.map((c) => ({ id: c.id, label: c.label, last4: c.last4 })),
+        autoPaymentEnabled: user.autoPaymentEnabled === 1,
+      };
+    },
+  }),
+
+  addCard: defineAction({
+    description:
+      "Saves a payment card for SVP auto payment. Only the label and last 4 digits are stored — never the full number.",
+    request: z.object({
+      token: tokenArg,
+      label: z.string().trim().min(2).max(40),
+      cardNumber: z
+        .string()
+        .trim()
+        .regex(/^\d{12,19}$/, "Enter the card number digits (12–19)"),
+    }),
+    response: z.object({ id: z.number(), last4: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const user = await requireUser(ctx, args.token);
+      const last4 = args.cardNumber.slice(-4);
+      const inserted = await db
+        .insert(schema.cards)
+        .values({ userId: user.id, label: args.label, last4 })
+        .returning({ id: schema.cards.id });
+      const row = inserted[0];
+      if (!row) throw new Error("Could not save the card.");
+      await logActivity(db, user.id, "Card added", `${args.label} •••• ${last4}`);
+      ctx.invalidateQueries();
+      return { id: row.id, last4 };
+    },
+  }),
+
+  deleteCard: defineAction({
+    description: "Deletes one of the logged-in user's saved cards.",
+    request: z.object({ token: tokenArg, id: z.number().int().positive() }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      const user = await requireUser(ctx, args.token);
+      await db
+        .delete(schema.cards)
+        .where(
+          and(
+            eq(schema.cards.id, args.id),
+            eq(schema.cards.userId, user.id),
+          ),
+        );
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  setAutoPayment: defineAction({
+    description: "Turns SVP auto payment on or off for the logged-in user.",
+    request: z.object({ token: tokenArg, enabled: z.boolean() }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      const user = await requireUser(ctx, args.token);
+      await db
+        .update(schema.users)
+        .set({ autoPaymentEnabled: args.enabled ? 1 : 0 })
+        .where(eq(schema.users.id, user.id));
+      await logActivity(
+        db,
+        user.id,
+        args.enabled ? "Auto payment enabled" : "Auto payment disabled",
+        "",
+      );
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  // ---------- Notices (admin) ----------
+
+  listAllNotices: defineAction({
+    description: "Admin: lists all notices including inactive ones.",
+    request: z.object({ token: tokenArg }),
+    response: z.object({
+      notices: z.array(
+        z.object({ id: z.number(), text: z.string(), active: z.boolean() }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await requireAdmin(ctx, args.token);
+      const rows = await db
+        .select()
+        .from(schema.notices)
+        .orderBy(desc(schema.notices.id));
+      return {
+        notices: rows.map((n) => ({
+          id: n.id,
+          text: n.text,
+          active: n.active === 1,
+        })),
+      };
+    },
+  }),
+
+  addNotice: defineAction({
+    description: "Admin: publishes a notice to the dashboard ticker.",
+    request: z.object({
+      token: tokenArg,
+      text: z.string().trim().min(3).max(300),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await requireAdmin(ctx, args.token);
+      const inserted = await db
+        .insert(schema.notices)
+        .values({ text: args.text })
+        .returning({ id: schema.notices.id });
+      const row = inserted[0];
+      if (!row) throw new Error("Could not publish the notice.");
+      ctx.invalidateQueries();
+      return { id: row.id };
+    },
+  }),
+
+  setNoticeActive: defineAction({
+    description: "Admin: shows or hides a notice.",
+    request: z.object({
+      token: tokenArg,
+      id: z.number().int().positive(),
+      active: z.boolean(),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      await requireAdmin(ctx, args.token);
+      await db
+        .update(schema.notices)
+        .set({ active: args.active ? 1 : 0 })
+        .where(eq(schema.notices.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  deleteNotice: defineAction({
+    description: "Admin: deletes a notice.",
+    request: z.object({ token: tokenArg, id: z.number().int().positive() }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      await requireAdmin(ctx, args.token);
+      await db.delete(schema.notices).where(eq(schema.notices.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  // ---------- User Management (admin) ----------
+
+  listUsers: defineAction({
+    description: "Admin: lists all accounts with role, status, balance, rate and loan.",
+    request: z.object({ token: tokenArg }),
+    response: z.object({ users: z.array(userShape) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await requireAdmin(ctx, args.token);
+      const rows = await db
+        .select()
+        .from(schema.users)
+        .orderBy(desc(schema.users.id));
+      return { users: rows.map(toUser) };
+    },
+  }),
+
+  createStaffUser: defineAction({
+    description: "Admin: creates a staff/agent account directly with a chosen role.",
+    request: z.object({
+      token: tokenArg,
+      name: z.string().trim().min(2).max(60),
+      username: z
+        .string()
+        .trim()
+        .min(3)
+        .max(30)
+        .regex(/^[a-zA-Z0-9_.-]+$/, "Letters, numbers, dot, dash, underscore only"),
+      password: z.string().min(6).max(72),
+      role: z.enum(["admin", "agent"]),
+      rate: z.number().int().min(0).max(1000000),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = await requireAdmin(ctx, args.token);
+      const existing = await db
+        .select()
+        .from(schema.users)
+        .where(eq(schema.users.username, args.username))
+        .limit(1);
+      if (existing[0]) throw new Error("That username is already taken.");
+      const salt = randomHex(16);
+      const hash = await hashPassword(args.password, salt);
+      const inserted = await db
+        .insert(schema.users)
+        .values({
+          name: args.name,
+          username: args.username,
+          passwordHash: hash,
+          passwordSalt: salt,
+          role: args.role,
+          rate: args.rate,
+        })
+        .returning({ id: schema.users.id });
+      const row = inserted[0];
+      if (!row) throw new Error("Could not create the account.");
+      await logActivity(db, admin.id, "Staff account created", args.username);
+      ctx.invalidateQueries();
+      return { id: row.id };
+    },
+  }),
+
+  updateUser: defineAction({
+    description: "Admin: edits an account's name, role, status, rate or loan balance.",
+    request: z.object({
+      token: tokenArg,
+      userId: z.number().int().positive(),
+      name: z.string().trim().min(2).max(60),
+      role: z.enum(["admin", "agent"]),
+      status: z.enum(["active", "suspended"]),
+      rate: z.number().int().min(0).max(1000000),
+      loanBalance: z.number().int().min(0).max(100000000),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      const admin = await requireAdmin(ctx, args.token);
+      if (args.userId === admin.id && args.status === "suspended") {
+        throw new Error("You cannot suspend your own account.");
+      }
+      if (args.userId === admin.id && args.role !== "admin") {
+        throw new Error("You cannot remove your own admin role.");
+      }
+      await db
+        .update(schema.users)
+        .set({
+          name: args.name,
+          role: args.role,
+          status: args.status,
+          rate: args.rate,
+          loanBalance: args.loanBalance,
+        })
+        .where(eq(schema.users.id, args.userId));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  adjustBalance: defineAction({
+    description:
+      "Admin: adjusts an agent's balance by a signed amount and records it as a transaction (payment, loan, adjustment or SVP auto payment).",
+    request: z.object({
+      token: tokenArg,
+      userId: z.number().int().positive(),
+      amount: z.number().int().min(-10000000).max(10000000),
+      kind: z.enum(["payment", "loan", "adjustment", "auto_payment"]),
+      note: z.string().trim().max(160),
+    }),
+    response: z.object({ ok: z.literal(true), balance: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const admin = await requireAdmin(ctx, args.token);
+      if (args.amount === 0) throw new Error("Amount cannot be zero.");
+      const rows = await db
+        .select()
+        .from(schema.users)
+        .where(eq(schema.users.id, args.userId))
+        .limit(1);
+      const target = rows[0];
+      if (!target) throw new Error("Account not found.");
+      const balance = target.balance + args.amount;
+      const loanBalance =
+        args.kind === "loan"
+          ? Math.max(target.loanBalance + args.amount, 0)
+          : target.loanBalance;
+      await db
+        .update(schema.users)
+        .set({ balance, loanBalance })
+        .where(eq(schema.users.id, target.id));
+      await db.insert(schema.transactions).values({
+        userId: target.id,
+        type: args.kind,
+        amount: Math.abs(args.amount),
+        note:
+          args.note ||
+          (args.amount >= 0 ? "Balance added by admin" : "Balance deducted by admin"),
+      });
+      await logActivity(
+        db,
+        admin.id,
+        "Balance adjusted",
+        `${target.name}: ${args.amount >= 0 ? "+" : ""}${args.amount} (${args.kind})`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true as const, balance };
+    },
+  }),
+
+  resetUserPassword: defineAction({
+    description: "Admin: sets a new password for an account.",
+    request: z.object({
+      token: tokenArg,
+      userId: z.number().int().positive(),
+      newPassword: z.string().min(6).max(72),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      await requireAdmin(ctx, args.token);
+      const salt = randomHex(16);
+      const hash = await hashPassword(args.newPassword, salt);
+      await db
+        .update(schema.users)
+        .set({ passwordHash: hash, passwordSalt: salt })
+        .where(eq(schema.users.id, args.userId));
+      return { ok: true };
+    },
+  }),
+
+  // ---------- Menu Manager / Roles & Permissions ----------
+
+  setAgentMenus: defineAction({
+    description:
+      "Admin: sets which sidebar menus agent accounts can see (Menu Manager / Roles & Permissions).",
+    request: z.object({
+      token: tokenArg,
+      menus: z.array(z.string().max(30)).max(30),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      await requireAdmin(ctx, args.token);
+      const allowed = args.menus.filter((m) => AGENT_MENU_KEYS.includes(m));
+      await db
+        .insert(schema.settings)
+        .values({ key: "agent_menus", value: JSON.stringify(allowed) })
+        .onConflictDoUpdate({
+          target: schema.settings.key,
+          set: { value: JSON.stringify(allowed) },
+        });
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  // ---------- DakBox Api settings ----------
+
+  getSettings: defineAction({
+    description: "Admin: reads the DakBox API settings (key is masked).",
+    request: z.object({ token: tokenArg }),
+    response: z.object({
+      dakboxApiUrl: z.string(),
+      dakboxApiKeyMasked: z.string(),
+      hasKey: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await requireAdmin(ctx, args.token);
+      const rows = await db.select().from(schema.settings);
+      const map = new Map(rows.map((r) => [r.key, r.value]));
+      const key = map.get("dakbox_api_key") ?? "";
+      return {
+        dakboxApiUrl: map.get("dakbox_api_url") ?? "",
+        dakboxApiKeyMasked: key
+          ? `${"•".repeat(Math.max(key.length - 4, 0))}${key.slice(-4)}`
+          : "",
+        hasKey: key.length > 0,
+      };
+    },
+  }),
+
+  saveSettings: defineAction({
+    description: "Admin: saves the DakBox API URL and key. Leave the key blank to keep the stored one.",
+    request: z.object({
+      token: tokenArg,
+      dakboxApiUrl: z.string().trim().max(200),
+      dakboxApiKey: z.string().trim().max(200),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      await requireAdmin(ctx, args.token);
+      await db
+        .insert(schema.settings)
+        .values({ key: "dakbox_api_url", value: args.dakboxApiUrl })
+        .onConflictDoUpdate({
+          target: schema.settings.key,
+          set: { value: args.dakboxApiUrl },
+        });
+      if (args.dakboxApiKey) {
+        await db
+          .insert(schema.settings)
+          .values({ key: "dakbox_api_key", value: args.dakboxApiKey })
+          .onConflictDoUpdate({
+            target: schema.settings.key,
+            set: { value: args.dakboxApiKey },
+          });
+      }
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  // ---------- Admin overview / Sub Management ----------
+
+  getAdminOverview: defineAction({
+    description:
+      "Admin: platform-wide totals for the admin panel and Sub Management — accounts, agents with their balances and workload counts, pending payment requests.",
+    request: z.object({ token: tokenArg }),
+    response: z.object({
+      totalUsers: z.number(),
+      totalAgents: z.number(),
+      pendingPayments: z.number(),
+      totalRegistrations: z.number(),
+      totalEntries: z.number(),
+      totalBilledAll: z.number(),
+      totalPaidAll: z.number(),
+      agents: z.array(
+        z.object({
+          id: z.number(),
+          name: z.string(),
+          username: z.string(),
+          status: z.string(),
+          balance: z.number(),
+          rate: z.number(),
+          loanBalance: z.number(),
+          entries: z.number(),
+          registrations: z.number(),
+          billed: z.number(),
+          paid: z.number(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await requireAdmin(ctx, args.token);
+      const userRows = await db.select().from(schema.users);
+      const pending = await db
+        .select({ total: sql<number>`count(*)` })
+        .from(schema.paymentRequests)
+        .where(eq(schema.paymentRequests.status, "pending"));
+      const regCount = await db
+        .select({ total: sql<number>`count(*)` })
+        .from(schema.registrations);
+      const entryCount = await db
+        .select({ total: sql<number>`count(*)` })
+        .from(schema.takamolEntries);
+      const agents = [];
+      let totalBilledAll = 0;
+      let totalPaidAll = 0;
+      for (const u of userRows) {
+        const billed = await sumTx(db, u.id, "bill");
+        const paid = await sumTx(db, u.id, "payment");
+        totalBilledAll += billed;
+        totalPaidAll += paid;
+        if (u.role !== "agent") continue;
+        const e = await db
+          .select({ total: sql<number>`count(*)` })
+          .from(schema.takamolEntries)
+          .where(eq(schema.takamolEntries.userId, u.id));
+        const r = await db
+          .select({ total: sql<number>`count(*)` })
+          .from(schema.registrations)
+          .where(eq(schema.registrations.userId, u.id));
+        agents.push({
+          id: u.id,
+          name: u.name,
+          username: u.username,
+          status: u.status,
+          balance: u.balance,
+          rate: u.rate,
+          loanBalance: u.loanBalance,
+          entries: e[0]?.total ?? 0,
+          registrations: r[0]?.total ?? 0,
+          billed,
+          paid,
+        });
+      }
+      return {
+        totalUsers: userRows.length,
+        totalAgents: userRows.filter((u) => u.role === "agent").length,
+        pendingPayments: pending[0]?.total ?? 0,
+        totalRegistrations: regCount[0]?.total ?? 0,
+        totalEntries: entryCount[0]?.total ?? 0,
+        totalBilledAll,
+        totalPaidAll,
+        agents,
+      };
+    },
+  }),
+} satisfies ActionsModule;
