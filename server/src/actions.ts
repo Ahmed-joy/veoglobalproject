@@ -244,7 +244,8 @@ async function getAgentMenus(db: Db): Promise<string[]> {
 // never stored or logged. The pending token and Bearer token live in
 // the svp_sessions row for that VEO user, server-side only.
 
-const SVP_API_BASE = "https://svp-x8ph.onrender.com/api";
+const SVP_API_BASE =
+  process.env.SVP_API_BASE ?? "https://svp-x8ph.onrender.com/api";
 const SVP_SITE_ORIGIN = "https://svp-ochre.vercel.app";
 // The API runs on a free tier that sleeps; a cold start can take ~60s.
 const SVP_API_TIMEOUT_MS = 95_000;
@@ -269,6 +270,65 @@ function svpFindKey(data: unknown, keys: string[]): string | null {
 function svpMessage(data: unknown): string | null {
   const m = svpFindKey(data, ["message", "error", "msg"]);
   return m ? m.slice(0, 200) : null;
+}
+
+const SVP_REDACT_KEYS = /token|password|otp|secret|api[_-]?key|authorization/i;
+
+function svpRedact(data: unknown, depth = 0): unknown {
+  if (data === null || typeof data !== "object") {
+    return typeof data === "string" && data.length > 200
+      ? data.slice(0, 200) + "…"
+      : data;
+  }
+  if (depth > 3) return "[…]";
+  if (Array.isArray(data))
+    return data.slice(0, 10).map((v) => svpRedact(v, depth + 1));
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(data as Record<string, unknown>)) {
+    out[k] = SVP_REDACT_KEYS.test(k) ? "[redacted]" : svpRedact(v, depth + 1);
+  }
+  return out;
+}
+
+// Logs the raw API response (tokens/passwords redacted) so a failed
+// login can be diagnosed from the server log. The API's own generic
+// 500 text ("Something went wrong. Please try again.") says nothing
+// about the cause — this log line is what shows the real status + body.
+function svpLogApiFailure(where: string, r: SvpApiResult): void {
+  try {
+    const body = JSON.stringify(svpRedact(r.data)) ?? "?";
+    console.error(`[svp] ${where} failed: status=${r.status} data=${body.slice(0, 1000)}`);
+  } catch {
+    // Logging must never break the login flow.
+  }
+}
+
+// Turns an /svp-login answer into the message the operator sees.
+// The API's own generic 500 text is never shown on its own — it is
+// quoted inside a message that says what actually happened (the SVP
+// server failed, no code was sent) and what to do instead.
+function svpLoginFailureMessage(r: SvpApiResult): string {
+  if (r.status === 401) {
+    return "Wrong email or password — no code was sent. Check the email and password and try again.";
+  }
+  if (r.status === 0) {
+    return "Could not reach the SVP server — it may still be waking up. Wait a moment and try again, or use Send OTP via Qiwa below.";
+  }
+  if (r.status === 419) {
+    return "The SVP session expired before the code could be sent. Try signing in again, or use Send OTP via Qiwa below.";
+  }
+  if (r.status >= 500) {
+    const apiSaid = svpMessage(r.data);
+    return (
+      `The SVP server itself failed while sending the code (error ${r.status}` +
+      (apiSaid ? `: "${apiSaid}"` : "") +
+      `). No code was sent. Use "Send OTP via Qiwa" below to get the code from the real Qiwa site instead.`
+    );
+  }
+  return (
+    svpMessage(r.data) ??
+    `The SVP server answered ${r.status} and did not send a code. Try again, or use Send OTP via Qiwa below.`
+  );
 }
 
 const SVP_USER_AGENT =
@@ -749,14 +809,6 @@ export const Actions = {
         "jwt",
       ]);
       await svpSaveSession(ctx, user.id, { pendingToken: pending });
-      if (r.status === 401) {
-        return {
-          status: 401,
-          otpSent: false,
-          message:
-            "Wrong email or password — no code was sent. Check the email and password and try again.",
-        };
-      }
       if (pending) {
         return {
           status: r.status,
@@ -765,14 +817,14 @@ export const Actions = {
             "Code sent to the email. Enter the 6-digit code below.",
         };
       }
+      // No pending token: log the raw API answer (redacted) so the
+      // real cause is in the server log, and tell the operator what
+      // actually happened instead of parroting the API's generic text.
+      svpLogApiFailure("qiwaSvpLogin", r);
       return {
         status: r.status,
         otpSent: false,
-        message:
-          svpMessage(r.data) ??
-          (r.status === 0
-            ? "Could not reach the SVP server — it may still be waking up. Wait a moment and try again, or use Send OTP via Qiwa below."
-            : `The SVP server answered ${r.status} and did not send a code. Try again, or use Send OTP via Qiwa below.`),
+        message: svpLoginFailureMessage(r),
       };
     },
   }),
@@ -823,12 +875,15 @@ export const Actions = {
           message: "Signed in.",
         };
       }
+      svpLogApiFailure("qiwaSvpOtp", r);
       return {
         status: r.status,
         loggedIn: false,
         message:
-          svpMessage(r.data) ??
-          "Wrong or expired code. Check the latest code in the inbox and try again, or ask for a new code with Resend.",
+          r.status >= 500
+            ? `The SVP server itself failed while checking the code (error ${r.status}). The code may still be valid — wait a moment and try again, or ask for a new code.`
+            : (svpMessage(r.data) ??
+              "Wrong or expired code. Check the latest code in the inbox and try again, or ask for a new code with Resend."),
       };
     },
   }),

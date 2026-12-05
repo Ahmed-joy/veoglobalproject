@@ -1476,7 +1476,11 @@ function QiwaLoginPanel({
         return true;
       }
       setError(r.message);
-      setServerDown(r.status === 0);
+      // Show the "Send OTP via Qiwa" fallback buttons not only when
+      // the SVP server is unreachable, but also when it answered with
+      // its own failure (5xx) — otherwise the operator is stuck with
+      // the API's generic error text and no way forward.
+      setServerDown(r.status === 0 || r.status >= 500);
       return false;
     } catch (e) {
       setError(
@@ -2244,7 +2248,11 @@ function QiwaHomeClone({ token }: { token: string }) {
         return true;
       }
       setError(r.message);
-      setServerDown(r.status === 0);
+      // Show the "Send OTP via Qiwa" fallback buttons not only when
+      // the SVP server is unreachable, but also when it answered with
+      // its own failure (5xx) — otherwise the operator is stuck with
+      // the API's generic error text and no way forward.
+      setServerDown(r.status === 0 || r.status >= 500);
       return false;
     } catch (e) {
       setError(
