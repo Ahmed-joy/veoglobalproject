@@ -254,15 +254,101 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
 
       <div className="relative z-10 w-full max-w-md">
         <div className="mb-6 text-center">
-          <span className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-[#0ea5e9] text-white shadow-lg ring-4 ring-white/25">
-            <Globe size={30} strokeWidth={2.2} />
-          </span>
-          <p className="text-[36px] font-black leading-none tracking-tight text-white">
-            VEO <span className="text-[#0ea5e9]">GLOBAL</span>
-          </p>
-          <p className="mt-2 text-[11px] font-extrabold uppercase tracking-[0.28em] text-[#0ea5e9]">
-            Connecting Talent, Building Futures
-          </p>
+          {/* VEO GLOBAL logo, recreated as inline SVG from the original
+              logo (VEO with globe/people O, GLOBAL, tagline), using dark
+              sky blue #0ea5e9 as the accent; no image file. */}
+          <svg
+            role="img"
+            aria-label="VEO GLOBAL — Connecting Talent, Building Futures"
+            viewBox="0 0 480 190"
+            className="mx-auto h-auto w-[340px] max-w-full"
+          >
+            <defs>
+              <clipPath id="veo-globe-clip">
+                <circle cx="400" cy="60" r="35" />
+              </clipPath>
+            </defs>
+            {/* V with sky-blue triangle in its notch, as in the original */}
+            <polygon
+              points="6,24 56,24 86,64 116,24 166,24 102,96 70,96"
+              fill="#ffffff"
+            />
+            <polygon points="56,24 116,24 86,64" fill="#0ea5e9" />
+            {/* E */}
+            <text
+              x="176"
+              y="96"
+              fontFamily="Nunito, sans-serif"
+              fontSize="90"
+              fontWeight="900"
+              fill="#ffffff"
+            >
+              E
+            </text>
+            {/* O: ring + globe disc with graticule and two people */}
+            <circle cx="400" cy="60" r="48" fill="none" stroke="#ffffff" strokeWidth="12" />
+            <circle cx="400" cy="60" r="35" fill="#ffffff" />
+            <g clipPath="url(#veo-globe-clip)" stroke="#0b2a5b" strokeWidth="1.5" fill="none">
+              <line x1="400" y1="25" x2="400" y2="95" />
+              <line x1="365" y1="60" x2="435" y2="60" />
+              <ellipse cx="400" cy="60" rx="13" ry="35" />
+              <ellipse cx="400" cy="60" rx="35" ry="13" />
+            </g>
+            <g clipPath="url(#veo-globe-clip)">
+              <circle cx="386" cy="70" r="5" fill="#0ea5e9" />
+              <path
+                d="M376,88 C378,76 394,76 396,88"
+                stroke="#0ea5e9"
+                strokeWidth="5"
+                strokeLinecap="round"
+                fill="none"
+              />
+              <circle cx="414" cy="64" r="6" fill="#0b2a5b" />
+              <path
+                d="M404,90 C406,74 422,74 424,90"
+                stroke="#0b2a5b"
+                strokeWidth="5.5"
+                strokeLinecap="round"
+                fill="none"
+              />
+            </g>
+            {/* swoosh wrapping under the O */}
+            <path
+              d="M358,92 Q400,112 444,90"
+              stroke="#0ea5e9"
+              strokeWidth="5"
+              strokeLinecap="round"
+              fill="none"
+            />
+            {/* GLOBAL with rules either side */}
+            <line x1="18" y1="140" x2="108" y2="140" stroke="#0ea5e9" strokeWidth="2" />
+            <line x1="372" y1="140" x2="462" y2="140" stroke="#0ea5e9" strokeWidth="2" />
+            <text
+              x="240"
+              y="150"
+              textAnchor="middle"
+              fontFamily="Nunito, sans-serif"
+              fontSize="30"
+              fontWeight="800"
+              letterSpacing="16"
+              fill="#0ea5e9"
+            >
+              GLOBAL
+            </text>
+            {/* tagline */}
+            <text
+              x="240"
+              y="180"
+              textAnchor="middle"
+              fontFamily="Nunito, sans-serif"
+              fontSize="12.5"
+              fontWeight="700"
+              letterSpacing="3.5"
+              fill="#0ea5e9"
+            >
+              CONNECTING TALENT, BUILDING FUTURES
+            </text>
+          </svg>
           <p className="mt-2 text-[15px] font-semibold text-white/75">
             Agent dashboard — sign in to continue
           </p>
