@@ -1356,6 +1356,403 @@ function TutorialsAdmin({ token }: { token: string }) {
   );
 }
 
+// ---------- qiwa login clone (inside Takamol Entry) ----------
+//
+// Clone of the real Qiwa SVP labour login flow, verified live 2026-12-05:
+// Email + Password -> manual reCAPTCHA -> 6-digit email OTP -> Account
+// Dashboard. This panel does NOT sign in to Qiwa or submit anything to
+// Qiwa: the operator uses the candidate's real Qiwa account on the real
+// Qiwa site, and reCAPTCHA + OTP stay manual there.
+
+const QIWA_STEPS = [
+  "Select your occupation",
+  "Enter your data",
+  "Review and confirm your information",
+  "Pay for the verification",
+];
+
+function QiwaLoginPanel() {
+  const [step, setStep] = useState<"login" | "otp" | "dashboard">("login");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [rememberMe, setRememberMe] = useState(false);
+  const [captchaDone, setCaptchaDone] = useState(false);
+  const [otp, setOtp] = useState("");
+  const [secondsLeft, setSecondsLeft] = useState(120);
+  const [resendCooldown, setResendCooldown] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  const [dashTab, setDashTab] = useState<"dashboard" | "transactions">(
+    "dashboard",
+  );
+  const [bookingsTab, setBookingsTab] = useState<"bookings" | "requests">(
+    "bookings",
+  );
+
+  const displayName =
+    (email.split("@")[0] ?? "")
+      .replace(/[._-]+/g, " ")
+      .trim()
+      .toUpperCase() || "LABOR";
+
+  useEffect(() => {
+    if (step !== "otp" || secondsLeft <= 0) return;
+    const t = setInterval(
+      () => setSecondsLeft((s) => Math.max(0, s - 1)),
+      1000,
+    );
+    return () => clearInterval(t);
+  }, [step, secondsLeft]);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const t = setInterval(
+      () => setResendCooldown((s) => Math.max(0, s - 1)),
+      1000,
+    );
+    return () => clearInterval(t);
+  }, [resendCooldown]);
+
+  const mmss = (s: number) =>
+    `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+
+  const signIn = (ev: FormEvent) => {
+    ev.preventDefault();
+    setError(null);
+    if (!/^\S+@\S+\.\S+$/.test(email.trim())) {
+      setError("Enter the candidate's Qiwa email address.");
+      return;
+    }
+    if (password.length < 6) {
+      setError("Enter the candidate's Qiwa password.");
+      return;
+    }
+    if (!captchaDone) {
+      setError(
+        "Complete the reCAPTCHA check first — it is manual, on the real Qiwa site.",
+      );
+      return;
+    }
+    setOtp("");
+    setSecondsLeft(120);
+    setResendCooldown(0);
+    setStep("otp");
+  };
+
+  const verifyOtp = (ev: FormEvent) => {
+    ev.preventDefault();
+    setError(null);
+    if (!/^\d{6}$/.test(otp.trim())) {
+      setError("Enter the 6-digit code sent to the email above.");
+      return;
+    }
+    if (secondsLeft <= 0) {
+      setError("The code expired. Ask for a new code with Resend code.");
+      return;
+    }
+    setStep("dashboard");
+  };
+
+  const resend = () => {
+    if (resendCooldown > 0) return;
+    setSecondsLeft(120);
+    setResendCooldown(60);
+    setError(null);
+  };
+
+  const signOut = () => {
+    setStep("login");
+    setPassword("");
+    setOtp("");
+    setCaptchaDone(false);
+    setError(null);
+    setDashTab("dashboard");
+    setBookingsTab("bookings");
+  };
+
+  return (
+    <section className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <h3 className="text-[18px] font-black text-[var(--accent)]">
+            Qiwa Login — SVP
+          </h3>
+          <p className="mt-0.5 text-sm font-semibold text-[var(--dim)]">
+            Same steps as the real Qiwa site: email + password, reCAPTCHA,
+            then a 6-digit code sent to the email.
+          </p>
+        </div>
+        <span className="rounded-full bg-sky-100 px-2.5 py-1 text-xs font-extrabold text-sky-700">
+          SVP International · role: labor
+        </span>
+      </div>
+      <p className="mt-3 rounded-xl bg-sky-50 px-3 py-2 text-sm font-semibold text-[var(--accent)]">
+        Clone for the agent to use with a candidate&apos;s real Qiwa account.
+        This does not sign in to Qiwa and does not submit anything to Qiwa —
+        reCAPTCHA and the OTP stay manual on the real Qiwa site.
+      </p>
+
+      {step === "login" ? (
+        <form className="mt-4 space-y-3" onSubmit={signIn}>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="Email">
+              <input
+                type="email"
+                className={inputCls}
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="Enter your email"
+                autoComplete="email"
+              />
+            </Field>
+            <Field label="Password">
+              <div className="relative">
+                <input
+                  type={showPassword ? "text" : "password"}
+                  className={`${inputCls} pr-12`}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Enter your password"
+                  autoComplete="current-password"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  aria-label={showPassword ? "Hide password" : "Show password"}
+                  title={showPassword ? "Hide password" : "Show password"}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-[var(--dim)] hover:text-[var(--accent)]"
+                >
+                  {showPassword ? <EyeOff size={20} /> : <Eye size={20} />}
+                </button>
+              </div>
+            </Field>
+          </div>
+          <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-soft)] p-3">
+            <input
+              type="checkbox"
+              checked={captchaDone}
+              onChange={(e) => setCaptchaDone(e.target.checked)}
+              className="mt-0.5 h-5 w-5 accent-[#0b2a5b]"
+            />
+            <span>
+              <span className="flex items-center gap-2 text-[15px] font-extrabold text-[var(--text)]">
+                <ShieldCheck size={18} className="text-[#0ea5e9]" />
+                I&apos;m not a robot
+              </span>
+              <span className="mt-0.5 block text-sm font-semibold text-[var(--dim)]">
+                Manual reCAPTCHA — the operator completes the image challenge
+                on the real Qiwa site. It is never auto-bypassed here.
+              </span>
+            </span>
+          </label>
+          <label className="flex cursor-pointer items-center gap-2 text-sm font-bold text-[var(--dim)]">
+            <input
+              type="checkbox"
+              checked={rememberMe}
+              onChange={(e) => setRememberMe(e.target.checked)}
+              className="h-4 w-4 accent-[#0b2a5b]"
+            />
+            Remember me
+          </label>
+          <div className="flex flex-wrap items-center gap-3">
+            <PrimaryButton>Sign in</PrimaryButton>
+            <span className="text-sm font-bold text-[var(--dim)]">
+              Forgot password? · Don&apos;t have an account? Sign up
+            </span>
+          </div>
+          <FormError message={error} />
+        </form>
+      ) : null}
+
+      {step === "otp" ? (
+        <form className="mt-4 space-y-3" onSubmit={verifyOtp}>
+          <div className="flex items-center gap-2 text-[15px] font-extrabold text-[var(--text)]">
+            <KeyRound size={18} className="text-[#0ea5e9]" />
+            Please enter the verification code sent to {email.trim()}
+          </div>
+          <p className="text-sm font-semibold text-[var(--dim)]">
+            Code expires in{" "}
+            <span className="font-black text-[var(--accent)]">
+              {mmss(secondsLeft)}
+            </span>
+            {secondsLeft <= 0 ? " — expired, ask for a new code below." : ""}
+          </p>
+          <Field label="Verification code (6 digits)">
+            <input
+              className={`${inputCls} tracking-[0.4em]`}
+              value={otp}
+              onChange={(e) =>
+                setOtp(e.target.value.replace(/\D/g, "").slice(0, 6))
+              }
+              placeholder="••••••"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+            />
+          </Field>
+          <div className="flex flex-wrap items-center gap-3">
+            <PrimaryButton>Verify &amp; sign in</PrimaryButton>
+            <GhostButton onClick={resend}>
+              {resendCooldown > 0
+                ? `Resend code (${resendCooldown}s)`
+                : "Resend code"}
+            </GhostButton>
+            <GhostButton onClick={() => setStep("login")}>
+              Back to login
+            </GhostButton>
+          </div>
+          <p className="text-sm font-semibold text-[var(--dim)]">
+            The code comes from the real Qiwa email — the operator reads it
+            from the inbox and types it here. It is never auto-fetched.
+          </p>
+          <FormError message={error} />
+        </form>
+      ) : null}
+
+      {step === "dashboard" ? (
+        <div className="mt-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-soft)] px-3 py-2">
+            <div className="flex items-center gap-2">
+              <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[#0b2a5b] text-sm font-black text-white">
+                {initial(displayName)}
+              </span>
+              <span className="text-[15px] font-black text-[var(--text)]">
+                {displayName} <span className="font-bold text-[var(--dim)]">/ Labor</span>
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-bold text-[var(--dim)]">العربية</span>
+              <span className="relative rounded-full border border-[var(--border)] bg-white p-2">
+                <Bell size={16} />
+                <span className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-[#0ea5e9] text-[10px] font-black text-white">
+                  2
+                </span>
+              </span>
+              <GhostButton onClick={signOut}>Sign out</GhostButton>
+            </div>
+          </div>
+
+          <div className="mt-3 flex flex-wrap gap-2">
+            {(
+              [
+                ["dashboard", "Account Dashboard"],
+                ["transactions", "Transactions History"],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setDashTab(key)}
+                className={`rounded-full px-4 py-2 text-sm font-extrabold ${
+                  dashTab === key
+                    ? "bg-[#0b2a5b] text-white"
+                    : "bg-white text-[var(--text)] ring-1 ring-[var(--border)]"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {dashTab === "dashboard" ? (
+            <div className="mt-3">
+              <div className="rounded-xl bg-[#0b2a5b] p-4 text-white">
+                <p className="text-[16px] font-black">
+                  Advance your career through professional accreditation
+                </p>
+                <p className="mt-1 text-sm font-semibold text-white/80">
+                  Start Verification — 4 steps
+                </p>
+                <ol className="mt-3 space-y-1 text-sm font-bold">
+                  {QIWA_STEPS.map((s, i) => (
+                    <li key={s}>
+                      <span className="mr-2 inline-flex h-5 w-5 items-center justify-center rounded-full bg-[#0ea5e9] text-xs font-black">
+                        {i + 1}
+                      </span>
+                      {s}
+                    </li>
+                  ))}
+                </ol>
+                <div className="mt-3">
+                  <button
+                    type="button"
+                    className="rounded-xl bg-[#0ea5e9] px-4 py-2 text-sm font-extrabold text-white"
+                  >
+                    Start Verification
+                  </button>
+                </div>
+              </div>
+
+              <div className="mt-3 flex gap-2">
+                {(
+                  [
+                    ["bookings", "Bookings"],
+                    ["requests", "Requests"],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setBookingsTab(key)}
+                    className={`rounded-full px-4 py-2 text-sm font-extrabold ${
+                      bookingsTab === key
+                        ? "bg-[#0b2a5b] text-white"
+                        : "bg-white text-[var(--text)] ring-1 ring-[var(--border)]"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              {bookingsTab === "bookings" ? (
+                <div className="mt-3 overflow-x-auto rounded-xl border border-[var(--border)] bg-white">
+                  <table className="w-full min-w-[720px] text-left text-sm">
+                    <thead>
+                      <tr className="border-b border-[var(--border)] text-[var(--dim)]">
+                        {[
+                          "Occupation",
+                          "Booking No.",
+                          "Occupation Code",
+                          "Booking Status",
+                          "Methodology",
+                          "Online",
+                          "Test Date",
+                          "",
+                        ].map((h) => (
+                          <th key={h} className="px-3 py-2 font-extrabold">
+                            {h}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td
+                          colSpan={8}
+                          className="px-3 py-6 text-center font-semibold text-[var(--dim)]"
+                        >
+                          No bookings yet for this account. Bookings from the
+                          real Qiwa account show here after verification.
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <EmptyState text="No requests available at the moment." />
+              )}
+            </div>
+          ) : (
+            <div className="mt-3">
+              <EmptyState text="You don't have any transactions yet." />
+            </div>
+          )}
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
 // ---------- takamol entry ----------
 
 function EntryView({
@@ -1518,6 +1915,7 @@ function EntryView({
         </div>
       </form>
       )}
+      {adminPanel ? null : <QiwaLoginPanel />}
 
       {entries.isPending ? (
         <p className="font-semibold text-[var(--dim)]">Loading entries…</p>
