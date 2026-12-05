@@ -81,7 +81,7 @@ const inputCls =
 
 // Pill inputs for the VEO GLOBAL login / create-account card.
 const authInputCls =
-  "w-full rounded-full border border-[var(--border)] bg-white px-5 py-3 text-[15px] font-semibold text-[var(--text)] outline-none transition focus:border-[#0b2a5b] focus:ring-2 focus:ring-[#38bdf8]/60";
+  "w-full rounded-full border border-[var(--border)] bg-white px-5 py-3 text-[15px] font-semibold text-[var(--text)] outline-none transition focus:border-[#0b2a5b] focus:ring-2 focus:ring-[#0ea5e9]/60";
 
 function PrimaryButton({
   children,
@@ -188,7 +188,7 @@ function PageTitle({ children, sub }: { children: ReactNode; sub?: string }) {
   return (
     <div className="mb-5">
       <h2 className="text-[26px] font-black leading-tight text-[var(--accent)]">
-        <span className="underline decoration-[#38bdf8] decoration-4 underline-offset-4">
+        <span className="underline decoration-[#0ea5e9] decoration-4 underline-offset-4">
           {children}
         </span>
       </h2>
@@ -244,20 +244,20 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
   return (
     <div className="relative flex min-h-screen items-center justify-center overflow-hidden px-4 py-10 [background:linear-gradient(135deg,#0a1f45_0%,#0b2a5b_55%,#123a75_100%)]">
       {/* decorative navy glow + shapes */}
-      <div aria-hidden="true" className="pointer-events-none absolute -left-24 -top-24 h-80 w-80 rounded-full bg-[#38bdf8]/30 blur-3xl" />
-      <div aria-hidden="true" className="pointer-events-none absolute -bottom-32 -right-20 h-96 w-96 rounded-full bg-[#38bdf8]/25 blur-3xl" />
+      <div aria-hidden="true" className="pointer-events-none absolute -left-24 -top-24 h-80 w-80 rounded-full bg-[#0ea5e9]/30 blur-3xl" />
+      <div aria-hidden="true" className="pointer-events-none absolute -bottom-32 -right-20 h-96 w-96 rounded-full bg-[#0ea5e9]/25 blur-3xl" />
       <div aria-hidden="true" className="pointer-events-none absolute right-[12%] top-[10%] hidden h-24 w-24 rounded-[22px] bg-white/10 ring-1 ring-white/20 sm:block" />
-      <div aria-hidden="true" className="pointer-events-none absolute bottom-[12%] left-[10%] hidden h-16 w-16 rounded-full border-[10px] border-[#38bdf8]/40 sm:block" />
+      <div aria-hidden="true" className="pointer-events-none absolute bottom-[12%] left-[10%] hidden h-16 w-16 rounded-full border-[10px] border-[#0ea5e9]/40 sm:block" />
 
       <div className="relative z-10 w-full max-w-md">
         <div className="mb-6 text-center">
-          <span className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-[#38bdf8] text-white shadow-lg ring-4 ring-white/25">
+          <span className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-[#0ea5e9] text-white shadow-lg ring-4 ring-white/25">
             <Globe size={30} strokeWidth={2.2} />
           </span>
           <p className="text-[36px] font-black leading-none tracking-tight text-white">
-            VEO <span className="text-[#38bdf8]">GLOBAL</span>
+            VEO <span className="text-[#0ea5e9]">GLOBAL</span>
           </p>
-          <p className="mt-2 text-[11px] font-extrabold uppercase tracking-[0.28em] text-[#38bdf8]">
+          <p className="mt-2 text-[11px] font-extrabold uppercase tracking-[0.28em] text-[#0ea5e9]">
             Connecting Talent, Building Futures
           </p>
           <p className="mt-2 text-[15px] font-semibold text-white/75">
@@ -363,7 +363,7 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
             </button>
           </form>
 
-          <div aria-hidden="true" className="mx-auto mt-5 h-[3px] w-16 rounded-full bg-[#38bdf8]" />
+          <div aria-hidden="true" className="mx-auto mt-5 h-[3px] w-16 rounded-full bg-[#0ea5e9]" />
           <p className="mt-4 text-center text-[13px] font-semibold text-[var(--dim)]">
             {mode === "login"
               ? "New here? Switch to Create Account — the first account created becomes the admin."
@@ -510,7 +510,7 @@ function DashboardHome({ stats }: { stats: Stats }) {
           label="Rate"
           value={taka(stats.rate)}
           sub={`Last Work: ${stats.lastWork}`}
-          rail="#38bdf8"
+          rail="#0ea5e9"
         />
         <StatCard
           label="Loan Balance"
@@ -518,7 +518,7 @@ function DashboardHome({ stats }: { stats: Stats }) {
           sub={
             stats.loanBalance > 0 ? "Outstanding loan" : "No outstanding loan"
           }
-          rail="#38bdf8"
+          rail="#0ea5e9"
         />
         <StatCard
           label="Total Billed"
@@ -2685,7 +2685,7 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
 
       {editing ? (
         <form
-          className="mb-5 rounded-2xl border-2 border-[#38bdf8] bg-white p-5"
+          className="mb-5 rounded-2xl border-2 border-[#0ea5e9] bg-white p-5"
           onSubmit={(ev) => {
             ev.preventDefault();
             setError(null);
@@ -3728,7 +3728,7 @@ function PanelShell({
         {collapsed ? (
           <span
             title="VEO GLOBAL"
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#0b2a5b] text-white shadow-[0_4px_14px_rgba(11,42,91,0.35)] ring-2 ring-[#38bdf8]/70"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#0b2a5b] text-white shadow-[0_4px_14px_rgba(11,42,91,0.35)] ring-2 ring-[#0ea5e9]/70"
           >
             <Globe size={20} />
           </span>
@@ -3817,7 +3817,7 @@ function PanelShell({
                               {item.label}
                             </span>
                             {active ? (
-                              <span className="h-2 w-2 shrink-0 rounded-full bg-[#38bdf8]" aria-hidden="true" />
+                              <span className="h-2 w-2 shrink-0 rounded-full bg-[#0ea5e9]" aria-hidden="true" />
                             ) : null}
                             {item.key === "adminPayments" ? (
                               <PendingBadge token={token} />
@@ -3924,7 +3924,7 @@ function PanelShell({
             <MenuIcon size={22} />
           </button>
           <span className="flex items-center gap-2 rounded-full bg-[#0b2a5b] px-3 py-1.5 text-[13px] font-black text-white shadow-sm">
-            <span className="h-2 w-2 rounded-full bg-[#38bdf8]" aria-hidden="true" />
+            <span className="h-2 w-2 rounded-full bg-[#0ea5e9]" aria-hidden="true" />
             {adminPanel ? "Admin Panel" : "Agent Panel"}
           </span>
           <div className="flex-1" />
