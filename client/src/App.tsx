@@ -11,6 +11,8 @@ Briefcase,
 Building2,
 CheckCircle2,
 ChevronDown,
+ChevronsLeft,
+ChevronsRight,
 ClipboardList,
 CreditCard,
 FileText,
@@ -391,7 +393,7 @@ function StatCard({
 }) {
   return (
     <div
-      className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+      className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
       style={{ borderLeft: `4px solid ${rail}` }}
     >
       <p className="text-xs font-extrabold uppercase tracking-wider text-[var(--dim)]">
@@ -439,7 +441,7 @@ function NoticesAdmin({ token }: { token: string }) {
   });
 
   return (
-    <section className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]">
+    <section className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
       <h3 className="mb-3 flex items-center gap-2 text-lg font-black text-[var(--text)]">
         <Megaphone size={19} className="text-[var(--amber)]" /> Publish a Notice
       </h3>
@@ -546,7 +548,7 @@ function DashboardHome({ stats }: { stats: Stats }) {
 
       <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
         <div
-          className="flex overflow-hidden rounded-2xl bg-white shadow-[0_2px_14px_rgba(11,42,91,0.06)] sm:col-span-2"
+          className="flex overflow-hidden rounded-2xl bg-white shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)] sm:col-span-2"
           style={{ borderLeft: "4px solid #f87171" }}
         >
           <div className="flex-1 p-5">
@@ -682,7 +684,7 @@ function CentersView({
       </PageTitle>
       {manage ? (
         <form
-          className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+          className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
           onSubmit={(ev) => {
             ev.preventDefault();
             setError(null);
@@ -765,7 +767,7 @@ function CentersView({
           {centers.data?.centers.map((c) => (
             <article
               key={c.id}
-              className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+              className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
             >
               <div className="flex items-start justify-between gap-2">
                 <h3 className="flex items-center gap-2 text-[17px] font-black text-[var(--text)]">
@@ -867,7 +869,7 @@ function PricesView({ token, manage }: { token: string; manage: boolean }) {
       </PageTitle>
       {manage ? (
         <form
-          className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+          className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
           onSubmit={(ev) => {
             ev.preventDefault();
             setError(null);
@@ -949,7 +951,7 @@ function PricesView({ token, manage }: { token: string; manage: boolean }) {
           }
         />
       ) : (
-        <div className="overflow-hidden rounded-2xl bg-white shadow-[0_2px_14px_rgba(11,42,91,0.06)]">
+        <div className="overflow-hidden rounded-2xl bg-white shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
           <table className="w-full text-left text-[15px]">
             <thead>
               <tr className="border-b border-[var(--border)] text-xs uppercase tracking-wider text-[var(--dim)]">
@@ -1046,7 +1048,7 @@ function TutorialView({ token }: { token: string }) {
             {adminTutorials.map((t) => (
               <article
                 key={t.id}
-                className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+                className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
               >
                 <h4 className="flex items-center gap-2 text-[17px] font-black text-[var(--text)]">
                   <PlayCircle size={19} className="shrink-0 text-[var(--amber)]" />
@@ -1079,7 +1081,7 @@ function TutorialView({ token }: { token: string }) {
         {steps.map((s) => (
           <article
             key={s.title}
-            className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+            className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
           >
             <h3 className="flex items-center gap-2 text-[17px] font-black text-[var(--text)]">
               <PlayCircle size={19} className="shrink-0 text-[var(--accent)]" />
@@ -1139,7 +1141,7 @@ function TutorialsAdmin({ token }: { token: string }) {
         Manage Tutorials
       </PageTitle>
       <form
-        className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+        className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
         onSubmit={(ev) => {
           ev.preventDefault();
           setError(null);
@@ -1219,7 +1221,7 @@ function TutorialsAdmin({ token }: { token: string }) {
           {tutorials.data?.tutorials.map((t) => (
             <article
               key={t.id}
-              className="rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+              className="rounded-2xl border border-[var(--border)] bg-white p-4 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
             >
               <h3 className="flex items-center gap-2 text-[16px] font-black">
                 <PlayCircle size={18} className="shrink-0 text-[var(--accent)]" />
@@ -1340,7 +1342,7 @@ function EntryView({
       </PageTitle>
       {adminPanel ? null : (
       <form
-        className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+        className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
         onSubmit={(ev) => {
           ev.preventDefault();
           setError(null);
@@ -1436,7 +1438,7 @@ function EntryView({
           {entries.data?.entries.map((e) => (
             <article
               key={e.id}
-              className="rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+              className="rounded-2xl border border-[var(--border)] bg-white p-4 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-[16px] font-black">{e.candidateName}</h3>
@@ -1550,7 +1552,7 @@ function RegistrationView({
       </PageTitle>
       {adminPanel ? null : (
       <form
-        className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+        className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
         onSubmit={(ev) => {
           ev.preventDefault();
           setError(null);
@@ -1631,7 +1633,7 @@ function RegistrationView({
           {regs.data?.registrations.map((r) => (
             <article
               key={r.id}
-              className="rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+              className="rounded-2xl border border-[var(--border)] bg-white p-4 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-[16px] font-black">{r.candidateName}</h3>
@@ -1693,7 +1695,7 @@ function LogsView({ token }: { token: string }) {
           {logs.data?.logs.map((l) => (
             <li
               key={l.id}
-              className="flex gap-3 rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+              className="flex gap-3 rounded-2xl border border-[var(--border)] bg-white p-4 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
             >
               <ScrollText size={18} className="mt-0.5 shrink-0 text-[var(--accent)]" />
               <div className="min-w-0">
@@ -1805,7 +1807,7 @@ function WorksView({
       </PageTitle>
       {isAdmin ? (
         <form
-          className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+          className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
           onSubmit={(ev) => {
             ev.preventDefault();
             setError(null);
@@ -1887,7 +1889,7 @@ function WorksView({
           {works.data?.works.map((w) => (
             <article
               key={w.id}
-              className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+              className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
             >
               <div className="flex items-start justify-between gap-2">
                 <h3 className="text-[16px] font-black">{w.title}</h3>
@@ -1997,7 +1999,7 @@ function PaymentsView({ token }: { token: string }) {
         Payments Request
       </PageTitle>
       <form
-        className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+        className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
         onSubmit={(ev) => {
           ev.preventDefault();
           setError(null);
@@ -2074,7 +2076,7 @@ function PaymentsView({ token }: { token: string }) {
           {requests.data?.requests.map((r) => (
             <article
               key={r.id}
-              className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--border)] bg-white p-4 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
             >
               <div>
                 <p className="text-[16px] font-black">
@@ -2157,7 +2159,7 @@ function TransactionsView({
         />
       ) : (
         <>
-          <div className="overflow-hidden rounded-2xl bg-white shadow-[0_2px_14px_rgba(11,42,91,0.06)]">
+          <div className="overflow-hidden rounded-2xl bg-white shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
             <table className="w-full text-left text-[15px]">
               <thead>
                 <tr className="border-b border-[var(--border)] text-xs uppercase tracking-wider text-[var(--dim)]">
@@ -2256,7 +2258,7 @@ function CardsView({ token }: { token: string }) {
         Card Management
       </PageTitle>
 
-      <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]">
+      <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
         <div>
           <p className="text-[16px] font-black">SVP Auto Payment</p>
           <p className="text-sm font-semibold text-[var(--dim)]">
@@ -2284,7 +2286,7 @@ function CardsView({ token }: { token: string }) {
       </div>
 
       <form
-        className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+        className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
         onSubmit={(ev) => {
           ev.preventDefault();
           setError(null);
@@ -2343,7 +2345,7 @@ function CardsView({ token }: { token: string }) {
           {cards.data?.cards.map((c) => (
             <article
               key={c.id}
-              className="flex items-center justify-between gap-3 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+              className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
             >
               <p className="flex items-center gap-3 text-[16px] font-black">
                 <CreditCard size={20} className="text-[var(--accent)]" />
@@ -2404,7 +2406,7 @@ function MonitorView({
   const renderRow = (r: (typeof rows)[number]) => (
     <article
       key={r.id}
-      className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+      className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border)] bg-white p-4 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
     >
       <div>
         <p className="text-[16px] font-black">
@@ -2605,7 +2607,7 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
       </PageTitle>
 
       <form
-        className="mb-5 rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+        className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
         onSubmit={(ev) => {
           ev.preventDefault();
           setError(null);
@@ -2895,7 +2897,7 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
           {users.data?.users.map((u) => (
             <article
               key={u.id}
-              className="rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+              className="rounded-2xl border border-[var(--border)] bg-white p-4 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
             >
               <div className="flex flex-wrap items-center gap-3">
                 <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[var(--amber)] text-lg font-black text-[#0A1F45]">
@@ -2972,7 +2974,7 @@ function SubView({ token }: { token: string }) {
             ].map((s) => (
               <div
                 key={s.label}
-                className="rounded-2xl bg-white p-4 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+                className="rounded-2xl border border-[var(--border)] bg-white p-4 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
               >
                 <p className="text-[11px] font-extrabold uppercase tracking-wider text-[var(--dim)]">
                   {s.label}
@@ -2984,7 +2986,7 @@ function SubView({ token }: { token: string }) {
           {d.agents.length === 0 ? (
             <EmptyState text="No agent accounts yet. Create them in Staff Users (Admin Panel) — or agents can create their own account from the login screen." />
           ) : (
-            <div className="overflow-x-auto rounded-2xl bg-white shadow-[0_2px_14px_rgba(11,42,91,0.06)]">
+            <div className="overflow-x-auto rounded-2xl bg-white shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
               <table className="w-full min-w-[640px] text-left text-[15px]">
                 <thead>
                   <tr className="border-b border-[var(--border)] text-xs uppercase tracking-wider text-[var(--dim)]">
@@ -3078,7 +3080,7 @@ function MenuToggles({
   return (
     <div>
       <PageTitle sub={sub}>{title}</PageTitle>
-      <div className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]">
+      <div className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
         <p className="mb-4 text-[15px] font-semibold text-[var(--dim)]">
           Dashboard is always visible. Admin menus (Staff Users, Menu Manager,
           Roles &amp; Permissions, DakBox Api) are admin-only and cannot be
@@ -3184,7 +3186,7 @@ function DakboxView({ token }: { token: string }) {
         DakBox Api
       </PageTitle>
       <form
-        className="max-w-xl rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+        className="max-w-xl rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
         onSubmit={(ev) => {
           ev.preventDefault();
           setError(null);
@@ -3260,7 +3262,7 @@ function ProfileView({ token, user }: { token: string; user: SessionUser }) {
     <div>
       <PageTitle sub="Your account details and password.">My Profile</PageTitle>
       <div className="grid gap-4 lg:grid-cols-2">
-        <div className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]">
+        <div className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
           <div className="flex items-center gap-3">
             <span className="flex h-14 w-14 items-center justify-center rounded-full bg-[var(--amber)] text-[22px] font-black text-[#0A1F45]">
               {initial(user.name)}
@@ -3292,7 +3294,7 @@ function ProfileView({ token, user }: { token: string; user: SessionUser }) {
           </dl>
         </div>
         <form
-          className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]"
+          className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
           onSubmit={(ev) => {
             ev.preventDefault();
             setError(null);
@@ -3684,6 +3686,33 @@ function PanelShell({
   const [drawer, setDrawer] = useState(false);
   const [bellOpen, setBellOpen] = useState(false);
   const [closedSections, setClosedSections] = useState<string[]>([]);
+  // Thor-style collapsible sidebar: expanded = icon + label, collapsed =
+  // icons only with hover tooltips. Desktop only; the mobile drawer is
+  // always expanded. Persisted so it survives reloads.
+  const [collapsed, setCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("veo_sidebar_collapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const toggleCollapsed = () => {
+    setCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(
+          "veo_sidebar_collapsed",
+          next ? "1" : "0",
+        );
+      } catch {
+        /* storage unavailable — collapse still works for this session */
+      }
+      return next;
+    });
+  };
+  const sideW = collapsed ? "w-[76px]" : "w-[280px]";
+  const contentPl = collapsed ? "lg:pl-[76px]" : "lg:pl-[280px]";
+  const tickerLeft = collapsed ? "lg:left-[76px]" : "lg:left-[280px]";
 
   const go = (key: ViewKey) => {
     onNavigate(key);
@@ -3692,10 +3721,23 @@ function PanelShell({
 
   const sidebar = (
     <div className="flex h-full flex-col bg-white">
-      <div className="flex items-center justify-between px-5 pb-2 pt-5">
-        <p className="text-[24px] font-black tracking-tight text-[var(--text)]">
-          VEO <span className="text-[#c9a227]">GLOBAL</span>
-        </p>
+      <div
+        className={`flex items-center pb-2 pt-5 ${
+          collapsed ? "justify-center px-2" : "justify-between px-5"
+        }`}
+      >
+        {collapsed ? (
+          <span
+            title="VEO GLOBAL"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#0b2a5b] text-white shadow-[0_4px_14px_rgba(11,42,91,0.35)] ring-2 ring-[#c9a227]/60"
+          >
+            <Globe size={22} />
+          </span>
+        ) : (
+          <p className="text-[24px] font-black tracking-tight text-[var(--text)]">
+            VEO <span className="text-[#c9a227]">GLOBAL</span>
+          </p>
+        )}
         <button
           type="button"
           aria-label="Close menu"
@@ -3706,114 +3748,178 @@ function PanelShell({
         </button>
       </div>
 
+      {/* User card — full when expanded, avatar only when collapsed. */}
       <div
-        className={`mx-4 mb-2 flex items-center gap-3 rounded-2xl px-3.5 py-3 ${
-          adminPanel ? "bg-[var(--teal-deep-soft)]" : "bg-[var(--amber-soft)]"
+        className={`mb-2 flex items-center gap-3 rounded-2xl ${
+          collapsed
+            ? "mx-2 justify-center bg-transparent px-0 py-2"
+            : "mx-4 bg-[var(--accent-soft)] px-3.5 py-3"
         }`}
+        title={collapsed ? `${user.name} — ${adminPanel ? "Admin" : "Active Agent"}` : undefined}
       >
-        <span
-          className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-lg font-black ${
-            adminPanel
-              ? "bg-[var(--teal-deep)] text-white"
-              : "bg-[var(--amber)] text-[#0A1F45]"
-          }`}
-        >
+        <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[#0b2a5b] text-lg font-black text-white ring-2 ring-[#c9a227]/50">
           {initial(user.name)}
         </span>
-        <div className="min-w-0">
-          <p className="truncate text-[15px] font-black text-[var(--text)]">
-            {user.name}
-          </p>
-          <p className="flex items-center gap-1.5 text-[13px] font-bold text-[var(--dim)]">
-            <span className="h-2 w-2 rounded-full bg-[var(--green)]" />
-            {adminPanel ? "Admin" : "Active Agent"}
-          </p>
-        </div>
+        {collapsed ? null : (
+          <div className="min-w-0">
+            <p className="truncate text-[15px] font-black text-[var(--text)]">
+              {user.name}
+            </p>
+            <p className="flex items-center gap-1.5 text-[13px] font-bold text-[var(--dim)]">
+              <span className="h-2 w-2 rounded-full bg-[var(--green)]" />
+              {adminPanel ? "Admin" : "Active Agent"}
+            </p>
+          </div>
+        )}
       </div>
 
-      <p
-        className={`mx-4 mb-3 rounded-xl px-3 py-2 text-[12px] font-bold leading-snug ${
-          adminPanel
-            ? "bg-[var(--teal-deep)] text-white"
-            : "bg-[var(--surface-soft)] text-[var(--dim)]"
-        }`}
-      >
-        {adminPanel
-          ? "Admin Panel — manage all agents, their work, and everything agents see."
-          : "Agent Panel — your own work only. Admin controls live in the separate Admin Panel."}
-      </p>
+      {collapsed ? null : (
+        <p className="mx-4 mb-3 rounded-xl bg-[var(--surface-soft)] px-3 py-2 text-[12px] font-bold leading-snug text-[var(--dim)]">
+          {adminPanel
+            ? "Admin Panel — manage all agents, their work, and everything agents see."
+            : "Agent Panel — your own work only. Admin controls live in the separate Admin Panel."}
+        </p>
+      )}
 
       <nav
         aria-label={adminPanel ? "Admin panel menu" : "Agent panel menu"}
-        className="flex-1 overflow-y-auto px-3 pb-3"
+        className={`flex-1 overflow-y-auto pb-3 ${collapsed ? "px-2" : "px-3"}`}
       >
         {sections.map((section) => {
           if (section.items.length === 0) return null;
           const closed = closedSections.includes(section.title);
           return (
             <div key={section.title} className="mt-3">
-              <button
-                type="button"
-                aria-expanded={!closed}
-                onClick={() =>
-                  setClosedSections((prev) =>
-                    closed
-                      ? prev.filter((t) => t !== section.title)
-                      : [...prev, section.title],
-                  )
-                }
-                className="flex w-full items-center justify-between px-2 py-1 text-[11px] font-extrabold uppercase tracking-widest text-[var(--dim)]"
-              >
-                {section.title}
-                <ChevronDown
-                  size={14}
-                  className={`transition ${closed ? "-rotate-90" : ""}`}
-                />
-              </button>
+              {collapsed ? (
+                <div className="mx-3 mb-2 border-t border-[var(--border)]" aria-hidden="true" />
+              ) : (
+                <button
+                  type="button"
+                  aria-expanded={!closed}
+                  onClick={() =>
+                    setClosedSections((prev) =>
+                      closed
+                        ? prev.filter((t) => t !== section.title)
+                        : [...prev, section.title],
+                    )
+                  }
+                  className="flex w-full items-center justify-between px-2 py-1 text-[11px] font-extrabold uppercase tracking-widest text-[var(--dim)]"
+                >
+                  {section.title}
+                  <ChevronDown
+                    size={14}
+                    className={`transition ${closed ? "-rotate-90" : ""}`}
+                  />
+                </button>
+              )}
               {!closed
-                ? section.items.map((item) => (
-                    <button
-                      key={item.key}
-                      type="button"
-                      aria-current={view === item.key ? "page" : undefined}
-                      onClick={() => go(item.key)}
-                      className={`mt-0.5 flex w-full items-center gap-3 rounded-full px-3.5 py-2.5 text-left text-[15px] font-bold transition ${
-                        view === item.key
-                          ? adminPanel
-                            ? "bg-[var(--teal-deep)] text-white shadow-sm"
-                            : "bg-[var(--amber)] text-[#0A1F45] shadow-sm"
-                          : "text-[#43536B] hover:bg-[var(--surface-soft)]"
-                      }`}
-                    >
-                      <span className="shrink-0">{item.icon}</span>
-                      {item.label}
-                      {item.key === "adminPayments" ? (
-                        <PendingBadge token={token} />
-                      ) : null}
-                    </button>
-                  ))
+                ? section.items.map((item) => {
+                    const active = view === item.key;
+                    return (
+                      <div key={item.key} className="group relative mt-1">
+                        <button
+                          type="button"
+                          aria-current={active ? "page" : undefined}
+                          title={collapsed ? item.label : undefined}
+                          onClick={() => go(item.key)}
+                          className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-[15px] font-bold transition ${
+                            collapsed ? "justify-center px-0" : ""
+                          } ${
+                            active
+                              ? "bg-[#0b2a5b] text-white shadow-[0_4px_14px_rgba(11,42,91,0.35)]"
+                              : "text-[#43536b] hover:bg-[#eef2f7]"
+                          }`}
+                        >
+                          <span className="relative shrink-0">
+                            {item.icon}
+                            {collapsed && item.key === "adminPayments" ? (
+                              <span className="absolute -right-1 -top-1 h-2.5 w-2.5 rounded-full bg-[var(--red)] ring-2 ring-white" aria-hidden="true" />
+                            ) : null}
+                          </span>
+                          {collapsed ? null : (
+                            <>
+                              <span className="min-w-0 flex-1 truncate">
+                                {item.label}
+                              </span>
+                              {active ? (
+                                <span className="h-2 w-2 shrink-0 rounded-full bg-[#c9a227]" aria-hidden="true" />
+                              ) : null}
+                              {item.key === "adminPayments" ? (
+                                <PendingBadge token={token} />
+                              ) : null}
+                            </>
+                          )}
+                        </button>
+                        {collapsed ? (
+                          <span className="pointer-events-none absolute left-full top-1/2 z-50 ml-3 -translate-y-1/2 whitespace-nowrap rounded-lg bg-[#0a1f45] px-2.5 py-1.5 text-xs font-bold text-white opacity-0 shadow-lg transition-opacity group-hover:opacity-100">
+                            {item.label}
+                          </span>
+                        ) : null}
+                      </div>
+                    );
+                  })
                 : null}
             </div>
           );
         })}
       </nav>
 
-      <div className="border-t border-[var(--border)] p-3">
-        <button
-          type="button"
-          onClick={onLogout}
-          className="flex w-full items-center gap-3 rounded-full px-3.5 py-2.5 text-left text-[15px] font-bold text-[var(--red)] transition hover:bg-red-50"
-        >
-          <LogOut size={19} /> Log Out
-        </button>
+      <div
+        className={`border-t border-[var(--border)] ${
+          collapsed ? "space-y-1 p-2" : "space-y-1 p-3"
+        }`}
+      >
+        <div className="group relative">
+          <button
+            type="button"
+            onClick={onLogout}
+            title={collapsed ? "Log Out" : undefined}
+            className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-[15px] font-bold text-[var(--red)] transition hover:bg-red-50 ${
+              collapsed ? "justify-center px-0" : "text-left"
+            }`}
+          >
+            <LogOut size={19} className="shrink-0" />
+            {collapsed ? null : "Log Out"}
+          </button>
+          {collapsed ? (
+            <span className="pointer-events-none absolute left-full top-1/2 z-50 ml-3 -translate-y-1/2 whitespace-nowrap rounded-lg bg-[#0a1f45] px-2.5 py-1.5 text-xs font-bold text-white opacity-0 shadow-lg transition-opacity group-hover:opacity-100">
+              Log Out
+            </span>
+          ) : null}
+        </div>
+        <div className="group relative hidden lg:block">
+          <button
+            type="button"
+            onClick={toggleCollapsed}
+            aria-expanded={!collapsed}
+            title={collapsed ? "Expand Sidebar" : "Collapse Sidebar"}
+            className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-[15px] font-bold text-[#43536b] transition hover:bg-[#eef2f7] ${
+              collapsed ? "justify-center px-0" : "text-left"
+            }`}
+          >
+            {collapsed ? (
+              <ChevronsRight size={19} className="shrink-0" />
+            ) : (
+              <ChevronsLeft size={19} className="shrink-0" />
+            )}
+            {collapsed ? null : "Collapse Sidebar"}
+          </button>
+          {collapsed ? (
+            <span className="pointer-events-none absolute left-full top-1/2 z-50 ml-3 -translate-y-1/2 whitespace-nowrap rounded-lg bg-[#0a1f45] px-2.5 py-1.5 text-xs font-bold text-white opacity-0 shadow-lg transition-opacity group-hover:opacity-100">
+              Expand Sidebar
+            </span>
+          ) : null}
+        </div>
       </div>
     </div>
   );
 
   return (
     <div className="min-h-screen bg-[var(--bg)]">
-      {/* desktop sidebar */}
-      <aside className="fixed inset-y-0 left-0 z-30 hidden w-[290px] border-r border-[var(--border)] lg:block">
+      {/* desktop sidebar — Thor-style, collapsible to an icon rail */}
+      <aside
+        className={`veo-sidebar fixed inset-y-0 left-0 z-30 hidden border-r border-[var(--border)] shadow-[2px_0_16px_rgba(11,42,91,0.06)] lg:block ${sideW}`}
+      >
         {sidebar}
       </aside>
       {/* mobile drawer */}
@@ -3824,15 +3930,15 @@ function PanelShell({
             onClick={() => setDrawer(false)}
             aria-hidden="true"
           />
-          <aside className="absolute inset-y-0 left-0 w-[290px] max-w-[85vw] shadow-2xl">
+          <aside className="absolute inset-y-0 left-0 w-[280px] max-w-[85vw] shadow-2xl">
             {sidebar}
           </aside>
         </div>
       ) : null}
 
-      <div className="lg:pl-[290px]">
+      <div className={`veo-content ${contentPl}`}>
         {/* top bar */}
-        <header className="sticky top-0 z-20 flex items-center gap-3 border-b border-[var(--border)] bg-white/90 px-4 py-3 backdrop-blur pt-safe">
+        <header className="sticky top-0 z-20 flex items-center gap-3 border-b border-[var(--border)] bg-white/95 px-4 py-3 shadow-[0_1px_8px_rgba(11,42,91,0.05)] backdrop-blur pt-safe">
           <button
             type="button"
             aria-label="Open menu"
@@ -3841,18 +3947,13 @@ function PanelShell({
           >
             <MenuIcon size={22} />
           </button>
-          <span
-            className={`rounded-full px-3 py-1.5 text-[13px] font-black ${
-              adminPanel
-                ? "bg-[var(--teal-deep)] text-white"
-                : "bg-[var(--amber-soft)] text-[#7a5200]"
-            }`}
-          >
+          <span className="flex items-center gap-2 rounded-full bg-[#0b2a5b] px-3 py-1.5 text-[13px] font-black text-white shadow-sm">
+            <span className="h-2 w-2 rounded-full bg-[#c9a227]" aria-hidden="true" />
             {adminPanel ? "Admin Panel" : "Agent Panel"}
           </span>
           <div className="flex-1" />
-          <span className="flex items-center gap-1.5 rounded-full bg-[var(--amber-soft)] px-3.5 py-1.5 text-sm font-black text-[#7a5200]">
-            <Wallet size={15} /> Balance: {taka(stats.balance)}
+          <span className="flex items-center gap-1.5 rounded-full bg-[var(--accent-soft)] px-3.5 py-1.5 text-sm font-black text-[#0b2a5b] ring-1 ring-[#0b2a5b]/10">
+            <Wallet size={15} className="text-[#c9a227]" /> Balance: {taka(stats.balance)}
           </span>
           <div className="relative">
             <button
@@ -3902,7 +4003,7 @@ function PanelShell({
         </header>
 
         <main
-          className={`mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 ${
+          className={`mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 lg:px-8 ${
             notices.length > 0 ? "pb-20" : "pb-10"
           }`}
         >
@@ -3918,8 +4019,8 @@ function PanelShell({
 
       {/* notice ticker */}
       {notices.length > 0 ? (
-        <div className="fixed inset-x-0 bottom-0 z-30 flex items-stretch bg-white shadow-[0_-2px_16px_rgba(11,42,91,0.12)] lg:left-[290px]">
-          <span className="flex shrink-0 items-center gap-1.5 bg-[var(--amber)] px-3 py-2.5 text-[13px] font-black uppercase tracking-wide text-[#0A1F45]">
+        <div className={`fixed inset-x-0 bottom-0 z-30 flex items-stretch bg-white shadow-[0_-2px_16px_rgba(11,42,91,0.12)] ${tickerLeft}`}>
+          <span className="flex shrink-0 items-center gap-1.5 bg-[#0b2a5b] px-3 py-2.5 text-[13px] font-black uppercase tracking-wide text-white">
             <Megaphone size={15} /> Notice
           </span>
           <div className="relative flex-1 overflow-hidden">
@@ -4025,7 +4126,7 @@ function AdminRolesView({
   return (
     <div>
       <div className="mb-5 grid gap-4 md:grid-cols-2">
-        <div className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]">
+        <div className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
           <h3 className="flex items-center gap-2 text-[17px] font-black">
             <ShieldCheck size={19} className="text-[var(--accent)]" />
             Admin
@@ -4039,7 +4140,7 @@ function AdminRolesView({
             Change who is an admin in Staff Users.
           </p>
         </div>
-        <div className="rounded-2xl bg-white p-5 shadow-[0_2px_14px_rgba(11,42,91,0.06)]">
+        <div className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
           <h3 className="flex items-center gap-2 text-[17px] font-black">
             <Users size={19} className="text-[var(--amber)]" />
             Agent

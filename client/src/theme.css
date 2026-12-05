@@ -38,6 +38,13 @@
   --amber-soft: #f7efd6;
   --green: #12a150;
   --red: #e5484d;
+  /* Thor-style vertical navbar: white background, Veo navy active pill,
+     navy-grey inactive text, gold only as a small accent dot. */
+  --nav-bg: #ffffff;
+  --nav-text: #43536b;
+  --nav-hover: #eef2f7;
+  --nav-active: #0b2a5b;
+  --nav-accent: #c9a227;
   --radius: 14px;
   --space-surface: var(--surface);
   --space-surface-alt: var(--surface-soft);
@@ -54,6 +61,20 @@ html {
 @layer base {
   button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
     min-height: 2rem;
+  }
+}
+
+/* Collapsible sidebar + content: smooth width change when collapsing. */
+.veo-sidebar,
+.veo-content {
+  transition:
+    width 0.25s ease,
+    padding-left 0.25s ease;
+}
+@media (prefers-reduced-motion: reduce) {
+  .veo-sidebar,
+  .veo-content {
+    transition: none;
   }
 }
 
