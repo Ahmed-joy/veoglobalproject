@@ -170,3 +170,21 @@ export const svpSessions = sqliteTable("svp_sessions", {
   loginEmail: text("login_email"),
   updatedAt: ts("updated_at"),
 });
+
+// Real Qiwa login API session for one VEO user (svp-international-api
+// .pacc.sa). POST /sessions/login is the step that sends the OTP, so the
+// OTP verify call (POST /sessions/otp) needs the same email + password
+// again — that is why the password is kept here, in this row only, and
+// only until the code is verified, the session expires (120s), or the
+// operator signs out, at which point it is cleared. The Bearer token
+// (access_payload.access) is stored here server-side only. Nothing in
+// this row is ever returned to the client or written to the logs.
+export const qiwaRealSessions = sqliteTable("qiwa_real_sessions", {
+  userId: integer("user_id").primaryKey(),
+  loginEmail: text("login_email"),
+  loginPassword: text("login_password"),
+  token: text("token"),
+  role: text("role").notNull().default("labor"),
+  expiresAt: integer("expires_at"),
+  updatedAt: ts("updated_at"),
+});

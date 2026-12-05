@@ -61,14 +61,17 @@ function initial(name: string) {
   return (name.trim()[0] ?? "?").toUpperCase();
 }
 
-// Real Qiwa OTP: Sign in calls the live SVP API (server/src/actions.ts,
-// qiwaSvpLogin) over its encrypted channel — POST /svp-login is the step
-// that sends the OTP to the candidate's email and returns a pending token
-// kept server-side. Only then does the OTP step appear — unless the API
-// answers 401 for a real Qiwa labor account it does not know, in which
-// case the manual-OTP fallback opens the OTP step for a code the operator
-// got from the real Qiwa site instead. The "Send OTP via Qiwa" / "Open
-// Yopmail inbox" buttons stay as a fallback in case the API is down.
+// Real Qiwa OTP: Sign in tries Qiwa's OWN login API first
+// (server/src/actions.ts, qiwaRealLogin — POST /sessions/login on
+// svp-international-api.pacc.sa), which is the step that sends the OTP
+// to the candidate's email and works for real Qiwa labor accounts. Only
+// then does the OTP step appear. If Qiwa demands a reCAPTCHA (VEO cannot
+// mint one), or the real API does not send a code, the SVP panel API
+// (qiwaSvpLogin, POST /svp-login) is tried as fallback — and if that
+// answers 401 for a real Qiwa labor account it does not know, the
+// manual-OTP fallback opens the OTP step for a code the operator got
+// from the real Qiwa site instead. The "Send OTP via Qiwa" / "Open
+// Yopmail inbox" buttons stay as a fallback in case the APIs are down.
 const QIWA_LOGIN_URL =
   "https://svp-international.qiwa.sa/auth/login?role=labor";
 const YOPMAIL_URL = "https://yopmail.com/en/";
@@ -1577,6 +1580,11 @@ function QiwaLoginPanel({
   // SVP server in that case.
   const [apiRejected, setApiRejected] = useState(false);
   const [manualOtp, setManualOtp] = useState(false);
+  // Real Qiwa API: true when the OTP step was opened by Qiwa's own API
+  // (POST /sessions/login) instead of the SVP panel API. The code is
+  // then verified with POST /sessions/otp and resent with
+  // POST /sessions/resend_otp.
+  const [realLogin, setRealLogin] = useState(false);
   const [dashTab, setDashTab] = useState<"dashboard" | "transactions">(
     "dashboard",
   );
@@ -1629,18 +1637,42 @@ function QiwaLoginPanel({
   const mmss = (s: number) =>
     `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 
-  // Real sign in: POST /svp-login through the server is the step that
-  // sends the OTP to the email. The OTP step only appears when the API
-  // says a code was sent (pending token received). A 401 means wrong
-  // email/password and no code was sent — no OTP step.
+  // Real sign in, Qiwa's own API first: POST /sessions/login through
+  // the server is the step that sends the OTP to the email — and unlike
+  // the SVP panel API, Qiwa's own API knows real Qiwa labor accounts.
+  // The OTP step only appears when a code was sent. If Qiwa demands a
+  // reCAPTCHA (VEO cannot mint one), the operator is told to get the
+  // code from the real Qiwa site instead. Any other failure falls
+  // through to the SVP panel API below.
   const requestOtp = async (): Promise<boolean> => {
     try {
+      const real = await api.qiwaRealLogin({
+        token,
+        email: email.trim(),
+        password,
+      });
+      if (real.otpSent) {
+        setRealLogin(true);
+        setServerDown(false);
+        setApiRejected(false);
+        return true;
+      }
+      if (real.recaptchaRequired) {
+        setRealLogin(false);
+        setError(real.message);
+        setApiRejected(true);
+        setServerDown(false);
+        return false;
+      }
+      // Qiwa's own API did not send a code (wrong credentials, or
+      // unreachable) — try the SVP panel API as fallback.
       const r = await api.qiwaSvpLogin({
         token,
         email: email.trim(),
         password,
       });
       if (r.otpSent) {
+        setRealLogin(false);
         setServerDown(false);
         setApiRejected(false);
         return true;
@@ -1662,7 +1694,7 @@ function QiwaLoginPanel({
       setError(
         e instanceof Error
           ? e.message
-          : "Could not reach the SVP server. Try again, or use Send OTP via Qiwa below.",
+          : "Could not reach the server. Try again, or use Send OTP via Qiwa below.",
       );
       setServerDown(true);
       return false;
@@ -1676,6 +1708,7 @@ function QiwaLoginPanel({
     setSecondsLeft(120);
     setResendCooldown(0);
     setManualOtp(true);
+    setRealLogin(false);
     setError(null);
     setStep("otp");
   };
@@ -1686,6 +1719,7 @@ function QiwaLoginPanel({
     setServerDown(false);
     setApiRejected(false);
     setManualOtp(false);
+    setRealLogin(false);
     if (!/^\S+@\S+\.\S+$/.test(email.trim())) {
       setError("Enter the candidate's Qiwa email address.");
       return;
@@ -1733,11 +1767,20 @@ function QiwaLoginPanel({
     }
     setBusy(true);
     try {
-      const r = await api.qiwaSvpOtp({
-        token,
-        email: email.trim(),
-        otp: otp.trim(),
-      });
+      // Real Qiwa login in progress: verify the code with Qiwa's own
+      // API (POST /sessions/otp). SVP-panel login: verify with the SVP
+      // server instead.
+      const r = realLogin
+        ? await api.qiwaRealOtp({
+            token,
+            email: email.trim(),
+            otp: otp.trim(),
+          })
+        : await api.qiwaSvpOtp({
+            token,
+            email: email.trim(),
+            otp: otp.trim(),
+          });
       if (!r.loggedIn) {
         setError(r.message);
         return;
@@ -1748,7 +1791,7 @@ function QiwaLoginPanel({
       setError(
         e instanceof Error
           ? e.message
-          : "Could not reach the SVP server. Try again.",
+          : "Could not reach the server. Try again.",
       );
     } finally {
       setBusy(false);
@@ -1762,9 +1805,11 @@ function QiwaLoginPanel({
     window.open(YOPMAIL_URL, "_blank", "noopener,noreferrer");
   };
 
-  // Resend = a fresh /svp-login through the server, so the SVP server
-  // sends a new code. (The fallback "Send OTP via Qiwa" button below
-  // does the same thing on the real Qiwa site instead.)
+  // Resend = a fresh code from whichever API opened the OTP step.
+  // Real Qiwa login: POST /sessions/resend_otp through the server.
+  // SVP-panel login: a fresh /svp-login through the server. (The
+  // fallback "Send OTP via Qiwa" button does the same thing on the real
+  // Qiwa site instead.)
   const resend = async () => {
     if (resendCooldown > 0 || busy) return;
     // Manual-OTP fallback: the SVP server cannot send a code for this
@@ -1775,6 +1820,27 @@ function QiwaLoginPanel({
       setSecondsLeft(120);
       setResendCooldown(60);
       setError(null);
+      return;
+    }
+    // Real Qiwa login in progress: ask Qiwa for a new code directly.
+    if (realLogin) {
+      setBusy(true);
+      try {
+        const r = await api.qiwaRealResend({
+          token,
+          email: email.trim(),
+        });
+        if (!r.otpSent) {
+          setError(r.message);
+          return;
+        }
+        setOtp("");
+        setSecondsLeft(120);
+        setResendCooldown(60);
+        setError(null);
+      } finally {
+        setBusy(false);
+      }
       return;
     }
     setBusy(true);
@@ -1792,6 +1858,7 @@ function QiwaLoginPanel({
 
   const signOut = () => {
     void api.qiwaSvpLogout({ token }).catch(() => undefined);
+    void api.qiwaRealLogout({ token }).catch(() => undefined);
     setStep("login");
     setPassword("");
     setPassportNo("");
@@ -1800,6 +1867,7 @@ function QiwaLoginPanel({
     setCaptchaDone(false);
     setError(null);
     setManualOtp(false);
+    setRealLogin(false);
     setApiRejected(false);
     setDashTab("dashboard");
     setBookingsTab("bookings");
@@ -1946,6 +2014,18 @@ function QiwaLoginPanel({
               real Qiwa site and Qiwa sent the code to your email. Enter
               that 6-digit code here. This code is not verified by the SVP
               server.
+            </p>
+          ) : realLogin ? (
+            <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
+              The code was sent to your email by the real Qiwa site. Enter
+              the 6-digit code here — or get a code from the real Qiwa site
+              with the buttons below.
+            </p>
+          ) : realLogin ? (
+            <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
+              The code was sent to your email by the real Qiwa site. Enter
+              the 6-digit code here — or get a code from the real Qiwa site
+              with the buttons below.
             </p>
           ) : (
             <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
@@ -2441,6 +2521,11 @@ function QiwaHomeClone({ token }: { token: string }) {
   // SVP server in that case.
   const [apiRejected, setApiRejected] = useState(false);
   const [manualOtp, setManualOtp] = useState(false);
+  // Real Qiwa API: true when the OTP page was opened by Qiwa's own API
+  // (POST /sessions/login) instead of the SVP panel API. The code is
+  // then verified with POST /sessions/otp and resent with
+  // POST /sessions/resend_otp.
+  const [realLogin, setRealLogin] = useState(false);
   const [dashTab, setDashTab] = useState<"dashboard" | "transactions">(
     "dashboard",
   );
@@ -2518,21 +2603,43 @@ function QiwaHomeClone({ token }: { token: string }) {
     setPage("register");
   };
 
-  // Real sign in: POST /svp-login through the server is the step that
-  // sends the OTP to the email. The OTP page only appears when the API
-  // says a code was sent (pending token received). A 401 usually means
-  // wrong email/password and no code was sent — but it can also mean the
-  // account is a real Qiwa labor account the SVP panel does not know, so
-  // the manual-OTP fallback is offered instead of leaving the operator
-  // stuck.
+  // Real sign in, Qiwa's own API first: POST /sessions/login through
+  // the server is the step that sends the OTP to the email — and unlike
+  // the SVP panel API, Qiwa's own API knows real Qiwa labor accounts.
+  // The OTP page only appears when a code was sent. If Qiwa demands a
+  // reCAPTCHA (VEO cannot mint one), the operator is told to get the
+  // code from the real Qiwa site instead. Any other failure falls
+  // through to the SVP panel API below.
   const requestOtp = async (): Promise<boolean> => {
     try {
+      const real = await api.qiwaRealLogin({
+        token,
+        email: email.trim(),
+        password,
+        role,
+      });
+      if (real.otpSent) {
+        setRealLogin(true);
+        setServerDown(false);
+        setApiRejected(false);
+        return true;
+      }
+      if (real.recaptchaRequired) {
+        setRealLogin(false);
+        setError(real.message);
+        setApiRejected(true);
+        setServerDown(false);
+        return false;
+      }
+      // Qiwa's own API did not send a code (wrong credentials, or
+      // unreachable) — try the SVP panel API as fallback.
       const r = await api.qiwaSvpLogin({
         token,
         email: email.trim(),
         password,
       });
       if (r.otpSent) {
+        setRealLogin(false);
         setServerDown(false);
         setApiRejected(false);
         return true;
@@ -2549,7 +2656,7 @@ function QiwaHomeClone({ token }: { token: string }) {
       setError(
         e instanceof Error
           ? e.message
-          : "Could not reach the SVP server. Try again, or use Send OTP via Qiwa below.",
+          : "Could not reach the server. Try again, or use Send OTP via Qiwa below.",
       );
       setServerDown(true);
       return false;
@@ -2563,6 +2670,7 @@ function QiwaHomeClone({ token }: { token: string }) {
     setSecondsLeft(120);
     setResendCooldown(0);
     setManualOtp(true);
+    setRealLogin(false);
     setError(null);
     setPage("otp");
   };
@@ -2573,6 +2681,7 @@ function QiwaHomeClone({ token }: { token: string }) {
     setServerDown(false);
     setApiRejected(false);
     setManualOtp(false);
+    setRealLogin(false);
     if (!emailValid) {
       setError("Enter the candidate's Qiwa email address.");
       return;
@@ -2623,11 +2732,20 @@ function QiwaHomeClone({ token }: { token: string }) {
     }
     setBusy(true);
     try {
-      const r = await api.qiwaSvpOtp({
-        token,
-        email: email.trim(),
-        otp: otp.trim(),
-      });
+      // Real Qiwa login in progress: verify the code with Qiwa's own
+      // API (POST /sessions/otp). SVP-panel login: verify with the SVP
+      // server instead.
+      const r = realLogin
+        ? await api.qiwaRealOtp({
+            token,
+            email: email.trim(),
+            otp: otp.trim(),
+          })
+        : await api.qiwaSvpOtp({
+            token,
+            email: email.trim(),
+            otp: otp.trim(),
+          });
       if (!r.loggedIn) {
         setError(r.message);
         return;
@@ -2637,7 +2755,7 @@ function QiwaHomeClone({ token }: { token: string }) {
       setError(
         e instanceof Error
           ? e.message
-          : "Could not reach the SVP server. Try again.",
+          : "Could not reach the server. Try again.",
       );
     } finally {
       setBusy(false);
@@ -2652,9 +2770,11 @@ function QiwaHomeClone({ token }: { token: string }) {
     window.open(YOPMAIL_URL, "_blank", "noopener,noreferrer");
   };
 
-  // Resend = a fresh /svp-login through the server, so the SVP server
-  // sends a new code. (The fallback "Send OTP via Qiwa" button does the
-  // same thing on the real Qiwa site instead.)
+  // Resend = a fresh code from whichever API opened the OTP page.
+  // Real Qiwa login: POST /sessions/resend_otp through the server.
+  // SVP-panel login: a fresh /svp-login through the server. (The
+  // fallback "Send OTP via Qiwa" button does the same thing on the real
+  // Qiwa site instead.)
   const resend = async () => {
     if (resendCooldown > 0 || busy) return;
     // Manual-OTP fallback: the SVP server cannot send a code for this
@@ -2666,6 +2786,27 @@ function QiwaHomeClone({ token }: { token: string }) {
       setSecondsLeft(120);
       setResendCooldown(60);
       setError(null);
+      return;
+    }
+    // Real Qiwa login in progress: ask Qiwa for a new code directly.
+    if (realLogin) {
+      setBusy(true);
+      try {
+        const r = await api.qiwaRealResend({
+          token,
+          email: email.trim(),
+        });
+        if (!r.otpSent) {
+          setError(r.message);
+          return;
+        }
+        setOtp("");
+        setSecondsLeft(120);
+        setResendCooldown(60);
+        setError(null);
+      } finally {
+        setBusy(false);
+      }
       return;
     }
     setBusy(true);
@@ -2683,6 +2824,7 @@ function QiwaHomeClone({ token }: { token: string }) {
 
   const signOut = () => {
     void api.qiwaSvpLogout({ token }).catch(() => undefined);
+    void api.qiwaRealLogout({ token }).catch(() => undefined);
     setPage("login");
     setPassword("");
     setPassportNo("");
@@ -2691,6 +2833,7 @@ function QiwaHomeClone({ token }: { token: string }) {
     setCaptchaDone(false);
     setError(null);
     setManualOtp(false);
+    setRealLogin(false);
     setApiRejected(false);
     setDashTab("dashboard");
     setBookingsTab("bookings");
@@ -2715,8 +2858,9 @@ function QiwaHomeClone({ token }: { token: string }) {
     <section className="mb-5 overflow-hidden rounded-2xl border border-[var(--border)] bg-white shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
       <p className="bg-sky-50 px-4 py-2 text-sm font-semibold text-[var(--accent)]">
         Qiwa home clone — a copy of svp-international.qiwa.sa/home with its
-        Sign In option. Sign in now really triggers the OTP through the live
-        SVP server — the code is sent to the email. reCAPTCHA stays manual.
+        Sign In option. Sign in now really triggers the OTP through Qiwa's
+        own API first (SVP panel as fallback) — the code is sent to the
+        email. reCAPTCHA stays manual.
       </p>
 
       {/* teal header, as on the real Qiwa home */}

@@ -29,6 +29,13 @@
       "when": 1796475853382,
       "tag": "0004_add_svp_sessions",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1796751600000,
+      "tag": "0005_add_qiwa_real_sessions",
+      "breakpoints": true
     }
   ]
 }

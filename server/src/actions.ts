@@ -640,6 +640,264 @@ async function svpSaveSession(
   }
 }
 
+// ---------- real Qiwa login API (svp-international-api.pacc.sa) ----------
+//
+// Decoded from the main Qiwa site's own JS bundles and verified live
+// 2026-12-05 (Vue 2 + Vite SPA). This is Qiwa's OWN login API — unlike
+// the SVP panel API it knows real Qiwa labor accounts, so it is tried
+// FIRST for labor login; the SVP panel stays as fallback.
+//
+//   base   https://svp-international-api.pacc.sa/api/v1
+//   login  POST /sessions/login {user:{login, password, otp_method:"email", fe_app:"legislator"}}
+//          -> success = OTP step (120s timer); that call sends the code
+//   otp    POST /sessions/otp  {user:{login, password, otp_attempt, fe_app:"legislator", otp_method:"email"}}
+//          -> {data:{user:{...}}, access_payload:{access:"<Bearer>", access_expires_at:...}}
+//   resend POST /sessions/resend_otp {user:{fe_app, password, login, otp_method:"email"}}
+//   user   GET  /auth/user, refresh GET /auth/refresh, logout POST /auth/logout
+//   Every call sends Cache-Control: no-cache, Pragma: no-cache, locale=en.
+//
+// CORS blocks browser-direct calls from VEO, so ALL of this runs
+// server-side here — the client never touches this API.
+//
+// reCAPTCHA: the token is minted by Google's widget bound to Qiwa's
+// sitekey/domain and cannot be minted by VEO, so login is tried WITHOUT
+// recaptcha_response first. If the API answers with a recaptcha error,
+// the client is told plainly and falls back to the manual flow (solve
+// the captcha on the real Qiwa site, then enter the code here).
+
+const QIWA_API_BASE =
+  process.env.QIWA_API_BASE ?? "https://svp-international-api.pacc.sa/api/v1";
+const QIWA_API_TIMEOUT_MS = 30_000;
+const QIWA_OTP_TTL_MS = 120_000;
+
+type QiwaApiResult = { status: number; data: unknown };
+
+function qiwaFindRecaptcha(data: unknown, depth = 0): boolean {
+  if (data === null || typeof data !== "object" || depth > 4) return false;
+  if (Array.isArray(data))
+    return data.some((v) => qiwaFindRecaptcha(v, depth + 1));
+  for (const [k, v] of Object.entries(data as Record<string, unknown>)) {
+    if (/recaptcha/i.test(k)) return true;
+    if (typeof v === "string" && /recaptcha/i.test(v)) return true;
+    if (qiwaFindRecaptcha(v, depth + 1)) return true;
+  }
+  return false;
+}
+
+// access_payload.access is the documented shape — check it first so a
+// stray "access" string elsewhere in the response cannot win.
+function qiwaFindAccess(data: unknown, depth = 0): string | null {
+  if (data === null || typeof data !== "object" || depth > 4) return null;
+  if (Array.isArray(data)) {
+    for (const v of data) {
+      const r = qiwaFindAccess(v, depth + 1);
+      if (r) return r;
+    }
+    return null;
+  }
+  const obj = data as Record<string, unknown>;
+  const ap = obj.access_payload;
+  if (
+    ap &&
+    typeof ap === "object" &&
+    typeof (ap as Record<string, unknown>).access === "string"
+  ) {
+    return (ap as Record<string, unknown>).access as string;
+  }
+  for (const [k, v] of Object.entries(obj)) {
+    if (
+      (k === "access" || k === "access_token" || k === "token") &&
+      typeof v === "string" &&
+      v.length > 10
+    )
+      return v;
+  }
+  for (const v of Object.values(obj)) {
+    const r = qiwaFindAccess(v, depth + 1);
+    if (r) return r;
+  }
+  return null;
+}
+
+function qiwaLogApiFailure(where: string, r: QiwaApiResult): void {
+  try {
+    const body = JSON.stringify(svpRedact(r.data)) ?? "?";
+    console.error(
+      `[qiwa] ${where} failed: status=${r.status} data=${body.slice(0, 1000)}`,
+    );
+  } catch {
+    // Logging must never break the login flow.
+  }
+}
+
+async function qiwaCallApi(
+  method: string,
+  path: string,
+  body: unknown = null,
+  token: string | null = null,
+): Promise<QiwaApiResult> {
+  const url = `${QIWA_API_BASE}${path}?locale=en`;
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "Content-Type": "application/json",
+    "Cache-Control": "no-cache",
+    Pragma: "no-cache",
+    "User-Agent": SVP_USER_AGENT,
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  try {
+    const res = await fetch(url, {
+      method,
+      headers,
+      body: body === null ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(QIWA_API_TIMEOUT_MS),
+    });
+    const text = await res.text();
+    let data: unknown;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { raw: text };
+    }
+    return { status: res.status, data };
+  } catch (err) {
+    const timedOut = err instanceof Error && err.name === "TimeoutError";
+    return {
+      status: 0,
+      data: {
+        error: timedOut
+          ? "Qiwa did not answer in time. Try again."
+          : `Could not reach Qiwa: ${err instanceof Error ? err.message : String(err)}`,
+      },
+    };
+  }
+}
+
+function qiwaRealLoginFailureMessage(r: QiwaApiResult): {
+  message: string;
+  recaptchaRequired: boolean;
+} {
+  if (qiwaFindRecaptcha(r.data)) {
+    return {
+      recaptchaRequired: true,
+      message:
+        "Qiwa asked for the reCAPTCHA check, which can only be solved on the real Qiwa site. Use “Get the code from the real Qiwa site” below to log in there, then enter the code here.",
+    };
+  }
+  if (r.status === 401) {
+    return {
+      recaptchaRequired: false,
+      message:
+        "Wrong email or password — no code was sent. Check the email and password and try again.",
+    };
+  }
+  if (r.status === 429) {
+    return {
+      recaptchaRequired: false,
+      message:
+        "Too many login attempts — Qiwa is blocking new codes for a while. Wait a few minutes and try again, or get a code from the real Qiwa site.",
+    };
+  }
+  if (r.status === 0) {
+    return {
+      recaptchaRequired: false,
+      message:
+        "Could not reach Qiwa. Try again, or use Send OTP via Qiwa below.",
+    };
+  }
+  if (r.status >= 500) {
+    return {
+      recaptchaRequired: false,
+      message: `Qiwa itself failed while sending the code (error ${r.status}). No code was sent. Try again, or use Send OTP via Qiwa below.`,
+    };
+  }
+  return {
+    recaptchaRequired: false,
+    message:
+      svpMessage(r.data) ??
+      `Qiwa answered ${r.status} and did not send a code. Try again.`,
+  };
+}
+
+type QiwaRealSessionRow = typeof schema.qiwaRealSessions.$inferSelect;
+
+async function qiwaRealLoadSession(
+  ctx: Ctx,
+  userId: number,
+): Promise<QiwaRealSessionRow | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.qiwaRealSessions)
+    .where(eq(schema.qiwaRealSessions.userId, userId))
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+async function qiwaRealSaveSession(
+  ctx: Ctx,
+  userId: number,
+  patch: Partial<
+    Pick<
+      QiwaRealSessionRow,
+      "loginEmail" | "loginPassword" | "token" | "role" | "expiresAt"
+    >
+  >,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const existing = await qiwaRealLoadSession(ctx, userId);
+  const values = {
+    userId,
+    loginEmail:
+      patch.loginEmail !== undefined
+        ? patch.loginEmail
+        : (existing?.loginEmail ?? null),
+    loginPassword:
+      patch.loginPassword !== undefined
+        ? patch.loginPassword
+        : (existing?.loginPassword ?? null),
+    token:
+      patch.token !== undefined ? patch.token : (existing?.token ?? null),
+    role: patch.role !== undefined ? patch.role : (existing?.role ?? "labor"),
+    expiresAt:
+      patch.expiresAt !== undefined
+        ? patch.expiresAt
+        : (existing?.expiresAt ?? null),
+    updatedAt: new Date(),
+  };
+  if (existing) {
+    await db
+      .update(schema.qiwaRealSessions)
+      .set(values)
+      .where(eq(schema.qiwaRealSessions.userId, userId));
+  } else {
+    await db.insert(schema.qiwaRealSessions).values(values);
+  }
+}
+
+async function qiwaRealClearSession(ctx: Ctx, userId: number): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  await db
+    .delete(schema.qiwaRealSessions)
+    .where(eq(schema.qiwaRealSessions.userId, userId));
+}
+
+function qiwaRealUserBody(
+  s: QiwaRealSessionRow,
+  extra: Record<string, string>,
+): { user: Record<string, string> } {
+  return {
+    user: {
+      login: s.loginEmail ?? "",
+      password: s.loginPassword ?? "",
+      fe_app: "legislator",
+      otp_method: "email",
+      ...(s.role === "assessor" ? { role: "assessor" } : {}),
+      ...extra,
+    },
+  };
+}
+
 // ---------- actions ----------
 
 export const Actions = {
@@ -900,6 +1158,233 @@ export const Actions = {
         .delete(schema.svpSessions)
         .where(eq(schema.svpSessions.userId, user.id));
       return { ok: true };
+    },
+  }),
+
+  // ---------- Real Qiwa login API (svp-international-api.pacc.sa) ----------
+
+  qiwaRealLogin: defineAction({
+    description:
+      "Starts a real Qiwa login through Qiwa's own API (POST /sessions/login). That call is what sends the OTP to the email — it works for real Qiwa labor accounts, which the SVP panel API does not know. Tried without a reCAPTCHA token first (VEO cannot mint one); if Qiwa demands a captcha, recaptchaRequired=true and the operator must get the code from the real Qiwa site. The password is kept server-side only until the code is verified, then cleared — never stored in logs or returned to the client.",
+    request: z.object({
+      token: tokenArg,
+      email: z.string().trim().min(1).max(200),
+      password: z.string().min(1).max(200),
+      role: z.enum(["labor", "assessor"]).optional(),
+    }),
+    response: z.object({
+      status: z.number(),
+      otpSent: z.boolean(),
+      message: z.string(),
+      recaptchaRequired: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      // Clean start: drop any previous real-Qiwa session for this user
+      // BEFORE the call, so a stale password can never leak in.
+      await qiwaRealClearSession(ctx, user.id);
+      const r = await qiwaCallApi("POST", "/sessions/login", {
+        user: {
+          login: args.email,
+          password: args.password,
+          otp_method: "email",
+          fe_app: "legislator",
+          ...(args.role === "assessor" ? { role: "assessor" } : {}),
+        },
+      });
+      if (r.status >= 200 && r.status < 300) {
+        await qiwaRealSaveSession(ctx, user.id, {
+          loginEmail: args.email,
+          loginPassword: args.password,
+          token: null,
+          role: args.role ?? "labor",
+          expiresAt: Date.now() + QIWA_OTP_TTL_MS,
+        });
+        return {
+          status: r.status,
+          otpSent: true,
+          message: "Code sent to the email by Qiwa. Enter the 6-digit code below.",
+          recaptchaRequired: false,
+        };
+      }
+      qiwaLogApiFailure("qiwaRealLogin", r);
+      const f = qiwaRealLoginFailureMessage(r);
+      return {
+        status: r.status,
+        otpSent: false,
+        message: f.message,
+        recaptchaRequired: f.recaptchaRequired,
+      };
+    },
+  }),
+
+  qiwaRealOtp: defineAction({
+    description:
+      "Submits the 6-digit OTP for the pending real Qiwa login (POST /sessions/otp). On success the Bearer token is stored server-side, the kept password is cleared, and the account is signed in.",
+    request: z.object({
+      token: tokenArg,
+      email: z.string().trim().min(1).max(200),
+      otp: z.string().trim().min(1).max(12),
+    }),
+    response: z.object({
+      status: z.number(),
+      loggedIn: z.boolean(),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const s = await qiwaRealLoadSession(ctx, user.id);
+      if (
+        !s?.loginPassword ||
+        (s.loginEmail ?? "") !== args.email ||
+        (s.expiresAt !== null && s.expiresAt < Date.now())
+      ) {
+        if (s) await qiwaRealClearSession(ctx, user.id);
+        return {
+          status: 400,
+          loggedIn: false,
+          message:
+            "No login in progress for this email — the code expired or was never sent. Go back and sign in again so a fresh code is sent.",
+        };
+      }
+      const r = await qiwaCallApi(
+        "POST",
+        "/sessions/otp",
+        qiwaRealUserBody(s, { otp_attempt: args.otp }),
+      );
+      if (r.status >= 200 && r.status < 300) {
+        const access = qiwaFindAccess(r.data);
+        if (access) {
+          await qiwaRealSaveSession(ctx, user.id, {
+            token: access,
+            loginPassword: null,
+            expiresAt: null,
+          });
+          return { status: r.status, loggedIn: true, message: "Signed in." };
+        }
+        qiwaLogApiFailure("qiwaRealOtp", r);
+        return {
+          status: r.status,
+          loggedIn: false,
+          message:
+            "Qiwa accepted the code but did not return a session. Sign in again.",
+        };
+      }
+      qiwaLogApiFailure("qiwaRealOtp", r);
+      if (qiwaFindRecaptcha(r.data)) {
+        return {
+          status: r.status,
+          loggedIn: false,
+          message:
+            "Qiwa asked for the reCAPTCHA check, which can only be solved on the real Qiwa site. Get the code from the real Qiwa site and enter it here.",
+        };
+      }
+      return {
+        status: r.status,
+        loggedIn: false,
+        message:
+          r.status === 401
+            ? "Wrong or expired code. Check the latest code in the inbox and try again, or ask for a new code with Resend."
+            : (svpMessage(r.data) ??
+              "The code was not accepted. Check the latest code and try again, or ask for a new code with Resend."),
+      };
+    },
+  }),
+
+  qiwaRealResend: defineAction({
+    description:
+      "Asks Qiwa for a new code for the pending real Qiwa login (POST /sessions/resend_otp). Only works while a login is in progress.",
+    request: z.object({
+      token: tokenArg,
+      email: z.string().trim().min(1).max(200),
+    }),
+    response: z.object({
+      status: z.number(),
+      otpSent: z.boolean(),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const s = await qiwaRealLoadSession(ctx, user.id);
+      if (
+        !s?.loginPassword ||
+        (s.loginEmail ?? "") !== args.email ||
+        (s.expiresAt !== null && s.expiresAt < Date.now())
+      ) {
+        if (s) await qiwaRealClearSession(ctx, user.id);
+        return {
+          status: 400,
+          otpSent: false,
+          message:
+            "No login in progress for this email. Go back and sign in again so a fresh code is sent.",
+        };
+      }
+      const r = await qiwaCallApi(
+        "POST",
+        "/sessions/resend_otp",
+        qiwaRealUserBody(s, {}),
+      );
+      if (r.status >= 200 && r.status < 300) {
+        await qiwaRealSaveSession(ctx, user.id, {
+          expiresAt: Date.now() + QIWA_OTP_TTL_MS,
+        });
+        return {
+          status: r.status,
+          otpSent: true,
+          message: "A new code was sent to the email by Qiwa.",
+        };
+      }
+      qiwaLogApiFailure("qiwaRealResend", r);
+      const f = qiwaRealLoginFailureMessage(r);
+      return { status: r.status, otpSent: false, message: f.message };
+    },
+  }),
+
+  qiwaRealLogout: defineAction({
+    description:
+      "Logs out of the real Qiwa session (POST /auth/logout, best effort) and clears the stored real-Qiwa session for the logged-in user, including any kept password.",
+    request: z.object({ token: tokenArg }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const user = await requireUser(ctx, args.token);
+      const s = await qiwaRealLoadSession(ctx, user.id);
+      if (s?.token) {
+        await qiwaCallApi("POST", "/auth/logout", null, s.token).catch(
+          () => undefined,
+        );
+      }
+      await qiwaRealClearSession(ctx, user.id);
+      return { ok: true };
+    },
+  }),
+
+  qiwaRealUser: defineAction({
+    description:
+      "Checks the stored real-Qiwa Bearer token (GET /auth/user) and returns the Qiwa account's name and email. Returns ok=false when there is no signed-in real Qiwa session.",
+    request: z.object({ token: tokenArg }),
+    response: z.object({
+      status: z.number(),
+      ok: z.boolean(),
+      name: z.string(),
+      email: z.string(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const s = await qiwaRealLoadSession(ctx, user.id);
+      if (!s?.token) {
+        return { status: 400, ok: false, name: "", email: "" };
+      }
+      const r = await qiwaCallApi("GET", "/auth/user", null, s.token);
+      if (r.status >= 200 && r.status < 300) {
+        return {
+          status: r.status,
+          ok: true,
+          name: svpFindKey(r.data, ["name", "full_name", "display_name"]) ?? "",
+          email: svpFindKey(r.data, ["email", "login"]) ?? "",
+        };
+      }
+      qiwaLogApiFailure("qiwaRealUser", r);
+      return { status: r.status, ok: false, name: "", email: "" };
     },
   }),
 
