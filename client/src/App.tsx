@@ -1114,7 +1114,7 @@ function TutorialView({ token }: { token: string }) {
     },
     {
       title: "2. Make a Takamol Entry",
-      body: "Open Takamol Entry and fill in the candidate's name, passport number, occupation, center and phone. Your per-entry rate is charged as the fee and shows up in your Bill Report.",
+      body: "Open Takamol Entry and sign in to a candidate's Qiwa SVP account — email + password, reCAPTCHA, then the 6-digit code. Accounts you sign in with show up in the Labor Listing below the login.",
     },
     {
       title: "3. Register a candidate for SVP",
@@ -1372,7 +1372,15 @@ const QIWA_STEPS = [
   "Pay for the verification",
 ];
 
-function QiwaLoginPanel() {
+function QiwaLoginPanel({
+  prefillEmail,
+  prefillKey,
+  onLoginSuccess,
+}: {
+  prefillEmail?: string;
+  prefillKey?: number;
+  onLoginSuccess?: (a: { email: string; name: string }) => void;
+}) {
   const [step, setStep] = useState<"login" | "otp" | "dashboard">("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -1395,6 +1403,16 @@ function QiwaLoginPanel() {
       .replace(/[._-]+/g, " ")
       .trim()
       .toUpperCase() || "LABOR";
+
+  // A labor account picked from the Labor Listing fills its email here.
+  useEffect(() => {
+    if (!prefillEmail) return;
+    setEmail(prefillEmail);
+    setStep("login");
+    setPassword("");
+    setCaptchaDone(false);
+    setError(null);
+  }, [prefillEmail, prefillKey]);
 
   useEffect(() => {
     if (step !== "otp" || secondsLeft <= 0) return;
@@ -1429,9 +1447,7 @@ function QiwaLoginPanel() {
       return;
     }
     if (!captchaDone) {
-      setError(
-        "Complete the reCAPTCHA check first — it is manual, on the real Qiwa site.",
-      );
+      setError("Complete the reCAPTCHA check first.");
       return;
     }
     setOtp("");
@@ -1451,6 +1467,7 @@ function QiwaLoginPanel() {
       setError("The code expired. Ask for a new code with Resend code.");
       return;
     }
+    onLoginSuccess?.({ email: email.trim(), name: displayName });
     setStep("dashboard");
   };
 
@@ -1478,20 +1495,11 @@ function QiwaLoginPanel() {
           <h3 className="text-[18px] font-black text-[var(--accent)]">
             Qiwa Login — SVP
           </h3>
-          <p className="mt-0.5 text-sm font-semibold text-[var(--dim)]">
-            Same steps as the real Qiwa site: email + password, reCAPTCHA,
-            then a 6-digit code sent to the email.
-          </p>
         </div>
         <span className="rounded-full bg-sky-100 px-2.5 py-1 text-xs font-extrabold text-sky-700">
           SVP International · role: labor
         </span>
       </div>
-      <p className="mt-3 rounded-xl bg-sky-50 px-3 py-2 text-sm font-semibold text-[var(--accent)]">
-        Clone for the agent to use with a candidate&apos;s real Qiwa account.
-        This does not sign in to Qiwa and does not submit anything to Qiwa —
-        reCAPTCHA and the OTP stay manual on the real Qiwa site.
-      </p>
 
       {step === "login" ? (
         <form className="mt-4 space-y-3" onSubmit={signIn}>
@@ -1539,10 +1547,6 @@ function QiwaLoginPanel() {
               <span className="flex items-center gap-2 text-[15px] font-extrabold text-[var(--text)]">
                 <ShieldCheck size={18} className="text-[#0ea5e9]" />
                 I&apos;m not a robot
-              </span>
-              <span className="mt-0.5 block text-sm font-semibold text-[var(--dim)]">
-                Manual reCAPTCHA — the operator completes the image challenge
-                on the real Qiwa site. It is never auto-bypassed here.
               </span>
             </span>
           </label>
@@ -1601,10 +1605,6 @@ function QiwaLoginPanel() {
               Back to login
             </GhostButton>
           </div>
-          <p className="text-sm font-semibold text-[var(--dim)]">
-            The code comes from the real Qiwa email — the operator reads it
-            from the inbox and types it here. It is never auto-fetched.
-          </p>
           <FormError message={error} />
         </form>
       ) : null}
@@ -1754,6 +1754,93 @@ function QiwaLoginPanel() {
   );
 }
 
+// ---------- labor listing (under Takamol Entry login) ----------
+//
+// Saved Qiwa labor accounts for this agent. There is no qiwa_accounts
+// table on the server, so accounts are kept in this browser's local
+// storage and are added only after a successful Qiwa login in the panel
+// above. Nothing is fabricated — with no saved login the list is empty.
+
+type LaborAccount = {
+  email: string;
+  name: string;
+  role: string;
+  lastLogin: string;
+};
+
+function LaborListing({
+  accounts,
+  onSelect,
+}: {
+  accounts: LaborAccount[];
+  onSelect: (email: string) => void;
+}) {
+  return (
+    <section className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
+      <h3 className="text-[18px] font-black text-[var(--accent)]">
+        Labor Listing
+      </h3>
+      {accounts.length === 0 ? (
+        <div className="mt-3">
+          <EmptyState text="No labor accounts yet — accounts appear here after a successful Qiwa login." />
+        </div>
+      ) : (
+        <div className="mt-3 overflow-x-auto rounded-xl border border-[var(--border)]">
+          <table className="w-full min-w-[640px] text-left text-sm">
+            <thead>
+              <tr className="border-b border-[var(--border)] text-[var(--dim)]">
+                {["Name", "Email", "Role", "Last login", "Status", ""].map(
+                  (h) => (
+                    <th key={h} className="px-3 py-2 font-extrabold">
+                      {h}
+                    </th>
+                  ),
+                )}
+              </tr>
+            </thead>
+            <tbody>
+              {accounts.map((a) => (
+                <tr
+                  key={a.email}
+                  className="border-b border-[var(--border)] last:border-0"
+                >
+                  <td className="px-3 py-2">
+                    <span className="flex items-center gap-2 font-extrabold text-[var(--text)]">
+                      <span className="flex h-8 w-8 items-center justify-center rounded-full bg-[#0b2a5b] text-xs font-black text-white">
+                        {initial(a.name)}
+                      </span>
+                      {a.name}
+                    </span>
+                  </td>
+                  <td className="px-3 py-2 font-semibold text-[var(--text)]">
+                    {a.email}
+                  </td>
+                  <td className="px-3 py-2 font-semibold text-[var(--dim)]">
+                    {a.role}
+                  </td>
+                  <td className="px-3 py-2 font-semibold text-[var(--dim)]">
+                    {fmtDate(a.lastLogin)}
+                  </td>
+                  <td className="px-3 py-2">
+                    <span className="rounded-full bg-sky-100 px-2.5 py-1 text-xs font-extrabold text-sky-700">
+                      Signed in
+                    </span>
+                  </td>
+                  <td className="px-3 py-2 text-right">
+                    <GhostButton onClick={() => onSelect(a.email)}>
+                      Use this account
+                    </GhostButton>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+
 // ---------- takamol entry ----------
 
 function EntryView({
@@ -1791,13 +1878,57 @@ function EntryView({
     onSuccess: refresh,
   });
 
+  // Labor Listing (agent view only): saved Qiwa labor accounts, kept in
+  // this browser's local storage and added only after a successful Qiwa
+  // login in the panel above.
+  const [prefill, setPrefill] = useState<{ email: string; at: number } | null>(
+    null,
+  );
+  const [laborAccounts, setLaborAccounts] = useState<LaborAccount[]>(() => {
+    try {
+      const parsed = JSON.parse(
+        localStorage.getItem("veo-labor-accounts") ?? "[]",
+      ) as LaborAccount[];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const saveLaborAccount = (a: { email: string; name: string }) => {
+    setLaborAccounts((prev) => {
+      const next = [
+        {
+          email: a.email,
+          name: a.name,
+          role: "Labor",
+          lastLogin: new Date().toISOString(),
+        },
+        ...prev.filter(
+          (p) => p.email.toLowerCase() !== a.email.toLowerCase(),
+        ),
+      ];
+      try {
+        localStorage.setItem("veo-labor-accounts", JSON.stringify(next));
+      } catch {
+        // Storage unavailable — the list just won't persist.
+      }
+      return next;
+    });
+  };
+
   if (!adminPanel) {
     return (
       <div>
-        <PageTitle sub="Sign in to a candidate's Qiwa SVP account — email + password, reCAPTCHA, then the 6-digit code.">
-          Takamol Entry
-        </PageTitle>
-        <QiwaLoginPanel />
+        <PageTitle>Takamol Entry</PageTitle>
+        <QiwaLoginPanel
+          prefillEmail={prefill?.email}
+          prefillKey={prefill?.at}
+          onLoginSuccess={saveLaborAccount}
+        />
+        <LaborListing
+          accounts={laborAccounts}
+          onSelect={(email) => setPrefill({ email, at: Date.now() })}
+        />
       </div>
     );
   }
