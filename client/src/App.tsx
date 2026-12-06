@@ -7122,6 +7122,8 @@ function ExamBookingView({
       categoryId,
       city,
       date,
+      language,
+      cityCountryId,
     ],
     queryFn: () =>
       api.paccoBookingSessions({
@@ -7130,6 +7132,8 @@ function ExamBookingView({
         categoryId: categoryId as number,
         city,
         date,
+        languageCode: language === "" ? undefined : language,
+        countryId: cityCountryId,
       }),
     enabled:
       credentialId !== null &&
@@ -7183,6 +7187,19 @@ function ExamBookingView({
         date,
         sessionId,
         languageCode: language,
+        // Live submit (BookingAppointment.handleCreateSession): the
+        // session's site, duration and start, plus the flow's exam id
+        // (Prometric) — the server does the slot hold + temporary
+        // reservation first for the Prometric flow.
+        flow: sessions.data?.flow,
+        examId: sessions.data?.examId ?? null,
+        siteId: selectedSession?.siteId ?? null,
+        siteCity: selectedSession?.testCenterCity ?? null,
+        durationRaw: selectedSession?.durationRaw ?? null,
+        startAt: selectedSession?.startAt ?? null,
+        countryId: cityCountryId,
+        testCenterName: selectedSession?.testCenterName ?? null,
+        availableSeats: selectedSession?.availableSeats ?? null,
       }),
     onSuccess: (r) => {
       setOk(
@@ -7533,8 +7550,10 @@ function ExamBookingView({
                       : "border-[var(--border)] bg-white hover:border-[#0ea5e9]"
                   }`}
                 >
+                  {/* Title is the time range, like the live site's
+                      ExamSessionItem — NEVER the session id hash. */}
                   <span className="block text-[15px] font-black text-[var(--text)]">
-                    {s.time ?? s.startAt ?? s.id}
+                    {s.time ?? s.testCenterName ?? "Session"}
                   </span>
                   <span className="mt-1 block text-sm font-bold text-[var(--dim)]">
                     {s.testCenterName ?? "Test center"}
@@ -7566,18 +7585,21 @@ function ExamBookingView({
               Review
             </h4>
             <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
-              {occupation.name} · {city} · {date} ·{" "}
-              {selectedSession.time ?? selectedSession.startAt} ·{" "}
-              {selectedSession.testCenterName ?? "Test center"}
-              {selectedSession.testCenterAddress
-                ? `, ${selectedSession.testCenterAddress}`
-                : ""}{" "}
-              ·{" "}
-              {selectedSession.availableSeats === null
-                ? "Seats: —"
-                : `${selectedSession.availableSeats} seats`}{" "}
-              · Language:{" "}
-              {language || "—"}
+              {[
+                occupation.name,
+                city,
+                date,
+                selectedSession.time ?? selectedSession.startAt,
+                selectedSession.testCenterName ?? "Test center",
+                selectedSession.availableSeats === null
+                  ? "Seats: —"
+                  : `${selectedSession.availableSeats} seats`,
+                `Language: ${language || "—"}`,
+              ]
+                .filter(
+                  (p): p is string => p !== null && p !== undefined && p !== "",
+                )
+                .join(" · ")}
             </p>
             <p className="mt-1 text-xs font-semibold text-[var(--dim)]">
               Reserving creates a real reservation on Qiwa for this Qiwa
@@ -7757,9 +7779,12 @@ function ExamBookingView({
                             </option>
                             {reschedSessions.data?.sessions.map((s) => (
                               <option key={s.id} value={s.id}>
-                                {s.time ?? s.startAt} —{" "}
+                                {s.time ?? s.startAt ?? "Session"} —{" "}
                                 {s.testCenterName ?? "Test center"} (
-                                {s.availableSeats} seats)
+                                {s.availableSeats === null
+                                  ? "—"
+                                  : `${s.availableSeats} seats`}
+                                )
                               </option>
                             ))}
                           </select>

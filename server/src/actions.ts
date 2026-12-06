@@ -1422,33 +1422,31 @@ function paccArr(v: unknown): unknown[] {
   return Array.isArray(v) ? v : [];
 }
 
-// Pacco's error extraction (bookSingleSession step 6, line ~1600):
-// message | error | errors.reservation[0] |
-// errors.reservation.exam_session_id[0].
+// Error text from a PACC error body, exactly like the live site's
+// getServerErrors (BookingAppointment): it joins EVERY string under
+// `errors`, whatever the keys are — not just errors.reservation.
+// Falls back to message | error, then to an honest "no reason" line.
+// The old version only read errors.reservation, so a 422 like
+// {errors:{exam_session_id:[...]}} surfaced as the generic
+// "Qiwa gave no reason".
 function paccBookingMessage(data: unknown): string {
   const o = paccObj(data);
   if (!o) return "Qiwa did not answer clearly. Try again.";
   const m = paccStr(o.message) ?? paccStr(o.error);
   if (m) return m;
-  const errs = paccObj(o.errors);
-  if (errs) {
-    const res = errs.reservation;
-    if (typeof res === "string" && res) return res;
-    const resArr = paccArr(res);
-    const first = paccStr(resArr[0]);
-    if (first) return first;
-    const resObj = paccObj(res);
-    if (resObj) {
-      const sess = paccArr(resObj.exam_session_id);
-      const s0 = paccStr(sess[0]);
-      if (s0) return s0;
-      for (const v of Object.values(resObj)) {
-        const s = paccStr(paccArr(v)[0]);
-        if (s) return s;
-      }
-    }
-  }
-  return "Booking failed. Qiwa gave no reason — try again.";
+  const parts: string[] = [];
+  const walk = (v: unknown): void => {
+    if (typeof v === "string" && v.trim() !== "") parts.push(v.trim());
+    else if (Array.isArray(v)) v.forEach(walk);
+    else if (typeof v === "object" && v !== null)
+      Object.values(v as Record<string, unknown>).forEach(walk);
+  };
+  walk(o.errors);
+  const joined = parts.join(" ").trim();
+  if (joined) return joined;
+  const raw = paccStr(o.raw);
+  if (raw) return raw.slice(0, 300);
+  return "Qiwa gave no reason — try again.";
 }
 
 // Paginated GET of /individual_labor_space/exam_sessions, like Pacco's
@@ -1492,6 +1490,284 @@ async function paccoFetchSessions(
     page++;
   }
   return all;
+}
+
+// ---------- Prometric (non-targeted) booking flow, from the live site ----------
+// The live site branches on the country's `targeted` flag
+// (BookingAppointment: selectedCountry = country lookup by country_id).
+// Non-targeted countries (Bangladesh) book Prometric slots, NOT
+// exam_sessions directly:
+//   1. GET prometric_scheduling/sites_availabilities
+//      {prometric_code, city, start_date, end_date, country_id?}
+//      -> {sites: [{site_id, test_center: {name, address:
+//      {locality, formattedAddress}}, available_dates}], exam_id}
+//   2. GET prometric_scheduling/slots_availabilities
+//      {site_ids[], exam_id, start_date, end_date}
+//      -> [{site_id, slots: [{id, startDateTime, duration, ...}]}]
+//      Slots are merged with the sites list by site_id (live
+//      getSortedSlots): site_name / site_city / site_address come from
+//      the site, never from the slot itself.
+//   3. POST prometric_scheduling/slots_availabilities
+//      {slot_id, site_id} -> slot hold {id} (createSlotHold, on moving
+//      from the session step to the summary step; no hold id = no seats)
+//   4. POST /individual_labor_space/temporary_seats
+//      {exam_session_id: holdId, country_id, category_id}
+//      -> temporary reservation {expired_at} (BookingSummary on mount)
+//   5. POST exam_reservations
+//      {exam_session_id: examId, occupation_id, language_code,
+//       site_id, site_city, hold_id, duration, start_at, country_id}
+// Targeted countries skip 1-3 and send exam_session_id = the selected
+// session's id with hold_id null (plus the same temporary reservation).
+
+// Country flags, cached 10 minutes per country (the flags are the same
+// for every user). Null when the lookup fails — callers fall back to
+// shape detection instead of guessing.
+const paccoCountryCache = new Map<
+  number,
+  { at: number; value: { targeted: boolean; loadBalancer: boolean } | null }
+>();
+
+async function paccoFetchCountry(
+  token: string,
+  countryId: number,
+): Promise<{ targeted: boolean; loadBalancer: boolean } | null> {
+  const cached = paccoCountryCache.get(countryId);
+  if (cached && Date.now() - cached.at < 10 * 60_000) return cached.value;
+  let value: { targeted: boolean; loadBalancer: boolean } | null = null;
+  try {
+    const r = await paccoCallApi(
+      "GET",
+      `/individual_labor_space/countries/${countryId}`,
+      null,
+      token,
+    );
+    if (r.status >= 200 && r.status < 300) {
+      const data = paccObj(r.data);
+      const c = paccObj(data?.country) ?? data;
+      if (c && typeof c.targeted === "boolean") {
+        value = {
+          targeted: c.targeted,
+          loadBalancer: c.load_balancer === true,
+        };
+      }
+    }
+  } catch {
+    value = null;
+  }
+  paccoCountryCache.set(countryId, { at: Date.now(), value });
+  return value;
+}
+
+// Prometric sites + exam id for one city + date range (live
+// fetchSessionDates / refreshSitesForDate). Returns empty sites (not
+// an error) when the endpoint answers empty, so callers can fall back
+// to the exam_sessions path.
+async function paccoFetchPrometricSites(
+  token: string,
+  args: {
+    prometricCode: string;
+    city: string;
+    startDate: string;
+    endDate: string;
+    countryId?: number | null;
+  },
+): Promise<{ sites: PaccObj[]; examId: string | null }> {
+  const qs = new URLSearchParams({
+    prometric_code: args.prometricCode,
+    city: args.city,
+    start_date: args.startDate,
+    end_date: args.endDate,
+  });
+  if (args.countryId !== null && args.countryId !== undefined) {
+    qs.set("country_id", String(args.countryId));
+  }
+  const r = await paccoCallApi(
+    "GET",
+    `/individual_labor_space/prometric_scheduling/sites_availabilities?${qs.toString()}`,
+    null,
+    token,
+  );
+  if (r.status < 200 || r.status >= 300) {
+    throw new Error(
+      r.status === 401 || r.status === 403
+        ? "This Qiwa token is expired — reboot the credential for a fresh code."
+        : `Qiwa answered ${r.status}. ${paccBookingMessage(r.data)}`,
+    );
+  }
+  const data = paccObj(r.data) ?? {};
+  const sites = paccArr(data.sites)
+    .map((s) => paccObj(s))
+    .filter((s): s is PaccObj => s !== null);
+  return { sites, examId: paccStr(data.exam_id) };
+}
+
+// Prometric slots for one day (live getAvailableSlots). site_ids is
+// sent as repeated site_ids[] params, the way axios serializes the
+// live site's {site_ids: [...]} object.
+async function paccoFetchSlots(
+  token: string,
+  args: {
+    siteIds: string[];
+    examId: string | null;
+    startDate: string;
+    endDate: string;
+  },
+): Promise<PaccObj[]> {
+  const qs = new URLSearchParams();
+  for (const id of args.siteIds) qs.append("site_ids[]", id);
+  if (args.examId) qs.set("exam_id", args.examId);
+  qs.set("start_date", args.startDate);
+  qs.set("end_date", args.endDate);
+  const r = await paccoCallApi(
+    "GET",
+    `/individual_labor_space/prometric_scheduling/slots_availabilities?${qs.toString()}`,
+    null,
+    token,
+  );
+  if (r.status < 200 || r.status >= 300) {
+    throw new Error(
+      r.status === 401 || r.status === 403
+        ? "This Qiwa token is expired — reboot the credential for a fresh code."
+        : `Qiwa answered ${r.status}. ${paccBookingMessage(r.data)}`,
+    );
+  }
+  const list = paccArr(r.data);
+  const out: PaccObj[] = [];
+  for (const group of list) {
+    const g = paccObj(group);
+    if (!g) continue;
+    const siteId = paccStr(g.site_id);
+    for (const slot of paccArr(g.slots)) {
+      const s = paccObj(slot);
+      if (!s) continue;
+      // The slot itself carries no site info — the site_id comes from
+      // its group (live getSortedSlots does the same flattening).
+      out.push({ ...s, site_id: siteId ?? paccStr(s.site_id) });
+    }
+  }
+  return out;
+}
+
+// One Prometric slot merged with its site, in VEO's session shape
+// (live getSortedSlots + ExamSessionItem). The title time range and
+// the center name both come from this merge — never the slot id.
+function paccoSlotToSession(
+  slot: PaccObj,
+  site: PaccObj | null,
+): {
+  id: string;
+  startAt: string | null;
+  time: string | null;
+  date: string | null;
+  durationMinutes: number | null;
+  durationRaw: number | null;
+  availableSeats: number | null;
+  testCenterId: string | null;
+  testCenterName: string | null;
+  testCenterAddress: string | null;
+  testCenterCity: string | null;
+  siteId: string | null;
+  startDateTime: string | null;
+} {
+  const siteTestCenter = site ? paccObj(site.test_center) : null;
+  const siteId =
+    paccStr(slot.site_id) ?? paccStr(site?.site_id) ?? null;
+  const name =
+    (siteTestCenter ? paccStr(siteTestCenter.name) : null) ??
+    paccStr(slot.site_name) ??
+    null;
+  const address = siteTestCenter
+    ? paccoTestCenterAddress(siteTestCenter)
+    : null;
+  // The live site reads the city off the site's address locality
+  // (getSortedSlots: site_city = test_center.address.locality).
+  const city =
+    (siteTestCenter
+      ? paccStr(paccObj(siteTestCenter.address)?.locality)
+      : null) ??
+    paccStr(slot.site_city) ??
+    null;
+  const merged = { ...slot };
+  if (name && !merged.site_name) merged.site_name = name;
+  if (address && !merged.site_address) merged.site_address = address;
+  if (city && !merged.site_city) merged.site_city = city;
+  return {
+    id: paccStr(slot.id) ?? "",
+    startAt: paccoSessionStartAt(merged),
+    time: paccoSessionTimeRange(merged),
+    date: paccoSessionDate(merged),
+    durationMinutes: paccoSessionDurationMinutes(merged),
+    durationRaw: paccoSessionDurationRaw(merged),
+    availableSeats: paccoAvailableSeats(merged),
+    testCenterId: siteId,
+    testCenterName: name,
+    testCenterAddress: address ?? paccStr(slot.site_address) ?? null,
+    testCenterCity: city,
+    siteId,
+    startDateTime: paccStr(slot.startDateTime),
+  };
+}
+
+// Slot hold (live createSlotHold, step 3 -> 4 for non-targeted):
+// POST prometric_scheduling/slots_availabilities {slot_id, site_id}
+// -> hold {id}. A missing id means no seat is left.
+async function paccoCreateSlotHold(
+  token: string,
+  args: { slotId: string; siteId: string | null },
+): Promise<string | null> {
+  const r = await paccoCallApi(
+    "POST",
+    "/individual_labor_space/prometric_scheduling/slots_availabilities",
+    { slot_id: args.slotId, site_id: args.siteId },
+    token,
+  );
+  if (r.status < 200 || r.status >= 300) {
+    if (r.status === 401 || r.status === 403) {
+      throw new Error(
+        "This Qiwa token is expired — reboot the credential for a fresh code.",
+      );
+    }
+    throw new Error(
+      `Qiwa answered ${r.status} on the slot hold. ${paccBookingMessage(r.data)}`,
+    );
+  }
+  return paccStr(paccObj(r.data)?.id) ?? null;
+}
+
+// Temporary reservation (live BookingSummary on mount):
+// POST /individual_labor_space/temporary_seats
+// {exam_session_id, country_id, category_id} -> {expired_at, ...}.
+// For non-targeted the exam_session_id is the slot-hold id; for
+// targeted it is the selected session's id.
+async function paccoCreateTemporaryReservation(
+  token: string,
+  args: {
+    examSessionId: string;
+    countryId: number | null;
+    categoryId: number;
+  },
+): Promise<string | null> {
+  const r = await paccoCallApi(
+    "POST",
+    "/individual_labor_space/temporary_seats",
+    {
+      exam_session_id: args.examSessionId,
+      country_id: args.countryId,
+      category_id: args.categoryId,
+    },
+    token,
+  );
+  if (r.status < 200 || r.status >= 300) {
+    if (r.status === 401 || r.status === 403) {
+      throw new Error(
+        "This Qiwa token is expired — reboot the credential for a fresh code.",
+      );
+    }
+    throw new Error(
+      `Qiwa answered ${r.status} on the temporary reservation. ${paccBookingMessage(r.data)}`,
+    );
+  }
+  return paccStr(paccObj(r.data)?.expired_at) ?? null;
 }
 
 // Dates the live site shows: GET /individual_labor_space/
@@ -1621,6 +1897,7 @@ async function paccoFetchOccupations(token: string): Promise<PaccObj[]> {
 // Session date: browser TZ first, then test-center TZ, then start_at
 // (Pacco getAvailableDates, line 777-781; the live site also reads
 // start_date / exam_date / date on the available_dates items).
+// Prometric slots carry startDateTime instead.
 function paccoSessionDate(s: PaccObj): string | null {
   return (
     paccStr(s.start_date_in_browser_time_zone) ??
@@ -1630,13 +1907,34 @@ function paccoSessionDate(s: PaccObj): string | null {
     paccStr(s.test_date) ??
     paccStr(s.date) ??
     paccStr(s.start_at)?.slice(0, 10) ??
+    paccStr(s.startDateTime)?.slice(0, 10) ??
     null
   );
+}
+
+// Duration of one session, in MINUTES, for display. The live site
+// reads duration in seconds for targeted exam_sessions and in minutes
+// for Prometric slots — the two shapes are told apart by which start
+// field the session carries (start_at* = targeted seconds,
+// startDateTime = Prometric minutes).
+function paccoSessionDurationMinutes(s: PaccObj): number | null {
+  const raw = paccNum(s.duration);
+  if (raw === null) return null;
+  const isSlot = paccStr(s.startDateTime) !== null;
+  return isSlot ? raw : Math.round(raw / 60);
+}
+
+// The raw duration value as the API gave it — the reservation POST
+// sends it back unchanged (the live site sends selectedSession.duration
+// as-is: minutes for slots, seconds for targeted sessions).
+function paccoSessionDurationRaw(s: PaccObj): number | null {
+  return paccNum(s.duration);
 }
 
 // "10:00 AM" style time for display + the exam_sessions.time column.
 // The live site reads the explicit start_time fields first (Pacco's
 // getSessionsList), then falls back to the start_at datetimes.
+// Prometric slots carry startDateTime instead.
 function paccoSessionTime(s: PaccObj): string | null {
   const explicit =
     paccStr(s.start_time_in_browser_time_zone) ??
@@ -1663,7 +1961,8 @@ function paccoSessionTime(s: PaccObj): string | null {
   const at =
     paccStr(s.start_at_in_tc_time_zone) ??
     paccStr(s.start_at_in_browser_time_zone) ??
-    paccStr(s.start_at);
+    paccStr(s.start_at) ??
+    paccStr(s.startDateTime);
   if (!at) return null;
   const d = new Date(at);
   if (Number.isNaN(d.getTime())) return at;
@@ -1673,11 +1972,53 @@ function paccoSessionTime(s: PaccObj): string | null {
   });
 }
 
+// Time RANGE for a session card title, exactly like the live site's
+// ExamSessionItem ("10:00 AM - 12:00 PM"): start plus duration.
+// Targeted sessions give start_at + end_at; Prometric slots give
+// startDateTime + duration (minutes). Null when no start is known.
+function paccoSessionTimeRange(s: PaccObj): string | null {
+  const start =
+    paccoSessionTime(s) ??
+    null;
+  if (!start) return null;
+  const endAt = paccStr(s.end_at_in_tc_time_zone) ?? paccStr(s.end_at);
+  if (endAt) {
+    const d = new Date(endAt);
+    if (!Number.isNaN(d.getTime())) {
+      const end = d.toLocaleTimeString("en-US", {
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      return `${start} - ${end}`;
+    }
+  }
+  const mins = paccoSessionDurationMinutes(s);
+  if (mins !== null) {
+    const at =
+      paccStr(s.start_at_in_tc_time_zone) ??
+      paccStr(s.start_at_in_browser_time_zone) ??
+      paccStr(s.start_at) ??
+      paccStr(s.startDateTime);
+    if (at) {
+      const d = new Date(at);
+      if (!Number.isNaN(d.getTime())) {
+        const end = new Date(d.getTime() + mins * 60_000);
+        return `${start} - ${end.toLocaleTimeString("en-US", {
+          hour: "2-digit",
+          minute: "2-digit",
+        })}`;
+      }
+    }
+  }
+  return start;
+}
+
 function paccoSessionStartAt(s: PaccObj): string | null {
   return (
     paccStr(s.start_at_in_tc_time_zone) ??
     paccStr(s.start_at_in_browser_time_zone) ??
     paccStr(s.start_at) ??
+    paccStr(s.startDateTime) ??
     null
   );
 }
@@ -1714,7 +2055,10 @@ function paccoTestCenterAddress(tc: PaccObj): string | null {
 // Merged test-center info for one session: the nested test_center
 // object first, then the flat test_center_* fields the live API also
 // puts on the session itself (Pacco's getSessionsList reads
-// $session['test_center_id'] the same way). Never invents a center.
+// $session['test_center_id'] the same way), then the flat site_*
+// fields the live site merges onto Prometric slots (getSortedSlots in
+// BookingDateAndSession: site_name / site_address / site_city /
+// site_id, taken from the sites list by site_id). Never invents a center.
 function paccoSessionTestCenter(s: PaccObj): {
   id: string | null;
   name: string | null;
@@ -1725,24 +2069,40 @@ function paccoSessionTestCenter(s: PaccObj): {
   return {
     id:
       (tc ? (paccStr(tc.test_center_id) ?? paccStr(tc.id)) : null) ??
-      paccStr(s.test_center_id),
+      paccStr(s.test_center_id) ??
+      paccStr(s.site_id) ??
+      paccStr(s.siteId),
     name:
       (tc ? (paccStr(tc.name) ?? paccStr(tc.test_center_name)) : null) ??
-      paccStr(s.test_center_name),
+      paccStr(s.test_center_name) ??
+      paccStr(s.site_name) ??
+      paccStr(s.siteName),
     address:
       (tc ? paccoTestCenterAddress(tc) : null) ??
-      paccStr(s.test_center_address),
+      paccStr(s.test_center_address) ??
+      paccStr(s.site_address) ??
+      paccStr(s.siteAddress),
     city:
       (tc ? (paccStr(tc.city) ?? paccStr(tc.test_center_city)) : null) ??
-      paccStr(s.test_center_city),
+      paccStr(s.test_center_city) ??
+      paccStr(s.site_city) ??
+      paccStr(s.siteCity),
   };
 }
 
 // Available seats: the live API filters on `available_seats` and
 // Pacco reads `available_seats` then `seats`. Null when the API gives
-// neither — the client shows "—" instead of inventing 0.
+// neither — the client shows "—" instead of inventing 0. (The live
+// site never displays a seat count for Prometric slots — availability
+// there is the slot itself plus the hold — so slots usually report null
+// here, honestly.)
 function paccoAvailableSeats(s: PaccObj): number | null {
-  return paccNum(s.available_seats) ?? paccNum(s.seats) ?? null;
+  return (
+    paccNum(s.available_seats) ??
+    paccNum(s.seats) ??
+    paccNum(s.remaining_seats) ??
+    null
+  );
 }
 
 // Upsert one test center by its PACC center id; returns local row id.
@@ -5073,7 +5433,7 @@ export const Actions = {
 
   paccoBookingSessions: defineAction({
     description:
-      "Sessions for one occupation + city + date (GET /individual_labor_space/exam_sessions, like the live site's getSessions: category_id, city, exam_date, available_seats greater_than::0 — only sessions with seats left). Each session shows its time, test center and available seats, and is cached in exam_sessions / test_centers. A session with no seat count from the API reports null seats, never an invented 0.",
+      "Sessions for one occupation + city + date, exactly like the live site. Non-targeted countries (Bangladesh) use the Prometric flow: GET prometric_scheduling/sites_availabilities for the day (gives the sites list + exam_id), then GET prometric_scheduling/slots_availabilities for the day's site_ids, merged by site_id so every session carries its TEST CENTER NAME — the card title is the time range, never the session id. Targeted countries (or when the Prometric call answers empty) fall back to GET /individual_labor_space/exam_sessions with available_seats greater_than::0. A session with no seat count from the API reports null seats, never an invented 0.",
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
@@ -5083,43 +5443,148 @@ export const Actions = {
         .string()
         .trim()
         .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
+      languageCode: z.string().trim().min(1).max(20).optional(),
+      countryId: z.number().int().nullable().optional(),
     }),
     response: z.object({
+      flow: z.enum(["prometric", "targeted"]),
+      examId: z.string().nullable(),
       sessions: z.array(
         z.object({
           id: z.string(),
           startAt: z.string().nullable(),
           time: z.string().nullable(),
           date: z.string().nullable(),
+          durationMinutes: z.number().nullable(),
+          durationRaw: z.number().nullable(),
           availableSeats: z.number().nullable(),
           testCenterId: z.string().nullable(),
           testCenterName: z.string().nullable(),
           testCenterAddress: z.string().nullable(),
           testCenterCity: z.string().nullable(),
+          siteId: z.string().nullable(),
+          startDateTime: z.string().nullable(),
         }),
       ),
     }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
       const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
-      const sessions = await paccoFetchSessions(cred.token as string, {
-        category_id: args.categoryId,
-        city: args.city,
-        exam_date: args.date,
-        available_seats: "greater_than::0",
-      });
+      const token = cred.token as string;
       const db = ctx.db<typeof schema>();
-      const out: {
+      const country =
+        args.countryId !== null && args.countryId !== undefined
+          ? await paccoFetchCountry(token, args.countryId)
+          : null;
+      const targeted = country?.targeted ?? null;
+
+      type SessionOut = {
         id: string;
         startAt: string | null;
         time: string | null;
         date: string | null;
+        durationMinutes: number | null;
+        durationRaw: number | null;
         availableSeats: number | null;
         testCenterId: string | null;
         testCenterName: string | null;
         testCenterAddress: string | null;
         testCenterCity: string | null;
-      }[] = [];
+        siteId: string | null;
+        startDateTime: string | null;
+      };
+      const sortSessions = (list: SessionOut[]): SessionOut[] =>
+        list.sort((a, b) => (a.startAt ?? "").localeCompare(b.startAt ?? ""));
+
+      // Prometric flow (live site for non-targeted countries): sites
+      // for the day, then that day's slots, merged by site_id.
+      if (targeted !== true) {
+        try {
+          const { sites, examId } = await paccoFetchPrometricSites(token, {
+            prometricCode: args.languageCode ?? "en",
+            city: args.city,
+            startDate: args.date,
+            endDate: args.date,
+            countryId: args.countryId ?? null,
+          });
+          if (sites.length > 0) {
+            const sitesById = new Map<string, PaccObj>();
+            for (const site of sites) {
+              const sid = paccStr(site.site_id);
+              if (sid && !sitesById.has(sid)) sitesById.set(sid, site);
+            }
+            const daySiteIds = sites
+              .filter((site) => {
+                const dates = paccArr(site.available_dates);
+                if (dates.length === 0) return true;
+                return dates.some(
+                  (d) =>
+                    typeof d === "string" && d.slice(0, 10) === args.date,
+                );
+              })
+              .map((site) => paccStr(site.site_id))
+              .filter((id): id is string => id !== null);
+            const siteIds =
+              daySiteIds.length > 0
+                ? daySiteIds
+                : [...sitesById.keys()];
+            const slots = await paccoFetchSlots(token, {
+              siteIds,
+              examId,
+              startDate: args.date,
+              endDate: args.date,
+            });
+            const out: SessionOut[] = [];
+            for (const slot of slots) {
+              const id = paccStr(slot.id);
+              if (!id) continue;
+              const site =
+                sitesById.get(paccStr(slot.site_id) ?? "") ?? null;
+              const normalized = paccoSlotToSession(slot, site);
+              // Cache the merged slot like an exam session (best effort).
+              try {
+                await paccoSaveSession(
+                  db,
+                  {
+                    ...slot,
+                    site_name: normalized.testCenterName,
+                    site_address: normalized.testCenterAddress,
+                    site_city: normalized.testCenterCity,
+                    site_id: normalized.siteId,
+                  },
+                  id,
+                  null,
+                  args.languageCode ?? null,
+                  null,
+                );
+              } catch {
+                // Cache failures must not block the live list.
+              }
+              out.push(normalized);
+            }
+            if (out.length > 0) {
+              return {
+                flow: "prometric" as const,
+                examId,
+                sessions: sortSessions(out),
+              };
+            }
+          }
+        } catch {
+          // Prometric answered empty / failed — fall through to the
+          // exam_sessions path below (the targeted flow).
+        }
+      }
+
+      // Targeted flow (live getSessions): GET exam_sessions with
+      // available_seats greater_than::0 — only sessions with seats left.
+      const sessions = await paccoFetchSessions(token, {
+        category_id: args.categoryId,
+        city: args.city,
+        exam_date: args.date,
+        available_seats: "greater_than::0",
+      });
+      const out: SessionOut[] = [];
       for (const s of sessions) {
         const id = paccStr(s.id);
         if (!id) continue;
@@ -5128,17 +5593,24 @@ export const Actions = {
         out.push({
           id,
           startAt: paccoSessionStartAt(s),
-          time: paccoSessionTime(s),
+          time: paccoSessionTimeRange(s),
           date: paccoSessionDate(s),
+          durationMinutes: paccoSessionDurationMinutes(s),
+          durationRaw: paccoSessionDurationRaw(s),
           availableSeats: paccoAvailableSeats(s),
           testCenterId: tc.id,
           testCenterName: tc.name,
           testCenterAddress: tc.address,
           testCenterCity: tc.city,
+          siteId: tc.id,
+          startDateTime: paccStr(s.startDateTime),
         });
       }
-      out.sort((a, b) => (a.startAt ?? "").localeCompare(b.startAt ?? ""));
-      return { sessions: out };
+      return {
+        flow: "targeted" as const,
+        examId: null,
+        sessions: sortSessions(out),
+      };
     },
   }),
 
@@ -5193,7 +5665,7 @@ export const Actions = {
 
   paccoBookingReserve: defineAction({
     description:
-      "Reserves one exam session on Qiwa (POST /individual_labor_space/exam_reservations, exactly like Pacco's bookSingleSession/storeStep1) and saves the booking in VEO with payment pending. Nothing is paid here — payment happens on Qiwa. Returns the saved booking; if this session was already booked for this account it returns the existing booking instead.",
+      "Reserves one exam session on Qiwa, exactly like the live site's BookingAppointment.handleCreateSession. Non-targeted (Prometric) flow: create a slot hold first (POST prometric_scheduling/slots_availabilities {slot_id, site_id}), then a temporary reservation (POST /individual_labor_space/temporary_seats {exam_session_id: holdId, country_id, category_id}), then POST /individual_labor_space/exam_reservations {exam_session_id: examId, occupation_id, language_code, site_id, site_city, hold_id, duration, start_at, country_id}. Targeted flow: the same temporary reservation + reservation POST, but exam_session_id is the selected session's id and hold_id is null (no slot hold). Nothing is paid here — payment happens on Qiwa. On failure Qiwa's real error text (with its HTTP status) is surfaced, never a generic 'no reason'. Returns the saved booking; if this session was already booked for this account it returns the existing booking instead.",
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
@@ -5206,6 +5678,15 @@ export const Actions = {
         .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
       sessionId: z.string().trim().min(1).max(200),
       languageCode: z.string().trim().min(1).max(20),
+      flow: z.enum(["prometric", "targeted"]).optional(),
+      examId: z.string().nullable().optional(),
+      siteId: z.string().nullable().optional(),
+      siteCity: z.string().nullable().optional(),
+      durationRaw: z.number().nullable().optional(),
+      startAt: z.string().nullable().optional(),
+      countryId: z.number().int().nullable().optional(),
+      testCenterName: z.string().nullable().optional(),
+      availableSeats: z.number().nullable().optional(),
     }),
     response: z.object({
       ok: z.literal(true),
@@ -5242,16 +5723,53 @@ export const Actions = {
         };
       }
 
-      // One POST to PACC (bookSingleSession step 5 / storeStep1).
+      const flow = args.flow ?? "targeted";
+      const countryId = args.countryId ?? null;
+      let holdId: string | null = null;
+      // The temporary reservation holds the slot-hold id for the
+      // Prometric flow and the session id for the targeted flow.
+      let tempExamSessionId = args.sessionId;
+
+      // Live step 3 -> 4 (non-targeted only): hold the Prometric slot.
+      // No hold id means the seat is already gone.
+      if (flow === "prometric") {
+        holdId = await paccoCreateSlotHold(token, {
+          slotId: args.sessionId,
+          siteId: args.siteId ?? null,
+        });
+        if (!holdId) {
+          throw new Error(
+            "Qiwa has no seat left for this session — pick another session.",
+          );
+        }
+        tempExamSessionId = holdId;
+      }
+
+      // Live step 4 (BookingSummary on mount): temporary reservation.
+      // Non-targeted holds the slot-hold id; targeted holds the session id.
+      await paccoCreateTemporaryReservation(token, {
+        examSessionId: tempExamSessionId,
+        countryId,
+        categoryId: args.categoryId,
+      });
+
+      // Live step 4 confirm (handleCreateSession): the reservation POST.
+      // Note what it does NOT send: no `methodology`, no `credential_id`
+      // (that was VEO's internal row id, meaningless to PACC).
       const post = await paccoCallApi(
         "POST",
         "/individual_labor_space/exam_reservations",
         {
-          exam_session_id: args.sessionId,
-          language_code: args.languageCode,
-          methodology: "in_person",
-          credential_id: cred.id,
+          exam_session_id:
+            flow === "prometric" ? (args.examId ?? null) : args.sessionId,
           occupation_id: Number(args.occupationId),
+          language_code: args.languageCode,
+          site_id: args.siteId ?? null,
+          site_city: args.siteCity ?? null,
+          hold_id: holdId,
+          duration: args.durationRaw ?? null,
+          start_at: args.startAt ?? null,
+          country_id: countryId,
         },
         token,
       );
@@ -5264,12 +5782,18 @@ export const Actions = {
         /try again in/i.test(errMsg)
       ) {
         throw new Error(
-          `Qiwa is rate-limiting reservations: ${errMsg} Please wait a bit and try again.`,
+          `Qiwa is rate-limiting reservations (HTTP ${post.status}): ${errMsg} Please wait a bit and try again.`,
         );
       }
       if (post.status < 200 || post.status >= 300) {
         paccoLogApiFailure("paccoBookingReserve", post);
-        throw new Error(errMsg);
+        // Surface Qiwa's REAL error text with its status — never the
+        // bare generic line the user saw ("Qiwa gave no reason").
+        throw new Error(
+          errMsg === "Qiwa gave no reason — try again."
+            ? `Booking failed. Qiwa answered HTTP ${post.status} with no error message — try again.`
+            : `Booking failed. Qiwa answered HTTP ${post.status}: ${errMsg}`,
+        );
       }
       const remoteId =
         paccStr(postData.id) ??
@@ -5306,11 +5830,20 @@ export const Actions = {
             examLanguage: args.languageCode,
             examSession: args.sessionId,
             testCenterId: details.testCenterId,
-            testCenterName: details.testCenterName ?? "No Name Found",
+            testCenterName:
+              details.testCenterName ??
+              args.testCenterName ??
+              "No Name Found",
             testCenterAddress: details.testCenterAddress,
             testCenterCity: details.testCenterCity,
             examTime: details.startAt,
-            availableSeats: details.availableSeats,
+            // The reservation response's session often carries no seat
+            // count (it defaults to 0 there) — prefer the count the
+            // session list showed, when the response has none.
+            availableSeats:
+              details.availableSeats > 0
+                ? details.availableSeats
+                : (args.availableSeats ?? details.availableSeats),
             verificationCode: details.verificationCode,
             cardId: null,
             paymentStatus: "pending",
