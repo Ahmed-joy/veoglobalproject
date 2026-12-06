@@ -2175,7 +2175,7 @@ export const Actions = {
 
   qiwaRealOtp: defineAction({
     description:
-      "Submits the 6-digit OTP for the pending real Qiwa login (POST /sessions/otp). On success the Bearer token is stored server-side, the kept password is cleared, and the account is signed in.",
+      "Submits the 6-digit OTP for the pending real Qiwa login (POST /sessions/otp). On success the Bearer token is stored server-side, the kept password is cleared, the account is signed in, AND the credential is saved on a qiwa_credentials row (token + encrypted password + profile) so it shows up in the Labor Listing and can be used for booking — the same save the Pacco path already does.",
     request: z.object({
       token: tokenArg,
       email: z.string().trim().min(1).max(200),
@@ -2185,6 +2185,9 @@ export const Actions = {
       status: z.number(),
       loggedIn: z.boolean(),
       message: z.string(),
+      credentialId: z.number(),
+      name: z.string(),
+      passport: z.string(),
     }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
@@ -2200,6 +2203,9 @@ export const Actions = {
           loggedIn: false,
           message:
             "No login in progress for this email — the code expired or was never sent. Go back and sign in again so a fresh code is sent.",
+          credentialId: 0,
+          name: "",
+          passport: "",
         };
       }
       const r = await qiwaCallApi(
@@ -2210,12 +2216,53 @@ export const Actions = {
       if (r.status >= 200 && r.status < 300) {
         const access = qiwaFindAccess(r.data);
         if (access) {
+          // Save the credential BEFORE the pending password is
+          // cleared, so a save failure leaves the pending login
+          // intact and the operator can retry the same code.
+          const key = await paccoCredKey(ctx);
+          const passwordEnc = await paccoEncryptPassword(
+            key,
+            s.loginPassword ?? "",
+          );
+          const profile = await paccoRefreshProfile(access);
+          let row: QiwaCredentialRow;
+          try {
+            row = await paccoSaveCredential(
+              ctx,
+              user.id,
+              s.loginEmail ?? args.email,
+              passwordEnc,
+              access,
+              profile,
+            );
+          } catch {
+            paccoLogApiFailure("qiwaRealOtp", {
+              status: 500,
+              data: { error: "credential-save-failed" },
+            });
+            return {
+              status: 500,
+              loggedIn: false,
+              message:
+                "Qiwa accepted the code but the credential could not be saved. Try the code again.",
+              credentialId: 0,
+              name: "",
+              passport: "",
+            };
+          }
           await qiwaRealSaveSession(ctx, user.id, {
             token: access,
             loginPassword: null,
             expiresAt: null,
           });
-          return { status: r.status, loggedIn: true, message: "Signed in." };
+          return {
+            status: r.status,
+            loggedIn: true,
+            message: "Signed in — credential saved.",
+            credentialId: row.id,
+            name: row.name,
+            passport: row.passportNo,
+          };
         }
         qiwaLogApiFailure("qiwaRealOtp", r);
         return {
@@ -2223,6 +2270,9 @@ export const Actions = {
           loggedIn: false,
           message:
             "Qiwa accepted the code but did not return a session. Sign in again.",
+          credentialId: 0,
+          name: "",
+          passport: "",
         };
       }
       qiwaLogApiFailure("qiwaRealOtp", r);
@@ -2232,6 +2282,9 @@ export const Actions = {
           loggedIn: false,
           message:
             "Qiwa asked for the reCAPTCHA check, which can only be solved on the real Qiwa site. Get the code from the real Qiwa site and enter it here.",
+          credentialId: 0,
+          name: "",
+          passport: "",
         };
       }
       return {
@@ -2242,6 +2295,9 @@ export const Actions = {
             ? "Wrong or expired code. Check the latest code in the inbox and try again, or ask for a new code with Resend."
             : (svpMessage(r.data) ??
               "The code was not accepted. Check the latest code and try again, or ask for a new code with Resend."),
+        credentialId: 0,
+        name: "",
+        passport: "",
       };
     },
   }),
@@ -2495,6 +2551,101 @@ export const Actions = {
             ? "Wrong or expired code. Check the latest code in the inbox and try again, or ask for a new code with Resend."
             : (svpMessage(r.data) ??
               "The code was not accepted. Check the latest code and try again, or ask for a new code with Resend."),
+        credentialId: 0,
+        name: "",
+        passport: "",
+      };
+    },
+  }),
+
+  paccoQiwaManualOtp: defineAction({
+    description:
+      "Verifies a code the operator got from the real Qiwa site ('I already have the code') against Qiwa for real — POST /sessions/otp — and saves the credential on success, exactly like paccoQiwaOtp. The code was issued by the real Qiwa site, so if Pacco's plain body is refused, the same call is retried once with fe_app:'legislator' (the way the real site issues codes). A wrong code saves nothing and returns Qiwa's real error; the dashboard is never opened on an unverified code. The old client code accepted ANY 6-digit code here without calling the server at all, which is why the Labor Listing stayed empty and booking could not start.",
+    request: z.object({
+      token: tokenArg,
+      email: z.string().trim().min(1).max(200),
+      password: z.string().min(1).max(200),
+      otp: z.string().trim().min(1).max(12),
+    }),
+    response: z.object({
+      status: z.number(),
+      loggedIn: z.boolean(),
+      message: z.string(),
+      credentialId: z.number(),
+      name: z.string(),
+      passport: z.string(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const email = args.email.trim();
+      // Attempt 1: Pacco's plain body (no fe_app) — the way Pacco
+      // verifies codes it issued itself.
+      const first = await paccoCallApi("POST", "/sessions/otp", {
+        user: {
+          login: email,
+          password: args.password,
+          otp_attempt: args.otp,
+        },
+      });
+      let r = first;
+      if (!(r.status >= 200 && r.status < 300)) {
+        // Attempt 2: the code came from the real Qiwa site, which
+        // issues codes in a fe_app:'legislator' session — verify it
+        // the same way. Only one retry: a wrong code must not burn
+        // through repeated attempts.
+        r = await qiwaCallApi("POST", "/sessions/otp", {
+          user: {
+            login: email,
+            password: args.password,
+            otp_attempt: args.otp,
+            otp_method: "email",
+            fe_app: "legislator",
+          },
+        });
+      }
+      if (r.status >= 200 && r.status < 300) {
+        const access = qiwaFindAccess(r.data);
+        if (!access) {
+          paccoLogApiFailure("paccoQiwaManualOtp", r);
+          return {
+            status: r.status,
+            loggedIn: false,
+            message:
+              "Qiwa accepted the code but did not return a session. Sign in again.",
+            credentialId: 0,
+            name: "",
+            passport: "",
+          };
+        }
+        const key = await paccoCredKey(ctx);
+        const passwordEnc = await paccoEncryptPassword(key, args.password);
+        const profile = await paccoRefreshProfile(access);
+        const row = await paccoSaveCredential(
+          ctx,
+          user.id,
+          email,
+          passwordEnc,
+          access,
+          profile,
+        );
+        return {
+          status: r.status,
+          loggedIn: true,
+          message: "Signed in — credential saved.",
+          credentialId: row.id,
+          name: row.name,
+          passport: row.passportNo,
+        };
+      }
+      paccoLogApiFailure("paccoQiwaManualOtp", first);
+      return {
+        status: first.status,
+        loggedIn: false,
+        message:
+          first.status === 401
+            ? "Wrong or expired code. Check the latest code in the inbox and try again, or get a fresh code from the real Qiwa site."
+            : (svpMessage(first.data) ??
+              "The code was not accepted. Check the latest code and try again, or get a fresh code from the real Qiwa site."),
         credentialId: 0,
         name: "",
         passport: "",

@@ -89,10 +89,13 @@ const YOPMAIL_URL = "https://yopmail.com/en/";
 // so a real Qiwa labor account gets a 401 from /svp-login even though the
 // same email + password work on the real Qiwa site. In that case the
 // operator gets the code from the real Qiwa site and enters it here
-// manually. The code is NOT verified by the SVP server — it is recorded
-// only as a manual entry after a real Qiwa login. Both login panels use
-// this same browser store, which is what the Takamol Entry Labor Listing
-// reads, so a manual login in either place shows up in the listing.
+// manually — and the code IS verified against Qiwa for real
+// (paccoQiwaManualOtp, POST /sessions/otp) and the credential saved on
+// success, exactly like the Pacco path. "Continue without saving" is the
+// only unverified way through, and only when the operator picks it
+// explicitly: that view is recorded only as a local manual entry in this
+// browser, never claimed as a saved credential, and cannot be used for
+// booking.
 function saveLaborAccountLocal(email: string, name: string) {
   try {
     const parsed = JSON.parse(
@@ -1732,10 +1735,15 @@ function QiwaLoginPanel({
   // Manual-OTP fallback: true when the SVP API answered 401 for a real
   // Qiwa labor account (it is not an SVP-panel account, so the API cannot
   // send its code). The operator then gets the code from the real Qiwa
-  // site and enters it here manually — the code is never verified by the
-  // SVP server in that case.
+  // site and enters it here — the code is verified against Qiwa for real
+  // (paccoQiwaManualOtp) and the credential saved on success.
   const [apiRejected, setApiRejected] = useState(false);
   const [manualOtp, setManualOtp] = useState(false);
+  // "Continue without saving" (OTP step, manual mode only): the
+  // operator explicitly chose to view the dashboard without the code
+  // being verified or the account saved. Never the default, and the
+  // dashboard says so plainly.
+  const [manualUnsaved, setManualUnsaved] = useState(false);
   // Real Qiwa API: true when the OTP step was opened by Qiwa's own API
   // (POST /sessions/login) instead of the SVP panel API. The code is
   // then verified with POST /sessions/otp and resent with
@@ -1948,6 +1956,7 @@ function QiwaLoginPanel({
     setSecondsLeft(120);
     setResendCooldown(0);
     setManualOtp(true);
+    setManualUnsaved(false);
     setRealLogin(false);
     setError(null);
     setStep("otp");
@@ -1958,6 +1967,7 @@ function QiwaLoginPanel({
     setError(null);
     setApiRejected(false);
     setManualOtp(false);
+    setManualUnsaved(false);
     setRealLogin(false);
     setPaccoLogin(false);
     setLoggedInCredId(null);
@@ -1996,13 +2006,46 @@ function QiwaLoginPanel({
       setError("The code expired. Ask for a new code with Resend code.");
       return;
     }
-    // Manual-OTP fallback: the code came from the real Qiwa site, not
-    // from the SVP server, so there is no pending SVP token to verify
-    // against. Record it honestly as a manual entry after a real Qiwa
-    // login — never claim the SVP server verified it.
+    // Manual-OTP fallback: the code came from the real Qiwa site. It
+    // is now verified against Qiwa for real (paccoQiwaManualOtp) and
+    // the credential is saved on success — the old code accepted ANY
+    // 6-digit code here without calling the server at all, so the
+    // Labor Listing stayed empty and booking could not start. A wrong
+    // code stays on this step with Qiwa's real error.
     if (manualOtp) {
-      onLoginSuccess?.({ email: email.trim(), name: displayName });
-      setStep("dashboard");
+      setBusy(true);
+      try {
+        const r = await api.paccoQiwaManualOtp({
+          token,
+          email: email.trim(),
+          password,
+          otp: otp.trim(),
+        });
+        if (!r.loggedIn) {
+          setError(r.message);
+          return;
+        }
+        if (r.passport) setPassportNo(r.passport);
+        setLoggedInCredId(r.credentialId);
+        onLoginSuccess?.({
+          email: email.trim(),
+          name: r.name || displayName,
+          savedOnServer: true,
+        });
+        onCredentialsChanged?.();
+        setPaccoLogin(true);
+        setManualOtp(false);
+        setManualUnsaved(false);
+        setStep("dashboard");
+      } catch (e) {
+        setError(
+          e instanceof Error
+            ? e.message
+            : "Could not reach the server. Try again.",
+        );
+      } finally {
+        setBusy(false);
+      }
       return;
     }
     // Pacco login in progress: verify the code with paccoQiwaOtp
@@ -2044,19 +2087,37 @@ function QiwaLoginPanel({
     setBusy(true);
     try {
       // Real Qiwa login in progress: verify the code with Qiwa's own
-      // API (POST /sessions/otp). SVP-panel login: verify with the SVP
-      // server instead.
-      const r = realLogin
-        ? await api.qiwaRealOtp({
-            token,
-            email: email.trim(),
-            otp: otp.trim(),
-          })
-        : await api.qiwaSvpOtp({
-            token,
-            email: email.trim(),
-            otp: otp.trim(),
-          });
+      // API (POST /sessions/otp). The server now saves the credential
+      // as well (qiwaRealOtp), so the account appears in the Labor
+      // Listing and can be used for booking. SVP-panel login: verify
+      // with the SVP server instead — its token is not a PACC token,
+      // so it stays a local manual entry, honestly labelled.
+      if (realLogin) {
+        const r = await api.qiwaRealOtp({
+          token,
+          email: email.trim(),
+          otp: otp.trim(),
+        });
+        if (!r.loggedIn) {
+          setError(r.message);
+          return;
+        }
+        if (r.passport) setPassportNo(r.passport);
+        setLoggedInCredId(r.credentialId);
+        onLoginSuccess?.({
+          email: email.trim(),
+          name: r.name || displayName,
+          savedOnServer: true,
+        });
+        onCredentialsChanged?.();
+        setStep("dashboard");
+        return;
+      }
+      const r = await api.qiwaSvpOtp({
+        token,
+        email: email.trim(),
+        otp: otp.trim(),
+      });
       if (!r.loggedIn) {
         setError(r.message);
         return;
@@ -2165,6 +2226,7 @@ function QiwaLoginPanel({
     setCaptchaToken(null);
     setError(null);
     setManualOtp(false);
+    setManualUnsaved(false);
     setRealLogin(false);
     setPaccoLogin(false);
     setLoggedInCredId(null);
@@ -2311,8 +2373,10 @@ function QiwaLoginPanel({
               Manual entry — the SVP server does not know this Qiwa labor
               account, so it could not send the code. You signed in on the
               real Qiwa site and Qiwa sent the code to your email. Enter
-              that 6-digit code here. This code is not verified by the SVP
-              server.
+              that 6-digit code here — it is checked against Qiwa, and
+              when it checks out the account is saved in the Labor
+              Listing below with its token, so it can be rebooted later
+              without the password.
             </p>
           ) : paccoLogin ? (
             <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
@@ -2324,8 +2388,9 @@ function QiwaLoginPanel({
           ) : realLogin ? (
             <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
               The code was sent to your email by the real Qiwa site. Enter
-              the 6-digit code here — or get a code from the real Qiwa site
-              with the buttons below.
+              the 6-digit code here — when it checks out, this account is
+              saved in the Labor Listing below with its token. Or get a
+              code from the real Qiwa site with the buttons below.
             </p>
           ) : (
             <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
@@ -2368,6 +2433,24 @@ function QiwaLoginPanel({
             <GhostButton onClick={() => setStep("login")}>
               Back to login
             </GhostButton>
+            {manualOtp ? (
+              <GhostButton
+                onClick={() => {
+                  // Explicit opt-in only: view the dashboard WITHOUT
+                  // the code being verified and WITHOUT saving the
+                  // account. It will NOT appear in the Labor Listing
+                  // and cannot be used for booking.
+                  onLoginSuccess?.({
+                    email: email.trim(),
+                    name: displayName,
+                  });
+                  setManualUnsaved(true);
+                  setStep("dashboard");
+                }}
+              >
+                Continue without saving
+              </GhostButton>
+            ) : null}
           </div>
           <FormError message={error} />
         </form>
@@ -2409,10 +2492,11 @@ function QiwaLoginPanel({
               </span>
             </span>
           </div>
-          {manualOtp ? (
+          {manualOtp && manualUnsaved ? (
             <p className="mt-3 rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
-              Signed in manually — the code was entered after a real Qiwa
-              login and was not verified by the SVP server.
+              Viewed without saving — the code was not verified here and
+              this account is not saved, so it cannot be used for booking.
+              Sign in again to save it.
             </p>
           ) : null}
 
@@ -3073,8 +3157,8 @@ function QiwaHomeClone({ token }: { token: string }) {
   // Manual-OTP fallback: true when the SVP API answered 401 for a real
   // Qiwa labor account (it is not an SVP-panel account, so the API cannot
   // send its code). The operator then gets the code from the real Qiwa
-  // site and enters it here manually — the code is never verified by the
-  // SVP server in that case.
+  // site and enters it here — the code is verified against Qiwa for real
+  // (paccoQiwaManualOtp) and the credential saved on success.
   const [apiRejected, setApiRejected] = useState(false);
   const [manualOtp, setManualOtp] = useState(false);
   // Real Qiwa API: true when the OTP page was opened by Qiwa's own API
@@ -3271,14 +3355,38 @@ function QiwaHomeClone({ token }: { token: string }) {
       setError("The code expired. Ask for a new code with Resend code.");
       return;
     }
-    // Manual-OTP fallback: the code came from the real Qiwa site, not
-    // from the SVP server, so there is no pending SVP token to verify
-    // against. Record it honestly as a manual entry after a real Qiwa
-    // login — never claim the SVP server verified it. The account is
-    // saved to the same store the Takamol Entry Labor Listing reads.
+    // Manual-OTP fallback: the code came from the real Qiwa site. It
+    // is now verified against Qiwa for real (paccoQiwaManualOtp) and
+    // the credential is saved on success — the old code accepted ANY
+    // 6-digit code here without calling the server at all, so the
+    // account never appeared in the Labor Listing and booking could
+    // not start. A wrong code stays on this page with Qiwa's real
+    // error.
     if (manualOtp) {
-      saveLaborAccountLocal(email.trim(), displayName);
-      setPage("dashboard");
+      setBusy(true);
+      try {
+        const r = await api.paccoQiwaManualOtp({
+          token,
+          email: email.trim(),
+          password,
+          otp: otp.trim(),
+        });
+        if (!r.loggedIn) {
+          setError(r.message);
+          return;
+        }
+        if (r.passport) setPassportNo(r.passport);
+        setManualOtp(false);
+        setPage("dashboard");
+      } catch (e) {
+        setError(
+          e instanceof Error
+            ? e.message
+            : "Could not reach the server. Try again.",
+        );
+      } finally {
+        setBusy(false);
+      }
       return;
     }
     setBusy(true);
@@ -3978,8 +4086,9 @@ function QiwaHomeClone({ token }: { token: string }) {
                 Manual entry — the SVP server does not know this Qiwa labor
                 account, so it could not send the code. You signed in on the
                 real Qiwa site and Qiwa sent the code to your email. Enter
-                that 6-digit code here. This code is not verified by the SVP
-                server.
+                that 6-digit code here — it is checked against Qiwa, and
+                when it checks out the account is saved, so it can be used
+                for booking.
               </p>
             ) : (
               <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
@@ -4022,6 +4131,20 @@ function QiwaHomeClone({ token }: { token: string }) {
               <GhostButton onClick={() => openLogin(role)}>
                 Back to login
               </GhostButton>
+              {manualOtp ? (
+                <GhostButton
+                  onClick={() => {
+                    // Explicit opt-in only: view the dashboard WITHOUT
+                    // the code being verified and WITHOUT saving the
+                    // account. It will NOT appear in the Labor Listing
+                    // and cannot be used for booking.
+                    saveLaborAccountLocal(email.trim(), displayName);
+                    setPage("dashboard");
+                  }}
+                >
+                  Continue without saving
+                </GhostButton>
+              ) : null}
             </div>
             <FormError message={error} />
           </form>
