@@ -188,3 +188,39 @@ export const qiwaRealSessions = sqliteTable("qiwa_real_sessions", {
   expiresAt: integer("expires_at"),
   updatedAt: ts("updated_at"),
 });
+
+// Pacco Qiwa credentials (Pacco Flow A + B): saved Qiwa labour accounts.
+// The Bearer token (from POST /sessions/otp) and the password — AES-GCM
+// encrypted with the server key, never plain text — live here so an
+// expired token can be rebooted with a fresh OTP without asking the
+// operator for the password again. Profile fields (name / passport /
+// phone) come from GET /individual_labor_space/profile after login.
+// Passwords and tokens are never returned to the client.
+export const qiwaCredentials = sqliteTable("qiwa_credentials", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id"),
+  email: text("email").notNull(),
+  passwordEnc: text("password_enc").notNull(),
+  token: text("token"),
+  status: text("status", { enum: ["Active", "Expired"] })
+    .notNull()
+    .default("Active"),
+  name: text("name").notNull().default(""),
+  passportNo: text("passport_no").notNull().default(""),
+  phone: text("phone").notNull().default(""),
+  tokenExpiresAt: integer("token_expires_at", { mode: "timestamp_ms" }),
+  lastLoginAt: integer("last_login_at", { mode: "timestamp_ms" }),
+  createdAt: ts("created_at"),
+});
+
+// Pending Pacco login (one per VEO user): the encrypted password held
+// between POST /sessions/login (OTP sent) and POST /sessions/otp (code
+// verified). Cleared on verify, expiry (120s), or sign-out — same
+// pattern as qiwa_real_sessions. Never returned to the client.
+export const paccoPendingLogins = sqliteTable("pacco_pending_logins", {
+  userId: integer("user_id").primaryKey(),
+  email: text("email").notNull(),
+  passwordEnc: text("password_enc").notNull(),
+  expiresAt: integer("expires_at"),
+  createdAt: ts("created_at"),
+});

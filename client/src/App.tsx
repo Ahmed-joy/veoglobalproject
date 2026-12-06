@@ -61,13 +61,16 @@ function initial(name: string) {
   return (name.trim()[0] ?? "?").toUpperCase();
 }
 
-// Real Qiwa OTP: Sign in tries Qiwa's OWN login API first
-// (server/src/actions.ts, qiwaRealLogin — POST /sessions/login on
-// svp-international-api.pacc.sa), which is the step that sends the OTP
-// to the candidate's email and works for real Qiwa labor accounts. The
-// operator solves Qiwa's real Google reCAPTCHA manually on VEO
-// (QiwaRecaptcha, Qiwa's sitekey) and the token goes with the login as
-// recaptcha_response when it solves. Sign in is never blocked on the
+// Qiwa OTP: Sign in tries the PACCO login system first
+// (server/src/actions.ts, paccoQiwaLogin — POST /sessions/login on
+// svp-international-api.pacc.sa, Pacco's way: no fe_app, no
+// recaptcha_response), which is the step that sends the OTP to the
+// candidate's email and, on verify, saves the credential (token +
+// encrypted password) on the server for the Labor Listing. If Pacco
+// does not send a code, Qiwa's OWN login API (qiwaRealLogin) is tried
+// next — the operator solves Qiwa's real Google reCAPTCHA manually on
+// VEO (QiwaRecaptcha, Qiwa's sitekey) and the token goes with the login
+// as recaptcha_response when it solves. Sign in is never blocked on the
 // captcha: Google only allows Qiwa's sitekey on Qiwa's own domain, so
 // the widget fails to load on VEO and the login tries without a token
 // instead. If Qiwa then demands a reCAPTCHA, or the real API does not
@@ -164,18 +167,21 @@ function GhostButton({
   onClick,
   danger,
   ariaLabel,
+  disabled,
 }: {
   children: ReactNode;
   onClick: () => void;
   danger?: boolean;
   ariaLabel?: string;
+  disabled?: boolean;
 }) {
   return (
     <button
       type="button"
       aria-label={ariaLabel}
       onClick={onClick}
-      className={`rounded-lg border px-3 py-1.5 text-[13px] font-bold transition hover:bg-[var(--surface-soft)] ${
+      disabled={disabled}
+      className={`rounded-lg border px-3 py-1.5 text-[13px] font-bold transition hover:bg-[var(--surface-soft)] disabled:cursor-not-allowed disabled:opacity-50 ${
         danger
           ? "border-red-200 text-[var(--red)]"
           : "border-[var(--border)] text-[var(--text)]"
@@ -1683,12 +1689,22 @@ function QiwaLoginPanel({
   token,
   prefillEmail,
   prefillKey,
+  rebootTarget,
   onLoginSuccess,
+  onCredentialsChanged,
 }: {
   token: string;
   prefillEmail?: string;
   prefillKey?: number;
-  onLoginSuccess?: (a: { email: string; name: string }) => void;
+  // Set by the Labor Listing's Reboot button: the panel calls
+  // paccoQiwaReboot for this saved credential and opens its OTP step.
+  rebootTarget?: { credentialId: number; email: string; at: number } | null;
+  onLoginSuccess?: (a: {
+    email: string;
+    name: string;
+    savedOnServer?: boolean;
+  }) => void;
+  onCredentialsChanged?: () => void;
 }) {
   const [step, setStep] = useState<"login" | "otp" | "dashboard">("login");
   const [email, setEmail] = useState("");
@@ -1719,6 +1735,16 @@ function QiwaLoginPanel({
   // then verified with POST /sessions/otp and resent with
   // POST /sessions/resend_otp.
   const [realLogin, setRealLogin] = useState(false);
+  // Pacco login: true when the OTP step was opened by the Pacco login
+  // system (paccoQiwaLogin / paccoQiwaReboot — POST /sessions/login with
+  // no fe_app and no recaptcha_response, exactly like Pacco). The code
+  // is then verified with paccoQiwaOtp, which saves the credential
+  // (token + encrypted password) on the server.
+  const [paccoLogin, setPaccoLogin] = useState(false);
+  // Saved credential row created/refreshed by the Pacco login that is
+  // currently signed in. Signing out of the panel does NOT clear it —
+  // the credential stays saved in the Labor Listing for reuse.
+  const [, setLoggedInCredId] = useState<number | null>(null);
   const [dashTab, setDashTab] = useState<"dashboard" | "transactions">(
     "dashboard",
   );
@@ -1741,6 +1767,51 @@ function QiwaLoginPanel({
     setCaptchaToken(null);
     setError(null);
   }, [prefillEmail, prefillKey]);
+
+  // Reboot from the Labor Listing: the server asks Qiwa for a fresh
+  // code for the saved credential (decrypted password, POST
+  // /sessions/login), then the OTP step opens in Pacco mode.
+  useEffect(() => {
+    if (!rebootTarget) return;
+    let cancelled = false;
+    setBusy(true);
+    setError(null);
+    void api
+      .paccoQiwaReboot({ token, credentialId: rebootTarget.credentialId })
+      .then((r) => {
+        if (cancelled) return;
+        if (!r.otpSent) {
+          setError(r.message);
+          return;
+        }
+        setEmail(r.email);
+        setPassword("");
+        setCaptchaToken(null);
+        setPaccoLogin(true);
+        setRealLogin(false);
+        setManualOtp(false);
+        setApiRejected(false);
+        setOtp("");
+        setSecondsLeft(120);
+        setResendCooldown(0);
+        setStep("otp");
+      })
+      .catch((e) => {
+        if (!cancelled)
+          setError(
+            e instanceof Error
+              ? e.message
+              : "Could not reach the server. Try again.",
+          );
+      })
+      .finally(() => {
+        if (!cancelled) setBusy(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rebootTarget?.at]);
 
   // Wake the SVP API while the operator is still typing, so Sign in
   // does not pay the free-tier cold start. Silent on failure.
@@ -1771,17 +1842,48 @@ function QiwaLoginPanel({
   const mmss = (s: number) =>
     `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 
-  // Real sign in, Qiwa's own API first: POST /sessions/login through
-  // the server is the step that sends the OTP to the email — and unlike
-  // the SVP panel API, Qiwa's own API knows real Qiwa labor accounts.
-  // The operator's reCAPTCHA token (solved manually on VEO) goes with
-  // it as recaptcha_response, exactly like Qiwa's own login page. The
-  // OTP step only appears when a code was sent. If Qiwa still demands
-  // a reCAPTCHA (for example the token was rejected), the operator is
-  // told to get the code from the real Qiwa site instead. Any other
-  // failure falls through to the SVP panel API below.
+  // Pacco sign in first, then Qiwa's own API, then the SVP panel API:
+  // paccoQiwaLogin (POST /sessions/login, Pacco's way — no fe_app, no
+  // recaptcha_response) is the step that sends the OTP and saves the
+  // credential on the server. The operator's reCAPTCHA token (solved
+  // manually on VEO) goes with the real-Qiwa fallback as
+  // recaptcha_response, exactly like Qiwa's own login page. The OTP step
+  // only appears when a code was sent. If Qiwa still demands a reCAPTCHA
+  // (for example the token was rejected), the operator is told to get the
+  // code from the real Qiwa site instead. Any other failure falls through
+  // to the next API below.
+  // Pacco login first: POST /sessions/login through the server, exactly
+  // like Pacco (no fe_app, no recaptcha_response) — that call sends the
+  // OTP and, on verify, saves the credential on the server. A 401 here
+  // means the credentials are wrong (Pacco knows real Qiwa labor
+  // accounts), so stop instead of burning more attempts on the other
+  // APIs. Any other failure falls through to the real Qiwa API, then
+  // the SVP panel API, as before.
   const requestOtp = async (): Promise<boolean> => {
     try {
+      const pacco = await api.paccoQiwaLogin({
+        token,
+        email: email.trim(),
+        password,
+      });
+      if (pacco.otpSent) {
+        setPaccoLogin(true);
+        setRealLogin(false);
+        setApiRejected(false);
+        return true;
+      }
+      if (pacco.recaptchaRequired) {
+        setPaccoLogin(false);
+        setError(pacco.message);
+        setApiRejected(true);
+        return false;
+      }
+      if (pacco.status === 401) {
+        setPaccoLogin(false);
+        setError(pacco.message);
+        setApiRejected(true);
+        return false;
+      }
       const real = await api.qiwaRealLogin({
         token,
         email: email.trim(),
@@ -1851,6 +1953,8 @@ function QiwaLoginPanel({
     setApiRejected(false);
     setManualOtp(false);
     setRealLogin(false);
+    setPaccoLogin(false);
+    setLoggedInCredId(null);
     if (!/^\S+@\S+\.\S+$/.test(email.trim())) {
       setError("Enter the candidate's Qiwa email address.");
       return;
@@ -1893,6 +1997,42 @@ function QiwaLoginPanel({
     if (manualOtp) {
       onLoginSuccess?.({ email: email.trim(), name: displayName });
       setStep("dashboard");
+      return;
+    }
+    // Pacco login in progress: verify the code with paccoQiwaOtp
+    // (POST /sessions/otp, Pacco's way). On success the credential is
+    // saved on the server and the real name + passport from Qiwa's
+    // profile replace the values guessed from the email.
+    if (paccoLogin) {
+      setBusy(true);
+      try {
+        const r = await api.paccoQiwaOtp({
+          token,
+          email: email.trim(),
+          otp: otp.trim(),
+        });
+        if (!r.loggedIn) {
+          setError(r.message);
+          return;
+        }
+        if (r.passport) setPassportNo(r.passport);
+        setLoggedInCredId(r.credentialId);
+        onLoginSuccess?.({
+          email: email.trim(),
+          name: r.name || displayName,
+          savedOnServer: true,
+        });
+        onCredentialsChanged?.();
+        setStep("dashboard");
+      } catch (e) {
+        setError(
+          e instanceof Error
+            ? e.message
+            : "Could not reach the server. Try again.",
+        );
+      } finally {
+        setBusy(false);
+      }
       return;
     }
     setBusy(true);
@@ -1952,6 +2092,22 @@ function QiwaLoginPanel({
       setError(null);
       return;
     }
+    // Pacco login in progress: Pacco has no resend endpoint — a fresh
+    // /sessions/login (requestOtp, Pacco first) sends a new code.
+    if (paccoLogin) {
+      setBusy(true);
+      try {
+        const sent = await requestOtp();
+        if (!sent) return;
+        setOtp("");
+        setSecondsLeft(120);
+        setResendCooldown(60);
+        setError(null);
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
     // Real Qiwa login in progress: ask Qiwa for a new code directly.
     // The reCAPTCHA token is sent again if the operator solved the
     // check here (it is short-lived, so it may already be spent).
@@ -1992,6 +2148,9 @@ function QiwaLoginPanel({
   const signOut = () => {
     void api.qiwaSvpLogout({ token }).catch(() => undefined);
     void api.qiwaRealLogout({ token }).catch(() => undefined);
+    // The saved Pacco credential is NOT cleared here — its token stays
+    // in the Labor Listing so it can be reused (or rebooted). Clearing
+    // a saved token is the listing's own "Log out" button instead.
     setStep("login");
     setPassword("");
     setPassportNo("");
@@ -2001,6 +2160,8 @@ function QiwaLoginPanel({
     setError(null);
     setManualOtp(false);
     setRealLogin(false);
+    setPaccoLogin(false);
+    setLoggedInCredId(null);
     setApiRejected(false);
     setDashTab("dashboard");
     setBookingsTab("bookings");
@@ -2147,11 +2308,12 @@ function QiwaLoginPanel({
               that 6-digit code here. This code is not verified by the SVP
               server.
             </p>
-          ) : realLogin ? (
+          ) : paccoLogin ? (
             <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
-              The code was sent to your email by the real Qiwa site. Enter
-              the 6-digit code here — or get a code from the real Qiwa site
-              with the buttons below.
+              The code was sent to your email by Qiwa (Pacco login). Enter
+              the 6-digit code here — when it checks out, this account is
+              saved in the Labor Listing below with its token, so it can be
+              rebooted later without the password.
             </p>
           ) : realLogin ? (
             <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
@@ -2381,10 +2543,13 @@ function QiwaLoginPanel({
 
 // ---------- labor listing (under Takamol Entry login) ----------
 //
-// Saved Qiwa labor accounts for this agent. There is no qiwa_accounts
-// table on the server, so accounts are kept in this browser's local
-// storage and are added only after a successful Qiwa login in the panel
-// above. Nothing is fabricated — with no saved login the list is empty.
+// Saved Qiwa labor accounts for this agent, kept on the server
+// (qiwa_credentials — Pacco Flow A): token + AES-GCM-encrypted password,
+// status Active/Expired, Reboot for expired ones, live token check, and
+// Delete. Manual logins (code entered after a real Qiwa login, never
+// verified by a server) still live in this browser's local storage and
+// are shown underneath as "Manual" — they have no saved token to reboot.
+// Nothing is fabricated — with no saved login the list is empty.
 
 type LaborAccount = {
   email: string;
@@ -2393,74 +2558,211 @@ type LaborAccount = {
   lastLogin: string;
 };
 
+type SavedCredential = {
+  id: number;
+  email: string;
+  name: string;
+  passportNo: string;
+  phone: string;
+  status: "Active" | "Expired";
+  lastLoginAt: string | null;
+  createdAt: string;
+};
+
 function LaborListing({
-  accounts,
+  credentials,
+  manualAccounts,
+  busyId,
+  error,
   onSelect,
+  onReboot,
+  onDelete,
+  onLogout,
+  onCheck,
+  onAutoRefresh,
 }: {
-  accounts: LaborAccount[];
+  credentials: SavedCredential[];
+  manualAccounts: LaborAccount[];
+  busyId: number | null;
+  error: string | null;
   onSelect: (email: string) => void;
+  onReboot: (id: number, email: string) => void;
+  onDelete: (id: number) => void;
+  onLogout: (id: number) => void;
+  onCheck: (id: number) => void;
+  onAutoRefresh: (id: number) => void;
 }) {
+  const isDakbox = (email: string) =>
+    email.toLowerCase().endsWith("@dakbox.net");
   return (
     <section className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
       <h3 className="text-[18px] font-black text-[var(--accent)]">
         Labor Listing
       </h3>
-      {accounts.length === 0 ? (
+      {credentials.length === 0 && manualAccounts.length === 0 ? (
         <div className="mt-3">
           <EmptyState text="No labor accounts yet — accounts appear here after a successful Qiwa login." />
         </div>
       ) : (
-        <div className="mt-3 overflow-x-auto rounded-xl border border-[var(--border)]">
-          <table className="w-full min-w-[640px] text-left text-sm">
-            <thead>
-              <tr className="border-b border-[var(--border)] text-[var(--dim)]">
-                {["Name", "Email", "Role", "Last login", "Status", ""].map(
-                  (h) => (
-                    <th key={h} className="px-3 py-2 font-extrabold">
-                      {h}
-                    </th>
-                  ),
-                )}
-              </tr>
-            </thead>
-            <tbody>
-              {accounts.map((a) => (
-                <tr
-                  key={a.email}
-                  className="border-b border-[var(--border)] last:border-0"
-                >
-                  <td className="px-3 py-2">
-                    <span className="flex items-center gap-2 font-extrabold text-[var(--text)]">
-                      <span className="flex h-8 w-8 items-center justify-center rounded-full bg-[#0b2a5b] text-xs font-black text-white">
-                        {initial(a.name)}
-                      </span>
-                      {a.name}
-                    </span>
-                  </td>
-                  <td className="px-3 py-2 font-semibold text-[var(--text)]">
-                    {a.email}
-                  </td>
-                  <td className="px-3 py-2 font-semibold text-[var(--dim)]">
-                    {a.role}
-                  </td>
-                  <td className="px-3 py-2 font-semibold text-[var(--dim)]">
-                    {fmtDate(a.lastLogin)}
-                  </td>
-                  <td className="px-3 py-2">
-                    <span className="rounded-full bg-sky-100 px-2.5 py-1 text-xs font-extrabold text-sky-700">
-                      Signed in
-                    </span>
-                  </td>
-                  <td className="px-3 py-2 text-right">
-                    <GhostButton onClick={() => onSelect(a.email)}>
-                      Use this account
-                    </GhostButton>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <>
+          {credentials.length > 0 ? (
+            <div className="mt-3 overflow-x-auto rounded-xl border border-[var(--border)]">
+              <table className="w-full min-w-[760px] text-left text-sm">
+                <thead>
+                  <tr className="border-b border-[var(--border)] text-[var(--dim)]">
+                    {["Name", "Email", "Passport", "Last login", "Status", ""].map(
+                      (h) => (
+                        <th key={h} className="px-3 py-2 font-extrabold">
+                          {h}
+                        </th>
+                      ),
+                    )}
+                  </tr>
+                </thead>
+                <tbody>
+                  {credentials.map((c) => (
+                    <tr
+                      key={c.id}
+                      className="border-b border-[var(--border)] last:border-0"
+                    >
+                      <td className="px-3 py-2">
+                        <span className="flex items-center gap-2 font-extrabold text-[var(--text)]">
+                          <span className="flex h-8 w-8 items-center justify-center rounded-full bg-[#0b2a5b] text-xs font-black text-white">
+                            {initial(c.name || c.email)}
+                          </span>
+                          {c.name || "—"}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 font-semibold text-[var(--text)]">
+                        {c.email}
+                      </td>
+                      <td className="px-3 py-2 font-semibold text-[var(--dim)]">
+                        {c.passportNo || "—"}
+                      </td>
+                      <td className="px-3 py-2 font-semibold text-[var(--dim)]">
+                        {c.lastLoginAt ? fmtDate(c.lastLoginAt) : "—"}
+                      </td>
+                      <td className="px-3 py-2">
+                        <span
+                          className={
+                            c.status === "Active"
+                              ? "rounded-full bg-emerald-100 px-2.5 py-1 text-xs font-extrabold text-emerald-700"
+                              : "rounded-full bg-amber-100 px-2.5 py-1 text-xs font-extrabold text-amber-700"
+                          }
+                        >
+                          {c.status}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 text-right">
+                        <div className="flex flex-wrap justify-end gap-1.5">
+                          <GhostButton onClick={() => onSelect(c.email)}>
+                            Use this account
+                          </GhostButton>
+                          {c.status === "Expired" ? (
+                            <>
+                              <GhostButton
+                                disabled={busyId === c.id}
+                                onClick={() => onReboot(c.id, c.email)}
+                              >
+                                Reboot
+                              </GhostButton>
+                              {isDakbox(c.email) ? (
+                                <GhostButton
+                                  disabled={busyId === c.id}
+                                  onClick={() => onAutoRefresh(c.id)}
+                                >
+                                  Auto-refresh
+                                </GhostButton>
+                              ) : null}
+                            </>
+                          ) : (
+                            <>
+                              <GhostButton
+                                disabled={busyId === c.id}
+                                onClick={() => onCheck(c.id)}
+                              >
+                                Check token
+                              </GhostButton>
+                              <GhostButton
+                                disabled={busyId === c.id}
+                                onClick={() => onLogout(c.id)}
+                              >
+                                Log out
+                              </GhostButton>
+                            </>
+                          )}
+                          <GhostButton
+                            danger
+                            disabled={busyId === c.id}
+                            onClick={() => onDelete(c.id)}
+                          >
+                            Delete
+                          </GhostButton>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : null}
+          {manualAccounts.length > 0 ? (
+            <div className="mt-3 overflow-x-auto rounded-xl border border-[var(--border)]">
+              <table className="w-full min-w-[640px] text-left text-sm">
+                <thead>
+                  <tr className="border-b border-[var(--border)] text-[var(--dim)]">
+                    {["Name", "Email", "Role", "Last login", "Status", ""].map(
+                      (h) => (
+                        <th key={h} className="px-3 py-2 font-extrabold">
+                          {h}
+                        </th>
+                      ),
+                    )}
+                  </tr>
+                </thead>
+                <tbody>
+                  {manualAccounts.map((a) => (
+                    <tr
+                      key={a.email}
+                      className="border-b border-[var(--border)] last:border-0"
+                    >
+                      <td className="px-3 py-2">
+                        <span className="flex items-center gap-2 font-extrabold text-[var(--text)]">
+                          <span className="flex h-8 w-8 items-center justify-center rounded-full bg-[#0b2a5b] text-xs font-black text-white">
+                            {initial(a.name)}
+                          </span>
+                          {a.name}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 font-semibold text-[var(--text)]">
+                        {a.email}
+                      </td>
+                      <td className="px-3 py-2 font-semibold text-[var(--dim)]">
+                        {a.role}
+                      </td>
+                      <td className="px-3 py-2 font-semibold text-[var(--dim)]">
+                        {fmtDate(a.lastLogin)}
+                      </td>
+                      <td className="px-3 py-2">
+                        <span className="rounded-full bg-sky-100 px-2.5 py-1 text-xs font-extrabold text-sky-700">
+                          Manual
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 text-right">
+                        <GhostButton onClick={() => onSelect(a.email)}>
+                          Use this account
+                        </GhostButton>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : null}
+          {error ? (
+            <p className="mt-3 text-sm font-bold text-[var(--red)]">{error}</p>
+          ) : null}
+        </>
       )}
     </section>
   );
@@ -2509,6 +2811,62 @@ function EntryView({
   const [prefill, setPrefill] = useState<{ email: string; at: number } | null>(
     null,
   );
+  // Reboot requested from the Labor Listing: the panel asks the server
+  // for a fresh code for this saved credential and opens its OTP step.
+  const [rebootTarget, setRebootTarget] = useState<{
+    credentialId: number;
+    email: string;
+    at: number;
+  } | null>(null);
+  // Saved Qiwa credentials (Pacco Flow A) for this agent, from the
+  // server — token + encrypted password, status Active/Expired.
+  const savedCreds = useQuery({
+    queryKey: ["pacco-credentials", token],
+    queryFn: () => api.paccoQiwaList({ token }),
+  });
+  const [credBusyId, setCredBusyId] = useState<number | null>(null);
+  const [credError, setCredError] = useState<string | null>(null);
+  const refreshCreds = () => {
+    void queryClient.invalidateQueries({
+      queryKey: ["pacco-credentials", token],
+    });
+  };
+  const runCredAction = async (
+    id: number,
+    fn: () => Promise<unknown>,
+  ): Promise<void> => {
+    setCredBusyId(id);
+    setCredError(null);
+    try {
+      await fn();
+      refreshCreds();
+    } catch (e) {
+      setCredError(
+        e instanceof Error
+          ? e.message
+          : "Could not reach the server. Try again.",
+      );
+    } finally {
+      setCredBusyId(null);
+    }
+  };
+  const checkCred = async (id: number): Promise<void> => {
+    setCredBusyId(id);
+    setCredError(null);
+    try {
+      const r = await api.paccoQiwaTokenValid({ token, credentialId: id });
+      setCredError(r.valid ? null : r.message);
+      refreshCreds();
+    } catch (e) {
+      setCredError(
+        e instanceof Error
+          ? e.message
+          : "Could not reach the server. Try again.",
+      );
+    } finally {
+      setCredBusyId(null);
+    }
+  };
   const [laborAccounts, setLaborAccounts] = useState<LaborAccount[]>(() => {
     try {
       const parsed = JSON.parse(
@@ -2519,7 +2877,24 @@ function EntryView({
       return [];
     }
   });
-  const saveLaborAccount = (a: { email: string; name: string }) => {
+  // Manual local-storage accounts that are not saved on the server are
+  // shown underneath the server list — they have no token to reboot.
+  const serverEmails = new Set(
+    (savedCreds.data?.credentials ?? []).map((c) =>
+      c.email.toLowerCase(),
+    ),
+  );
+  const manualAccounts = laborAccounts.filter(
+    (a) => !serverEmails.has(a.email.toLowerCase()),
+  );
+  const saveLaborAccount = (a: {
+    email: string;
+    name: string;
+    savedOnServer?: boolean;
+  }) => {
+    refreshCreds();
+    // Pacco logins are already saved on the server — no local copy.
+    if (a.savedOnServer) return;
     setLaborAccounts((prev) => {
       const next = [
         {
@@ -2549,11 +2924,39 @@ function EntryView({
           token={token}
           prefillEmail={prefill?.email}
           prefillKey={prefill?.at}
+          rebootTarget={rebootTarget}
           onLoginSuccess={saveLaborAccount}
+          onCredentialsChanged={refreshCreds}
         />
         <LaborListing
-          accounts={laborAccounts}
+          credentials={savedCreds.data?.credentials ?? []}
+          manualAccounts={manualAccounts}
+          busyId={credBusyId}
+          error={credError}
           onSelect={(email) => setPrefill({ email, at: Date.now() })}
+          onReboot={(id, email) =>
+            setRebootTarget({ credentialId: id, email, at: Date.now() })
+          }
+          onDelete={(id) =>
+            void runCredAction(id, () =>
+              api.paccoQiwaDelete({ token, credentialId: id }),
+            )
+          }
+          onLogout={(id) =>
+            void runCredAction(id, () =>
+              api.paccoQiwaLogout({ token, credentialId: id }),
+            )
+          }
+          onCheck={(id) => void checkCred(id)}
+          onAutoRefresh={(id) =>
+            void runCredAction(id, async () => {
+              const r = await api.paccoQiwaMasterRefresh({
+                token,
+                credentialId: id,
+              });
+              if (!r.ok) setCredError(r.message);
+            })
+          }
         />
       </div>
     );

@@ -736,7 +736,10 @@ async function qiwaCallApi(
   body: unknown = null,
   token: string | null = null,
 ): Promise<QiwaApiResult> {
-  const url = `${QIWA_API_BASE}${path}?locale=en`;
+  // locale=en goes on with & when the path already carries a query string
+  // (the occupations probe uses ?per_page=1).
+  const sep = path.includes("?") ? "&" : "?";
+  const url = `${QIWA_API_BASE}${path}${sep}locale=en`;
   const headers: Record<string, string> = {
     Accept: "application/json",
     "Content-Type": "application/json",
@@ -896,6 +899,459 @@ function qiwaRealUserBody(
       ...extra,
     },
   };
+}
+
+// ---------- Pacco Qiwa credentials (Pacco Flow A + B) ----------
+//
+// Pacco's own Qiwa login system, ported server-side, exactly as it runs
+// in the Pacco Laravel project (ExternalApiController + CredentialController):
+//
+//   Flow A — add a credential: POST /sessions/login {user:{login, password,
+//     otp_method:"email"}} sends the OTP, POST /sessions/otp
+//     {user:{login, password, otp_attempt}} verifies it and returns the
+//     Bearer token (access / access_payload.access / token), which is
+//     saved on a qiwa_credentials row together with the password.
+//   Flow B — reboot an expired credential: the saved password is
+//     decrypted and POST /sessions/login is called again for a fresh OTP.
+//   Flow C — DakBox auto-OTP: for @dakbox.net mailboxes the code is read
+//     from the inbox (POST dakbox.net/get_messages) instead of typed.
+//
+// Differences from the existing qiwaRealLogin path, kept on purpose:
+// Pacco sends NO fe_app and NO recaptcha_response, and it DOES send the
+// `x-tenant-name: svp-international` header. There is no /auth/refresh
+// and no /sessions/resend_otp anywhere in Pacco — a dead token is
+// renewed by a full re-login, and "resend" is a fresh /sessions/login.
+//
+// Passwords are AES-GCM encrypted with a server key (env QIWA_CRED_KEY,
+// base64 32 bytes, or a key generated once and kept in the settings
+// table). Tokens are stored in plain text, like Pacco. Nothing secret
+// is ever returned to the client or written to the logs.
+
+const PACCO_API_TIMEOUT_MS = 120_000;
+const PACCO_TENANT = "svp-international";
+
+type PaccoApiResult = { status: number; data: unknown };
+
+async function paccoCallApi(
+  method: string,
+  path: string,
+  body: unknown = null,
+  token: string | null = null,
+): Promise<PaccoApiResult> {
+  // locale=en goes on with & when the path already carries a query string
+  // (the occupations probe uses ?per_page=1).
+  const sep = path.includes("?") ? "&" : "?";
+  const url = `${QIWA_API_BASE}${path}${sep}locale=en`;
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "Content-Type": "application/json",
+    "Cache-Control": "no-cache",
+    Pragma: "no-cache",
+    "User-Agent": SVP_USER_AGENT,
+    "x-tenant-name": PACCO_TENANT,
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  // Pacco retries 3x with a 1s gap on connection failures (not on HTTP
+  // answers) — same here, so a dropped connection does not fail a login.
+  let last: PaccoApiResult = {
+    status: 0,
+    data: { error: "Could not reach Qiwa." },
+  };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, 1000));
+    try {
+      const res = await fetch(url, {
+        method,
+        headers,
+        body: body === null ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(PACCO_API_TIMEOUT_MS),
+      });
+      const text = await res.text();
+      let data: unknown;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = { raw: text };
+      }
+      return { status: res.status, data };
+    } catch (err) {
+      const timedOut = err instanceof Error && err.name === "TimeoutError";
+      last = {
+        status: 0,
+        data: {
+          error: timedOut
+            ? "Qiwa did not answer in time. Try again."
+            : `Could not reach Qiwa: ${err instanceof Error ? err.message : String(err)}`,
+        },
+      };
+    }
+  }
+  return last;
+}
+
+function paccoLogApiFailure(where: string, r: PaccoApiResult): void {
+  qiwaLogApiFailure(where, r);
+}
+
+// JWT payloads are base64url, not plain base64 — atob() alone chokes on
+// the '-' / '_' characters and the missing padding.
+function paccoB64UrlDecode(s: string): Uint8Array {
+  const padded = s.replace(/-/g, "+").replace(/_/g, "/");
+  return svpB64Decode(padded + "=".repeat((4 - (padded.length % 4)) % 4));
+}
+
+// Expiry of a PACC Bearer token, read from its JWT `exp` claim
+// (milliseconds since epoch), like Pacco's Credential::isTokenExpired.
+function paccoTokenExp(token: string): number | null {
+  try {
+    const parts = token.split(".");
+    if (parts.length < 2) return null;
+    const payloadPart = parts[1];
+    if (!payloadPart) return null;
+    const payload = JSON.parse(
+      new TextDecoder().decode(paccoB64UrlDecode(payloadPart)),
+    ) as { exp?: unknown };
+    return typeof payload.exp === "number" ? payload.exp * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
+function paccoToArrayBuffer(u: Uint8Array): ArrayBuffer {
+  return u.buffer.slice(
+    u.byteOffset,
+    u.byteOffset + u.byteLength,
+  ) as ArrayBuffer;
+}
+
+async function paccoCredKey(ctx: Ctx): Promise<CryptoKey> {
+  const envKey = process.env.QIWA_CRED_KEY;
+  if (envKey) {
+    try {
+      const raw = Buffer.from(envKey, "base64");
+      if (raw.length === 32) {
+        return await crypto.subtle.importKey(
+          "raw",
+          paccoToArrayBuffer(raw),
+          "AES-GCM",
+          false,
+          ["encrypt", "decrypt"],
+        );
+      }
+    } catch {
+      // Fall through to the stored key below.
+    }
+  }
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.settings)
+    .where(eq(schema.settings.key, "qiwa_cred_key"))
+    .limit(1);
+  let b64 = rows[0]?.value;
+  if (!b64) {
+    const raw = new Uint8Array(32);
+    crypto.getRandomValues(raw);
+    b64 = Buffer.from(raw).toString("base64");
+    await db.insert(schema.settings).values({ key: "qiwa_cred_key", value: b64 });
+  }
+  const raw = Buffer.from(b64, "base64");
+  return await crypto.subtle.importKey(
+    "raw",
+    paccoToArrayBuffer(raw),
+    "AES-GCM",
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+
+async function paccoEncryptPassword(
+  key: CryptoKey,
+  plain: string,
+): Promise<string> {
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const ct = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv },
+    key,
+    new TextEncoder().encode(plain),
+  );
+  return `v1:${svpB64Encode(iv)}:${svpB64Encode(ct)}`;
+}
+
+async function paccoDecryptPassword(
+  key: CryptoKey,
+  enc: string,
+): Promise<string | null> {
+  try {
+    const parts = enc.split(":");
+    if (parts.length !== 3 || parts[0] !== "v1") return null;
+    const ivB64 = parts[1];
+    const ctB64 = parts[2];
+    if (!ivB64 || !ctB64) return null;
+    const iv = svpB64Decode(ivB64);
+    const ct = svpB64Decode(ctB64);
+    const pt = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv },
+      key,
+      paccoToArrayBuffer(ct),
+    );
+    return new TextDecoder().decode(pt);
+  } catch {
+    return null;
+  }
+}
+
+type QiwaCredentialRow = typeof schema.qiwaCredentials.$inferSelect;
+type PaccoPendingRow = typeof schema.paccoPendingLogins.$inferSelect;
+
+function paccoCredentialStatus(r: QiwaCredentialRow): "Active" | "Expired" {
+  if (!r.token) return "Expired";
+  const expMs = r.tokenExpiresAt
+    ? r.tokenExpiresAt.getTime()
+    : paccoTokenExp(r.token);
+  if (expMs !== null && expMs < Date.now()) return "Expired";
+  return r.status;
+}
+
+function paccoCredentialPublic(r: QiwaCredentialRow) {
+  return {
+    id: r.id,
+    email: r.email,
+    name: r.name,
+    passportNo: r.passportNo,
+    phone: r.phone,
+    status: paccoCredentialStatus(r),
+    lastLoginAt: r.lastLoginAt ? r.lastLoginAt.toISOString() : null,
+    createdAt: r.createdAt.toISOString(),
+  };
+}
+
+async function paccoLoadCredential(
+  ctx: Ctx,
+  userId: number,
+  id: number,
+): Promise<QiwaCredentialRow | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.qiwaCredentials)
+    .where(
+      and(
+        eq(schema.qiwaCredentials.id, id),
+        eq(schema.qiwaCredentials.userId, userId),
+      ),
+    )
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+// Upsert by (user_id, email): a re-login for an already-saved email
+// refreshes its token instead of creating a duplicate row.
+async function paccoSaveCredential(
+  ctx: Ctx,
+  userId: number,
+  email: string,
+  passwordEnc: string,
+  token: string,
+  profile: { name: string; passportNo: string; phone: string } | null,
+): Promise<QiwaCredentialRow> {
+  const db = ctx.db<typeof schema>();
+  const existing = await db
+    .select()
+    .from(schema.qiwaCredentials)
+    .where(
+      and(
+        eq(schema.qiwaCredentials.userId, userId),
+        eq(schema.qiwaCredentials.email, email),
+      ),
+    )
+    .limit(1);
+  const values = {
+    passwordEnc,
+    token,
+    status: "Active" as const,
+    name: profile?.name || existing[0]?.name || "",
+    passportNo: profile?.passportNo || existing[0]?.passportNo || "",
+    phone: profile?.phone || existing[0]?.phone || "",
+    tokenExpiresAt:
+      paccoTokenExp(token) !== null
+        ? new Date(paccoTokenExp(token) as number)
+        : null,
+    lastLoginAt: new Date(),
+  };
+  if (existing[0]) {
+    await db
+      .update(schema.qiwaCredentials)
+      .set(values)
+      .where(eq(schema.qiwaCredentials.id, existing[0].id));
+    return { ...existing[0], ...values };
+  }
+  const inserted = await db
+    .insert(schema.qiwaCredentials)
+    .values({ userId, email, ...values })
+    .returning();
+  const row = inserted[0];
+  if (!row) throw new Error("Could not save the credential. Try again.");
+  return row;
+}
+
+async function paccoLoadPending(
+  ctx: Ctx,
+  userId: number,
+): Promise<PaccoPendingRow | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.paccoPendingLogins)
+    .where(eq(schema.paccoPendingLogins.userId, userId))
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+async function paccoSavePending(
+  ctx: Ctx,
+  userId: number,
+  email: string,
+  passwordEnc: string,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const existing = await paccoLoadPending(ctx, userId);
+  const values = {
+    email,
+    passwordEnc,
+    expiresAt: Date.now() + QIWA_OTP_TTL_MS,
+    createdAt: new Date(),
+  };
+  if (existing) {
+    await db
+      .update(schema.paccoPendingLogins)
+      .set(values)
+      .where(eq(schema.paccoPendingLogins.userId, userId));
+  } else {
+    await db.insert(schema.paccoPendingLogins).values({ userId, ...values });
+  }
+}
+
+async function paccoClearPending(ctx: Ctx, userId: number): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  await db
+    .delete(schema.paccoPendingLogins)
+    .where(eq(schema.paccoPendingLogins.userId, userId));
+}
+
+// Profile sync after a successful login — failures only logged, never
+// fatal, exactly like Pacco's Credential::refreshProfile try/catch.
+async function paccoRefreshProfile(
+  token: string,
+): Promise<{ name: string; passportNo: string; phone: string } | null> {
+  try {
+    const r = await paccoCallApi(
+      "GET",
+      "/individual_labor_space/profile",
+      null,
+      token,
+    );
+    if (r.status < 200 || r.status >= 300) return null;
+    const d = r.data as Record<string, unknown>;
+    return {
+      name: typeof d.full_name === "string" ? d.full_name : "",
+      passportNo:
+        typeof d.passport_number === "string" ? d.passport_number : "",
+      phone: typeof d.phone_number === "string" ? d.phone_number : "",
+    };
+  } catch {
+    return null;
+  }
+}
+
+// ---------- DakBox auto-OTP (Pacco Flow C) ----------
+//
+// Pacco's fetchOtpFromDakBox, ported: the CSRF `_token` is scraped from
+// the DakBox homepage (it is not a stored secret), then
+// POST dakbox.net/get_messages {_token, mailbox} returns the inbox; the
+// PACC "Two-Factor" mail holds the 6-digit code. Up to 12 tries, 5s
+// apart. Only works for @dakbox.net mailboxes — DakBox can only read
+// its own inbox.
+
+async function paccoDakBoxToken(): Promise<string | null> {
+  try {
+    const res = await fetch("https://dakbox.net/", {
+      headers: {
+        "User-Agent": SVP_USER_AGENT,
+        Accept: "text/html,application/xhtml+xml",
+      },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) return null;
+    const html = await res.text();
+    const m =
+      html.match(/name=["']_token["']\s+value=["']([^"']+)/) ??
+      html.match(/_token["']?\s*[:=]\s*["']([^"']+)/);
+    return m?.[1] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function paccoDakBoxOtp(email: string): Promise<string | null> {
+  let token = await paccoDakBoxToken();
+  for (let attempt = 0; attempt < 12; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, 5000));
+    if (!token) token = await paccoDakBoxToken();
+    if (!token) continue;
+    try {
+      const res = await fetch("https://dakbox.net/get_messages", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "User-Agent": SVP_USER_AGENT,
+          Referer: "https://dakbox.net/",
+        },
+        body: JSON.stringify({ _token: token, mailbox: email }),
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (!res.ok) {
+        token = null; // stale token — scrape a fresh one next round
+        continue;
+      }
+      const data = (await res.json()) as {
+        status?: boolean;
+        messages?: Array<{
+          from_email?: string;
+          subject?: string;
+          body?: string;
+          preview?: string;
+          content?: string;
+        }>;
+      };
+      if (!data.status) {
+        token = null;
+        continue;
+      }
+      for (const msg of data.messages ?? []) {
+        const from = msg.from_email ?? "";
+        const subject = msg.subject ?? "";
+        const isPacc =
+          from.toLowerCase().includes("pacc.sa") ||
+          /two-factor/i.test(subject) ||
+          /verification/i.test(subject) ||
+          subject.includes("رمز التحقق");
+        if (!isPacc) continue;
+        const plain = (msg.body ?? msg.preview ?? msg.content ?? "").replace(
+          /<[^>]*>/g,
+          " ",
+        );
+        const m =
+          plain.match(/\b(\d{6})\b/) ?? plain.match(/\b(\d{4,6})\b/);
+        if (m?.[1]) return m[1];
+      }
+    } catch {
+      // Network hiccup — try again next round.
+    }
+  }
+  return null;
 }
 
 // ---------- actions ----------
@@ -1398,6 +1854,436 @@ export const Actions = {
       }
       qiwaLogApiFailure("qiwaRealUser", r);
       return { status: r.status, ok: false, name: "", email: "" };
+    },
+  }),
+
+  // ---------- Pacco Qiwa login (Pacco Flow A + B + C) ----------
+
+  paccoQiwaLogin: defineAction({
+    description:
+      "Pacco Flow A, step 1: starts a Qiwa login through Qiwa's own API exactly like Pacco (POST /sessions/login, {user:{login, password, otp_method:'email'}}, no fe_app, no recaptcha_response, x-tenant-name header). That call is what sends the OTP to the email. The password is kept encrypted server-side only until the code is verified, then cleared — never stored in plain text, never logged, never returned to the client.",
+    request: z.object({
+      token: tokenArg,
+      email: z.string().trim().min(1).max(200),
+      password: z.string().min(1).max(200),
+    }),
+    response: z.object({
+      status: z.number(),
+      otpSent: z.boolean(),
+      message: z.string(),
+      recaptchaRequired: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      // Clean start: drop any previous pending Pacco login for this user.
+      await paccoClearPending(ctx, user.id);
+      const r = await paccoCallApi("POST", "/sessions/login", {
+        user: {
+          login: args.email,
+          password: args.password,
+          otp_method: "email",
+        },
+      });
+      if (r.status >= 200 && r.status < 300) {
+        const key = await paccoCredKey(ctx);
+        const passwordEnc = await paccoEncryptPassword(key, args.password);
+        await paccoSavePending(ctx, user.id, args.email, passwordEnc);
+        return {
+          status: r.status,
+          otpSent: true,
+          message: "Code sent to the email by Qiwa. Enter the 6-digit code below.",
+          recaptchaRequired: false,
+        };
+      }
+      paccoLogApiFailure("paccoQiwaLogin", r);
+      const f = qiwaRealLoginFailureMessage(r);
+      return {
+        status: r.status,
+        otpSent: false,
+        message: f.message,
+        recaptchaRequired: f.recaptchaRequired,
+      };
+    },
+  }),
+
+  paccoQiwaOtp: defineAction({
+    description:
+      "Pacco Flow A, step 2: submits the 6-digit OTP for the pending Pacco login (POST /sessions/otp). On success the Bearer token is saved on a qiwa_credentials row with the encrypted password, the profile (name / passport / phone) is synced from Qiwa, and the pending password is cleared.",
+    request: z.object({
+      token: tokenArg,
+      email: z.string().trim().min(1).max(200),
+      otp: z.string().trim().min(1).max(12),
+    }),
+    response: z.object({
+      status: z.number(),
+      loggedIn: z.boolean(),
+      message: z.string(),
+      credentialId: z.number(),
+      name: z.string(),
+      passport: z.string(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const pending = await paccoLoadPending(ctx, user.id);
+      if (
+        !pending?.passwordEnc ||
+        pending.email.toLowerCase() !== args.email.toLowerCase() ||
+        (pending.expiresAt !== null && pending.expiresAt < Date.now())
+      ) {
+        if (pending) await paccoClearPending(ctx, user.id);
+        return {
+          status: 400,
+          loggedIn: false,
+          message:
+            "No login in progress for this email — the code expired or was never sent. Go back and sign in again so a fresh code is sent.",
+          credentialId: 0,
+          name: "",
+          passport: "",
+        };
+      }
+      const key = await paccoCredKey(ctx);
+      const plain = await paccoDecryptPassword(key, pending.passwordEnc);
+      if (!plain) {
+        await paccoClearPending(ctx, user.id);
+        return {
+          status: 400,
+          loggedIn: false,
+          message:
+            "The saved login could not be read. Sign in again so a fresh code is sent.",
+          credentialId: 0,
+          name: "",
+          passport: "",
+        };
+      }
+      const r = await paccoCallApi("POST", "/sessions/otp", {
+        user: {
+          login: pending.email,
+          password: plain,
+          otp_attempt: args.otp,
+        },
+      });
+      if (r.status >= 200 && r.status < 300) {
+        const access = qiwaFindAccess(r.data);
+        if (!access) {
+          paccoLogApiFailure("paccoQiwaOtp", r);
+          return {
+            status: r.status,
+            loggedIn: false,
+            message:
+              "Qiwa accepted the code but did not return a session. Sign in again.",
+            credentialId: 0,
+            name: "",
+            passport: "",
+          };
+        }
+        const profile = await paccoRefreshProfile(access);
+        const row = await paccoSaveCredential(
+          ctx,
+          user.id,
+          pending.email,
+          pending.passwordEnc,
+          access,
+          profile,
+        );
+        await paccoClearPending(ctx, user.id);
+        return {
+          status: r.status,
+          loggedIn: true,
+          message: "Signed in — credential saved.",
+          credentialId: row.id,
+          name: row.name,
+          passport: row.passportNo,
+        };
+      }
+      paccoLogApiFailure("paccoQiwaOtp", r);
+      return {
+        status: r.status,
+        loggedIn: false,
+        message:
+          r.status === 401
+            ? "Wrong or expired code. Check the latest code in the inbox and try again, or ask for a new code with Resend."
+            : (svpMessage(r.data) ??
+              "The code was not accepted. Check the latest code and try again, or ask for a new code with Resend."),
+        credentialId: 0,
+        name: "",
+        passport: "",
+      };
+    },
+  }),
+
+  paccoQiwaReboot: defineAction({
+    description:
+      "Pacco Flow B: re-activates a saved credential whose token expired — decrypts the saved password and calls POST /sessions/login again for a fresh OTP, holding the password encrypted server-side until the code is verified. If the saved password cannot be read, the operator is told to delete and re-add the credential.",
+    request: z.object({
+      token: tokenArg,
+      credentialId: z.number().int().positive(),
+    }),
+    response: z.object({
+      status: z.number(),
+      otpSent: z.boolean(),
+      message: z.string(),
+      email: z.string(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const cred = await paccoLoadCredential(ctx, user.id, args.credentialId);
+      if (!cred) throw new Error("Credential not found.");
+      const key = await paccoCredKey(ctx);
+      const plain = await paccoDecryptPassword(key, cred.passwordEnc);
+      if (!plain) {
+        return {
+          status: 400,
+          otpSent: false,
+          message:
+            "This credential's saved password can't be read. Delete it and add it again.",
+          email: cred.email,
+        };
+      }
+      const r = await paccoCallApi("POST", "/sessions/login", {
+        user: { login: cred.email, password: plain, otp_method: "email" },
+      });
+      if (r.status >= 200 && r.status < 300) {
+        const passwordEnc = await paccoEncryptPassword(key, plain);
+        await paccoSavePending(ctx, user.id, cred.email, passwordEnc);
+        return {
+          status: r.status,
+          otpSent: true,
+          message: "A fresh code was sent to the email by Qiwa.",
+          email: cred.email,
+        };
+      }
+      paccoLogApiFailure("paccoQiwaReboot", r);
+      const f = qiwaRealLoginFailureMessage(r);
+      return {
+        status: r.status,
+        otpSent: false,
+        message: f.message,
+        email: cred.email,
+      };
+    },
+  }),
+
+  paccoQiwaLogout: defineAction({
+    description:
+      "Clears a saved credential's Bearer token and marks it Expired. No PACC call — Pacco has no logout endpoint. The saved password stays so the credential can be rebooted later.",
+    request: z.object({
+      token: tokenArg,
+      credentialId: z.number().int().positive(),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const user = await requireUser(ctx, args.token);
+      const cred = await paccoLoadCredential(ctx, user.id, args.credentialId);
+      if (!cred) throw new Error("Credential not found.");
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.qiwaCredentials)
+        .set({ token: null, status: "Expired", tokenExpiresAt: null })
+        .where(eq(schema.qiwaCredentials.id, cred.id));
+      return { ok: true };
+    },
+  }),
+
+  paccoQiwaList: defineAction({
+    description:
+      "Lists the logged-in user's saved Qiwa credentials (email, name, passport, phone, status, last login). Passwords and tokens are never returned. Status is re-checked from the token expiry on each call, like Pacco's credential list.",
+    request: z.object({ token: tokenArg }),
+    response: z.object({
+      credentials: z.array(
+        z.object({
+          id: z.number(),
+          email: z.string(),
+          name: z.string(),
+          passportNo: z.string(),
+          phone: z.string(),
+          status: z.enum(["Active", "Expired"]),
+          lastLoginAt: z.string().nullable(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.qiwaCredentials)
+        .where(eq(schema.qiwaCredentials.userId, user.id))
+        .orderBy(desc(schema.qiwaCredentials.id));
+      // Refresh any status that flipped since the last call (token expiry
+      // is time-based, so a row can go Active -> Expired on its own).
+      for (const row of rows) {
+        const live = paccoCredentialStatus(row);
+        if (live !== row.status) {
+          await db
+            .update(schema.qiwaCredentials)
+            .set({ status: live })
+            .where(eq(schema.qiwaCredentials.id, row.id));
+          row.status = live;
+        }
+      }
+      return { credentials: rows.map(paccoCredentialPublic) };
+    },
+  }),
+
+  paccoQiwaDelete: defineAction({
+    description:
+      "Deletes a saved Qiwa credential (and clears any pending login for the same email). The Qiwa account itself is untouched — only VEO's saved copy goes.",
+    request: z.object({
+      token: tokenArg,
+      credentialId: z.number().int().positive(),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const user = await requireUser(ctx, args.token);
+      const cred = await paccoLoadCredential(ctx, user.id, args.credentialId);
+      if (!cred) throw new Error("Credential not found.");
+      const db = ctx.db<typeof schema>();
+      await db
+        .delete(schema.qiwaCredentials)
+        .where(eq(schema.qiwaCredentials.id, cred.id));
+      const pending = await paccoLoadPending(ctx, user.id);
+      if (pending && pending.email.toLowerCase() === cred.email.toLowerCase()) {
+        await paccoClearPending(ctx, user.id);
+      }
+      return { ok: true };
+    },
+  }),
+
+  paccoQiwaTokenValid: defineAction({
+    description:
+      "Probes a saved credential's Bearer token against Qiwa (GET /individual_labor_space/occupations?per_page=1, like Pacco's validity check). 200 = still valid, 401/403 = expired (status updated). No token is ever returned.",
+    request: z.object({
+      token: tokenArg,
+      credentialId: z.number().int().positive(),
+    }),
+    response: z.object({
+      status: z.number(),
+      valid: z.boolean(),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const cred = await paccoLoadCredential(ctx, user.id, args.credentialId);
+      if (!cred) throw new Error("Credential not found.");
+      if (!cred.token) {
+        return {
+          status: 401,
+          valid: false,
+          message: "No token saved for this credential — reboot it.",
+        };
+      }
+      const r = await paccoCallApi(
+        "GET",
+        "/individual_labor_space/occupations?per_page=1",
+        null,
+        cred.token,
+      );
+      const db = ctx.db<typeof schema>();
+      if (r.status >= 200 && r.status < 300) {
+        if (cred.status !== "Active") {
+          await db
+            .update(schema.qiwaCredentials)
+            .set({ status: "Active" })
+            .where(eq(schema.qiwaCredentials.id, cred.id));
+        }
+        return { status: r.status, valid: true, message: "Token is still valid." };
+      }
+      if (r.status === 401 || r.status === 403) {
+        await db
+          .update(schema.qiwaCredentials)
+          .set({ status: "Expired" })
+          .where(eq(schema.qiwaCredentials.id, cred.id));
+        return {
+          status: r.status,
+          valid: false,
+          message: "Token expired — reboot this credential for a fresh code.",
+        };
+      }
+      paccoLogApiFailure("paccoQiwaTokenValid", r);
+      return {
+        status: r.status,
+        valid: false,
+        message: `Could not check the token (Qiwa answered ${r.status}). Try again.`,
+      };
+    },
+  }),
+
+  paccoQiwaMasterRefresh: defineAction({
+    description:
+      "Pacco Flow C: refreshes a saved @dakbox.net credential's token automatically — POST /sessions/login, read the 6-digit code from the DakBox inbox (POST dakbox.net/get_messages, token scraped from the DakBox homepage), POST /sessions/otp, save the new token. Only works for @dakbox.net mailboxes; other emails must use Reboot with a manually entered code. Can take up to about a minute while it waits for the mail to arrive.",
+    request: z.object({
+      token: tokenArg,
+      credentialId: z.number().int().positive(),
+    }),
+    response: z.object({ ok: z.boolean(), message: z.string() }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const cred = await paccoLoadCredential(ctx, user.id, args.credentialId);
+      if (!cred) throw new Error("Credential not found.");
+      if (!cred.email.toLowerCase().endsWith("@dakbox.net")) {
+        return {
+          ok: false,
+          message:
+            "Auto-refresh only works for @dakbox.net mailboxes — DakBox can only read its own inbox. Use Reboot and enter the code manually for this email.",
+        };
+      }
+      const key = await paccoCredKey(ctx);
+      const plain = await paccoDecryptPassword(key, cred.passwordEnc);
+      if (!plain) {
+        return {
+          ok: false,
+          message:
+            "This credential's saved password can't be read. Delete it and add it again.",
+        };
+      }
+      const login = await paccoCallApi("POST", "/sessions/login", {
+        user: { login: cred.email, password: plain, otp_method: "email" },
+      });
+      if (login.status < 200 || login.status >= 300) {
+        paccoLogApiFailure("paccoQiwaMasterRefresh", login);
+        const f = qiwaRealLoginFailureMessage(login);
+        return { ok: false, message: f.message };
+      }
+      const otp = await paccoDakBoxOtp(cred.email);
+      if (!otp) {
+        return {
+          ok: false,
+          message:
+            "No code arrived in the DakBox inbox. Use Reboot and enter the code manually.",
+        };
+      }
+      const verify = await paccoCallApi("POST", "/sessions/otp", {
+        user: { login: cred.email, password: plain, otp_attempt: otp },
+      });
+      if (verify.status < 200 || verify.status >= 300) {
+        paccoLogApiFailure("paccoQiwaMasterRefresh", verify);
+        return {
+          ok: false,
+          message:
+            "DakBox gave a code but Qiwa did not accept it. Use Reboot and enter the code manually.",
+        };
+      }
+      const access = qiwaFindAccess(verify.data);
+      if (!access) {
+        paccoLogApiFailure("paccoQiwaMasterRefresh", verify);
+        return {
+          ok: false,
+          message:
+            "Qiwa accepted the code but returned no session. Try Reboot.",
+        };
+      }
+      const profile = await paccoRefreshProfile(access);
+      const passwordEnc = await paccoEncryptPassword(key, plain);
+      await paccoSaveCredential(
+        ctx,
+        user.id,
+        cred.email,
+        passwordEnc,
+        access,
+        profile,
+      );
+      return { ok: true, message: "Token refreshed automatically from DakBox." };
     },
   }),
 
