@@ -1,3 +1,189 @@
+# Khulna / Musaned / Blank-Date Fix — Exam Booking (2026-12-06, third round)
+
+Fixes the bugs found live AFTER commit babb88f4 (agent check-agent-9,
+Qiwa account MD RAJU AHAMED Active; Load and Unload Worker, Khulna,
+2026-12-30, Bengali — screenshot) plus three extra cases from the OLD
+browser window's check (build main-7xmqp77b.js, the d8de9800 build):
+the session cards still showed the literal word "Session" with an
+empty center name, and Reserve failed with a NEW error, "Booking
+failed. Qiwa answered HTTP 422: Exam engine code not found".
+
+## What the screenshot actually was
+
+First, the "Session" title in the screenshot: the NEW bundle
+(main-806w52cq.js) contains no literal "Session" card title anywhere
+(the title fallback is the date), and the live site was verified
+serving that bundle — so the screenshot came from the STALE browser
+window still running the old d8de9800 bundle, which had no
+load-balancer branch at all. The load-balancer fix itself was not
+broken for the Rajshahi 2026-12-09 case it was built for. But the
+screenshot exposed REAL holes in the new code that the same Khulna
+case would hit, and the 422 error is real for any placeholder id that
+reaches the reservation POST — so both were fixed and reproduced in
+mock tests below rather than dismissed as "just a stale window".
+
+## Root causes (from the live site's own JS bundles + Pacco's logs)
+
+**Bangladesh, confirmed live** (public `visitor_space/countries`):
+id 78, `targeted: true`, `load_balancer: true`, `test_engine:
+"both"`. The country lookup was fine.
+
+**"Exam engine code not found" (HTTP 422).** The live
+`handleCreateSession` body has NO `methodology` key at all — the API
+derives methodology (and the exam engine) from the SESSION server
+side. A placeholder session id has no exam engine, so the API
+answers 422 "Exam engine code not found" (Khulna case) or 400
+"methodology missing" (Rajshahi case, same placeholder cause). The
+category's `exam_engine_codes` (each with a `code`, `exam_engine_id`,
+`language_code`, `methodology: "in_person"`) confirm the engine is a
+property of the session's category, never a client-sent field. VEO
+keeps sending `methodology: "in_person"` (Pacco's proven body; the
+value matches what the API derives for in-person sessions) — the
+fix is to never POST a placeholder id: assign first, POST the
+assigned id. The live `getTemporaryReservationParams` ALWAYS sends
+the placeholder ids as an ARRAY for load balancer
+(`selectedSession.map(e => e.id)`, even for one id) — VEO used to
+send a plain string for a single placeholder; fixed to always send
+the array.
+
+**Musaned cities/languages empty.** The live site's language list IS
+the occupation category's `prometric_codes`
+(`BookingAppointment.getLanguagesList`, filtered by
+`non_targeted === !targeted`), and the `code` (e.g. CDBB for
+Bengali) is what the Prometric sites call and the reservation POST
+send as `language_code` — NOT the ISO code (bn). Pacco's own booking
+logs prove it: Musaned bookings were sent with `exam_language:
+"CDBB"` (occupation 2151, category 52, booked in Rajshahi and
+Mymensingh) and stored as `language_code: "bn"`. VEO sent "bn"
+everywhere and read languages only from its own (empty) table.
+Separately, VEO read the category id only from flat
+`category_id`, while the live site also reads nested
+`category.id` (`occupation.category.id` in
+`checkExamReservation`) — an occupation with no usable flat field
+left cities, languages and dates all disabled and empty. And
+`paccoBookingCities` let its sessions fallback throw the whole
+action, producing the generic "check the token" note for what was
+an occupation-specific failure.
+
+**2026-12-28 blank step.** The client rendered NOTHING when the
+sessions query errored (`sessions.data` undefined + not pending →
+`null`). The server could throw for one date and not another two
+ways: `paccoFetchSessions` throws on any non-2xx (the API answers
+404 for a date with no bookable sessions), and `paccoSaveSession`
+in the targeted path had no try/catch (the Prometric path already
+guarded it), so a cache failure blanked the step too.
+
+## What changed
+
+### `server/src/actions.ts`
+- `paccoFetchSessions`: HTTP 404 now returns the collected list
+  (empty for a date with no sessions) instead of throwing.
+- `paccoBookingOccupations`: `categoryId` reads flat
+  `category_id` OR nested `category.id`.
+- `paccoBookingCities`: response adds `error: string | null` (the
+  real Qiwa reason when the cities endpoint fails); the sessions
+  fallback is wrapped in try/catch so it can no longer throw the
+  whole action.
+- `paccoBookingLanguages`: NEW live-shaped path — fetches the
+  occupation detail (`GET /individual_labor_space/occupations/{id}`,
+  live `getOccupationByIdForLabor`), reads the nested category's
+  `prometric_codes`, filters by the country's targeted flag
+  (`non_targeted === !targeted`, via `paccoFetchCountry` when a
+  countryId is given; dedupes by language preferring the targeted
+  variant when unknown), and returns the prometric `code` as the
+  language value. Falls back to the local table/defaults when the
+  detail fetch fails or has no codes. Request adds `credentialId`,
+  `occupationId`, `countryId` (categoryId kept for compatibility).
+- `paccoBookingSessions`: Prometric branch no longer returns a slot
+  list whose every slot lacks time and center — it falls through to
+  the `exam_sessions` path, whose placeholder detection flags load
+  balancer instead of rendering bare "Session" cards. Targeted path
+  wraps `paccoSaveSession` in try/catch (cache failures can't blank
+  the list).
+- `paccoBookingAssignSession`: the temporary reservation ALWAYS
+  sends the placeholder ids as an array for load balancer, exactly
+  like the live site (was a plain string for a single id).
+
+### `client/src/App.tsx`
+- Languages query passes `occupationId` + `countryId` (refetches
+  filtered once a city is picked); the language value is now the
+  prometric code, and Review shows the language NAME instead of
+  the raw code.
+- The bottom note shows Qiwa's REAL error text from whichever list
+  failed (`occupations` / `cities` / `dates` / `languages` error,
+  or `cities.data.error`) instead of the static "check the token"
+  line. An occupation with a null category now warns inline that
+  its city/language lists cannot load.
+- Sessions step: when the query errors it now renders a red error
+  box with the real message ("pick another date or try again")
+  instead of nothing. The empty-list message is unchanged.
+
+No changes to the login flow, the 7-step structure, or styling
+beyond these fixes.
+
+## Verification (all local; NOT pushed to GitHub)
+
+- `bun run build` and `bun run typecheck` clean
+  (client bundle `main-22sczecy.js`).
+- **Mock PACC, new mode `khulna`** (extended
+  `/tmp/sessionfix/mock-pacc.ts`, driver
+  `/tmp/sessionfix/run-khulna-tests.ts`, runner `run-khulna.sh`):
+  **31/31 PASS**, including:
+  - Musaned (2151) has `categoryId` 52 from nested `category.id`
+    even though the mock list carries NO flat `category_id` for it;
+  - languages for 2151 return Bengali as code **CDBB** (not "bn"),
+    the non-targeted variant CDBB-NT filtered out for Bangladesh,
+    and CDBB even before a city is picked;
+  - cities for category 52 include Rajshahi (country_id 78);
+    cities for a broken category return `{cities: [], error}` with
+    the real message and no throw;
+  - Khulna 2026-12-30 returns FOUR placeholders, `loadBalancer:
+    true`, flow `targeted`;
+  - Rajshahi 2026-12-28 (mock 404) returns an empty list, no throw;
+  - the OLD path (Khulna placeholder id, no assign) still fails
+    with the live **HTTP 422 "Exam engine code not found"** and
+    saves nothing — proving the fix is what makes it pass;
+  - single-id assign sends `exam_session_id` as an ARRAY of length
+    1 and returns the real session with TEST CENTER NAME + time;
+  - reserve with the assigned id succeeds (`RES-LB-1`), sends
+    `language_code: "CDBB"`, creates no second temporary
+    reservation, exactly 1 local booking.
+- **Mock PACC, new mode `prometric-ph`** (driver
+  `/tmp/sessionfix/run-ph-tests.ts`, runner `run-ph.sh`):
+  **9/9 PASS** — placeholder Prometric slots fall through to the
+  exam_sessions path, `loadBalancer: true`, flow `targeted`,
+  assign + reserve succeed.
+- **Regression — all earlier mock modes re-run:** load-balancer
+  ALL PASS, prometric ALL PASS, targeted ALL PASS, 422 error mode
+  ALL PASS.
+- **Dummy token vs the real PACC API — 8/8 PASS:** sessions and
+  reserve fail honestly with token-expired, no crash, no fake data,
+  0 rows saved in `exam_bookings`.
+
+## Still open / next steps
+
+- **Not pushed.** The parent asks the user before pushing to GitHub.
+  After the push + Railway redeploy, the SQLite DB wipes again, so
+  the Qiwa credential must be re-added and Exam Booking re-tested
+  live with Load and Unload Worker / Khulna / 2026-12-30 / Bengali
+  (expect: no session cards, the "assigned automatically" note,
+  assigned time + center name in Review, successful Reserve) and
+  with Private Car Driver - Musaned (expect: cities + languages
+  load, Bengali offered as a real language option).
+- The exact server-side trigger for the live 2026-12-28 blank step
+  could not be reproduced without a live token (the API's 404 for a
+  dateless date is the most likely cause, now handled); the live
+  check after push will confirm the error box shows instead of a
+  blank step if it errors again.
+- Reschedule for a load-balancer booking still uses the plain
+  session dropdown (no assign step) — not fixed in this round.
+- Honest limit (unchanged): for load-balancer countries the center
+  name only exists AFTER the temporary reservation assigns it, so
+  VEO shows it in Review (like the live site's summary), not in the
+  date step. It never invents a center name.
+
+---
+
 # Load-Balancer Fix — Exam Booking (2026-12-06, second round)
 
 Fixes the two bugs that REMAINED after commit d8de9800, found live on

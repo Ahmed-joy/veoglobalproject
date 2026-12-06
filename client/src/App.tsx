@@ -7095,11 +7095,20 @@ function ExamBookingView({
     enabled: credentialId !== null && categoryId !== null,
   });
   const languages = useQuery({
-    queryKey: ["pacco-booking-languages", token, categoryId],
+    queryKey: [
+      "pacco-booking-languages",
+      token,
+      categoryId,
+      occupation?.id,
+      cityCountryId,
+    ],
     queryFn: () =>
       api.paccoBookingLanguages({
         token,
         categoryId: categoryId as number,
+        credentialId: credentialId as number,
+        occupationId: occupation?.id,
+        countryId: cityCountryId,
       }),
     enabled: categoryId !== null,
   });
@@ -7627,9 +7636,24 @@ function ExamBookingView({
               {languages.data?.fromDefaults
                 ? "Languages are the usual Qiwa set — the language list on the server is empty."
                 : null}
-              {occupations.isError || cities.isError || dates.isError
-                ? " Qiwa did not answer one of the lists — check the credential's token (Reboot it on Takamol Entry) and try again."
+              {occupation && categoryId === null
+                ? " This occupation has no exam category from Qiwa, so city and language cannot load — pick another occupation or reboot the credential on Takamol Entry."
                 : null}
+              {(() => {
+                // Show Qiwa's REAL reason when a list fails — never
+                // blame the token for an occupation-specific error
+                // (a 422/500 for one occupation is not a token
+                // problem). cities.data.error is the cities endpoint's
+                // own failure, carried in the response.
+                const msg =
+                  (occupations.error as Error | null)?.message ??
+                  (cities.error as Error | null)?.message ??
+                  (dates.error as Error | null)?.message ??
+                  (languages.error as Error | null)?.message ??
+                  cities.data?.error ??
+                  null;
+                return msg ? ` ${msg}` : null;
+              })()}
             </p>
           </div>
         )}
@@ -7716,6 +7740,16 @@ function ExamBookingView({
               </div>
             )}
           </div>
+        ) : date !== "" && sessions.isError ? (
+          <div className="mt-4 rounded-xl border border-red-200 bg-red-50 p-3">
+            <p className="text-sm font-bold text-red-700">
+              Qiwa did not answer the sessions for this date — pick
+              another date or try again.
+            </p>
+            <p className="mt-1 text-xs font-semibold text-red-600">
+              {(sessions.error as Error | null)?.message ?? "Unknown error."}
+            </p>
+          </div>
         ) : date !== "" && sessions.isPending ? (
           <p className="mt-4 text-sm font-semibold text-[var(--dim)]">
             Loading sessions from Qiwa…
@@ -7741,7 +7775,7 @@ function ExamBookingView({
                 displaySession.availableSeats === null
                   ? "Seats: —"
                   : `${displaySession.availableSeats} seats`,
-                `Language: ${language || "—"}`,
+                `Language: ${languages.data?.languages.find((l) => l.code === language)?.name || language || "—"}`,
               ]
                 .filter(
                   (p): p is string => p !== null && p !== undefined && p !== "",

@@ -1474,6 +1474,11 @@ async function paccoFetchSessions(
       token,
     );
     if (r.status < 200 || r.status >= 300) {
+      // A 404 here means "no sessions for these filters" (the live
+      // site shows its no-sessions note for such dates instead of an
+      // error) — return what was collected so far instead of throwing
+      // and blanking the step. Any other failure still throws.
+      if (r.status === 404) return all;
       if (all.length > 0) break;
       throw new Error(
         r.status === 401 || r.status === 403
@@ -5382,7 +5387,17 @@ export const Actions = {
         const key = String(id);
         if (seen.has(key)) continue;
         seen.add(key);
-        const categoryId = paccNum(occ.category_id);
+        // The category id: flat `category_id` first, then the nested
+        // `category.id` the live site also reads (BookingAppointment
+        // uses occupation.category.id in checkExamReservation). Some
+        // occupations (e.g. "Private Car Driver - Musaned") came back
+        // with no usable flat category_id, which left every downstream
+        // list (cities, languages, dates) disabled and empty — read
+        // both shapes so one missing field cannot blank the flow.
+        const categoryId =
+          paccNum(occ.category_id) ??
+          paccNum(paccObj(occ.category)?.id) ??
+          null;
         const row = byPacc.get(key);
         if (row) {
           await db
@@ -5418,14 +5433,21 @@ export const Actions = {
           countryId: z.number().nullable(),
         }),
       ),
+      // The real Qiwa reason when the cities endpoint failed (null
+      // when it answered). The client shows this instead of blaming
+      // the token — a 422/500 for one occupation is not a token
+      // problem.
+      error: z.string().nullable(),
     }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
       const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
       let raw: PaccObj[] = [];
+      let citiesError: string | null = null;
       try {
         raw = await paccoFetchCities(cred.token as string, args.categoryId);
-      } catch {
+      } catch (e) {
+        citiesError = e instanceof Error ? e.message : "Qiwa did not answer.";
         raw = [];
       }
       const byCity = new Map<string, number | null>();
@@ -5436,21 +5458,31 @@ export const Actions = {
       }
       if (byCity.size === 0) {
         // Fallback: derive from sessions like Pacco's getCities.
-        const sessions = await paccoFetchSessions(cred.token as string, {
-          category_id: args.categoryId,
-        });
-        for (const s of sessions) {
-          const tc = paccoTestCenterOf(s);
-          const city = tc
-            ? (paccStr(tc.city) ?? paccStr(tc.test_center_city))
-            : null;
-          if (city && !byCity.has(city)) byCity.set(city, null);
+        // Guarded: a failure here used to throw the whole action
+        // (empty City dropdown + the generic "check the token" note)
+        // even when the cities endpoint had already answered.
+        try {
+          const sessions = await paccoFetchSessions(cred.token as string, {
+            category_id: args.categoryId,
+          });
+          for (const s of sessions) {
+            const tc = paccoTestCenterOf(s);
+            const city = tc
+              ? (paccStr(tc.city) ?? paccStr(tc.test_center_city))
+              : null;
+            if (city && !byCity.has(city)) byCity.set(city, null);
+          }
+        } catch (e) {
+          if (!citiesError) {
+            citiesError =
+              e instanceof Error ? e.message : "Qiwa did not answer.";
+          }
         }
       }
       const cities = [...byCity.entries()]
         .map(([city, countryId]) => ({ city, countryId }))
         .sort((a, b) => a.city.localeCompare(b.city));
-      return { cities };
+      return { cities, error: citiesError };
     },
   }),
 
@@ -5648,7 +5680,19 @@ export const Actions = {
               }
               out.push(normalized);
             }
-            if (out.length > 0) {
+            // A slot list with no time and no center on every slot is
+            // NOT a real Prometric day — those are load-balancer
+            // placeholders wearing slot ids. Do NOT return them as
+            // prometric cards (the client would render bare "Session"
+            // cards with an empty center); fall through to the
+            // exam_sessions path below, whose placeholder detection
+            // flags the load-balancer flow instead.
+            if (
+              out.length > 0 &&
+              out.some(
+                (s) => s.time !== null || s.testCenterName !== null,
+              )
+            ) {
               return {
                 flow: "prometric" as const,
                 examId,
@@ -5680,7 +5724,14 @@ export const Actions = {
       for (const s of sessions) {
         const id = paccStr(s.id);
         if (!id) continue;
-        await paccoSaveSession(db, s, id, null, null, null);
+        // A cache failure must never blank the live list (the
+        // Prometric path already guards this the same way) — a
+        // session that fails to save is still returned live.
+        try {
+          await paccoSaveSession(db, s, id, null, null, null);
+        } catch {
+          // Cache failures must not block the live list.
+        }
         const mapped = paccoSessionToOut(s);
         if (mapped) out.push(mapped);
       }
@@ -5744,14 +5795,13 @@ export const Actions = {
       const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
       const token = cred.token as string;
       const db = ctx.db<typeof schema>();
-      // The live site sends the ids as an array for load balancer;
-      // a single id goes as a plain string (the plain-string temp
-      // call is the one proven to succeed on the live API).
+      // The live site ALWAYS sends the ids as an array for load
+      // balancer (BookingAppointment.getTemporaryReservationParams:
+      // `selectedSession.map(e => e.id)` — even for a single
+      // placeholder). A plain string id here is what the live API
+      // answers with HTTP 422 "Exam engine code not found".
       const temp = await paccoCreateTemporaryReservation(token, {
-        examSessionId:
-          args.sessionIds.length === 1
-            ? args.sessionIds[0]!
-            : args.sessionIds,
+        examSessionId: args.sessionIds,
         countryId: args.countryId ?? null,
         categoryId: args.categoryId,
       });
@@ -5791,10 +5841,15 @@ export const Actions = {
 
   paccoBookingLanguages: defineAction({
     description:
-      "Exam languages for one occupation category (VEO's occupation_languages table, like Pacco's getExamLanguagesFromCategory). The table starts empty — until an admin seeds it, the usual Qiwa languages (English, Bengali, Hindi, Urdu) are returned as defaults.",
+      "Exam languages for one occupation category. Live-shaped first: the live site's language list IS the occupation category's prometric_codes (BookingAppointment.getLanguagesList) — the `code` (e.g. CDBB for Bengali) is what the Prometric sites call and the reservation POST send as language_code, not the ISO code (bn). Pacco's own booking logs prove it: Musaned bookings were sent with exam_language 'CDBB' and stored as language_code 'bn'. Falls back to VEO's occupation_languages table, like Pacco's getExamLanguagesFromCategory, and to the usual Qiwa defaults when the table is empty.",
     request: z.object({
       token: tokenArg,
       categoryId: z.number().int(),
+      credentialId: z.number().int().positive(),
+      // PACC occupation id (e.g. "2151") — the detail endpoint returns
+      // the nested category with its prometric_codes.
+      occupationId: z.string().trim().min(1).max(50).optional(),
+      countryId: z.number().int().nullable().optional(),
     }),
     response: z.object({
       languages: z.array(
@@ -5803,8 +5858,96 @@ export const Actions = {
       fromDefaults: z.boolean(),
     }),
     async handler(ctx, args) {
-      await requireUser(ctx, args.token);
+      const user = await requireUser(ctx, args.token);
       const db = ctx.db<typeof schema>();
+      // Live-shaped languages from the occupation detail
+      // (GET /individual_labor_space/occupations/{id}, live
+      // getOccupationByIdForLabor): the nested category's
+      // prometric_codes, filtered by the country's targeted flag
+      // (non_targeted === !targeted), exactly like the live site.
+      if (args.occupationId) {
+        try {
+          const cred = await paccoBookingCredential(
+            ctx,
+            user.id,
+            args.credentialId,
+          );
+          const r = await paccoCallApi(
+            "GET",
+            `/individual_labor_space/occupations/${encodeURIComponent(args.occupationId)}`,
+            null,
+            cred.token as string,
+          );
+          if (r.status >= 200 && r.status < 300) {
+            const data = paccObj(r.data) ?? {};
+            const occ =
+              paccObj(data.occupation) ?? paccObj(data.data) ?? data;
+            const cat = paccObj(occ?.category);
+            type LangCode = {
+              code: string;
+              languageCode: string;
+              name: string;
+              nonTargeted: boolean;
+            };
+            const codes: LangCode[] = [];
+            for (const c of paccArr(cat?.prometric_codes)) {
+              const o = paccObj(c);
+              if (!o) continue;
+              const code = paccStr(o.code);
+              const languageCode = paccStr(o.language_code);
+              const name =
+                paccStr(o.english_name) ??
+                paccStr(o.arabic_name) ??
+                languageCode;
+              if (!code || !name) continue;
+              codes.push({
+                code,
+                languageCode: languageCode ?? code,
+                name,
+                nonTargeted: o.non_targeted === true,
+              });
+            }
+            if (codes.length > 0) {
+              let targeted: boolean | null = null;
+              if (
+                args.countryId !== null &&
+                args.countryId !== undefined
+              ) {
+                const country = await paccoFetchCountry(
+                  cred.token as string,
+                  args.countryId,
+                );
+                targeted = country?.targeted ?? null;
+              }
+              let picked = codes;
+              if (targeted === true)
+                picked = codes.filter((c) => !c.nonTargeted);
+              else if (targeted === false)
+                picked = codes.filter((c) => c.nonTargeted);
+              if (picked.length === 0) picked = codes;
+              // One option per language; when the targeted flag is
+              // unknown, prefer the targeted variant first.
+              const byLang = new Map<string, { code: string; name: string }>();
+              for (const c of [...picked].sort(
+                (a, b) => Number(a.nonTargeted) - Number(b.nonTargeted),
+              )) {
+                if (!byLang.has(c.languageCode)) {
+                  byLang.set(c.languageCode, {
+                    code: c.code,
+                    name: c.name,
+                  });
+                }
+              }
+              const languages = [...byLang.values()];
+              if (languages.length > 0) {
+                return { languages, fromDefaults: false };
+              }
+            }
+          }
+        } catch {
+          // Fall through to the table/defaults below.
+        }
+      }
       const rows = await db
         .select()
         .from(schema.occupationLanguages)
