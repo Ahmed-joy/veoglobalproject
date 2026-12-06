@@ -120,3 +120,166 @@ classification - Dhaka"). Nothing is invented.
   ASSIGNED session's center is what Review shows and what Qiwa
   puts on the slip. That is the live site's own behaviour, not a
   VEO limitation.
+
+---
+
+# Round 2 — date first, then the center (2026-12-07)
+
+Live check 2026-12-07 01:20 +06 (agent check-agent-12, credential
+MD RAJU AHAMED Active) found two problems with the round-1 build
+(commit 28b952a5):
+
+1. **Wrong order.** Test Center sat at step 4 (after City, before
+   Date) and the Date dropdown was disabled until a center was
+   picked ("Select test center first"). The user wants the
+   opposite: the center comes AFTER the date is selected.
+2. **Zero centers live.** Qiwa returned ZERO test centers for
+   Load and Unload Worker in Dhaka, Chattogram and Sylhet — the
+   dropdown showed only "Select test center" with the red error
+   "Qiwa listed no test centers for Dhaka". The flow was blocked
+   at step 4 regardless of order. The round-1 mock passed (29/29)
+   only because it invented center-bearing sessions without a
+   date filter.
+
+## Root cause (verified against the live Qiwa JS bundles)
+
+Re-fetched the live site's own bundles on 2026-12-07
+(`BookingAppointment-Dz-JZETM.js`, `BookingDateAndSession-
+CD7036mj.js`, `api-DEyywb0U.js`):
+
+- The live site has **no test-center picker step at all**. Its
+  steps are: occupation+city → language → date+session → summary.
+  A center is never picked before the session/assignment.
+- **Dates** come from `GET exam_sessions/available_dates`
+  `{category_id, country_id, start_at_date_from: today,
+  available_seats: "greater_than::0", status: "scheduled",
+  per_page: 1000}` — and the items **carry `test_center`** (the
+  live site filters its own dates by `test_center?.city`).
+- **Sessions** come from `GET exam_sessions`
+  `{reservation_id, category_id, city, exam_date}` — with
+  `available_seats: "greater_than::0"` only when NOT load
+  balancer. **The call sends `exam_date`.** The round-1 VEO call
+  sent NO `exam_date` — it asked for the unfiltered list.
+- For a load-balancer country (Bangladesh: `targeted: true` +
+  `load_balancer: true`) the sessions returned are **placeholders
+  (id only, no `test_center`)** — the live site shows NO session
+  cards for them and the center only appears after the temporary
+  reservation assigns a real session (`GET exam_sessions/{id}`).
+  So the old unfiltered call could never yield a center for
+  Bangladesh.
+- **Category_id is NOT the bug.** VEO resolves flat
+  `category_id` first, then nested `category.id` — exactly like
+  the live site (`occupation.category_id` /
+  `occupation.category.id`). Dates already loaded live for Load
+  and Unload Worker with the same category_id, which uses the
+  same value. Verified in the mock (see A0 below).
+- **Why the PACC panel matched German TTC** for Offices/Dhaka/
+  Dec 10 while VEO got nothing: the panel's `getSessionsList`
+  sends `exam_date` + `country_id: 78` + `methodology:
+  'in_person'`, AND its center display resolves from its own
+  `test_centers`/`exam_sessions` tables first
+  (`getTestCenterFromDatabase` — "Only verified DB centers are
+  used"), i.e. centers accumulated from previous SVP runs. VEO's
+  cache was empty, so there was no second source.
+
+## The fix
+
+### `server/src/actions.ts` — `paccoBookingCenters`
+- New optional `date` (YYYY-MM-DD) + `countryId` params, and a
+  new `detail` field in the response (explains an
+  answered-but-empty result, e.g. how many sessions came back
+  without a center).
+- When a date is given, centers are derived in order:
+  1. `available_dates` items for the picked date (same params
+     as the dates action) — items whose city matches and whose
+     date is the picked date, centers read from their nested
+     `test_center`;
+  2. `exam_sessions?category_id&city&exam_date=<date>` (the live
+     site's `getSessions` shape);
+  3. only when sessions came back but none named a center, the
+     same call in Pacco's shape (+`country_id` when known,
+     +`methodology: in_person`) — the panel's own session call,
+     the only live evidence of a center-bearing response.
+  Without a date the old unfiltered fetch is kept. Dedup (by
+  center id, then name+city) and the `test_centers` upsert are
+  unchanged. On total failure the real error is returned; when
+  the API answered but no center was found, `error` stays null
+  and `detail` says what came back.
+- `paccoBookingDates` is unchanged (its `testCenterName` filter
+  is simply no longer sent by the client).
+
+### `client/src/App.tsx` — `ExamBookingView`
+- Flow is now: Credential → Occupation → City → **Date** →
+  Language → **Test Center** → Session → Review (stepper, step
+  pills and intro text updated; the Date field is now rendered
+  before Language/Test Center in the form grid too).
+- **Date is never blocked on a center**: the dates query is
+  enabled on city alone; picking a date clears the center (the
+  center list depends on the date); picking a center no longer
+  clears the date.
+- **Centers load after the date is picked** (`paccoBookingCenters`
+  with `date` + `countryId`).
+- **Load balancer:** when the center list for a date is empty,
+  the step shows the ASSIGNED center (read-only) once
+  `paccoBookingAssignSession` lands — adopted as the step's
+  center so Review/Reserve keep working; while assigning it
+  shows "Qiwa assigns the test center automatically after the
+  date is picked — assigning…".
+- **Empty centers:** the red error box now keys off the picked
+  date ("Qiwa listed no test centers for Dhaka on 2026-12-10 —
+  try another date or city.") and shows the server's `detail`
+  (or the real error) — never a blank step, never a generic
+  "check the token".
+
+## Verification (all local; NOT pushed to GitHub)
+
+- `bun run build` and `bun run typecheck` clean (client bundle
+  `main-4mm0bfav.js`).
+- **Mock PACC end-to-end** (updated scripts in `/tmp/centerfetch/`,
+  throwaway DB deleted per run, fake token, **48/48 PASS**):
+  - **A0 — category_id 4/4:** flat `category_id` kept
+    (Offices → 55); nested `category.id` used when flat is
+    missing (Load and Unload Worker → 77); no category
+    anywhere → null. Suspect (a) cleared.
+  - **A — centers with date (dhaka) 13/13 + back-compat:** 3
+    centers for Dhaka/Dec 10 (German TTC id 101 with exact
+    address, Arkan, Kishoreganj); `detail` null; `test_centers`
+    holds 3 rows; second call adds no duplicates; the no-date
+    call still returns 3 centers.
+  - **A6 — dates 1/1:** dates load with no center picked
+    (`["2026-12-10", "2026-12-11"]`).
+  - **E — sessions filter 6/6:** German filter 4 sessions, Arkan
+    2, no filter 9, flow `targeted` (unchanged).
+  - **B — paged 2/2, C — empty 2/2 + honest detail, D — 401
+    2/2** (honest "token is expired"), **F — lb 2/2**
+    (placeholders pass the filter, `loadBalancer: true`).
+  - **A2 — dated mode 4/4 (the live bug, reproduced + fixed):**
+    no date → 0 centers with honest detail; with
+    `date=2026-12-10` → 3 centers incl. German TTC.
+  - **A3 — ad-only 2/2:** centers come from `available_dates`
+    even when every session is a placeholder.
+  - **A4 — pacco-shape 2/2:** the `methodology: in_person`
+    fallback returns 3 centers when the live-site shape
+    returns placeholders only.
+  - **A5 — dates-no-center 3/3:** 0 centers, no error, honest
+    detail ("none named a test center").
+  - **G — real PACC API, dummy token 2/2:** 0 centers, honest
+    "token is expired" error, nothing saved.
+
+## Honest limits (round 2)
+
+- **Not pushed.** The parent asks the user before pushing.
+- **No live end-to-end test yet** — the mock proves the new
+  code paths, but whether Qiwa returns centers for a real
+  credential + date (e.g. Offices/Dhaka/Dec 10 → German TTC)
+  still needs a live check with a real credential after push.
+  If live still returns zero centers for Load and Unload Worker,
+  the remaining explanations are: (i) the API genuinely lists
+  no center-bearing sessions for that occupation/city/date, or
+  (ii) the panel's match came from its own DB cache, in which
+  case VEO's `test_centers` cache only fills up from assigned
+  sessions over time.
+- **Load-balancer note, unchanged:** for Bangladesh the assigned
+  session's center is what Review shows and what Qiwa puts on
+  the slip; the Test Center step shows it read-only once
+  assigned.

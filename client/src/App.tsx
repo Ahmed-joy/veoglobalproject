@@ -7036,11 +7036,16 @@ function ExamBookingView({
   // The live site's cities carry their country_id, which the
   // available_dates call needs — kept alongside the city name.
   const [cityCountryId, setCityCountryId] = useState<number | null>(null);
-  // The test center chosen for this booking (PACC order: the center
-  // comes right after the city). The names come from INSIDE the
-  // sessions — session.test_center.name — via paccoBookingCenters,
-  // exactly as the API gives them (e.g. "Bangladesh German TTC").
-  // The chosen center is the one on the exam slip.
+  // The test center chosen for this booking. The center comes
+  // AFTER the date is picked (user order: Credential → Occupation
+  // → City → Date → Language → Test Center → Session → Review).
+  // The names come from INSIDE the sessions for the picked date —
+  // session.test_center.name — via paccoBookingCenters, exactly as
+  // the API gives them (e.g. "Bangladesh German TTC"). The chosen
+  // center is the one on the exam slip. For a load-balancer country
+  // (Bangladesh) Qiwa assigns the center automatically after the
+  // date is picked, so the step shows the ASSIGNED center instead
+  // of a picker (see the adoption effect below).
   const [testCenter, setTestCenter] = useState<BookingCenter | null>(null);
   const [language, setLanguage] = useState("");
   const [date, setDate] = useState("");
@@ -7105,16 +7110,36 @@ function ExamBookingView({
       }),
     enabled: credentialId !== null && categoryId !== null,
   });
+  // Centers load AFTER the date is picked (user order: date first,
+  // then the center). The center list for a date comes from the
+  // sessions / available_dates items for that date — the old call
+  // with no date asked for the unfiltered list, which for a
+  // load-balancer country is placeholders with no test_center, so
+  // it always returned zero centers live.
   const centers = useQuery({
-    queryKey: ["pacco-booking-centers", token, credentialId, categoryId, city],
+    queryKey: [
+      "pacco-booking-centers",
+      token,
+      credentialId,
+      categoryId,
+      city,
+      date,
+      cityCountryId,
+    ],
     queryFn: () =>
       api.paccoBookingCenters({
         token,
         credentialId: credentialId as number,
         categoryId: categoryId as number,
         city,
+        date,
+        countryId: cityCountryId,
       }),
-    enabled: credentialId !== null && categoryId !== null && city !== "",
+    enabled:
+      credentialId !== null &&
+      categoryId !== null &&
+      city !== "" &&
+      date !== "",
   });
   const languages = useQuery({
     queryKey: [
@@ -7142,6 +7167,10 @@ function ExamBookingView({
       setLanguage(langs[0]?.code ?? "");
     }
   }, [languages.data, language]);
+  // Dates load after the city is picked — NOT blocked on a center
+  // (the center comes after the date now). Dates are not filtered
+  // by center: the center list itself is built from the picked
+  // date's sessions.
   const dates = useQuery({
     queryKey: [
       "pacco-booking-dates",
@@ -7150,7 +7179,6 @@ function ExamBookingView({
       categoryId,
       city,
       cityCountryId,
-      testCenter?.name ?? null,
     ],
     queryFn: () =>
       api.paccoBookingDates({
@@ -7159,13 +7187,9 @@ function ExamBookingView({
         categoryId: categoryId as number,
         city,
         countryId: cityCountryId,
-        testCenterName: testCenter?.name,
       }),
     enabled:
-      credentialId !== null &&
-      categoryId !== null &&
-      city !== "" &&
-      testCenter !== null,
+      credentialId !== null && categoryId !== null && city !== "",
   });
   const sessions = useQuery({
     queryKey: [
@@ -7293,6 +7317,25 @@ function ExamBookingView({
     // Runs once per assignKey by design (the guard ref above).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [assignKey]);
+
+  // Load balancer: the center list for a date is usually empty —
+  // placeholders carry no test_center — so the Test Center step
+  // shows the ASSIGNED center instead of a picker. Adopt it as the
+  // step's center once the assignment lands (only when the list
+  // came back empty, so a real list always wins over the assigned
+  // one).
+  useEffect(() => {
+    if (!loadBalancer) return;
+    if (testCenter !== null) return;
+    if (!assignedSession?.testCenterName) return;
+    if (!centers.data || centers.data.centers.length !== 0) return;
+    setTestCenter({
+      id: assignedSession.testCenterId,
+      name: assignedSession.testCenterName,
+      address: assignedSession.testCenterAddress,
+      city: assignedSession.testCenterCity,
+    });
+  }, [loadBalancer, assignedSession, testCenter, centers.data]);
 
   // The session Review + Reserve show: the ASSIGNED session for load
   // balancer (real time + test center name), the picked session
@@ -7499,9 +7542,9 @@ function ExamBookingView({
     "Credential",
     "Occupation",
     "City",
-    "Test Center",
     "Date",
     "Language",
+    "Test Center",
     "Session",
     "Review",
   ];
@@ -7512,11 +7555,11 @@ function ExamBookingView({
         ? 2
         : city === ""
           ? 3
-          : testCenter === null
+          : date === ""
             ? 4
-            : date === ""
+            : language === ""
               ? 5
-              : language === ""
+              : testCenter === null
                 ? 6
                 : sessionId === ""
                   ? 7
@@ -7524,7 +7567,7 @@ function ExamBookingView({
 
   return (
     <div>
-      <PageTitle sub="Live booking through Qiwa — pick a saved Qiwa account, then occupation, city, test center, date, language and session. The center you pick is the one on the exam slip. Nothing is booked until Qiwa returns a reservation id. No payment is taken here.">
+      <PageTitle sub="Live booking through Qiwa — pick a saved Qiwa account, then occupation, city, date, language, test center and session. The center you pick is the one on the exam slip — for Bangladesh Qiwa assigns it automatically after the date is picked. Nothing is booked until Qiwa returns a reservation id. No payment is taken here.">
         Exam Booking
       </PageTitle>
 
@@ -7623,36 +7666,33 @@ function ExamBookingView({
                 ))}
               </select>
             </Field>
-            <Field label="Test center*">
+            <Field label="Date*">
               <select
                 className={inputCls}
-                value={testCenter?.name ?? ""}
+                value={date}
                 onChange={(e) => {
-                  const picked =
-                    centers.data?.centers.find(
-                      (x) => x.name === e.target.value,
-                    ) ?? null;
-                  setTestCenter(picked);
-                  setDate("");
+                  setDate(e.target.value);
+                  // The center list depends on the date — clear it
+                  // so it reloads for the new date.
+                  setTestCenter(null);
                   setSessionId("");
                   setAssignedSession(null);
                   setAssignedExpiresAt(null);
                   setAssignError(null);
                   assignKeyRef.current = "";
                 }}
-                disabled={!city || centers.isPending}
+                disabled={!city || dates.isPending}
               >
                 <option value="">
                   {!city
                     ? "Select city first"
-                    : centers.isPending
-                      ? "Loading test centers from Qiwa…"
-                      : "Select test center"}
+                    : dates.isPending
+                      ? "Loading dates…"
+                      : "Select date"}
                 </option>
-                {centers.data?.centers.map((c) => (
-                  <option key={c.id ?? c.name} value={c.name}>
-                    {c.name}
-                    {c.address ? ` — ${c.address}` : ""}
+                {dates.data?.dates.map((d) => (
+                  <option key={d} value={d}>
+                    {d}
                   </option>
                 ))}
               </select>
@@ -7678,35 +7718,65 @@ function ExamBookingView({
                 ))}
               </select>
             </Field>
-            <Field label="Date*">
+            <Field label="Test center*">
               <select
                 className={inputCls}
-                value={date}
+                value={testCenter?.name ?? ""}
                 onChange={(e) => {
-                  setDate(e.target.value);
+                  const picked =
+                    centers.data?.centers.find(
+                      (x) => x.name === e.target.value,
+                    ) ?? null;
+                  setTestCenter(picked);
+                  // The date stays — the center comes after it.
                   setSessionId("");
                   setAssignedSession(null);
                   setAssignedExpiresAt(null);
                   setAssignError(null);
                   assignKeyRef.current = "";
                 }}
-                disabled={!testCenter || dates.isPending}
+                disabled={!date || centers.isPending}
               >
                 <option value="">
-                  {!testCenter
-                    ? "Select test center first"
-                    : dates.isPending
-                      ? "Loading dates…"
-                      : "Select date"}
+                  {!date
+                    ? "Select date first"
+                    : centers.isPending
+                      ? "Loading test centers from Qiwa…"
+                      : "Select test center"}
                 </option>
-                {dates.data?.dates.map((d) => (
-                  <option key={d} value={d}>
-                    {d}
+                {centers.data?.centers.map((c) => (
+                  <option key={c.id ?? c.name} value={c.name}>
+                    {c.name}
+                    {c.address ? ` — ${c.address}` : ""}
                   </option>
                 ))}
               </select>
+              {/* Load balancer: no center list exists before the
+                  assign step, so show the assigned center here
+                  (read-only) once Qiwa assigns it. */}
+              {loadBalancer &&
+              (centers.data?.centers.length ?? 0) === 0 &&
+              !centers.isPending &&
+              assignedSession?.testCenterName ? (
+                <p className="mt-1 text-xs font-bold text-[var(--dim)]">
+                  Assigned by Qiwa: {assignedSession.testCenterName}
+                  {assignedSession.testCenterAddress
+                    ? ` — ${assignedSession.testCenterAddress}`
+                    : ""}
+                </p>
+              ) : null}
+              {loadBalancer &&
+              (centers.data?.centers.length ?? 0) === 0 &&
+              !centers.isPending &&
+              !assignedSession?.testCenterName &&
+              assignPending ? (
+                <p className="mt-1 text-xs font-bold text-[var(--dim)]">
+                  Qiwa assigns the test center automatically after the
+                  date is picked — assigning…
+                </p>
+              ) : null}
             </Field>
-            <p className="self-end text-xs font-semibold text-[var(--dim)]">
+                        <p className="self-end text-xs font-semibold text-[var(--dim)]">
               {languages.data?.fromDefaults
                 ? "Languages are the usual Qiwa set — the language list on the server is empty."
                 : null}
@@ -7727,6 +7797,7 @@ function ExamBookingView({
                   (languages.error as Error | null)?.message ??
                   cities.data?.error ??
                   centers.data?.error ??
+                  centers.data?.detail ??
                   null;
                 return msg ? ` ${msg}` : null;
               })()}
@@ -7734,19 +7805,28 @@ function ExamBookingView({
           </div>
         )}
 
-        {city !== "" &&
+        {/* No centers for the picked date: show the REAL reason —
+            the server's `detail` says how many sessions came back
+            without a center. Never a blank step. Hidden when the
+            load-balancer assignment already supplied a center. */}
+        {date !== "" &&
+        !centers.isPending &&
         (centers.isError ||
-          (centers.isSuccess && centers.data.centers.length === 0)) ? (
+          (centers.isSuccess &&
+            centers.data.centers.length === 0 &&
+            !(loadBalancer && assignedSession?.testCenterName))) ? (
           <div className="mt-4 rounded-xl border border-red-200 bg-red-50 p-3">
             <p className="text-sm font-bold text-red-700">
               {centers.isError
-                ? "Qiwa did not answer the test centers for this city — pick another city or try again."
-                : `Qiwa listed no test centers for ${city} — try another city or occupation.`}
+                ? "Qiwa did not answer the test centers for this date — pick another date or try again."
+                : `Qiwa listed no test centers for ${city} on ${date} — try another date or city.`}
             </p>
             <p className="mt-1 text-xs font-semibold text-red-600">
               {(centers.error as Error | null)?.message ??
                 centers.data?.error ??
-                "No centers came back from Qiwa for this city."}
+                centers.data?.detail ??
+                assignError ??
+                "No centers came back from Qiwa for this date."}
             </p>
           </div>
         ) : null}

@@ -5488,12 +5488,24 @@ export const Actions = {
 
   paccoBookingCenters: defineAction({
     description:
-      "Test centers for one occupation + city, taken from INSIDE the sessions — GET /individual_labor_space/exam_sessions (category_id, city, per_page 100, paginated). Each session carries a nested test_center {id/test_center_id, name/test_center_name, address, city}. There is NO separate centers endpoint on the live API — Pacco builds its center list the same way, from sessions, and caches it in test_centers. Unique centers are upserted into VEO's test_centers table (dedup by center id, then by name+city) and returned with the names exactly as the API gives them (e.g. 'Bangladesh German TTC'). Never invents a center; on API failure the real error is returned, not a fake list.",
+      "Test centers for one occupation + city + DATE, taken from INSIDE the sessions — the center list for a date comes from the sessions for that date (live getSessions sends exam_date; Pacco's getSessionsList does too). Sources, in order: (1) available_dates items for the picked date — the live site filters its own dates by test_center.city, so the items carry test_center; (2) exam_sessions for the picked date (live getSessions shape: category_id, city, exam_date); (3) only when sessions came back but none named a center, the same call in Pacco's shape (+country_id when known, +methodology in_person) — the panel's own session call, the only live evidence of a center-bearing response. Without a date the old unfiltered fetch is kept. There is NO separate centers endpoint on the live API — Pacco builds its center list the same way, from sessions, and caches it in test_centers. Unique centers are upserted into VEO's test_centers table (dedup by center id, then by name+city) and returned with the names exactly as the API gives them (e.g. 'Bangladesh German TTC'). Never invents a center; on API failure the real error is returned, not a fake list. `detail` explains an empty-but-answered result (e.g. how many sessions came back without a center) so the client can show a real reason instead of a blank step.",
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
       categoryId: z.number().int(),
       city: z.string().trim().min(1).max(100),
+      // The picked date (YYYY-MM-DD). Centers load AFTER the date is
+      // picked — the old call with no date asked for the unfiltered
+      // session list, which for a load-balancer country (Bangladesh)
+      // is placeholders with no test_center at all, so it always
+      // returned zero centers live (the mock passed only because it
+      // invented center-bearing sessions without a date filter).
+      date: z
+        .string()
+        .trim()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD")
+        .optional(),
+      countryId: z.number().int().nullable().optional(),
     }),
     response: z.object({
       centers: z.array(
@@ -5507,23 +5519,14 @@ export const Actions = {
       // The real Qiwa reason when the fetch failed (null when it
       // answered). The client shows this instead of a blank step.
       error: z.string().nullable(),
+      // Why an answered-but-empty result is empty (null when centers
+      // were found or when `error` carries the failure instead).
+      detail: z.string().nullable(),
     }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
       const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
       const db = ctx.db<typeof schema>();
-      let sessions: PaccObj[];
-      try {
-        sessions = await paccoFetchSessions(cred.token as string, {
-          category_id: args.categoryId,
-          city: args.city,
-        });
-      } catch (e) {
-        return {
-          centers: [],
-          error: e instanceof Error ? e.message : "Qiwa did not answer.",
-        };
-      }
       // One center per id (or per name+city when the API gives no id)
       // — the same center appears on many sessions, so dedup here,
       // exactly like Pacco's test_center_id -> {name, address, city}
@@ -5532,63 +5535,186 @@ export const Actions = {
         string,
         { id: string | null; name: string; address: string | null; city: string | null }
       >();
-      for (const s of sessions) {
-        const tc = paccoSessionTestCenter(s);
-        if (!tc.name) continue;
-        const key = tc.id
-          ? `id:${tc.id}`
-          : `name:${tc.name.toLowerCase()}|${(tc.city ?? args.city).toLowerCase()}`;
-        if (byKey.has(key)) continue;
-        const center = {
-          id: tc.id,
-          name: tc.name,
-          address: tc.address,
-          city: tc.city ?? args.city,
-        };
-        byKey.set(key, center);
-        // Cache it like Pacco does (best effort — a cache failure
-        // must never hide the live list).
-        try {
-          if (tc.id) {
-            await paccoUpsertTestCenter(db, {
-              test_center_id: tc.id,
-              name: tc.name,
-              address: tc.address ?? "",
-              city: tc.city ?? args.city,
-            });
-          } else {
-            const existing = await db
-              .select()
-              .from(schema.testCenters)
-              .where(
-                and(
-                  eq(schema.testCenters.name, tc.name),
-                  eq(schema.testCenters.city, tc.city ?? args.city),
-                ),
-              )
-              .limit(1);
-            if (existing[0]) {
-              await db
-                .update(schema.testCenters)
-                .set({ address: tc.address ?? "" })
-                .where(eq(schema.testCenters.id, existing[0].id));
-            } else {
-              await db.insert(schema.testCenters).values({
-                centerId: null,
+      let sessionsSeen = 0;
+      let datesItemsSeen = 0;
+      let lastError: string | null = null;
+      const absorb = async (list: PaccObj[]): Promise<number> => {
+        let added = 0;
+        for (const s of list) {
+          const tc = paccoSessionTestCenter(s);
+          if (!tc.name) continue;
+          const key = tc.id
+            ? `id:${tc.id}`
+            : `name:${tc.name.toLowerCase()}|${(tc.city ?? args.city).toLowerCase()}`;
+          if (byKey.has(key)) continue;
+          const center = {
+            id: tc.id,
+            name: tc.name,
+            address: tc.address,
+            city: tc.city ?? args.city,
+          };
+          byKey.set(key, center);
+          added++;
+          // Cache it like Pacco does (best effort — a cache failure
+          // must never hide the live list).
+          try {
+            if (tc.id) {
+              await paccoUpsertTestCenter(db, {
+                test_center_id: tc.id,
                 name: tc.name,
                 address: tc.address ?? "",
                 city: tc.city ?? args.city,
               });
+            } else {
+              const existing = await db
+                .select()
+                .from(schema.testCenters)
+                .where(
+                  and(
+                    eq(schema.testCenters.name, tc.name),
+                    eq(schema.testCenters.city, tc.city ?? args.city),
+                  ),
+                )
+                .limit(1);
+              if (existing[0]) {
+                await db
+                  .update(schema.testCenters)
+                  .set({ address: tc.address ?? "" })
+                  .where(eq(schema.testCenters.id, existing[0].id));
+              } else {
+                await db.insert(schema.testCenters).values({
+                  centerId: null,
+                  name: tc.name,
+                  address: tc.address ?? "",
+                  city: tc.city ?? args.city,
+                });
+              }
             }
+          } catch {
+            // Cache failures must not block the live list.
           }
-        } catch {
-          // Cache failures must not block the live list.
+        }
+        return added;
+      };
+      const failText = (e: unknown): string =>
+        e instanceof Error ? e.message : "Qiwa did not answer.";
+      if (args.date) {
+        // 1. available_dates items for the picked date — the live
+        // site's own dates carry test_center (it filters dates by
+        // test_center.city), so the centers for a date are in here.
+        try {
+          const today = new Date().toISOString().slice(0, 10);
+          const params: Record<string, string | number> = {
+            category_id: args.categoryId,
+            start_at_date_from: today,
+            available_seats: "greater_than::0",
+            status: "scheduled",
+          };
+          if (args.countryId !== null && args.countryId !== undefined) {
+            params.country_id = args.countryId;
+          }
+          const items = await paccoFetchAvailableDates(
+            cred.token as string,
+            params,
+          );
+          datesItemsSeen = items.length;
+          const forDate = items.filter((it) => {
+            const tc = paccoTestCenterOf(it);
+            const itemCity = tc
+              ? (paccStr(tc.city) ?? paccStr(tc.test_center_city))
+              : null;
+            if (itemCity !== null && itemCity !== args.city) return false;
+            return paccoSessionDate(it) === args.date;
+          });
+          await absorb(forDate);
+        } catch (e) {
+          lastError = failText(e);
+        }
+        // 2. exam_sessions for the picked date (live getSessions
+        // shape: category_id, city, exam_date).
+        try {
+          const sessions = await paccoFetchSessions(cred.token as string, {
+            category_id: args.categoryId,
+            city: args.city,
+            exam_date: args.date,
+          });
+          sessionsSeen += sessions.length;
+          await absorb(sessions);
+        } catch (e) {
+          lastError = failText(e);
+        }
+        // 3. Pacco's shape (+country_id when known, +methodology
+        // in_person) — only when sessions came back but none named
+        // a center. The PACC panel's own session call sends exactly
+        // these params, and its German TTC match for Offices/Dhaka/
+        // Dec 10 is the only live evidence of a center-bearing
+        // response; the live site's shape returns placeholders for
+        // Bangladesh, so this is the second attempt, never the first.
+        if (byKey.size === 0 && sessionsSeen > 0) {
+          try {
+            const params: Record<string, string | number> = {
+              category_id: args.categoryId,
+              city: args.city,
+              exam_date: args.date,
+              methodology: "in_person",
+            };
+            if (args.countryId !== null && args.countryId !== undefined) {
+              params.country_id = args.countryId;
+            }
+            const sessions = await paccoFetchSessions(
+              cred.token as string,
+              params,
+            );
+            sessionsSeen += sessions.length;
+            await absorb(sessions);
+          } catch (e) {
+            lastError = failText(e);
+          }
+        }
+      } else {
+        // No date — the old unfiltered fetch (kept for callers that
+        // ask for centers before a date is picked).
+        try {
+          const sessions = await paccoFetchSessions(cred.token as string, {
+            category_id: args.categoryId,
+            city: args.city,
+          });
+          sessionsSeen += sessions.length;
+          await absorb(sessions);
+        } catch (e) {
+          return {
+            centers: [],
+            error: failText(e),
+            detail: null,
+          };
         }
       }
       const centers = [...byKey.values()].sort((a, b) =>
         a.name.localeCompare(b.name),
       );
-      return { centers, error: null };
+      if (centers.length === 0) {
+        // Every source failed and nothing answered: surface the real
+        // failure. Anything answered: explain the empty result
+        // honestly (sessions came back, but none named a center —
+        // for Bangladesh the center only exists after the assign
+        // step, which is what the client shows next).
+        if (
+          lastError !== null &&
+          sessionsSeen === 0 &&
+          datesItemsSeen === 0
+        ) {
+          return { centers: [], error: lastError, detail: null };
+        }
+        const where = args.date
+          ? `for ${args.date} in ${args.city}`
+          : `for ${args.city}`;
+        const detail =
+          sessionsSeen > 0 || datesItemsSeen > 0
+            ? `Qiwa answered ${sessionsSeen + datesItemsSeen} item${sessionsSeen + datesItemsSeen === 1 ? "" : "s"} ${where} but none named a test center.`
+            : `Qiwa listed no sessions ${where}, so no test center could be read from them.`;
+        return { centers: [], error: null, detail };
+      }
+      return { centers, error: null, detail: null };
     },
   }),
 
