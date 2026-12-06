@@ -1,3 +1,150 @@
+# Load-Balancer Fix — Exam Booking (2026-12-06, second round)
+
+Fixes the two bugs that REMAINED after commit d8de9800, found live on
+2026-12-06 (agent check-agent-8, Qiwa account MD RAJU AHAMED Active;
+occupation Load and Unload Worker, Rajshahi, 2026-12-09, Bengali):
+the session card showed the literal word "Session" as the title with
+an empty center name and "Seats: —", and Reserve failed with
+"Booking failed. Qiwa answered HTTP 400: param is missing or the
+value is empty or invalid: methodology".
+
+## Root cause (from the live site's own JS bundles)
+
+**Bangladesh is a LOAD-BALANCER country** (`targeted: true` +
+`load_balancer: true` on the country). The live site
+(`BookingDateAndSession`) reads it as `isLoadBalancerActive` off the
+selected country, and for such countries:
+
+- The sessions list is **never rendered at all**
+  (`localSessions.length > 0 && !loading && !isLoadBalancerActive`).
+  Instead the alert shows, word for word:
+  *"Once you choose the test date, the time and location will be
+  assigned automatically and randomly."*
+- The sessions the API returns for the date are **placeholders — id
+  only, no time, no center, no seats**. The list is auto-selected
+  (`isLoadBalancerActive && chooseSession(r)` — the whole array).
+- On the summary step the site creates the temporary reservation
+  with `exam_session_id` = **the whole placeholder list as an array**
+  (+ `country_id`, `category_id`), and the response carries the
+  **ASSIGNED session id** in `exam_session_id`. It then fetches that
+  session by id (`GET exam_sessions/{id}`) — that is the real session
+  with time + test center — and the Review shows it. The reservation
+  POST uses the assigned id.
+- The sessions GET for load balancer does **not** send
+  `available_seats: "greater_than::0"` (the live `getSessions`
+  only adds it when NOT load-balanced) — placeholders carry no seat
+  count, so the filter would hide them.
+
+VEO did the opposite of all of that: it rendered the placeholder as
+a card ("Session" title, empty center), and its Reserve POST sent
+the placeholder id with no methodology. The API cannot derive a
+methodology from a placeholder id, so it answered HTTP 400
+"methodology missing". Pacco's proven body (`bookSingleSession`)
+sends `methodology: "in_person"` on the same POST, and the live
+site's `handleCreateSession` sends no methodology only because it
+always posts a REAL session id.
+
+## What changed
+
+### `server/src/actions.ts`
+- `paccoCreateTemporaryReservation` now accepts
+  `examSessionId: string | string[]` (array for load balancer) and
+  returns `{expiredAt, examSessionId}` — the assigned id off the
+  response — instead of just the expiry string.
+- New `paccoFetchExamSessionById` (live `getExamSessionById`):
+  `GET /individual_labor_space/exam_sessions/{id}`, unwraps
+  `exam_session` / `data` / bare object.
+- New shared `paccoSessionToOut` mapper (module-level
+  `PaccoSessionOut` type) used by the list and the assign step.
+- `paccoBookingSessions`: response adds `loadBalancer: boolean`
+  (from `paccoFetchCountry`'s `loadBalancer` flag, plus a fallback:
+  if every returned session is a placeholder — no time, no center —
+  it is treated as load balancer even when the country lookup failed
+  or lied). The targeted path omits the `available_seats` filter
+  when load-balanced, exactly like the live `getSessions`.
+- New action `paccoBookingAssignSession`: temp reservation with the
+  placeholder ids (array when >1, plain string when 1 — the
+  plain-string temp call is the one proven to succeed) → reads the
+  assigned id → `GET exam_sessions/{id}` → returns
+  `{assignedSession, expiredAt}`. The assigned session carries the
+  real time range + TEST CENTER NAME.
+- `paccoBookingReserve`: request adds `assignedSessionId` and
+  `tempAlreadyCreated`. The POST uses the assigned id (never a
+  placeholder) and now sends `methodology: "in_person"` (Pacco's
+  proven body; the API 400s without it). When `tempAlreadyCreated`
+  is set the second temporary reservation is SKIPPED — a second one
+  would assign a DIFFERENT random session and strand the first
+  hold. The temp step (when it runs) uses the effective session id.
+
+### `client/src/App.tsx`
+- New `BookingSession` type + `assignedSession` /
+  `assignedExpiresAt` / `assignError` / `assignPending` state and a
+  guard ref so one date creates exactly one temporary hold.
+- Load balancer: the first placeholder id is auto-selected as the
+  selection key; the assign action runs once per
+  credential+category+city+date+ids key. The sessions step shows the
+  live site's alert instead of cards, plus the assign status
+  ("Assigning your time and test center…" / error / assigned time +
+  center name + hold expiry). The Review stays hidden until the
+  assignment lands — a placeholder is never reviewed or booked —
+  and then shows the assigned time + TEST CENTER NAME, with the hold
+  expiry note. Reserve is disabled while assigning or unassigned.
+  Reserve passes the assigned session's fields, `assignedSessionId`
+  and `tempAlreadyCreated: true`.
+- Card title fallback is now the date, never the literal word
+  "Session" (same fix in the reschedule dropdown).
+
+No changes to the login flow, the 7-step structure, or styling
+beyond these fixes.
+
+## Verification (all local; NOT pushed to GitHub)
+
+- `bun run build` and `bun run typecheck` clean
+  (client bundle `main-806w52cq.js`).
+- **Mock PACC load-balancer end-to-end** (new mode in
+  `/tmp/sessionfix/mock-pacc.ts`, driver
+  `/tmp/sessionfix/run-lb-tests.ts`, runner `run-lb.sh`):
+  **27/27 PASS**, including:
+  - sessions flagged `loadBalancer: true`, 2 placeholders with null
+    time / center / seats (the exact live shape);
+  - the OLD path (placeholder id, no assign) still fails with the
+    live `HTTP 400 methodology` and saves nothing — proving the fix
+    is what makes it pass;
+  - assign sends the placeholder ids as an ARRAY, returns the real
+    session "10:00 AM - 12:00 PM" at "Rajshahi Technical Training
+    Centre" with seats 3 and a hold expiry;
+  - reserve succeeds (`RES-LB-1`, center name saved), its POST
+    carries `exam_session_id: "sess-assigned-1"` (never the
+    placeholder) + `methodology: "in_person"` + `hold_id: null`,
+    and creates **no second temporary reservation**;
+  - exactly 1 local booking saved.
+- **Regression — mock modes re-run:** prometric ALL PASS, targeted
+  ALL PASS, 422 error mode ALL PASS (methodology assertions updated:
+  the reserve POST now sends `methodology: "in_person"` in all
+  flows, still no `credential_id`).
+- **Dummy token vs the real PACC API — 8/8 PASS:** sessions and
+  reserve fail honestly with token-expired, no crash, no fake data,
+  0 rows saved in `exam_bookings`.
+
+## Still open / next steps
+
+- **Not pushed.** The parent asks the user before pushing to GitHub.
+  After the push + Railway redeploy, the SQLite DB wipes again, so
+  the Qiwa credential must be re-added and Exam Booking re-tested
+  live with Load and Unload Worker / Rajshahi / 2026-12-09 / Bengali.
+  The live check should now show: no session cards, the
+  "assigned automatically and randomly" note, then the assigned time
+  + test center name in Review, and a successful Reserve.
+- Reschedule for a load-balancer booking still uses the plain
+  session dropdown (no assign step) — same placeholder problem
+  would apply there; not fixed in this round.
+- Honest limit (unchanged): for load-balancer countries the center
+  name only exists AFTER the temporary reservation assigns it, so
+  VEO shows it in Review (like the live site's summary), not in the
+  date step. It never invents a center name.
+
+---
+
 # Session Display + Reserve Fix — Exam Booking (2026-12-06)
 
 Fixes the two live bugs found on 2026-12-06 (agent check-agent-7, Qiwa account

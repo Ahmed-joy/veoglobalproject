@@ -46,6 +46,10 @@ const TOKEN_KEY = "takamol_svp_token";
 type Bootstrap = ApiResponse<typeof api, "getBootstrap">;
 type SessionUser = Bootstrap["user"];
 type Stats = Bootstrap["stats"];
+type BookingSession = ApiResponse<
+  typeof api,
+  "paccoBookingSessions"
+>["sessions"][number];
 
 const fmt = (n: number) => n.toLocaleString("en-US");
 const taka = (n: number) => `৳ ${fmt(n)}`;
@@ -7030,6 +7034,19 @@ function ExamBookingView({
   const [language, setLanguage] = useState("");
   const [date, setDate] = useState("");
   const [sessionId, setSessionId] = useState("");
+  // Load balancer (Bangladesh): the sessions list holds placeholders
+  // only — the real session (time + test center) is assigned by the
+  // temporary reservation, like the live site's BookingSummary.
+  const [assignedSession, setAssignedSession] =
+    useState<BookingSession | null>(null);
+  const [assignedExpiresAt, setAssignedExpiresAt] = useState<string | null>(
+    null,
+  );
+  const [assignError, setAssignError] = useState<string | null>(null);
+  const [assignPending, setAssignPending] = useState(false);
+  // Guards the assign call so a re-render never creates a second
+  // temporary hold for the same date.
+  const assignKeyRef = useRef("");
   const [error, setError] = useState<string | null>(null);
   const [ok, setOk] = useState<string | null>(null);
   const [cancelFor, setCancelFor] = useState<number | null>(null);
@@ -7155,6 +7172,10 @@ function ExamBookingView({
     setLanguage("");
     setDate("");
     setSessionId("");
+    setAssignedSession(null);
+    setAssignedExpiresAt(null);
+    setAssignError(null);
+    assignKeyRef.current = "";
   };
 
   const pickCredential = (id: number) => {
@@ -7176,6 +7197,70 @@ function ExamBookingView({
   const selectedSession =
     sessions.data?.sessions.find((s) => s.id === sessionId) ?? null;
 
+  // Load balancer: the live site shows no session cards and
+  // auto-selects the day's sessions (BookingDateAndSession:
+  // `isLoadBalancerActive && chooseSession(r)`). VEO keeps the first
+  // placeholder id as the selection key and asks the server to
+  // assign the real session once per date.
+  const loadBalancer = sessions.data?.loadBalancer ?? false;
+  const lbSessionIds = loadBalancer
+    ? (sessions.data?.sessions.map((s) => s.id) ?? [])
+    : [];
+  useEffect(() => {
+    if (!loadBalancer) return;
+    const list = sessions.data?.sessions ?? [];
+    if (list.length === 0) return;
+    if (sessionId === "") setSessionId(list[0]?.id ?? "");
+  }, [loadBalancer, sessions.data, sessionId]);
+
+  const assignKey =
+    loadBalancer && date !== "" && lbSessionIds.length > 0
+      ? [credentialId, categoryId, city, date, lbSessionIds.join(",")].join(
+          "|",
+        )
+      : "";
+  useEffect(() => {
+    if (assignKey === "" || assignKeyRef.current === assignKey) return;
+    assignKeyRef.current = assignKey;
+    setAssignedSession(null);
+    setAssignedExpiresAt(null);
+    setAssignError(null);
+    setAssignPending(true);
+    void api
+      .paccoBookingAssignSession({
+        token,
+        credentialId: credentialId as number,
+        categoryId: categoryId as number,
+        city,
+        date,
+        sessionIds: lbSessionIds,
+        languageCode: language === "" ? undefined : language,
+        countryId: cityCountryId,
+      })
+      .then((r) => {
+        setAssignedSession(r.assignedSession);
+        setAssignedExpiresAt(r.expiredAt);
+        setAssignError(null);
+      })
+      .catch((e) =>
+        setAssignError(
+          e instanceof Error
+            ? e.message
+            : "Could not assign a session for this date.",
+        ),
+      )
+      .finally(() => setAssignPending(false));
+    // Runs once per assignKey by design (the guard ref above).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [assignKey]);
+
+  // The session Review + Reserve show: the ASSIGNED session for load
+  // balancer (real time + test center name), the picked session
+  // otherwise. Before the assignment lands, the load-balancer
+  // Review stays hidden — a placeholder must never be reviewed or
+  // booked.
+  const displaySession = loadBalancer ? assignedSession : selectedSession;
+
   const reserve = useMutation({
     mutationFn: async () =>
       await api.paccoBookingReserve({
@@ -7190,16 +7275,20 @@ function ExamBookingView({
         // Live submit (BookingAppointment.handleCreateSession): the
         // session's site, duration and start, plus the flow's exam id
         // (Prometric) — the server does the slot hold + temporary
-        // reservation first for the Prometric flow.
+        // reservation first for the Prometric flow. For load balancer
+        // the ASSIGNED session's fields are sent, with its id, and
+        // the server must NOT create a second temporary reservation.
         flow: sessions.data?.flow,
         examId: sessions.data?.examId ?? null,
-        siteId: selectedSession?.siteId ?? null,
-        siteCity: selectedSession?.testCenterCity ?? null,
-        durationRaw: selectedSession?.durationRaw ?? null,
-        startAt: selectedSession?.startAt ?? null,
+        siteId: displaySession?.siteId ?? null,
+        siteCity: displaySession?.testCenterCity ?? null,
+        durationRaw: displaySession?.durationRaw ?? null,
+        startAt: displaySession?.startAt ?? null,
         countryId: cityCountryId,
-        testCenterName: selectedSession?.testCenterName ?? null,
-        availableSeats: selectedSession?.availableSeats ?? null,
+        testCenterName: displaySession?.testCenterName ?? null,
+        availableSeats: displaySession?.availableSeats ?? null,
+        assignedSessionId: assignedSession?.id ?? null,
+        tempAlreadyCreated: assignedSession !== null,
       }),
     onSuccess: (r) => {
       setOk(
@@ -7209,6 +7298,10 @@ function ExamBookingView({
       );
       setError(null);
       setSessionId("");
+      setAssignedSession(null);
+      setAssignedExpiresAt(null);
+      setAssignError(null);
+      assignKeyRef.current = "";
       refreshBookings();
     },
     onError: (e) =>
@@ -7460,6 +7553,10 @@ function ExamBookingView({
                   setCityCountryId(picked?.countryId ?? null);
                   setDate("");
                   setSessionId("");
+                  setAssignedSession(null);
+                  setAssignedExpiresAt(null);
+                  setAssignError(null);
+                  assignKeyRef.current = "";
                 }}
                 disabled={!occupation || cities.isPending}
               >
@@ -7505,6 +7602,10 @@ function ExamBookingView({
                 onChange={(e) => {
                   setDate(e.target.value);
                   setSessionId("");
+                  setAssignedSession(null);
+                  setAssignedExpiresAt(null);
+                  setAssignError(null);
+                  assignKeyRef.current = "";
                 }}
                 disabled={!city || dates.isPending}
               >
@@ -7538,36 +7639,82 @@ function ExamBookingView({
             <h4 className="text-[15px] font-black text-[var(--text)]">
               Sessions — {sessions.data.sessions.length} available on {date}
             </h4>
-            <div className="mt-2 grid gap-3 md:grid-cols-2">
-              {sessions.data.sessions.map((s) => (
-                <button
-                  key={s.id}
-                  type="button"
-                  onClick={() => setSessionId(s.id)}
-                  className={`rounded-xl border p-3 text-left transition ${
-                    sessionId === s.id
-                      ? "border-[#0ea5e9] bg-sky-50 ring-2 ring-[#0ea5e9]/40"
-                      : "border-[var(--border)] bg-white hover:border-[#0ea5e9]"
-                  }`}
-                >
-                  {/* Title is the time range, like the live site's
-                      ExamSessionItem — NEVER the session id hash. */}
-                  <span className="block text-[15px] font-black text-[var(--text)]">
-                    {s.time ?? s.testCenterName ?? "Session"}
-                  </span>
-                  <span className="mt-1 block text-sm font-bold text-[var(--dim)]">
-                    {s.testCenterName ?? "Test center"}
-                    {s.testCenterAddress ? ` — ${s.testCenterAddress}` : ""}
-                  </span>
-                  <span className="mt-1 block text-xs font-bold text-[var(--dim)]">
-                    {s.testCenterCity ?? city} ·{" "}
-                    {s.availableSeats === null
-                      ? "Seats: —"
-                      : `${s.availableSeats} seat${s.availableSeats === 1 ? "" : "s"} available`}
-                  </span>
-                </button>
-              ))}
-            </div>
+            {sessions.data.loadBalancer ? (
+              // Load balancer (Bangladesh): the live site shows NO
+              // session cards here — the time and test center are
+              // assigned automatically and randomly once the date is
+              // picked. The assigned session below is the real one.
+              <div className="mt-2 rounded-xl border border-[var(--border)] bg-white p-3">
+                <p className="text-sm font-bold text-[var(--dim)]">
+                  Once you choose the test date, the time and location
+                  will be assigned automatically and randomly.
+                </p>
+                {assignPending ? (
+                  <p className="mt-2 text-sm font-semibold text-[var(--dim)]">
+                    Assigning your time and test center…
+                  </p>
+                ) : assignError ? (
+                  <p className="mt-2 text-sm font-semibold text-red-600">
+                    {assignError}
+                  </p>
+                ) : assignedSession ? (
+                  <div className="mt-2">
+                    <span className="block text-[15px] font-black text-[var(--text)]">
+                      {assignedSession.time ??
+                        assignedSession.startAt ??
+                        date}
+                    </span>
+                    <span className="mt-1 block text-sm font-bold text-[var(--dim)]">
+                      {assignedSession.testCenterName ?? "Test center"}
+                      {assignedSession.testCenterAddress
+                        ? ` — ${assignedSession.testCenterAddress}`
+                        : ""}
+                    </span>
+                    <span className="mt-1 block text-xs font-bold text-[var(--dim)]">
+                      {assignedSession.testCenterCity ?? city}
+                      {assignedSession.availableSeats === null
+                        ? ""
+                        : ` · ${assignedSession.availableSeats} seats`}
+                      {assignedExpiresAt
+                        ? ` · Hold until ${fmtDate(assignedExpiresAt)}`
+                        : ""}
+                    </span>
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <div className="mt-2 grid gap-3 md:grid-cols-2">
+                {sessions.data.sessions.map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => setSessionId(s.id)}
+                    className={`rounded-xl border p-3 text-left transition ${
+                      sessionId === s.id
+                        ? "border-[#0ea5e9] bg-sky-50 ring-2 ring-[#0ea5e9]/40"
+                        : "border-[var(--border)] bg-white hover:border-[#0ea5e9]"
+                    }`}
+                  >
+                    {/* Title is the time range, like the live site's
+                        ExamSessionItem — NEVER the session id hash,
+                        never the bare word "Session". */}
+                    <span className="block text-[15px] font-black text-[var(--text)]">
+                      {s.time ?? s.testCenterName ?? s.date ?? date}
+                    </span>
+                    <span className="mt-1 block text-sm font-bold text-[var(--dim)]">
+                      {s.testCenterName ?? "Test center"}
+                      {s.testCenterAddress ? ` — ${s.testCenterAddress}` : ""}
+                    </span>
+                    <span className="mt-1 block text-xs font-bold text-[var(--dim)]">
+                      {s.testCenterCity ?? city} ·{" "}
+                      {s.availableSeats === null
+                        ? "Seats: —"
+                        : `${s.availableSeats} seat${s.availableSeats === 1 ? "" : "s"} available`}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         ) : date !== "" && sessions.isPending ? (
           <p className="mt-4 text-sm font-semibold text-[var(--dim)]">
@@ -7579,7 +7726,7 @@ function ExamBookingView({
           </p>
         ) : null}
 
-        {selectedSession && occupation ? (
+        {displaySession && occupation ? (
           <div className="mt-4 rounded-xl bg-[var(--surface-soft)] p-4 ring-1 ring-[var(--border)]">
             <h4 className="text-[15px] font-black text-[var(--text)]">
               Review
@@ -7589,11 +7736,11 @@ function ExamBookingView({
                 occupation.name,
                 city,
                 date,
-                selectedSession.time ?? selectedSession.startAt,
-                selectedSession.testCenterName ?? "Test center",
-                selectedSession.availableSeats === null
+                displaySession.time ?? displaySession.startAt,
+                displaySession.testCenterName ?? "Test center",
+                displaySession.availableSeats === null
                   ? "Seats: —"
-                  : `${selectedSession.availableSeats} seats`,
+                  : `${displaySession.availableSeats} seats`,
                 `Language: ${language || "—"}`,
               ]
                 .filter(
@@ -7601,6 +7748,12 @@ function ExamBookingView({
                 )
                 .join(" · ")}
             </p>
+            {assignedExpiresAt ? (
+              <p className="mt-1 text-xs font-semibold text-[var(--dim)]">
+                Time and test center assigned by Qiwa — this hold ends{" "}
+                {fmtDate(assignedExpiresAt)}, confirm before then.
+              </p>
+            ) : null}
             <p className="mt-1 text-xs font-semibold text-[var(--dim)]">
               Reserving creates a real reservation on Qiwa for this Qiwa
               account. Payment is not taken here — pay on the real Qiwa
@@ -7609,7 +7762,12 @@ function ExamBookingView({
             <div className="mt-3">
               <PrimaryButton
                 type="button"
-                disabled={reserve.isPending || language === ""}
+                disabled={
+                  reserve.isPending ||
+                  language === "" ||
+                  (loadBalancer &&
+                    (assignPending || assignedSession === null))
+                }
                 onClick={() => reserve.mutate()}
               >
                 {reserve.isPending ? "Reserving on Qiwa…" : "Reserve / Book"}
@@ -7779,7 +7937,7 @@ function ExamBookingView({
                             </option>
                             {reschedSessions.data?.sessions.map((s) => (
                               <option key={s.id} value={s.id}>
-                                {s.time ?? s.startAt ?? "Session"} —{" "}
+                                {s.time ?? s.startAt ?? s.date ?? newDate} —{" "}
                                 {s.testCenterName ?? "Test center"} (
                                 {s.availableSeats === null
                                   ? "—"

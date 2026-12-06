@@ -1708,6 +1708,46 @@ function paccoSlotToSession(
   };
 }
 
+// One session in VEO's list shape, shared by the sessions list and
+// the load-balancer assign step (both read plain exam_session
+// objects). Null when the object carries no usable id.
+type PaccoSessionOut = {
+  id: string;
+  startAt: string | null;
+  time: string | null;
+  date: string | null;
+  durationMinutes: number | null;
+  durationRaw: number | null;
+  availableSeats: number | null;
+  testCenterId: string | null;
+  testCenterName: string | null;
+  testCenterAddress: string | null;
+  testCenterCity: string | null;
+  siteId: string | null;
+  startDateTime: string | null;
+};
+
+function paccoSessionToOut(s: PaccObj): PaccoSessionOut | null {
+  const id = paccStr(s.id);
+  if (!id) return null;
+  const tc = paccoSessionTestCenter(s);
+  return {
+    id,
+    startAt: paccoSessionStartAt(s),
+    time: paccoSessionTimeRange(s),
+    date: paccoSessionDate(s),
+    durationMinutes: paccoSessionDurationMinutes(s),
+    durationRaw: paccoSessionDurationRaw(s),
+    availableSeats: paccoAvailableSeats(s),
+    testCenterId: tc.id,
+    testCenterName: tc.name,
+    testCenterAddress: tc.address,
+    testCenterCity: tc.city,
+    siteId: tc.id,
+    startDateTime: paccStr(s.startDateTime),
+  };
+}
+
 // Slot hold (live createSlotHold, step 3 -> 4 for non-targeted):
 // POST prometric_scheduling/slots_availabilities {slot_id, site_id}
 // -> hold {id}. A missing id means no seat is left.
@@ -1738,15 +1778,21 @@ async function paccoCreateSlotHold(
 // POST /individual_labor_space/temporary_seats
 // {exam_session_id, country_id, category_id} -> {expired_at, ...}.
 // For non-targeted the exam_session_id is the slot-hold id; for
-// targeted it is the selected session's id.
+// targeted it is the selected session's id. For LOAD-BALANCER
+// countries the live site sends the WHOLE list of placeholder
+// session ids as an array, and the response carries the ASSIGNED
+// session id in `exam_session_id` — that assigned id is the real
+// session (with time + test center); the placeholders have neither.
+// The caller must read exam_session_id off the response, never
+// assume the id it sent is the bookable one.
 async function paccoCreateTemporaryReservation(
   token: string,
   args: {
-    examSessionId: string;
+    examSessionId: string | string[];
     countryId: number | null;
     categoryId: number;
   },
-): Promise<string | null> {
+): Promise<{ expiredAt: string | null; examSessionId: string | null }> {
   const r = await paccoCallApi(
     "POST",
     "/individual_labor_space/temporary_seats",
@@ -1767,7 +1813,47 @@ async function paccoCreateTemporaryReservation(
       `Qiwa answered ${r.status} on the temporary reservation. ${paccBookingMessage(r.data)}`,
     );
   }
-  return paccStr(paccObj(r.data)?.expired_at) ?? null;
+  const data = paccObj(r.data) ?? {};
+  const nested = paccObj(data.data) ?? paccObj(data.temporary_seat) ?? {};
+  return {
+    expiredAt: paccStr(data.expired_at) ?? paccStr(nested.expired_at) ?? null,
+    examSessionId:
+      paccStr(data.exam_session_id) ??
+      paccStr(nested.exam_session_id) ??
+      null,
+  };
+}
+
+// One exam session by id (live getExamSessionById, used after a
+// load-balancer temporary reservation returns the assigned id).
+// The response is the session object itself, or wrapped in
+// `exam_session` / `data`.
+async function paccoFetchExamSessionById(
+  token: string,
+  id: string,
+): Promise<PaccObj | null> {
+  const r = await paccoCallApi(
+    "GET",
+    `/individual_labor_space/exam_sessions/${encodeURIComponent(id)}`,
+    null,
+    token,
+  );
+  if (r.status < 200 || r.status >= 300) {
+    if (r.status === 401 || r.status === 403) {
+      throw new Error(
+        "This Qiwa token is expired — reboot the credential for a fresh code.",
+      );
+    }
+    throw new Error(
+      `Qiwa answered ${r.status}. ${paccBookingMessage(r.data)}`,
+    );
+  }
+  const data = paccObj(r.data) ?? {};
+  return (
+    paccObj(data.exam_session) ??
+    paccObj(data.data) ??
+    (Object.keys(data).length > 0 ? data : null)
+  );
 }
 
 // Dates the live site shows: GET /individual_labor_space/
@@ -5433,7 +5519,7 @@ export const Actions = {
 
   paccoBookingSessions: defineAction({
     description:
-      "Sessions for one occupation + city + date, exactly like the live site. Non-targeted countries (Bangladesh) use the Prometric flow: GET prometric_scheduling/sites_availabilities for the day (gives the sites list + exam_id), then GET prometric_scheduling/slots_availabilities for the day's site_ids, merged by site_id so every session carries its TEST CENTER NAME — the card title is the time range, never the session id. Targeted countries (or when the Prometric call answers empty) fall back to GET /individual_labor_space/exam_sessions with available_seats greater_than::0. A session with no seat count from the API reports null seats, never an invented 0.",
+      "Sessions for one occupation + city + date, exactly like the live site. The country's targeted flag decides the flow: non-targeted countries use the Prometric flow (GET prometric_scheduling/sites_availabilities for the day, then slots_availabilities, merged by site_id so every session carries its TEST CENTER NAME — the card title is the time range, never the session id). Targeted countries use GET /individual_labor_space/exam_sessions. LOAD-BALANCER countries (Bangladesh: targeted + load_balancer) are special — the live site shows NO session cards for them, only the alert that time and location are assigned automatically and randomly; the sessions returned are placeholders (id only) and the real session comes from paccoBookingAssignSession. For load balancer the available_seats filter is NOT sent (the live site omits it). A session with no seat count from the API reports null seats, never an invented 0.",
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
@@ -5449,6 +5535,14 @@ export const Actions = {
     response: z.object({
       flow: z.enum(["prometric", "targeted"]),
       examId: z.string().nullable(),
+      // Load-balancer countries (Bangladesh): the live site shows NO
+      // session cards at all for these — the date is picked and the
+      // time + test center are assigned automatically and randomly by
+      // the temporary reservation. The sessions returned are
+      // placeholders (id only, no time / center / seats); the client
+      // must show the live alert instead of cards and run the assign
+      // step (paccoBookingAssignSession) to get the real session.
+      loadBalancer: z.boolean(),
       sessions: z.array(
         z.object({
           id: z.string(),
@@ -5477,23 +5571,15 @@ export const Actions = {
           ? await paccoFetchCountry(token, args.countryId)
           : null;
       const targeted = country?.targeted ?? null;
+      // Load balancer: the live site reads it off the selected
+      // country (BookingDateAndSession.isLoadBalancerActive). For
+      // load-balancer countries the sessions list holds placeholders
+      // only — no time, no center, no seats — and the real session is
+      // assigned by the temporary reservation (see
+      // paccoBookingAssignSession).
+      let loadBalancer = country?.loadBalancer === true;
 
-      type SessionOut = {
-        id: string;
-        startAt: string | null;
-        time: string | null;
-        date: string | null;
-        durationMinutes: number | null;
-        durationRaw: number | null;
-        availableSeats: number | null;
-        testCenterId: string | null;
-        testCenterName: string | null;
-        testCenterAddress: string | null;
-        testCenterCity: string | null;
-        siteId: string | null;
-        startDateTime: string | null;
-      };
-      const sortSessions = (list: SessionOut[]): SessionOut[] =>
+      const sortSessions = (list: PaccoSessionOut[]): PaccoSessionOut[] =>
         list.sort((a, b) => (a.startAt ?? "").localeCompare(b.startAt ?? ""));
 
       // Prometric flow (live site for non-targeted countries): sites
@@ -5534,7 +5620,7 @@ export const Actions = {
               startDate: args.date,
               endDate: args.date,
             });
-            const out: SessionOut[] = [];
+            const out: PaccoSessionOut[] = [];
             for (const slot of slots) {
               const id = paccStr(slot.id);
               if (!id) continue;
@@ -5566,6 +5652,7 @@ export const Actions = {
               return {
                 flow: "prometric" as const,
                 examId,
+                loadBalancer: false,
                 sessions: sortSessions(out),
               };
             }
@@ -5576,41 +5663,129 @@ export const Actions = {
         }
       }
 
-      // Targeted flow (live getSessions): GET exam_sessions with
-      // available_seats greater_than::0 — only sessions with seats left.
-      const sessions = await paccoFetchSessions(token, {
+      // Targeted flow (live getSessions): GET exam_sessions. The live
+      // site sends available_seats greater_than::0 only when the
+      // country is NOT load-balanced — load-balancer placeholders
+      // carry no seat count, so the filter would hide them.
+      const sessionsParams: Record<string, string | number> = {
         category_id: args.categoryId,
         city: args.city,
         exam_date: args.date,
-        available_seats: "greater_than::0",
-      });
-      const out: SessionOut[] = [];
+      };
+      if (!loadBalancer) {
+        sessionsParams.available_seats = "greater_than::0";
+      }
+      const sessions = await paccoFetchSessions(token, sessionsParams);
+      const out: PaccoSessionOut[] = [];
       for (const s of sessions) {
         const id = paccStr(s.id);
         if (!id) continue;
-        const tc = paccoSessionTestCenter(s);
         await paccoSaveSession(db, s, id, null, null, null);
-        out.push({
-          id,
-          startAt: paccoSessionStartAt(s),
-          time: paccoSessionTimeRange(s),
-          date: paccoSessionDate(s),
-          durationMinutes: paccoSessionDurationMinutes(s),
-          durationRaw: paccoSessionDurationRaw(s),
-          availableSeats: paccoAvailableSeats(s),
-          testCenterId: tc.id,
-          testCenterName: tc.name,
-          testCenterAddress: tc.address,
-          testCenterCity: tc.city,
-          siteId: tc.id,
-          startDateTime: paccStr(s.startDateTime),
-        });
+        const mapped = paccoSessionToOut(s);
+        if (mapped) out.push(mapped);
+      }
+      // Fallback detection: if the country lookup failed or lied and
+      // every session came back as a placeholder (no time, no center),
+      // this IS a load-balancer country — the real session is only
+      // assigned by the temporary reservation. Never show a bare
+      // "Session" card for placeholders.
+      if (
+        !loadBalancer &&
+        out.length > 0 &&
+        out.every((s) => s.time === null && s.testCenterName === null)
+      ) {
+        loadBalancer = true;
       }
       return {
         flow: "targeted" as const,
         examId: null,
+        loadBalancer,
         sessions: sortSessions(out),
       };
+    },
+  }),
+
+  paccoBookingAssignSession: defineAction({
+    description:
+      "Load-balancer assignment, exactly like the live site's BookingSummary on mount: creates the temporary reservation for the day's placeholder session ids (the live site sends the whole list as an array) and reads the ASSIGNED session id off the response, then fetches that session by id — it carries the real time and TEST CENTER NAME. Returns the assigned session plus the hold expiry. The client shows the assigned time + center in Review and passes the assigned id to paccoBookingReserve (which must NOT create a second temporary reservation).",
+    request: z.object({
+      token: tokenArg,
+      credentialId: z.number().int().positive(),
+      categoryId: z.number().int(),
+      city: z.string().trim().min(1).max(100),
+      date: z
+        .string()
+        .trim()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
+      sessionIds: z.array(z.string().trim().min(1)).min(1).max(50),
+      languageCode: z.string().trim().min(1).max(20).optional(),
+      countryId: z.number().int().nullable().optional(),
+    }),
+    response: z.object({
+      assignedSession: z.object({
+        id: z.string(),
+        startAt: z.string().nullable(),
+        time: z.string().nullable(),
+        date: z.string().nullable(),
+        durationMinutes: z.number().nullable(),
+        durationRaw: z.number().nullable(),
+        availableSeats: z.number().nullable(),
+        testCenterId: z.string().nullable(),
+        testCenterName: z.string().nullable(),
+        testCenterAddress: z.string().nullable(),
+        testCenterCity: z.string().nullable(),
+        siteId: z.string().nullable(),
+        startDateTime: z.string().nullable(),
+      }),
+      expiredAt: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
+      const token = cred.token as string;
+      const db = ctx.db<typeof schema>();
+      // The live site sends the ids as an array for load balancer;
+      // a single id goes as a plain string (the plain-string temp
+      // call is the one proven to succeed on the live API).
+      const temp = await paccoCreateTemporaryReservation(token, {
+        examSessionId:
+          args.sessionIds.length === 1
+            ? args.sessionIds[0]!
+            : args.sessionIds,
+        countryId: args.countryId ?? null,
+        categoryId: args.categoryId,
+      });
+      const assignedId = temp.examSessionId;
+      if (!assignedId) {
+        throw new Error(
+          "Qiwa created the temporary hold but did not assign a session — try another date.",
+        );
+      }
+      const raw = await paccoFetchExamSessionById(token, assignedId);
+      if (!raw) {
+        throw new Error(
+          "Qiwa assigned a session but its details could not be read — try again.",
+        );
+      }
+      const assigned = paccoSessionToOut(raw);
+      if (!assigned) {
+        throw new Error(
+          "Qiwa assigned a session but its details could not be read — try again.",
+        );
+      }
+      try {
+        await paccoSaveSession(
+          db,
+          raw,
+          assigned.id,
+          null,
+          args.languageCode ?? null,
+          null,
+        );
+      } catch {
+        // Cache failures must not block the assignment.
+      }
+      return { assignedSession: assigned, expiredAt: temp.expiredAt };
     },
   }),
 
@@ -5665,7 +5840,7 @@ export const Actions = {
 
   paccoBookingReserve: defineAction({
     description:
-      "Reserves one exam session on Qiwa, exactly like the live site's BookingAppointment.handleCreateSession. Non-targeted (Prometric) flow: create a slot hold first (POST prometric_scheduling/slots_availabilities {slot_id, site_id}), then a temporary reservation (POST /individual_labor_space/temporary_seats {exam_session_id: holdId, country_id, category_id}), then POST /individual_labor_space/exam_reservations {exam_session_id: examId, occupation_id, language_code, site_id, site_city, hold_id, duration, start_at, country_id}. Targeted flow: the same temporary reservation + reservation POST, but exam_session_id is the selected session's id and hold_id is null (no slot hold). Nothing is paid here — payment happens on Qiwa. On failure Qiwa's real error text (with its HTTP status) is surfaced, never a generic 'no reason'. Returns the saved booking; if this session was already booked for this account it returns the existing booking instead.",
+      "Reserves one exam session on Qiwa, exactly like the live site's BookingAppointment.handleCreateSession. Non-targeted (Prometric) flow: create a slot hold first (POST prometric_scheduling/slots_availabilities {slot_id, site_id}), then a temporary reservation (POST /individual_labor_space/temporary_seats {exam_session_id: holdId, country_id, category_id}), then POST /individual_labor_space/exam_reservations {exam_session_id: examId, occupation_id, language_code, methodology: 'in_person', site_id, site_city, hold_id, duration, start_at, country_id}. Targeted flow: the same temporary reservation + reservation POST, but exam_session_id is the selected session's id and hold_id is null (no slot hold). LOAD-BALANCER flow: the temporary reservation was already created by paccoBookingAssignSession (pass tempAlreadyCreated + the assignedSessionId) — do NOT create a second one, and the POST uses the ASSIGNED session id, never a placeholder id. methodology is sent because the API answers HTTP 400 'param is missing ... methodology' without it (Pacco's proven body sends it too); the live site derives it from the real session instead. Nothing is paid here — payment happens on Qiwa. On failure Qiwa's real error text (with its HTTP status) is surfaced, never a generic 'no reason'. Returns the saved booking; if this session was already booked for this account it returns the existing booking instead.",
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
@@ -5687,6 +5862,14 @@ export const Actions = {
       countryId: z.number().int().nullable().optional(),
       testCenterName: z.string().nullable().optional(),
       availableSeats: z.number().nullable().optional(),
+      // Load balancer: the id of the session assigned by
+      // paccoBookingAssignSession (the real session). The POST must
+      // use this, never the placeholder id from the sessions list.
+      assignedSessionId: z.string().nullable().optional(),
+      // True when the temporary reservation was already created by
+      // paccoBookingAssignSession — creating a second one would
+      // assign a DIFFERENT random session.
+      tempAlreadyCreated: z.boolean().optional(),
     }),
     response: z.object({
       ok: z.literal(true),
@@ -5726,9 +5909,15 @@ export const Actions = {
       const flow = args.flow ?? "targeted";
       const countryId = args.countryId ?? null;
       let holdId: string | null = null;
+      // The bookable session id: the ASSIGNED id for load balancer,
+      // the selected session's id otherwise. A placeholder id must
+      // never reach the reservation POST — Qiwa answers 400
+      // "methodology missing" for it because it cannot derive the
+      // methodology from a placeholder.
+      const effectiveSessionId = args.assignedSessionId ?? args.sessionId;
       // The temporary reservation holds the slot-hold id for the
       // Prometric flow and the session id for the targeted flow.
-      let tempExamSessionId = args.sessionId;
+      let tempExamSessionId = effectiveSessionId;
 
       // Live step 3 -> 4 (non-targeted only): hold the Prometric slot.
       // No hold id means the seat is already gone.
@@ -5747,23 +5936,35 @@ export const Actions = {
 
       // Live step 4 (BookingSummary on mount): temporary reservation.
       // Non-targeted holds the slot-hold id; targeted holds the session id.
-      await paccoCreateTemporaryReservation(token, {
-        examSessionId: tempExamSessionId,
-        countryId,
-        categoryId: args.categoryId,
-      });
+      // SKIPPED for load balancer when paccoBookingAssignSession
+      // already created it — a second one would assign a different
+      // random session and strand the first hold.
+      if (!args.tempAlreadyCreated) {
+        await paccoCreateTemporaryReservation(token, {
+          examSessionId: tempExamSessionId,
+          countryId,
+          categoryId: args.categoryId,
+        });
+      }
 
       // Live step 4 confirm (handleCreateSession): the reservation POST.
-      // Note what it does NOT send: no `methodology`, no `credential_id`
-      // (that was VEO's internal row id, meaningless to PACC).
+      // methodology: "in_person" is sent because the API answers HTTP
+      // 400 "param is missing or the value is empty or invalid:
+      // methodology" without it (Pacco's proven body sends the same);
+      // the live site derives it from the real session instead. No
+      // `credential_id` (that was VEO's internal row id, meaningless
+      // to PACC).
       const post = await paccoCallApi(
         "POST",
         "/individual_labor_space/exam_reservations",
         {
           exam_session_id:
-            flow === "prometric" ? (args.examId ?? null) : args.sessionId,
+            flow === "prometric"
+              ? (args.examId ?? null)
+              : effectiveSessionId,
           occupation_id: Number(args.occupationId),
           language_code: args.languageCode,
+          methodology: "in_person",
           site_id: args.siteId ?? null,
           site_city: args.siteCity ?? null,
           hold_id: holdId,
