@@ -7015,6 +7015,11 @@ type BookingOccupation = ApiResponse<
   "paccoBookingOccupations"
 >["occupations"][number];
 
+type BookingCenter = ApiResponse<
+  typeof api,
+  "paccoBookingCenters"
+>["centers"][number];
+
 function ExamBookingView({
   token,
   onGoToEntry,
@@ -7031,6 +7036,12 @@ function ExamBookingView({
   // The live site's cities carry their country_id, which the
   // available_dates call needs — kept alongside the city name.
   const [cityCountryId, setCityCountryId] = useState<number | null>(null);
+  // The test center chosen for this booking (PACC order: the center
+  // comes right after the city). The names come from INSIDE the
+  // sessions — session.test_center.name — via paccoBookingCenters,
+  // exactly as the API gives them (e.g. "Bangladesh German TTC").
+  // The chosen center is the one on the exam slip.
+  const [testCenter, setTestCenter] = useState<BookingCenter | null>(null);
   const [language, setLanguage] = useState("");
   const [date, setDate] = useState("");
   const [sessionId, setSessionId] = useState("");
@@ -7094,6 +7105,17 @@ function ExamBookingView({
       }),
     enabled: credentialId !== null && categoryId !== null,
   });
+  const centers = useQuery({
+    queryKey: ["pacco-booking-centers", token, credentialId, categoryId, city],
+    queryFn: () =>
+      api.paccoBookingCenters({
+        token,
+        credentialId: credentialId as number,
+        categoryId: categoryId as number,
+        city,
+      }),
+    enabled: credentialId !== null && categoryId !== null && city !== "",
+  });
   const languages = useQuery({
     queryKey: [
       "pacco-booking-languages",
@@ -7128,6 +7150,7 @@ function ExamBookingView({
       categoryId,
       city,
       cityCountryId,
+      testCenter?.name ?? null,
     ],
     queryFn: () =>
       api.paccoBookingDates({
@@ -7136,9 +7159,13 @@ function ExamBookingView({
         categoryId: categoryId as number,
         city,
         countryId: cityCountryId,
+        testCenterName: testCenter?.name,
       }),
     enabled:
-      credentialId !== null && categoryId !== null && city !== "",
+      credentialId !== null &&
+      categoryId !== null &&
+      city !== "" &&
+      testCenter !== null,
   });
   const sessions = useQuery({
     queryKey: [
@@ -7150,6 +7177,7 @@ function ExamBookingView({
       date,
       language,
       cityCountryId,
+      testCenter?.name ?? null,
     ],
     queryFn: () =>
       api.paccoBookingSessions({
@@ -7160,6 +7188,8 @@ function ExamBookingView({
         date,
         languageCode: language === "" ? undefined : language,
         countryId: cityCountryId,
+        testCenterName: testCenter?.name,
+        testCenterId: testCenter?.id ?? undefined,
       }),
     enabled:
       credentialId !== null &&
@@ -7178,6 +7208,7 @@ function ExamBookingView({
   const resetDownstream = () => {
     setCity("");
     setCityCountryId(null);
+    setTestCenter(null);
     setLanguage("");
     setDate("");
     setSessionId("");
@@ -7294,7 +7325,12 @@ function ExamBookingView({
         durationRaw: displaySession?.durationRaw ?? null,
         startAt: displaySession?.startAt ?? null,
         countryId: cityCountryId,
-        testCenterName: displaySession?.testCenterName ?? null,
+        testCenterName:
+          displaySession?.testCenterName ?? testCenter?.name ?? null,
+        testCenterAddress:
+          displaySession?.testCenterAddress ?? testCenter?.address ?? null,
+        testCenterCity:
+          displaySession?.testCenterCity ?? testCenter?.city ?? null,
         availableSeats: displaySession?.availableSeats ?? null,
         assignedSessionId: assignedSession?.id ?? null,
         tempAlreadyCreated: assignedSession !== null,
@@ -7463,8 +7499,9 @@ function ExamBookingView({
     "Credential",
     "Occupation",
     "City",
-    "Language",
+    "Test Center",
     "Date",
+    "Language",
     "Session",
     "Review",
   ];
@@ -7475,17 +7512,19 @@ function ExamBookingView({
         ? 2
         : city === ""
           ? 3
-          : language === ""
+          : testCenter === null
             ? 4
             : date === ""
               ? 5
-              : sessionId === ""
+              : language === ""
                 ? 6
-                : 7;
+                : sessionId === ""
+                  ? 7
+                  : 8;
 
   return (
     <div>
-      <PageTitle sub="Live booking through Qiwa — pick a saved Qiwa account, then occupation, city, language, date and session. Nothing is booked until Qiwa returns a reservation id. No payment is taken here.">
+      <PageTitle sub="Live booking through Qiwa — pick a saved Qiwa account, then occupation, city, test center, date, language and session. The center you pick is the one on the exam slip. Nothing is booked until Qiwa returns a reservation id. No payment is taken here.">
         Exam Booking
       </PageTitle>
 
@@ -7560,6 +7599,7 @@ function ExamBookingView({
                     ) ?? null;
                   setCity(e.target.value);
                   setCityCountryId(picked?.countryId ?? null);
+                  setTestCenter(null);
                   setDate("");
                   setSessionId("");
                   setAssignedSession(null);
@@ -7579,6 +7619,40 @@ function ExamBookingView({
                 {cities.data?.cities.map((c) => (
                   <option key={c.city} value={c.city}>
                     {c.city}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Test center*">
+              <select
+                className={inputCls}
+                value={testCenter?.name ?? ""}
+                onChange={(e) => {
+                  const picked =
+                    centers.data?.centers.find(
+                      (x) => x.name === e.target.value,
+                    ) ?? null;
+                  setTestCenter(picked);
+                  setDate("");
+                  setSessionId("");
+                  setAssignedSession(null);
+                  setAssignedExpiresAt(null);
+                  setAssignError(null);
+                  assignKeyRef.current = "";
+                }}
+                disabled={!city || centers.isPending}
+              >
+                <option value="">
+                  {!city
+                    ? "Select city first"
+                    : centers.isPending
+                      ? "Loading test centers from Qiwa…"
+                      : "Select test center"}
+                </option>
+                {centers.data?.centers.map((c) => (
+                  <option key={c.id ?? c.name} value={c.name}>
+                    {c.name}
+                    {c.address ? ` — ${c.address}` : ""}
                   </option>
                 ))}
               </select>
@@ -7616,11 +7690,11 @@ function ExamBookingView({
                   setAssignError(null);
                   assignKeyRef.current = "";
                 }}
-                disabled={!city || dates.isPending}
+                disabled={!testCenter || dates.isPending}
               >
                 <option value="">
-                  {!city
-                    ? "Select city first"
+                  {!testCenter
+                    ? "Select test center first"
                     : dates.isPending
                       ? "Loading dates…"
                       : "Select date"}
@@ -7648,15 +7722,34 @@ function ExamBookingView({
                 const msg =
                   (occupations.error as Error | null)?.message ??
                   (cities.error as Error | null)?.message ??
+                  (centers.error as Error | null)?.message ??
                   (dates.error as Error | null)?.message ??
                   (languages.error as Error | null)?.message ??
                   cities.data?.error ??
+                  centers.data?.error ??
                   null;
                 return msg ? ` ${msg}` : null;
               })()}
             </p>
           </div>
         )}
+
+        {city !== "" &&
+        (centers.isError ||
+          (centers.isSuccess && centers.data.centers.length === 0)) ? (
+          <div className="mt-4 rounded-xl border border-red-200 bg-red-50 p-3">
+            <p className="text-sm font-bold text-red-700">
+              {centers.isError
+                ? "Qiwa did not answer the test centers for this city — pick another city or try again."
+                : `Qiwa listed no test centers for ${city} — try another city or occupation.`}
+            </p>
+            <p className="mt-1 text-xs font-semibold text-red-600">
+              {(centers.error as Error | null)?.message ??
+                centers.data?.error ??
+                "No centers came back from Qiwa for this city."}
+            </p>
+          </div>
+        ) : null}
 
         {sessions.data && sessions.data.sessions.length > 0 ? (
           <div className="mt-4">
@@ -7771,7 +7864,9 @@ function ExamBookingView({
                 city,
                 date,
                 displaySession.time ?? displaySession.startAt,
-                displaySession.testCenterName ?? "Test center",
+                displaySession.testCenterName ??
+                  testCenter?.name ??
+                  "Test center",
                 displaySession.availableSeats === null
                   ? "Seats: —"
                   : `${displaySession.availableSeats} seats`,

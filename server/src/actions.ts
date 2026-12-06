@@ -5486,6 +5486,112 @@ export const Actions = {
     },
   }),
 
+  paccoBookingCenters: defineAction({
+    description:
+      "Test centers for one occupation + city, taken from INSIDE the sessions — GET /individual_labor_space/exam_sessions (category_id, city, per_page 100, paginated). Each session carries a nested test_center {id/test_center_id, name/test_center_name, address, city}. There is NO separate centers endpoint on the live API — Pacco builds its center list the same way, from sessions, and caches it in test_centers. Unique centers are upserted into VEO's test_centers table (dedup by center id, then by name+city) and returned with the names exactly as the API gives them (e.g. 'Bangladesh German TTC'). Never invents a center; on API failure the real error is returned, not a fake list.",
+    request: z.object({
+      token: tokenArg,
+      credentialId: z.number().int().positive(),
+      categoryId: z.number().int(),
+      city: z.string().trim().min(1).max(100),
+    }),
+    response: z.object({
+      centers: z.array(
+        z.object({
+          id: z.string().nullable(),
+          name: z.string(),
+          address: z.string().nullable(),
+          city: z.string().nullable(),
+        }),
+      ),
+      // The real Qiwa reason when the fetch failed (null when it
+      // answered). The client shows this instead of a blank step.
+      error: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
+      const db = ctx.db<typeof schema>();
+      let sessions: PaccObj[];
+      try {
+        sessions = await paccoFetchSessions(cred.token as string, {
+          category_id: args.categoryId,
+          city: args.city,
+        });
+      } catch (e) {
+        return {
+          centers: [],
+          error: e instanceof Error ? e.message : "Qiwa did not answer.",
+        };
+      }
+      // One center per id (or per name+city when the API gives no id)
+      // — the same center appears on many sessions, so dedup here,
+      // exactly like Pacco's test_center_id -> {name, address, city}
+      // map built from all sessions/reservations.
+      const byKey = new Map<
+        string,
+        { id: string | null; name: string; address: string | null; city: string | null }
+      >();
+      for (const s of sessions) {
+        const tc = paccoSessionTestCenter(s);
+        if (!tc.name) continue;
+        const key = tc.id
+          ? `id:${tc.id}`
+          : `name:${tc.name.toLowerCase()}|${(tc.city ?? args.city).toLowerCase()}`;
+        if (byKey.has(key)) continue;
+        const center = {
+          id: tc.id,
+          name: tc.name,
+          address: tc.address,
+          city: tc.city ?? args.city,
+        };
+        byKey.set(key, center);
+        // Cache it like Pacco does (best effort — a cache failure
+        // must never hide the live list).
+        try {
+          if (tc.id) {
+            await paccoUpsertTestCenter(db, {
+              test_center_id: tc.id,
+              name: tc.name,
+              address: tc.address ?? "",
+              city: tc.city ?? args.city,
+            });
+          } else {
+            const existing = await db
+              .select()
+              .from(schema.testCenters)
+              .where(
+                and(
+                  eq(schema.testCenters.name, tc.name),
+                  eq(schema.testCenters.city, tc.city ?? args.city),
+                ),
+              )
+              .limit(1);
+            if (existing[0]) {
+              await db
+                .update(schema.testCenters)
+                .set({ address: tc.address ?? "" })
+                .where(eq(schema.testCenters.id, existing[0].id));
+            } else {
+              await db.insert(schema.testCenters).values({
+                centerId: null,
+                name: tc.name,
+                address: tc.address ?? "",
+                city: tc.city ?? args.city,
+              });
+            }
+          }
+        } catch {
+          // Cache failures must not block the live list.
+        }
+      }
+      const centers = [...byKey.values()].sort((a, b) =>
+        a.name.localeCompare(b.name),
+      );
+      return { centers, error: null };
+    },
+  }),
+
   paccoBookingDates: defineAction({
     description:
       "Available dates for one occupation + city, from the live site's own endpoint GET /individual_labor_space/exam_sessions/available_dates (BookingAppointment fetchAvailableDatesForCity: category_id, country_id, start_at_date_from today, available_seats greater_than::0, status scheduled). Dates come from the available_dates items filtered to this city, so only dates with seats show. Falls back to deriving dates from exam_sessions only if available_dates answers empty.",
@@ -5495,6 +5601,11 @@ export const Actions = {
       categoryId: z.number().int(),
       city: z.string().trim().min(1).max(100),
       countryId: z.number().int().nullable().optional(),
+      // The chosen test center (from paccoBookingCenters): only dates
+      // at that center are listed. Items with no center info pass
+      // through — only a named center that is NOT the chosen one is
+      // skipped.
+      testCenterName: z.string().trim().min(1).max(200).optional(),
     }),
     response: z.object({ dates: z.array(z.string()) }),
     async handler(ctx, args) {
@@ -5522,6 +5633,17 @@ export const Actions = {
             ? (paccStr(tc.city) ?? paccStr(tc.test_center_city))
             : null;
           if (itemCity !== null && itemCity !== args.city) continue;
+          if (args.testCenterName) {
+            const itemTcName = tc
+              ? (paccStr(tc.name) ?? paccStr(tc.test_center_name))
+              : paccStr(item.test_center_name);
+            if (
+              itemTcName &&
+              itemTcName.toLowerCase() !== args.testCenterName.toLowerCase()
+            ) {
+              continue;
+            }
+          }
           // The live site reads start_date_in_tc_time_zone (or
           // start_at_in_tc_time_zone with a load balancer) off the
           // available_dates item.
@@ -5541,6 +5663,15 @@ export const Actions = {
           city: args.city,
         });
         for (const s of sessions) {
+          if (args.testCenterName) {
+            const tc = paccoSessionTestCenter(s);
+            if (
+              tc.name &&
+              tc.name.toLowerCase() !== args.testCenterName.toLowerCase()
+            ) {
+              continue;
+            }
+          }
           const d = paccoSessionDate(s);
           if (d) dates.add(d);
         }
@@ -5563,6 +5694,15 @@ export const Actions = {
         .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
       languageCode: z.string().trim().min(1).max(20).optional(),
       countryId: z.number().int().nullable().optional(),
+      // The chosen test center (from paccoBookingCenters): only
+      // sessions at that center are listed. A load-balancer
+      // placeholder (no time AND no center) passes through — its real
+      // center only comes from the assignment step. A session WITH a
+      // time but no center cannot be confirmed to be at the chosen
+      // center, so it is hidden instead of shown under the wrong
+      // center.
+      testCenterName: z.string().trim().min(1).max(200).optional(),
+      testCenterId: z.string().trim().min(1).max(100).optional(),
     }),
     response: z.object({
       flow: z.enum(["prometric", "targeted"]),
@@ -5614,6 +5754,40 @@ export const Actions = {
       const sortSessions = (list: PaccoSessionOut[]): PaccoSessionOut[] =>
         list.sort((a, b) => (a.startAt ?? "").localeCompare(b.startAt ?? ""));
 
+      // The chosen center filter: a session that names a center must
+      // name the chosen one. A load-balancer placeholder (no time AND
+      // no center) passes through — its real center only comes from
+      // the assignment step. A session WITH a time but no center
+      // cannot be confirmed to be at the chosen center, so it is
+      // hidden instead of shown under the wrong center.
+      const matchesChosenCenter = (s: PaccoSessionOut): boolean => {
+        if (!args.testCenterName && !args.testCenterId) return true;
+        if (
+          s.time === null &&
+          s.testCenterId === null &&
+          s.testCenterName === null
+        ) {
+          return true;
+        }
+        if (
+          args.testCenterId &&
+          s.testCenterId !== null &&
+          s.testCenterId !== args.testCenterId
+        ) {
+          return false;
+        }
+        if (
+          args.testCenterName &&
+          s.testCenterName !== null &&
+          s.testCenterName.toLowerCase() !== args.testCenterName.toLowerCase()
+        ) {
+          return false;
+        }
+        if (args.testCenterName && s.testCenterName === null) return false;
+        if (args.testCenterId && s.testCenterId === null) return false;
+        return true;
+      };
+
       // Prometric flow (live site for non-targeted countries): sites
       // for the day, then that day's slots, merged by site_id.
       if (targeted !== true) {
@@ -5659,6 +5833,7 @@ export const Actions = {
               const site =
                 sitesById.get(paccStr(slot.site_id) ?? "") ?? null;
               const normalized = paccoSlotToSession(slot, site);
+              if (!matchesChosenCenter(normalized)) continue;
               // Cache the merged slot like an exam session (best effort).
               try {
                 await paccoSaveSession(
@@ -5733,7 +5908,7 @@ export const Actions = {
           // Cache failures must not block the live list.
         }
         const mapped = paccoSessionToOut(s);
-        if (mapped) out.push(mapped);
+        if (mapped && matchesChosenCenter(mapped)) out.push(mapped);
       }
       // Fallback detection: if the country lookup failed or lied and
       // every session came back as a placeholder (no time, no center),
@@ -6004,6 +6179,11 @@ export const Actions = {
       startAt: z.string().nullable().optional(),
       countryId: z.number().int().nullable().optional(),
       testCenterName: z.string().nullable().optional(),
+      // The chosen test center (from paccoBookingCenters): saved with
+      // the booking when the reservation response carries no center
+      // of its own.
+      testCenterAddress: z.string().nullable().optional(),
+      testCenterCity: z.string().nullable().optional(),
       availableSeats: z.number().nullable().optional(),
       // Load balancer: the id of the session assigned by
       // paccoBookingAssignSession (the real session). The POST must
@@ -6178,8 +6358,10 @@ export const Actions = {
               details.testCenterName ??
               args.testCenterName ??
               "No Name Found",
-            testCenterAddress: details.testCenterAddress,
-            testCenterCity: details.testCenterCity,
+            testCenterAddress:
+              details.testCenterAddress || args.testCenterAddress || "",
+            testCenterCity:
+              details.testCenterCity || args.testCenterCity || args.city,
             examTime: details.startAt,
             // The reservation response's session often carries no seat
             // count (it defaults to 0 there) — prefer the count the
