@@ -62,25 +62,25 @@ function initial(name: string) {
   return (name.trim()[0] ?? "?").toUpperCase();
 }
 
-// Qiwa OTP: Sign in tries the PACCO login system first
-// (server/src/actions.ts, paccoQiwaLogin — POST /sessions/login on
-// svp-international-api.pacc.sa, Pacco's way: no fe_app, no
-// recaptcha_response), which is the step that sends the OTP to the
-// candidate's email and, on verify, saves the credential (token +
-// encrypted password) on the server for the Labor Listing. If Pacco
-// does not send a code, Qiwa's OWN login API (qiwaRealLogin) is tried
-// next — the operator solves Qiwa's real Google reCAPTCHA manually on
-// VEO (QiwaRecaptcha, Qiwa's sitekey) and the token goes with the login
-// as recaptcha_response when it solves. Sign in is never blocked on the
-// captcha: Google only allows Qiwa's sitekey on Qiwa's own domain, so
-// the widget fails to load on VEO and the login tries without a token
-// instead. If Qiwa then demands a reCAPTCHA, or the real API does not
-// send a code, the SVP panel API (qiwaSvpLogin, POST /svp-login) is
-// tried as fallback — and if that answers 401 for a real Qiwa labor
-// account it does not know, the manual-OTP fallback opens the OTP step
-// for a code the operator got from the real Qiwa site instead. The
-// "Send OTP via Qiwa" / "I already have the code" buttons are always
-// visible under the login form, so the operator is never stuck.
+// Qiwa OTP: Sign in tries the REAL SVPI login FIRST — exactly like the
+// main SVPI site (https://svp-international.qiwa.sa): POST /sessions/login
+// on svp-international-api.pacc.sa with the same id/pass the candidate
+// signed up with on the real site (qiwaRealLogin, fe_app: "legislator"),
+// which sends the OTP to the candidate's email and, on verify, saves the
+// credential (token + encrypted password) on the server for the Labor
+// Listing. A 401 from the real API does NOT stop the chain — the Pacco
+// login (paccoQiwaLogin, POST /sessions/login Pacco's way: no fe_app, no
+// recaptcha_response) is tried next, then the SVP panel API (qiwaSvpLogin,
+// POST /svp-login). Only when every path has failed is an error shown,
+// saying which logins were checked. The operator's reCAPTCHA token
+// (solved manually on VEO) goes with the real login as recaptcha_response
+// when it solves; Sign in is never blocked on the captcha — Google only
+// allows Qiwa's sitekey on Qiwa's own domain, so the widget fails to load
+// on VEO and the login tries without a token instead. If Qiwa then
+// demands a reCAPTCHA, the operator is told to get the code from the
+// real Qiwa site instead. The "Send OTP via Qiwa" / "I already have the
+// code" buttons are always visible under the login form, so the operator
+// is never stuck.
 const QIWA_LOGIN_URL =
   "https://svp-international.qiwa.sa/auth/login?role=labor";
 const YOPMAIL_URL = "https://yopmail.com/en/";
@@ -1856,25 +1856,42 @@ function QiwaLoginPanel({
   const mmss = (s: number) =>
     `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 
-  // Pacco sign in first, then Qiwa's own API, then the SVP panel API:
-  // paccoQiwaLogin (POST /sessions/login, Pacco's way — no fe_app, no
-  // recaptcha_response) is the step that sends the OTP and saves the
-  // credential on the server. The operator's reCAPTCHA token (solved
-  // manually on VEO) goes with the real-Qiwa fallback as
-  // recaptcha_response, exactly like Qiwa's own login page. The OTP step
-  // only appears when a code was sent. If Qiwa still demands a reCAPTCHA
-  // (for example the token was rejected), the operator is told to get the
-  // code from the real Qiwa site instead. Any other failure falls through
-  // to the next API below.
-  // Pacco login first: POST /sessions/login through the server, exactly
-  // like Pacco (no fe_app, no recaptcha_response) — that call sends the
-  // OTP and, on verify, saves the credential on the server. A 401 here
-  // means the credentials are wrong (Pacco knows real Qiwa labor
-  // accounts), so stop instead of burning more attempts on the other
-  // APIs. Any other failure falls through to the real Qiwa API, then
-  // the SVP panel API, as before.
+  // Real SVPI login FIRST, exactly like the main SVPI site: the same
+  // id/pass the candidate signed up with on the real site
+  // (qiwaRealLogin, POST /sessions/login, fe_app: "legislator") is the
+  // step that sends the OTP. The operator's reCAPTCHA token (solved
+  // manually on VEO) goes with it as recaptcha_response, exactly like
+  // Qiwa's own login page. The OTP step only appears when a code was
+  // sent. A 401 here does NOT stop the chain — a real SVPI labor account
+  // is tried next through the Pacco login, then the SVP panel API. Only
+  // when every path has failed is the "wrong email or password" error
+  // shown, saying which logins were checked. If Qiwa demands a
+  // reCAPTCHA (for example the token was rejected), the operator is told
+  // to get the code from the real Qiwa site instead.
   const requestOtp = async (): Promise<boolean> => {
     try {
+      const real = await api.qiwaRealLogin({
+        token,
+        email: email.trim(),
+        password,
+        recaptchaToken: captchaToken ?? undefined,
+      });
+      if (real.otpSent) {
+        setRealLogin(true);
+        setPaccoLogin(false);
+        setApiRejected(false);
+        return true;
+      }
+      if (real.recaptchaRequired) {
+        setRealLogin(false);
+        setPaccoLogin(false);
+        setError(real.message);
+        setApiRejected(true);
+        return false;
+      }
+      // Real SVPI login did not send a code — try the Pacco login
+      // (POST /sessions/login Pacco's way: no fe_app, no
+      // recaptcha_response). A 401 here does not stop the chain either.
       const pacco = await api.paccoQiwaLogin({
         token,
         email: email.trim(),
@@ -1886,37 +1903,8 @@ function QiwaLoginPanel({
         setApiRejected(false);
         return true;
       }
-      if (pacco.recaptchaRequired) {
-        setPaccoLogin(false);
-        setError(pacco.message);
-        setApiRejected(true);
-        return false;
-      }
-      if (pacco.status === 401) {
-        setPaccoLogin(false);
-        setError(pacco.message);
-        setApiRejected(true);
-        return false;
-      }
-      const real = await api.qiwaRealLogin({
-        token,
-        email: email.trim(),
-        password,
-        recaptchaToken: captchaToken ?? undefined,
-      });
-      if (real.otpSent) {
-        setRealLogin(true);
-        setApiRejected(false);
-        return true;
-      }
-      if (real.recaptchaRequired) {
-        setRealLogin(false);
-        setError(real.message);
-        setApiRejected(true);
-        return false;
-      }
-      // Qiwa's own API did not send a code (wrong credentials, or
-      // unreachable) — try the SVP panel API as fallback.
+      // Pacco did not send a code either — try the SVP panel API as
+      // the last fallback.
       const r = await api.qiwaSvpLogin({
         token,
         email: email.trim(),
@@ -1924,15 +1912,23 @@ function QiwaLoginPanel({
       });
       if (r.otpSent) {
         setRealLogin(false);
+        setPaccoLogin(false);
         setApiRejected(false);
         return true;
       }
-      setError(r.message);
-      // A 401 does not always mean the credentials are wrong: the SVP
-      // panel API only knows SVP-panel accounts, so a real Qiwa labor
-      // account gets a 401 even though it logs in fine on the real Qiwa
-      // site. Offer the manual-OTP fallback instead of leaving the
-      // operator stuck.
+      // Every login path failed — only now say the login was not
+      // accepted, and say which logins were checked. A 401 does not
+      // always mean the credentials are wrong: the SVP panel API only
+      // knows SVP-panel accounts, so a real Qiwa labor account gets a
+      // 401 even though it logs in fine on the real Qiwa site. Offer
+      // the manual-OTP fallback instead of leaving the operator stuck.
+      if (r.status === 401) {
+        setError(
+          "Qiwa did not accept this login — the real SVPI login, the Pacco login and the panel login were all checked. Get the code from the real Qiwa site, then enter it here.",
+        );
+      } else {
+        setError(r.message);
+      }
       setApiRejected(r.status === 401);
       // The "Send OTP via Qiwa" / "I already have the code" buttons
       // are always visible under the login form, so the operator is
@@ -2160,7 +2156,8 @@ function QiwaLoginPanel({
       return;
     }
     // Pacco login in progress: Pacco has no resend endpoint — a fresh
-    // /sessions/login (requestOtp, Pacco first) sends a new code.
+    // /sessions/login (requestOtp, real SVPI login first) sends a new
+    // code.
     if (paccoLogin) {
       setBusy(true);
       try {
@@ -2338,9 +2335,10 @@ function QiwaLoginPanel({
           {apiRejected ? (
             <div className="rounded-xl bg-sky-50 px-3 py-3">
               <p className="text-sm font-bold text-[var(--accent)]">
-                This account logs in on the real Qiwa site, but the SVP
-                server does not know it, so it could not send a code. Get
-                the code from the real Qiwa site, then enter it here.
+                Qiwa did not accept this login here — the real SVPI login
+                and the panel login were both checked. This account may
+                still log in on the real Qiwa site, so get the code from
+                there, then enter it here.
               </p>
               <div className="mt-3 flex flex-wrap items-center gap-3">
                 <PrimaryButton type="button" onClick={openQiwaLogin}>
@@ -3166,6 +3164,12 @@ function QiwaHomeClone({ token }: { token: string }) {
   // then verified with POST /sessions/otp and resent with
   // POST /sessions/resend_otp.
   const [realLogin, setRealLogin] = useState(false);
+  // Pacco login: true when the OTP page was opened by the Pacco login
+  // (paccoQiwaLogin — POST /sessions/login with no fe_app and no
+  // recaptcha_response, exactly like Pacco). The code is then verified
+  // with paccoQiwaOtp, which saves the credential (token + encrypted
+  // password) on the server.
+  const [paccoLogin, setPaccoLogin] = useState(false);
   const [dashTab, setDashTab] = useState<"dashboard" | "transactions">(
     "dashboard",
   );
@@ -3246,15 +3250,19 @@ function QiwaHomeClone({ token }: { token: string }) {
     setPage("register");
   };
 
-  // Real sign in, Qiwa's own API first: POST /sessions/login through
-  // the server is the step that sends the OTP to the email — and unlike
-  // the SVP panel API, Qiwa's own API knows real Qiwa labor accounts.
-  // The operator's reCAPTCHA token (solved manually on VEO) goes with
-  // it as recaptcha_response, exactly like Qiwa's own login page. The
-  // OTP page only appears when a code was sent. If Qiwa still demands
-  // a reCAPTCHA (for example the token was rejected), the operator is
-  // told to get the code from the real Qiwa site instead. Any other
-  // failure falls through to the SVP panel API below.
+  // Real sign in, Qiwa's own API first — exactly like the main SVPI
+  // site: POST /sessions/login through the server is the step that sends
+  // the OTP to the email, with the same id/pass the candidate signed up
+  // with on the real site — and unlike the SVP panel API, Qiwa's own API
+  // knows real Qiwa labor accounts. A 401 here does NOT stop the chain:
+  // the Pacco login is tried next, then the SVP panel API. Only when
+  // every path has failed is an error shown, saying which logins were
+  // checked. The operator's reCAPTCHA token (solved manually on VEO)
+  // goes with it as recaptcha_response, exactly like Qiwa's own login
+  // page. The OTP page only appears when a code was sent. If Qiwa still
+  // demands a reCAPTCHA (for example the token was rejected), the
+  // operator is told to get the code from the real Qiwa site instead.
+  // Any other failure falls through to the next API below.
   const requestOtp = async (): Promise<boolean> => {
     try {
       const real = await api.qiwaRealLogin({
@@ -3266,17 +3274,33 @@ function QiwaHomeClone({ token }: { token: string }) {
       });
       if (real.otpSent) {
         setRealLogin(true);
+        setPaccoLogin(false);
         setApiRejected(false);
         return true;
       }
       if (real.recaptchaRequired) {
         setRealLogin(false);
+        setPaccoLogin(false);
         setError(real.message);
         setApiRejected(true);
         return false;
       }
-      // Qiwa's own API did not send a code (wrong credentials, or
-      // unreachable) — try the SVP panel API as fallback.
+      // Real SVPI login did not send a code — try the Pacco login
+      // (POST /sessions/login Pacco's way). A 401 here does not stop
+      // the chain either.
+      const pacco = await api.paccoQiwaLogin({
+        token,
+        email: email.trim(),
+        password,
+      });
+      if (pacco.otpSent) {
+        setPaccoLogin(true);
+        setRealLogin(false);
+        setApiRejected(false);
+        return true;
+      }
+      // Pacco did not send a code either — try the SVP panel API as
+      // the last fallback.
       const r = await api.qiwaSvpLogin({
         token,
         email: email.trim(),
@@ -3284,10 +3308,19 @@ function QiwaHomeClone({ token }: { token: string }) {
       });
       if (r.otpSent) {
         setRealLogin(false);
+        setPaccoLogin(false);
         setApiRejected(false);
         return true;
       }
-      setError(r.message);
+      // Every login path failed — only now say the login was not
+      // accepted, and say which logins were checked.
+      if (r.status === 401) {
+        setError(
+          "Qiwa did not accept this login — the real SVPI login, the Pacco login and the panel login were all checked. Get the code from the real Qiwa site, then enter it here.",
+        );
+      } else {
+        setError(r.message);
+      }
       setApiRejected(r.status === 401);
       // The "Send OTP via Qiwa" / "I already have the code" buttons
       // are always visible under the login form, so the operator is
@@ -3312,6 +3345,7 @@ function QiwaHomeClone({ token }: { token: string }) {
     setResendCooldown(0);
     setManualOtp(true);
     setRealLogin(false);
+    setPaccoLogin(false);
     setError(null);
     setPage("otp");
   };
@@ -3322,6 +3356,7 @@ function QiwaHomeClone({ token }: { token: string }) {
     setApiRejected(false);
     setManualOtp(false);
     setRealLogin(false);
+    setPaccoLogin(false);
     if (!emailValid) {
       setError("Enter the candidate's Qiwa email address.");
       return;
@@ -3391,6 +3426,23 @@ function QiwaHomeClone({ token }: { token: string }) {
     }
     setBusy(true);
     try {
+      // Pacco login in progress: verify the code with paccoQiwaOtp
+      // (POST /sessions/otp, Pacco's way). On success the credential
+      // is saved on the server so it can be used for booking.
+      if (paccoLogin) {
+        const r = await api.paccoQiwaOtp({
+          token,
+          email: email.trim(),
+          otp: otp.trim(),
+        });
+        if (!r.loggedIn) {
+          setError(r.message);
+          return;
+        }
+        if (r.passport) setPassportNo(r.passport);
+        setPage("dashboard");
+        return;
+      }
       // Real Qiwa login in progress: verify the code with Qiwa's own
       // API (POST /sessions/otp). SVP-panel login: verify with the SVP
       // server instead.
@@ -3447,6 +3499,23 @@ function QiwaHomeClone({ token }: { token: string }) {
       setError(null);
       return;
     }
+    // Pacco login in progress: Pacco has no resend endpoint — a fresh
+    // /sessions/login (requestOtp, real SVPI login first) sends a new
+    // code.
+    if (paccoLogin) {
+      setBusy(true);
+      try {
+        const sent = await requestOtp();
+        if (!sent) return;
+        setOtp("");
+        setSecondsLeft(120);
+        setResendCooldown(60);
+        setError(null);
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
     // Real Qiwa login in progress: ask Qiwa for a new code directly.
     // The reCAPTCHA token is sent again if the operator solved the
     // check here (it is short-lived, so it may already be spent).
@@ -3496,6 +3565,7 @@ function QiwaHomeClone({ token }: { token: string }) {
     setError(null);
     setManualOtp(false);
     setRealLogin(false);
+    setPaccoLogin(false);
     setApiRejected(false);
     setDashTab("dashboard");
     setBookingsTab("bookings");
@@ -3521,9 +3591,9 @@ function QiwaHomeClone({ token }: { token: string }) {
       <p className="bg-sky-50 px-4 py-2 text-sm font-semibold text-[var(--accent)]">
         Qiwa home clone — a copy of svp-international.qiwa.sa/home with its
         Sign In option. Sign in now really triggers the OTP through Qiwa's
-        own API first (SVP panel as fallback) — the code is sent to the
-        email. reCAPTCHA is a real Google check solved manually here, on
-        this page.
+        own API first, exactly like the real SVPI site (Pacco login, then
+        SVP panel as fallback) — the code is sent to the email. reCAPTCHA
+        is a real Google check solved manually here, on this page.
       </p>
 
       {/* teal header, as on the real Qiwa home */}
