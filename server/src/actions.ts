@@ -1494,6 +1494,84 @@ async function paccoFetchSessions(
   return all;
 }
 
+// Dates the live site shows: GET /individual_labor_space/
+// exam_sessions/available_dates (BookingAppointment
+// fetchAvailableDatesForCity). The live call sends category_id,
+// country_id, start_at_date_from (today, UTC), available_seats
+// "greater_than::0" and status "scheduled", per_page 1000, and reads
+// the `available_dates` array — each item is session-shaped and
+// carries test_center.city plus start_date_in_tc_time_zone /
+// start_at_in_tc_time_zone. Capped at 3 pages.
+async function paccoFetchAvailableDates(
+  token: string,
+  params: Record<string, string | number>,
+): Promise<PaccObj[]> {
+  const all: PaccObj[] = [];
+  let page = 1;
+  while (page <= 3) {
+    const qs = new URLSearchParams({
+      ...Object.fromEntries(
+        Object.entries(params).map(([k, v]) => [k, String(v)]),
+      ),
+      per_page: "1000",
+      page: String(page),
+    }).toString();
+    const r = await paccoCallApi(
+      "GET",
+      `/individual_labor_space/exam_sessions/available_dates?${qs}`,
+      null,
+      token,
+    );
+    if (r.status < 200 || r.status >= 300) {
+      if (all.length > 0) break;
+      throw new Error(
+        r.status === 401 || r.status === 403
+          ? "This Qiwa token is expired — reboot the credential for a fresh code."
+          : `Qiwa answered ${r.status}. ${paccBookingMessage(r.data)}`,
+      );
+    }
+    const dates = paccArr(paccObj(r.data)?.available_dates);
+    for (const d of dates) {
+      const o = paccObj(d);
+      if (o) all.push(o);
+    }
+    if (dates.length < 1000) break;
+    page++;
+  }
+  return all;
+}
+
+// Cities the live site shows: GET /individual_labor_space/
+// test_centers/cities (BookingAppointment getCitiesList, store adds
+// per_page 10000). Returns {cities: [{city, country_id, ...}]} — the
+// country_id is what the available_dates call needs next.
+async function paccoFetchCities(
+  token: string,
+  categoryId: number,
+): Promise<PaccObj[]> {
+  const r = await paccoCallApi(
+    "GET",
+    `/individual_labor_space/test_centers/cities?category_id=${categoryId}&per_page=10000&page=1`,
+    null,
+    token,
+  );
+  if (r.status < 200 || r.status >= 300) {
+    throw new Error(
+      r.status === 401 || r.status === 403
+        ? "This Qiwa token is expired — reboot the credential for a fresh code."
+        : `Qiwa answered ${r.status}. ${paccBookingMessage(r.data)}`,
+    );
+  }
+  const data = paccObj(r.data);
+  const list = paccArr(data?.cities ?? data?.data);
+  const out: PaccObj[] = [];
+  for (const c of list) {
+    const o = paccObj(c);
+    if (o) out.push(o);
+  }
+  return out;
+}
+
 // Paginated GET of /individual_labor_space/occupations, like Pacco's
 // getOccupations (per_page 100, pagination block, up to 100 pages).
 // Capped at 20 pages (2,000 occupations).
@@ -1541,24 +1619,51 @@ async function paccoFetchOccupations(token: string): Promise<PaccObj[]> {
 }
 
 // Session date: browser TZ first, then test-center TZ, then start_at
-// (Pacco getAvailableDates, line 777-781).
+// (Pacco getAvailableDates, line 777-781; the live site also reads
+// start_date / exam_date / date on the available_dates items).
 function paccoSessionDate(s: PaccObj): string | null {
   return (
     paccStr(s.start_date_in_browser_time_zone) ??
     paccStr(s.start_date_in_tc_time_zone) ??
+    paccStr(s.start_date) ??
+    paccStr(s.exam_date) ??
     paccStr(s.test_date) ??
+    paccStr(s.date) ??
     paccStr(s.start_at)?.slice(0, 10) ??
     null
   );
 }
 
 // "10:00 AM" style time for display + the exam_sessions.time column.
+// The live site reads the explicit start_time fields first (Pacco's
+// getSessionsList), then falls back to the start_at datetimes.
 function paccoSessionTime(s: PaccObj): string | null {
+  const explicit =
+    paccStr(s.start_time_in_browser_time_zone) ??
+    paccStr(s.start_time_in_tc_time_zone) ??
+    paccStr(s.start_time) ??
+    paccStr(s.test_time) ??
+    paccStr(s.exam_time) ??
+    paccStr(s.time);
+  if (explicit) {
+    // A bare "14:00" time has no date part, so new Date() cannot parse
+    // it — anchor it to a dummy day first (the live site formats the
+    // same value to 12-hour with strtotime).
+    const d = /^(\d{1,2}):(\d{2})(?::\d{2})?$/.test(explicit)
+      ? new Date(`2000-01-01T${explicit}`)
+      : new Date(explicit);
+    if (!Number.isNaN(d.getTime())) {
+      return d.toLocaleTimeString("en-US", {
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+    }
+    return explicit;
+  }
   const at =
     paccStr(s.start_at_in_tc_time_zone) ??
     paccStr(s.start_at_in_browser_time_zone) ??
-    paccStr(s.start_at) ??
-    paccStr(s.test_time);
+    paccStr(s.start_at);
   if (!at) return null;
   const d = new Date(at);
   if (Number.isNaN(d.getTime())) return at;
@@ -1587,38 +1692,57 @@ function paccoTestCenterOf(v: PaccObj): PaccObj | null {
   );
 }
 
-// Upsert one occupation by PACC id; returns the local row id (or null).
-async function paccoUpsertOccupation(
-  db: Db,
-  occ: PaccObj,
-): Promise<number | null> {
-  const id = paccNum(occ.id);
-  const name =
-    paccStr(occ.name) ??
-    paccStr(occ.english_name) ??
-    paccStr(occ.arabic_name);
-  if (id === null || !name) return null;
-  const paccId = String(id);
-  const categoryId = paccNum(occ.category_id);
-  const existing = await db
-    .select()
-    .from(schema.occupations)
-    .where(eq(schema.occupations.paccId, paccId))
-    .limit(1);
-  if (existing[0]) {
-    await db
-      .update(schema.occupations)
-      .set({ name, categoryId })
-      .where(eq(schema.occupations.id, existing[0].id));
-    return existing[0].id;
+// A test-center address can be a plain string (Pacco) or an object
+// (the live site's Prometric-style centers: {formattedAddress,
+// locality, ...}). Returns a display string or null.
+function paccoTestCenterAddress(tc: PaccObj): string | null {
+  const a = tc.address;
+  if (typeof a === "string" && a.length > 0) return a;
+  const o = paccObj(a);
+  if (o) {
+    return (
+      paccStr(o.formattedAddress) ??
+      paccStr(o.formatted_address) ??
+      paccStr(o.locality) ??
+      paccStr(o.address_line) ??
+      null
+    );
   }
-  await db.insert(schema.occupations).values({ paccId, name, categoryId });
-  const row = await db
-    .select()
-    .from(schema.occupations)
-    .where(eq(schema.occupations.paccId, paccId))
-    .limit(1);
-  return row[0]?.id ?? null;
+  return paccStr(tc.address_line);
+}
+
+// Merged test-center info for one session: the nested test_center
+// object first, then the flat test_center_* fields the live API also
+// puts on the session itself (Pacco's getSessionsList reads
+// $session['test_center_id'] the same way). Never invents a center.
+function paccoSessionTestCenter(s: PaccObj): {
+  id: string | null;
+  name: string | null;
+  address: string | null;
+  city: string | null;
+} {
+  const tc = paccoTestCenterOf(s);
+  return {
+    id:
+      (tc ? (paccStr(tc.test_center_id) ?? paccStr(tc.id)) : null) ??
+      paccStr(s.test_center_id),
+    name:
+      (tc ? (paccStr(tc.name) ?? paccStr(tc.test_center_name)) : null) ??
+      paccStr(s.test_center_name),
+    address:
+      (tc ? paccoTestCenterAddress(tc) : null) ??
+      paccStr(s.test_center_address),
+    city:
+      (tc ? (paccStr(tc.city) ?? paccStr(tc.test_center_city)) : null) ??
+      paccStr(s.test_center_city),
+  };
+}
+
+// Available seats: the live API filters on `available_seats` and
+// Pacco reads `available_seats` then `seats`. Null when the API gives
+// neither — the client shows "—" instead of inventing 0.
+function paccoAvailableSeats(s: PaccObj): number | null {
+  return paccNum(s.available_seats) ?? paccNum(s.seats) ?? null;
 }
 
 // Upsert one test center by its PACC center id; returns local row id.
@@ -1629,7 +1753,7 @@ async function paccoUpsertTestCenter(
   const centerId = paccStr(tc.test_center_id) ?? paccStr(tc.id);
   const name = paccStr(tc.name) ?? paccStr(tc.test_center_name);
   if (!centerId || !name) return null;
-  const address = paccStr(tc.address) ?? "";
+  const address = paccoTestCenterAddress(tc) ?? "";
   const city =
     paccStr(tc.city) ?? paccStr(tc.test_center_city) ?? "";
   const latitude = paccNum(tc.latitude);
@@ -1676,9 +1800,9 @@ async function paccoSaveSession(
     testCenterId = await paccoUpsertTestCenter(db, tc);
     testCenterName = paccStr(tc.name) ?? paccStr(tc.test_center_name);
   }
-  const city = tc
-    ? (paccStr(tc.city) ?? paccStr(tc.test_center_city))
-    : null;
+  const merged = paccoSessionTestCenter(s);
+  if (testCenterName === null) testCenterName = merged.name;
+  const city = merged.city;
   const existing = await db
     .select()
     .from(schema.examSessions)
@@ -1694,7 +1818,7 @@ async function paccoSaveSession(
     date: paccoSessionDate(s),
     time: paccoSessionTime(s),
     language: languageCode,
-    availableSeats: paccNum(s.available_seats),
+    availableSeats: paccoAvailableSeats(s),
   };
   if (existing[0]) {
     await db
@@ -1825,7 +1949,7 @@ function paccoReservationDetails(
     paccStr(tc.test_center_id) ?? paccStr(tc.id) ?? null;
   const testCenterName =
     paccStr(tc.name) ?? paccStr(tc.test_center_name) ?? null;
-  const testCenterAddress = paccStr(tc.address) ?? "";
+  const testCenterAddress = paccoTestCenterAddress(tc) ?? "";
   const testCenterCity =
     paccStr(tc.city) ?? paccStr(tc.test_center_city) ?? fallbackCity;
   const startAt = paccoSessionStartAt(examSession);
@@ -1836,7 +1960,7 @@ function paccoReservationDetails(
     testCenterCity,
     startAt,
     time: paccoSessionTime(examSession),
-    availableSeats: paccNum(examSession.available_seats) ?? 0,
+    availableSeats: paccoAvailableSeats(examSession) ?? 0,
     verificationCode: paccStr(examSession.verification_code),
     paid: full.paid === true,
     reservationStatus:
@@ -2564,7 +2688,10 @@ export const Actions = {
     request: z.object({
       token: tokenArg,
       email: z.string().trim().min(1).max(200),
-      password: z.string().min(1).max(200),
+      password: z
+        .string()
+        .min(1, "Enter your Qiwa password first — the code can only be checked together with the password.")
+        .max(200),
       otp: z.string().trim().min(1).max(12),
     }),
     response: z.object({
@@ -4706,7 +4833,7 @@ export const Actions = {
   // ---------- exam booking flow (Pacco) ----------
   paccoBookingOccupations: defineAction({
     description:
-      "Live occupations from Qiwa (GET /individual_labor_space/occupations, like Pacco's getOccupations). Caches them in the occupations table and returns them sorted A–Z with their PACC id and category id.",
+      "Live occupations from Qiwa (GET /individual_labor_space/occupations, like the live site's getOccupationsListForLabor). The live site first reads pagination.count, then fetches everything in one call with per_page=count — VEO does the same, and caches the result in the occupations table for 24 hours (like Pacco's 24h cache), so Exam Booking does not re-fetch slow PACC pages on every visit. Returns them sorted A–Z with their PACC id and category id.",
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
@@ -4723,8 +4850,79 @@ export const Actions = {
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
       const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
-      const raw = await paccoFetchOccupations(cred.token as string);
       const db = ctx.db<typeof schema>();
+      // 24h local cache (Pacco caches occupations for 86400s): if the
+      // table was refreshed recently, answer from it and skip PACC.
+      const cached = await db.select().from(schema.occupations);
+      const freshAt = Date.now() - 24 * 60 * 60 * 1000;
+      const fresh = cached.filter(
+        (r) => r.updatedAt && r.updatedAt.getTime() >= freshAt,
+      );
+      if (cached.length > 0 && fresh.length === cached.length) {
+        const out = cached
+          .filter((r) => r.paccId && r.name)
+          .map((r) => ({
+            id: r.paccId as string,
+            name: r.name,
+            categoryId: r.categoryId,
+          }));
+        out.sort((a, b) =>
+          a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
+        );
+        if (out.length > 0) return { occupations: out };
+      }
+      // Live site pattern: read pagination.count first, then one fetch
+      // with per_page=count (instead of paging 100 at a time).
+      let raw: PaccObj[];
+      const countRes = await paccoCallApi(
+        "GET",
+        "/individual_labor_space/occupations?per_page=1&page=1",
+        null,
+        cred.token as string,
+      );
+      const count = paccNum(
+        paccObj(paccObj(countRes.data)?.pagination)?.count,
+      );
+      if (
+        countRes.status >= 200 &&
+        countRes.status < 300 &&
+        count !== null &&
+        count > 0 &&
+        count <= 2000
+      ) {
+        const one = await paccoCallApi(
+          "GET",
+          `/individual_labor_space/occupations?per_page=${count}&page=1`,
+          null,
+          cred.token as string,
+        );
+        if (one.status < 200 || one.status >= 300) {
+          throw new Error(
+            one.status === 401 || one.status === 403
+              ? "This Qiwa token is expired — reboot the credential for a fresh code."
+              : `Qiwa answered ${one.status}. ${paccBookingMessage(one.data)}`,
+          );
+        }
+        const data = paccObj(one.data);
+        raw = paccArr(
+          data?.occupations ?? paccObj(data?.data)?.occupations ?? data?.data,
+        )
+          .map((o) => paccObj(o))
+          .filter((o): o is PaccObj => o !== null);
+      } else {
+        // No usable count — fall back to the paged fetch.
+        raw = await paccoFetchOccupations(cred.token as string);
+      }
+      // Batch upsert: one read of the existing rows, then insert/update
+      // per row (the old code did 3 queries per occupation, which is
+      // what made the list crawl on slow PACC responses).
+      const existing = await db.select().from(schema.occupations);
+      const byPacc = new Map(
+        existing
+          .filter((r) => r.paccId)
+          .map((r) => [r.paccId as string, r]),
+      );
+      const now = new Date();
       const seen = new Set<string>();
       const out: { id: string; name: string; categoryId: number | null }[] =
         [];
@@ -4738,12 +4936,19 @@ export const Actions = {
         const key = String(id);
         if (seen.has(key)) continue;
         seen.add(key);
-        await paccoUpsertOccupation(db, occ);
-        out.push({
-          id: key,
-          name,
-          categoryId: paccNum(occ.category_id),
-        });
+        const categoryId = paccNum(occ.category_id);
+        const row = byPacc.get(key);
+        if (row) {
+          await db
+            .update(schema.occupations)
+            .set({ name, categoryId, updatedAt: now })
+            .where(eq(schema.occupations.id, row.id));
+        } else {
+          await db
+            .insert(schema.occupations)
+            .values({ paccId: key, name, categoryId, updatedAt: now });
+        }
+        out.push({ id: key, name, categoryId });
       }
       out.sort((a, b) =>
         a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
@@ -4754,50 +4959,113 @@ export const Actions = {
 
   paccoBookingCities: defineAction({
     description:
-      "Cities with sessions for one occupation (derived from GET /individual_labor_space/exam_sessions?category_id, like Pacco's getCities).",
+      "Cities with test centers for one occupation, from the live site's own endpoint GET /individual_labor_space/test_centers/cities (BookingAppointment getCitiesList, category_id, per_page 10000). Each city carries its country_id, which the available_dates call needs next. Falls back to deriving cities from exam_sessions (the old Pacco way) only if the cities endpoint answers empty.",
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
       categoryId: z.number().int(),
     }),
-    response: z.object({ cities: z.array(z.string()) }),
+    response: z.object({
+      cities: z.array(
+        z.object({
+          city: z.string(),
+          countryId: z.number().nullable(),
+        }),
+      ),
+    }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
       const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
-      const sessions = await paccoFetchSessions(cred.token as string, {
-        category_id: args.categoryId,
-      });
-      const cities = new Set<string>();
-      for (const s of sessions) {
-        const tc = paccoTestCenterOf(s);
-        const city = tc ? paccStr(tc.city) ?? paccStr(tc.test_center_city) : null;
-        if (city) cities.add(city);
+      let raw: PaccObj[] = [];
+      try {
+        raw = await paccoFetchCities(cred.token as string, args.categoryId);
+      } catch {
+        raw = [];
       }
-      return { cities: [...cities].sort((a, b) => a.localeCompare(b)) };
+      const byCity = new Map<string, number | null>();
+      for (const c of raw) {
+        const city = paccStr(c.city);
+        if (!city) continue;
+        if (!byCity.has(city)) byCity.set(city, paccNum(c.country_id));
+      }
+      if (byCity.size === 0) {
+        // Fallback: derive from sessions like Pacco's getCities.
+        const sessions = await paccoFetchSessions(cred.token as string, {
+          category_id: args.categoryId,
+        });
+        for (const s of sessions) {
+          const tc = paccoTestCenterOf(s);
+          const city = tc
+            ? (paccStr(tc.city) ?? paccStr(tc.test_center_city))
+            : null;
+          if (city && !byCity.has(city)) byCity.set(city, null);
+        }
+      }
+      const cities = [...byCity.entries()]
+        .map(([city, countryId]) => ({ city, countryId }))
+        .sort((a, b) => a.city.localeCompare(b.city));
+      return { cities };
     },
   }),
 
   paccoBookingDates: defineAction({
     description:
-      "Available dates for one occupation + city (derived from GET /individual_labor_space/exam_sessions?category_id&city, like Pacco's getAvailableDates).",
+      "Available dates for one occupation + city, from the live site's own endpoint GET /individual_labor_space/exam_sessions/available_dates (BookingAppointment fetchAvailableDatesForCity: category_id, country_id, start_at_date_from today, available_seats greater_than::0, status scheduled). Dates come from the available_dates items filtered to this city, so only dates with seats show. Falls back to deriving dates from exam_sessions only if available_dates answers empty.",
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
       categoryId: z.number().int(),
       city: z.string().trim().min(1).max(100),
+      countryId: z.number().int().nullable().optional(),
     }),
     response: z.object({ dates: z.array(z.string()) }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
       const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
-      const sessions = await paccoFetchSessions(cred.token as string, {
+      const today = new Date().toISOString().slice(0, 10);
+      const params: Record<string, string | number> = {
         category_id: args.categoryId,
-        city: args.city,
-      });
-      const dates = new Set<string>();
-      for (const s of sessions) {
-        const d = paccoSessionDate(s);
-        if (d) dates.add(d);
+        start_at_date_from: today,
+        available_seats: "greater_than::0",
+        status: "scheduled",
+      };
+      if (args.countryId !== null && args.countryId !== undefined) {
+        params.country_id = args.countryId;
+      }
+      let dates = new Set<string>();
+      try {
+        const items = await paccoFetchAvailableDates(
+          cred.token as string,
+          params,
+        );
+        for (const item of items) {
+          const tc = paccoTestCenterOf(item);
+          const itemCity = tc
+            ? (paccStr(tc.city) ?? paccStr(tc.test_center_city))
+            : null;
+          if (itemCity !== null && itemCity !== args.city) continue;
+          // The live site reads start_date_in_tc_time_zone (or
+          // start_at_in_tc_time_zone with a load balancer) off the
+          // available_dates item.
+          const d =
+            paccStr(item.start_date_in_tc_time_zone) ??
+            paccStr(item.start_at_in_tc_time_zone) ??
+            paccoSessionDate(item);
+          if (d) dates.add(d.slice(0, 10));
+        }
+      } catch {
+        dates = new Set<string>();
+      }
+      if (dates.size === 0) {
+        // Fallback: derive from sessions like Pacco's getAvailableDates.
+        const sessions = await paccoFetchSessions(cred.token as string, {
+          category_id: args.categoryId,
+          city: args.city,
+        });
+        for (const s of sessions) {
+          const d = paccoSessionDate(s);
+          if (d) dates.add(d);
+        }
       }
       return { dates: [...dates].sort() };
     },
@@ -4805,7 +5073,7 @@ export const Actions = {
 
   paccoBookingSessions: defineAction({
     description:
-      "Sessions for one occupation + city + date (GET /individual_labor_space/exam_sessions?category_id&city&exam_date, like Pacco's getSessions). Each session shows its time, test center and available seats, and is cached in exam_sessions / test_centers.",
+      "Sessions for one occupation + city + date (GET /individual_labor_space/exam_sessions, like the live site's getSessions: category_id, city, exam_date, available_seats greater_than::0 — only sessions with seats left). Each session shows its time, test center and available seats, and is cached in exam_sessions / test_centers. A session with no seat count from the API reports null seats, never an invented 0.",
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
@@ -4823,7 +5091,7 @@ export const Actions = {
           startAt: z.string().nullable(),
           time: z.string().nullable(),
           date: z.string().nullable(),
-          availableSeats: z.number(),
+          availableSeats: z.number().nullable(),
           testCenterId: z.string().nullable(),
           testCenterName: z.string().nullable(),
           testCenterAddress: z.string().nullable(),
@@ -4838,6 +5106,7 @@ export const Actions = {
         category_id: args.categoryId,
         city: args.city,
         exam_date: args.date,
+        available_seats: "greater_than::0",
       });
       const db = ctx.db<typeof schema>();
       const out: {
@@ -4845,7 +5114,7 @@ export const Actions = {
         startAt: string | null;
         time: string | null;
         date: string | null;
-        availableSeats: number;
+        availableSeats: number | null;
         testCenterId: string | null;
         testCenterName: string | null;
         testCenterAddress: string | null;
@@ -4854,24 +5123,18 @@ export const Actions = {
       for (const s of sessions) {
         const id = paccStr(s.id);
         if (!id) continue;
-        const tc = paccoTestCenterOf(s);
+        const tc = paccoSessionTestCenter(s);
         await paccoSaveSession(db, s, id, null, null, null);
         out.push({
           id,
           startAt: paccoSessionStartAt(s),
           time: paccoSessionTime(s),
           date: paccoSessionDate(s),
-          availableSeats: paccNum(s.available_seats) ?? 0,
-          testCenterId: tc
-            ? (paccStr(tc.test_center_id) ?? paccStr(tc.id))
-            : null,
-          testCenterName: tc
-            ? (paccStr(tc.name) ?? paccStr(tc.test_center_name))
-            : null,
-          testCenterAddress: tc ? paccStr(tc.address) : null,
-          testCenterCity: tc
-            ? (paccStr(tc.city) ?? paccStr(tc.test_center_city))
-            : null,
+          availableSeats: paccoAvailableSeats(s),
+          testCenterId: tc.id,
+          testCenterName: tc.name,
+          testCenterAddress: tc.address,
+          testCenterCity: tc.city,
         });
       }
       out.sort((a, b) => (a.startAt ?? "").localeCompare(b.startAt ?? ""));

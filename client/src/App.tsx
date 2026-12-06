@@ -1948,6 +1948,16 @@ function QiwaLoginPanel({
   // Manual-OTP fallback: open the OTP step without a pending SVP token.
   // The operator already has a code from the real Qiwa site.
   const openManualOtp = () => {
+    // The code is verified together with the password
+    // (paccoQiwaManualOtp) — opening the step with an empty password
+    // used to fail with a raw validation error. Ask for it first, in
+    // plain words.
+    if (password.length === 0) {
+      setError(
+        "Please enter your Qiwa password first — the code can only be checked together with the password.",
+      );
+      return;
+    }
     setOtp("");
     setSecondsLeft(120);
     setResendCooldown(0);
@@ -2008,6 +2018,12 @@ function QiwaLoginPanel({
     // 6-digit code here without calling the server at all, so the
     // Labor Listing stayed empty and booking could not start. A wrong
     // code stays on this step with Qiwa's real error.
+    if (manualOtp && password.length === 0) {
+      setError(
+        "Please enter your Qiwa password first — the code can only be checked together with the password.",
+      );
+      return;
+    }
     if (manualOtp) {
       setBusy(true);
       try {
@@ -3340,6 +3356,16 @@ function QiwaHomeClone({ token }: { token: string }) {
   // Manual-OTP fallback: open the OTP page without a pending SVP token.
   // The operator already has a code from the real Qiwa site.
   const openManualOtp = () => {
+    // The code is verified together with the password
+    // (paccoQiwaManualOtp) — opening the step with an empty password
+    // used to fail with a raw validation error. Ask for it first, in
+    // plain words.
+    if (password.length === 0) {
+      setError(
+        "Please enter your Qiwa password first — the code can only be checked together with the password.",
+      );
+      return;
+    }
     setOtp("");
     setSecondsLeft(120);
     setResendCooldown(0);
@@ -3397,6 +3423,12 @@ function QiwaHomeClone({ token }: { token: string }) {
     // account never appeared in the Labor Listing and booking could
     // not start. A wrong code stays on this page with Qiwa's real
     // error.
+    if (manualOtp && password.length === 0) {
+      setError(
+        "Please enter your Qiwa password first — the code can only be checked together with the password.",
+      );
+      return;
+    }
     if (manualOtp) {
       setBusy(true);
       try {
@@ -6992,6 +7024,9 @@ function ExamBookingView({
     null,
   );
   const [city, setCity] = useState("");
+  // The live site's cities carry their country_id, which the
+  // available_dates call needs — kept alongside the city name.
+  const [cityCountryId, setCityCountryId] = useState<number | null>(null);
   const [language, setLanguage] = useState("");
   const [date, setDate] = useState("");
   const [sessionId, setSessionId] = useState("");
@@ -7028,6 +7063,9 @@ function ExamBookingView({
         credentialId: credentialId as number,
       }),
     enabled: credentialId !== null,
+    // The server caches occupations for 24h; don't refetch on every
+    // mount within a few minutes either.
+    staleTime: 5 * 60 * 1000,
   });
   const cities = useQuery({
     queryKey: ["pacco-booking-cities", token, credentialId, categoryId],
@@ -7057,13 +7095,21 @@ function ExamBookingView({
     }
   }, [languages.data, language]);
   const dates = useQuery({
-    queryKey: ["pacco-booking-dates", token, credentialId, categoryId, city],
+    queryKey: [
+      "pacco-booking-dates",
+      token,
+      credentialId,
+      categoryId,
+      city,
+      cityCountryId,
+    ],
     queryFn: () =>
       api.paccoBookingDates({
         token,
         credentialId: credentialId as number,
         categoryId: categoryId as number,
         city,
+        countryId: cityCountryId,
       }),
     enabled:
       credentialId !== null && categoryId !== null && city !== "",
@@ -7101,6 +7147,7 @@ function ExamBookingView({
   };
   const resetDownstream = () => {
     setCity("");
+    setCityCountryId(null);
     setLanguage("");
     setDate("");
     setSessionId("");
@@ -7303,17 +7350,19 @@ function ExamBookingView({
     "Review",
   ];
   const stepNo =
-    occupation === null
-      ? 2
-      : city === ""
-        ? 3
-        : language === ""
-          ? 4
-          : date === ""
-            ? 5
-            : sessionId === ""
-              ? 6
-              : 7;
+    credentialId === null
+      ? 1
+      : occupation === null
+        ? 2
+        : city === ""
+          ? 3
+          : language === ""
+            ? 4
+            : date === ""
+              ? 5
+              : sessionId === ""
+                ? 6
+                : 7;
 
   return (
     <div>
@@ -7386,7 +7435,12 @@ function ExamBookingView({
                 className={inputCls}
                 value={city}
                 onChange={(e) => {
+                  const picked =
+                    cities.data?.cities.find(
+                      (x) => x.city === e.target.value,
+                    ) ?? null;
                   setCity(e.target.value);
+                  setCityCountryId(picked?.countryId ?? null);
                   setDate("");
                   setSessionId("");
                 }}
@@ -7400,8 +7454,8 @@ function ExamBookingView({
                       : "Select city"}
                 </option>
                 {cities.data?.cities.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
+                  <option key={c.city} value={c.city}>
+                    {c.city}
                   </option>
                 ))}
               </select>
@@ -7488,8 +7542,9 @@ function ExamBookingView({
                   </span>
                   <span className="mt-1 block text-xs font-bold text-[var(--dim)]">
                     {s.testCenterCity ?? city} ·{" "}
-                    {s.availableSeats} seat
-                    {s.availableSeats === 1 ? "" : "s"} available
+                    {s.availableSeats === null
+                      ? "Seats: —"
+                      : `${s.availableSeats} seat${s.availableSeats === 1 ? "" : "s"} available`}
                   </span>
                 </button>
               ))}
@@ -7517,7 +7572,11 @@ function ExamBookingView({
               {selectedSession.testCenterAddress
                 ? `, ${selectedSession.testCenterAddress}`
                 : ""}{" "}
-              · {selectedSession.availableSeats} seats · Language:{" "}
+              ·{" "}
+              {selectedSession.availableSeats === null
+                ? "Seats: —"
+                : `${selectedSession.availableSeats} seats`}{" "}
+              · Language:{" "}
               {language || "—"}
             </p>
             <p className="mt-1 text-xs font-semibold text-[var(--dim)]">

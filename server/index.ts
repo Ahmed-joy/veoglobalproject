@@ -96,8 +96,17 @@ const server = Bun.serve({
         const data = await def.handler(ctx, args as never);
         return Response.json({ data });
       } catch (err) {
+        // Zod validation failures come back as a JSON blob of issues —
+        // show the first issue in plain words instead, never raw JSON.
+        const issues = (err as { issues?: { message?: unknown }[] })
+          ?.issues;
+        const plain =
+          Array.isArray(issues) && issues.length > 0
+            ? String(issues[0]?.message ?? "")
+            : "";
         const message =
-          err instanceof Error ? err.message : "Request failed.";
+          plain ||
+          (err instanceof Error ? err.message : "Request failed.");
         return Response.json({ error: message }, { status: 400 });
       }
     }
