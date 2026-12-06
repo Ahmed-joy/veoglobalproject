@@ -5,7 +5,7 @@
 // price list, Takamol entries, SVP registrations, choice works + claims,
 // payment requests, transactions, cards, notices, activity logs, settings.
 
-import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 const ts = (name: string) =>
   integer(name, { mode: "timestamp_ms" })
@@ -223,4 +223,132 @@ export const paccoPendingLogins = sqliteTable("pacco_pending_logins", {
   passwordEnc: text("password_enc").notNull(),
   expiresAt: integer("expires_at"),
   createdAt: ts("created_at"),
+});
+
+// ---------- Exam booking tables (translated from the Pacco MySQL
+// schema, workspace/pacco-project/pacco-schema.sql, migration 0007) ----------
+//
+// MySQL -> SQLite: BIGINT AUTO_INCREMENT -> INTEGER AUTOINCREMENT,
+// DECIMAL -> REAL, ENUM -> TEXT, DATE -> TEXT (ISO 'YYYY-MM-DD'),
+// TIMESTAMP -> INTEGER epoch ms. Pacco's user_id becomes veo_user_id
+// referencing VEO's users(id); credential_id references
+// qiwa_credentials(id). card_id is a plain nullable integer (no FK):
+// VEO has no Pacco-style card system yet. exam_sessions.test_center_id
+// is likewise plain — Pacco's own schema has no FK on it either.
+
+// Occupations cached from the PACC API. pacc_id holds the PACC
+// occupation id (the source of truth for lookups); category_id groups
+// occupations for cities / languages.
+export const occupations = sqliteTable("occupations", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  paccId: text("pacc_id"),
+  name: text("name").notNull(),
+  categoryId: integer("category_id"),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
+export const occupationCities = sqliteTable("occupation_cities", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  occupationId: integer("occupation_id")
+    .notNull()
+    .references(() => occupations.id),
+  city: text("city").notNull(),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
+export const occupationLanguages = sqliteTable("occupation_languages", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  categoryId: integer("category_id").notNull(),
+  prometricCode: text("prometric_code"),
+  languageName: text("language_name"),
+  languageCode: text("language_code"),
+  isActive: integer("is_active").notNull().default(1),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
+// Test centers cached from the PACC API. Distinct from VEO's own
+// `centers` table (Takamol centers managed by the admin).
+export const testCenters = sqliteTable("test_centers", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  centerId: text("center_id"),
+  name: text("name").notNull(),
+  address: text("address"),
+  city: text("city"),
+  countryCode: text("country_code").notNull().default("BD"),
+  phone: text("phone"),
+  email: text("email"),
+  latitude: real("latitude"),
+  longitude: real("longitude"),
+  isActive: integer("is_active").notNull().default(1),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
+// Exam sessions cached from the PACC API. `session` is the PACC
+// numeric session id (TEXT, like Pacco); `date` is ISO 'YYYY-MM-DD'.
+export const examSessions = sqliteTable("exam_sessions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  session: text("session").notNull(),
+  token: text("token"),
+  testCenterId: integer("test_center_id"),
+  testCenterName: text("test_center_name"),
+  occupationId: text("occupation_id"),
+  city: text("city"),
+  date: text("date"),
+  time: text("time"),
+  language: text("language"),
+  availableSeats: integer("available_seats"),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
+// Exam bookings. booking_id is the reservation id on the PACC side.
+// payment_status: pending | paid | failed | cancelled.
+export const examBookings = sqliteTable("exam_bookings", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  veoUserId: integer("veo_user_id")
+    .notNull()
+    .references(() => users.id),
+  credentialId: integer("credential_id").references(
+    () => qiwaCredentials.id,
+    { onDelete: "set null" },
+  ),
+  bookingId: text("booking_id"),
+  checkoutId: text("checkout_id"),
+  occupation: text("occupation"),
+  city: text("city"),
+  availableDate: text("available_date"),
+  examLanguage: text("exam_language"),
+  examSession: text("exam_session"),
+  testCenterId: text("test_center_id"),
+  testCenterName: text("test_center_name"),
+  testCenterAddress: text("test_center_address"),
+  testCenterCity: text("test_center_city"),
+  examTime: text("exam_time"),
+  availableSeats: integer("available_seats"),
+  verificationCode: text("verification_code"),
+  cardId: integer("card_id"),
+  paymentStatus: text("payment_status").notNull().default("pending"),
+  amount: real("amount"),
+  notes: text("notes"),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
+// Pending reschedule for a reserved booking. status: pending | confirmed.
+export const reschedulePending = sqliteTable("reschedule_pending", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  veoUserId: integer("veo_user_id")
+    .notNull()
+    .references(() => users.id),
+  reservationId: text("reservation_id").notNull(),
+  oldSessionId: text("old_session_id"),
+  newSessionId: text("new_session_id"),
+  languageCode: text("language_code"),
+  status: text("status").notNull().default("pending"),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
 });

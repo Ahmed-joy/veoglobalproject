@@ -3870,4 +3870,195 @@ export const Actions = {
       };
     },
   }),
+  // ---------- Exam booking lookups (Pacco schema, migration 0007) ----------
+  // Read-only lookups over the cached exam data tables. No PACC API
+  // calls, no writes — the booking flow itself is not built yet.
+
+  listOccupations: defineAction({
+    description:
+      "Lists cached occupations (from the PACC API) by name, with their PACC id and category id.",
+    request: z.object({ token: tokenArg }),
+    response: z.object({
+      occupations: z.array(
+        z.object({
+          id: z.number(),
+          paccId: z.string().nullable(),
+          name: z.string(),
+          categoryId: z.number().nullable(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.occupations)
+        .orderBy(schema.occupations.name);
+      return {
+        occupations: rows.map((o) => ({
+          id: o.id,
+          paccId: o.paccId,
+          name: o.name,
+          categoryId: o.categoryId,
+        })),
+      };
+    },
+  }),
+
+  listOccupationCities: defineAction({
+    description:
+      "Lists the cached cities for one occupation (local occupations id).",
+    request: z.object({
+      token: tokenArg,
+      occupationId: z.number().int().positive(),
+    }),
+    response: z.object({
+      cities: z.array(
+        z.object({
+          id: z.number(),
+          occupationId: z.number(),
+          city: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.occupationCities)
+        .where(eq(schema.occupationCities.occupationId, args.occupationId))
+        .orderBy(schema.occupationCities.city);
+      return {
+        cities: rows.map((c) => ({
+          id: c.id,
+          occupationId: c.occupationId,
+          city: c.city,
+        })),
+      };
+    },
+  }),
+
+  listTestCenters: defineAction({
+    description:
+      "Lists cached PACC test centers, optionally filtered by city. Distinct from VEO's own Takamol centers.",
+    request: z.object({
+      token: tokenArg,
+      city: z.string().trim().min(1).max(100).optional(),
+    }),
+    response: z.object({
+      centers: z.array(
+        z.object({
+          id: z.number(),
+          centerId: z.string().nullable(),
+          name: z.string(),
+          address: z.string().nullable(),
+          city: z.string().nullable(),
+          countryCode: z.string(),
+          phone: z.string().nullable(),
+          email: z.string().nullable(),
+          latitude: z.number().nullable(),
+          longitude: z.number().nullable(),
+          isActive: z.boolean(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.testCenters)
+        .where(
+          args.city
+            ? eq(schema.testCenters.city, args.city)
+            : undefined,
+        )
+        .orderBy(schema.testCenters.name);
+      return {
+        centers: rows.map((c) => ({
+          id: c.id,
+          centerId: c.centerId,
+          name: c.name,
+          address: c.address,
+          city: c.city,
+          countryCode: c.countryCode,
+          phone: c.phone,
+          email: c.email,
+          latitude: c.latitude,
+          longitude: c.longitude,
+          isActive: c.isActive === 1,
+        })),
+      };
+    },
+  }),
+
+  listExamSessions: defineAction({
+    description:
+      "Lists cached PACC exam sessions, optionally filtered by occupation id (PACC id), city, date (YYYY-MM-DD) and language.",
+    request: z.object({
+      token: tokenArg,
+      occupationId: z.string().trim().min(1).max(50).optional(),
+      city: z.string().trim().min(1).max(100).optional(),
+      date: z
+        .string()
+        .trim()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD")
+        .optional(),
+      language: z.string().trim().min(1).max(50).optional(),
+    }),
+    response: z.object({
+      sessions: z.array(
+        z.object({
+          id: z.number(),
+          session: z.string(),
+          token: z.string().nullable(),
+          testCenterId: z.number().nullable(),
+          testCenterName: z.string().nullable(),
+          occupationId: z.string().nullable(),
+          city: z.string().nullable(),
+          date: z.string().nullable(),
+          time: z.string().nullable(),
+          language: z.string().nullable(),
+          availableSeats: z.number().nullable(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const conditions = [];
+      if (args.occupationId)
+        conditions.push(
+          eq(schema.examSessions.occupationId, args.occupationId),
+        );
+      if (args.city)
+        conditions.push(eq(schema.examSessions.city, args.city));
+      if (args.date)
+        conditions.push(eq(schema.examSessions.date, args.date));
+      if (args.language)
+        conditions.push(eq(schema.examSessions.language, args.language));
+      const rows = await db
+        .select()
+        .from(schema.examSessions)
+        .where(conditions.length ? and(...conditions) : undefined)
+        .orderBy(schema.examSessions.date, schema.examSessions.time);
+      return {
+        sessions: rows.map((s) => ({
+          id: s.id,
+          session: s.session,
+          token: s.token,
+          testCenterId: s.testCenterId,
+          testCenterName: s.testCenterName,
+          occupationId: s.occupationId,
+          city: s.city,
+          date: s.date,
+          time: s.time,
+          language: s.language,
+          availableSeats: s.availableSeats,
+        })),
+      };
+    },
+  }),
 } satisfies ActionsModule;

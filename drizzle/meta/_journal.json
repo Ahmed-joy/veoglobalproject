@@ -43,6 +43,13 @@
       "when": 1796751600000,
       "tag": "0006_add_qiwa_credentials",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1796545139496,
+      "tag": "0007_add_exam_booking_tables",
+      "breakpoints": true
     }
   ]
 }
