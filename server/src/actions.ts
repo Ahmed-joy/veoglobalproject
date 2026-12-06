@@ -192,6 +192,7 @@ export const AGENT_MENU_KEYS = [
   "tutorial",
   "entry",
   "registration",
+  "examBooking",
   "logs",
   "works",
   "bills",
@@ -742,11 +743,14 @@ async function qiwaCallApi(
   const url = `${QIWA_API_BASE}${path}${sep}locale=en`;
   const headers: Record<string, string> = {
     Accept: "application/json",
-    "Content-Type": "application/json",
     "Cache-Control": "no-cache",
     Pragma: "no-cache",
     "User-Agent": SVP_USER_AGENT,
   };
+  // PACC answers GETs that carry a Content-Type with 529 "something
+  // went wrong" (verified live 2026-12-06: same GET returns a real 401
+  // without it). Pacco's own code sends Content-Type on POSTs only.
+  if (body !== null) headers["Content-Type"] = "application/json";
   if (token) headers.Authorization = `Bearer ${token}`;
   try {
     const res = await fetch(url, {
@@ -944,12 +948,13 @@ async function paccoCallApi(
   const url = `${QIWA_API_BASE}${path}${sep}locale=en`;
   const headers: Record<string, string> = {
     Accept: "application/json",
-    "Content-Type": "application/json",
     "Cache-Control": "no-cache",
     Pragma: "no-cache",
     "User-Agent": SVP_USER_AGENT,
     "x-tenant-name": PACCO_TENANT,
   };
+  // See qiwaCallApi above: Content-Type on a GET makes PACC answer 529.
+  if (body !== null) headers["Content-Type"] = "application/json";
   if (token) headers.Authorization = `Bearer ${token}`;
   // Pacco retries 3x with a 1s gap on connection failures (not on HTTP
   // answers) — same here, so a dropped connection does not fail a login.
@@ -1352,6 +1357,492 @@ async function paccoDakBoxOtp(email: string): Promise<string | null> {
     }
   }
   return null;
+}
+
+// ---------- exam booking flow (Pacco) ----------
+//
+// Ports Pacco's Client/ExamBookingController + ReservedExamBookingController
+// (workspace/pacco-project/app/Http/Controllers/Client/) into VEO.
+// Step order copies Pacco's create view (resources/views/client/
+// exam-bookings/create.blade.php): credential -> occupation -> city ->
+// language -> date -> session list -> confirm/reserve -> pay (on Qiwa).
+//
+// PACC endpoints used (all server-side, Bearer token of the saved
+// qiwa_credentials row the operator picks; x-tenant-name:
+// svp-international, ?locale=en on every call):
+//   GET  /individual_labor_space/occupations
+//        (ExamBookingController@getOccupations, line 538)
+//   GET  /individual_labor_space/exam_sessions?category_id&city&exam_date
+//        (getCities line 690, getAvailableDates line 737, getSessions
+//        line 927 — cities and dates are derived from the sessions list)
+//   POST /individual_labor_space/exam_reservations
+//        {exam_session_id, language_code, methodology:"in_person",
+//         credential_id, occupation_id}
+//        (bookSingleSession line 1479, storeStep1 line 2458,
+//        svpReserve line 2116 — svpReserve's body has no credential_id
+//        but adds country_id:78, site_id/site_city/hold_id:null)
+//   GET  /individual_labor_space/exam_reservations/{id}
+//        (bookSingleSession step 9, line 1657)
+//   DELETE /individual_labor_space/exam_reservations/{id}
+//        (bookSingleSession DB-save rollback, line 1822)
+//   POST /individual_labor_space/exam_reservations/{id}/cancel
+//        {cancellation_reason} (cancelWithReason line 2717)
+//   POST /individual_labor_space/exam_reservations/{id}/reschedule
+//        {id, exam_session_id, language_code}
+//        (ReservedExamBookingController@reschedule line 553)
+//   GET  /individual_labor_space/payments
+//        (svpSyncPayments line 2282 — read-only payment check)
+//
+// NOT ported: svpCheckout (line 2205) — it creates a HyperPay checkout
+// (POST /individual_labor_space/payments {payment:{payment_method:"card",
+// payable_type:"Reservation", payable_id}}), which starts a real card
+// charge. VEO only checks payment status; no checkout widget, no card
+// handling, nothing is ever charged from here.
+
+type PaccObj = Record<string, unknown>;
+
+function paccObj(v: unknown): PaccObj | null {
+  return v !== null && typeof v === "object" && !Array.isArray(v)
+    ? (v as PaccObj)
+    : null;
+}
+
+function paccStr(v: unknown): string | null {
+  return typeof v === "string" && v.length > 0 ? v : null;
+}
+
+function paccNum(v: unknown): number | null {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string" && v.trim() !== "" && !Number.isNaN(Number(v)))
+    return Number(v);
+  return null;
+}
+
+function paccArr(v: unknown): unknown[] {
+  return Array.isArray(v) ? v : [];
+}
+
+// Pacco's error extraction (bookSingleSession step 6, line ~1600):
+// message | error | errors.reservation[0] |
+// errors.reservation.exam_session_id[0].
+function paccBookingMessage(data: unknown): string {
+  const o = paccObj(data);
+  if (!o) return "Qiwa did not answer clearly. Try again.";
+  const m = paccStr(o.message) ?? paccStr(o.error);
+  if (m) return m;
+  const errs = paccObj(o.errors);
+  if (errs) {
+    const res = errs.reservation;
+    if (typeof res === "string" && res) return res;
+    const resArr = paccArr(res);
+    const first = paccStr(resArr[0]);
+    if (first) return first;
+    const resObj = paccObj(res);
+    if (resObj) {
+      const sess = paccArr(resObj.exam_session_id);
+      const s0 = paccStr(sess[0]);
+      if (s0) return s0;
+      for (const v of Object.values(resObj)) {
+        const s = paccStr(paccArr(v)[0]);
+        if (s) return s;
+      }
+    }
+  }
+  return "Booking failed. Qiwa gave no reason — try again.";
+}
+
+// Paginated GET of /individual_labor_space/exam_sessions, like Pacco's
+// getCities/getAvailableDates/getSessions (per_page 100, next page while
+// a full page comes back). Capped at 10 pages (1,000 sessions) so one
+// slow occupation cannot hang the server.
+async function paccoFetchSessions(
+  token: string,
+  params: Record<string, string | number>,
+): Promise<PaccObj[]> {
+  const all: PaccObj[] = [];
+  let page = 1;
+  while (page <= 10) {
+    const qs = new URLSearchParams({
+      ...Object.fromEntries(
+        Object.entries(params).map(([k, v]) => [k, String(v)]),
+      ),
+      per_page: "100",
+      page: String(page),
+    }).toString();
+    const r = await paccoCallApi(
+      "GET",
+      `/individual_labor_space/exam_sessions?${qs}`,
+      null,
+      token,
+    );
+    if (r.status < 200 || r.status >= 300) {
+      if (all.length > 0) break;
+      throw new Error(
+        r.status === 401 || r.status === 403
+          ? "This Qiwa token is expired — reboot the credential for a fresh code."
+          : `Qiwa answered ${r.status}. ${paccBookingMessage(r.data)}`,
+      );
+    }
+    const sessions = paccArr(paccObj(r.data)?.exam_sessions);
+    for (const s of sessions) {
+      const o = paccObj(s);
+      if (o) all.push(o);
+    }
+    if (sessions.length < 100) break;
+    page++;
+  }
+  return all;
+}
+
+// Paginated GET of /individual_labor_space/occupations, like Pacco's
+// getOccupations (per_page 100, pagination block, up to 100 pages).
+// Capped at 20 pages (2,000 occupations).
+async function paccoFetchOccupations(token: string): Promise<PaccObj[]> {
+  const all: PaccObj[] = [];
+  let page = 1;
+  while (page <= 20) {
+    const r = await paccoCallApi(
+      "GET",
+      `/individual_labor_space/occupations?per_page=100&page=${page}`,
+      null,
+      token,
+    );
+    if (r.status < 200 || r.status >= 300) {
+      if (all.length > 0) break;
+      throw new Error(
+        r.status === 401 || r.status === 403
+          ? "This Qiwa token is expired — reboot the credential for a fresh code."
+          : `Qiwa answered ${r.status}. ${paccBookingMessage(r.data)}`,
+      );
+    }
+    const data = paccObj(r.data);
+    const dataData = paccObj(data?.data);
+    const list = paccArr(
+      data?.occupations ?? dataData?.occupations ?? data?.data,
+    );
+    const objs: PaccObj[] = [];
+    for (const o of list) {
+      const p = paccObj(o);
+      if (p) objs.push(p);
+    }
+    if (objs.length === 0) break;
+    all.push(...objs);
+    const pagination = paccObj(data?.pagination);
+    const pages = paccNum(pagination?.pages);
+    const current = paccNum(pagination?.current) ?? page;
+    if (pages !== null) {
+      if (current >= pages) break;
+    } else if (objs.length < 100) {
+      break;
+    }
+    page++;
+  }
+  return all;
+}
+
+// Session date: browser TZ first, then test-center TZ, then start_at
+// (Pacco getAvailableDates, line 777-781).
+function paccoSessionDate(s: PaccObj): string | null {
+  return (
+    paccStr(s.start_date_in_browser_time_zone) ??
+    paccStr(s.start_date_in_tc_time_zone) ??
+    paccStr(s.test_date) ??
+    paccStr(s.start_at)?.slice(0, 10) ??
+    null
+  );
+}
+
+// "10:00 AM" style time for display + the exam_sessions.time column.
+function paccoSessionTime(s: PaccObj): string | null {
+  const at =
+    paccStr(s.start_at_in_tc_time_zone) ??
+    paccStr(s.start_at_in_browser_time_zone) ??
+    paccStr(s.start_at) ??
+    paccStr(s.test_time);
+  if (!at) return null;
+  const d = new Date(at);
+  if (Number.isNaN(d.getTime())) return at;
+  return d.toLocaleTimeString("en-US", {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function paccoSessionStartAt(s: PaccObj): string | null {
+  return (
+    paccStr(s.start_at_in_tc_time_zone) ??
+    paccStr(s.start_at_in_browser_time_zone) ??
+    paccStr(s.start_at) ??
+    null
+  );
+}
+
+// Test center nested in a session / reservation (several shapes in
+// Pacco: test_center, exam_session.test_center).
+function paccoTestCenterOf(v: PaccObj): PaccObj | null {
+  return (
+    paccObj(v.test_center) ??
+    paccObj(paccObj(v.exam_session)?.test_center) ??
+    null
+  );
+}
+
+// Upsert one occupation by PACC id; returns the local row id (or null).
+async function paccoUpsertOccupation(
+  db: Db,
+  occ: PaccObj,
+): Promise<number | null> {
+  const id = paccNum(occ.id);
+  const name =
+    paccStr(occ.name) ??
+    paccStr(occ.english_name) ??
+    paccStr(occ.arabic_name);
+  if (id === null || !name) return null;
+  const paccId = String(id);
+  const categoryId = paccNum(occ.category_id);
+  const existing = await db
+    .select()
+    .from(schema.occupations)
+    .where(eq(schema.occupations.paccId, paccId))
+    .limit(1);
+  if (existing[0]) {
+    await db
+      .update(schema.occupations)
+      .set({ name, categoryId })
+      .where(eq(schema.occupations.id, existing[0].id));
+    return existing[0].id;
+  }
+  await db.insert(schema.occupations).values({ paccId, name, categoryId });
+  const row = await db
+    .select()
+    .from(schema.occupations)
+    .where(eq(schema.occupations.paccId, paccId))
+    .limit(1);
+  return row[0]?.id ?? null;
+}
+
+// Upsert one test center by its PACC center id; returns local row id.
+async function paccoUpsertTestCenter(
+  db: Db,
+  tc: PaccObj,
+): Promise<number | null> {
+  const centerId = paccStr(tc.test_center_id) ?? paccStr(tc.id);
+  const name = paccStr(tc.name) ?? paccStr(tc.test_center_name);
+  if (!centerId || !name) return null;
+  const address = paccStr(tc.address) ?? "";
+  const city =
+    paccStr(tc.city) ?? paccStr(tc.test_center_city) ?? "";
+  const latitude = paccNum(tc.latitude);
+  const longitude = paccNum(tc.longitude);
+  const existing = await db
+    .select()
+    .from(schema.testCenters)
+    .where(eq(schema.testCenters.centerId, centerId))
+    .limit(1);
+  if (existing[0]) {
+    await db
+      .update(schema.testCenters)
+      .set({ name, address, city, latitude, longitude })
+      .where(eq(schema.testCenters.id, existing[0].id));
+    return existing[0].id;
+  }
+  await db
+    .insert(schema.testCenters)
+    .values({ centerId, name, address, city, latitude, longitude });
+  const row = await db
+    .select()
+    .from(schema.testCenters)
+    .where(eq(schema.testCenters.centerId, centerId))
+    .limit(1);
+  return row[0]?.id ?? null;
+}
+
+// Save one session + its center into the shared cache tables (Pacco's
+// saveTestCenterAndSessionToDatabase). `sessionId` is the bookable id
+// from the sessions list; `numericId` is the PACC numeric id when the
+// reservation response gives one (stored in the token column).
+async function paccoSaveSession(
+  db: Db,
+  s: PaccObj,
+  sessionId: string,
+  occupationPaccId: string | null,
+  languageCode: string | null,
+  numericId: string | null,
+): Promise<void> {
+  const tc = paccoTestCenterOf(s);
+  let testCenterId: number | null = null;
+  let testCenterName: string | null = null;
+  if (tc) {
+    testCenterId = await paccoUpsertTestCenter(db, tc);
+    testCenterName = paccStr(tc.name) ?? paccStr(tc.test_center_name);
+  }
+  const city = tc
+    ? (paccStr(tc.city) ?? paccStr(tc.test_center_city))
+    : null;
+  const existing = await db
+    .select()
+    .from(schema.examSessions)
+    .where(eq(schema.examSessions.session, sessionId))
+    .limit(1);
+  const values = {
+    session: sessionId,
+    token: numericId,
+    testCenterId,
+    testCenterName: testCenterName ?? paccStr(s.test_center_name),
+    occupationId: occupationPaccId,
+    city,
+    date: paccoSessionDate(s),
+    time: paccoSessionTime(s),
+    language: languageCode,
+    availableSeats: paccNum(s.available_seats),
+  };
+  if (existing[0]) {
+    await db
+      .update(schema.examSessions)
+      .set(values)
+      .where(eq(schema.examSessions.id, existing[0].id));
+  } else {
+    await db.insert(schema.examSessions).values(values);
+  }
+}
+
+type ExamBookingRow = typeof schema.examBookings.$inferSelect;
+
+// Public shape of one exam booking (token-free, safe for the client).
+const paccoBookingShape = z.object({
+  id: z.number(),
+  bookingId: z.string().nullable(),
+  credentialId: z.number().nullable(),
+  occupation: z.string().nullable(),
+  occupationName: z.string().nullable(),
+  city: z.string().nullable(),
+  availableDate: z.string().nullable(),
+  examLanguage: z.string().nullable(),
+  examSession: z.string().nullable(),
+  testCenterId: z.string().nullable(),
+  testCenterName: z.string().nullable(),
+  testCenterAddress: z.string().nullable(),
+  testCenterCity: z.string().nullable(),
+  examTime: z.string().nullable(),
+  availableSeats: z.number().nullable(),
+  verificationCode: z.string().nullable(),
+  paymentStatus: z.string(),
+  amount: z.number().nullable(),
+  createdAt: z.string(),
+});
+
+async function paccoBookingPublic(
+  db: Db,
+  b: ExamBookingRow,
+): Promise<z.infer<typeof paccoBookingShape>> {
+  let occupationName: string | null = null;
+  if (b.occupation) {
+    const occ = await db
+      .select()
+      .from(schema.occupations)
+      .where(eq(schema.occupations.paccId, b.occupation))
+      .limit(1);
+    occupationName = occ[0]?.name ?? null;
+  }
+  return {
+    id: b.id,
+    bookingId: b.bookingId,
+    credentialId: b.credentialId,
+    occupation: b.occupation,
+    occupationName,
+    city: b.city,
+    availableDate: b.availableDate,
+    examLanguage: b.examLanguage,
+    examSession: b.examSession,
+    testCenterId: b.testCenterId,
+    testCenterName: b.testCenterName,
+    testCenterAddress: b.testCenterAddress,
+    testCenterCity: b.testCenterCity,
+    examTime: b.examTime,
+    availableSeats: b.availableSeats,
+    verificationCode: b.verificationCode,
+    paymentStatus: b.paymentStatus,
+    amount: b.amount,
+    createdAt: b.createdAt.toISOString(),
+  };
+}
+
+// Load one saved credential the operator owns, with a usable token.
+async function paccoBookingCredential(
+  ctx: Ctx,
+  userId: number,
+  credentialId: number,
+): Promise<QiwaCredentialRow> {
+  const cred = await paccoLoadCredential(ctx, userId, credentialId);
+  if (!cred) throw new Error("Credential not found.");
+  if (!cred.token)
+    throw new Error(
+      "This credential has no saved token — reboot it for a fresh code first.",
+    );
+  return cred;
+}
+
+// Fetch one reservation from PACC (bookSingleSession step 9).
+async function paccoFetchReservation(
+  token: string,
+  reservationId: string,
+): Promise<PaccObj | null> {
+  const r = await paccoCallApi(
+    "GET",
+    `/individual_labor_space/exam_reservations/${reservationId}`,
+    null,
+    token,
+  );
+  if (r.status < 200 || r.status >= 300) return null;
+  return paccObj(r.data);
+}
+
+// Pull the test-center / session details Pacco saves from a reservation
+// response (bookSingleSession steps 10-12).
+function paccoReservationDetails(
+  full: PaccObj,
+  fallbackCity: string,
+): {
+  testCenterId: string | null;
+  testCenterName: string | null;
+  testCenterAddress: string;
+  testCenterCity: string;
+  startAt: string | null;
+  time: string | null;
+  availableSeats: number;
+  verificationCode: string | null;
+  paid: boolean;
+  reservationStatus: string;
+  sessionObj: PaccObj;
+} {
+  const examSession = paccObj(full.exam_session) ?? {};
+  const tc =
+    paccObj(full.test_center) ??
+    paccObj(examSession.test_center) ??
+    paccObj(paccObj(full.reservation)?.test_center) ??
+    {};
+  const testCenterId =
+    paccStr(tc.test_center_id) ?? paccStr(tc.id) ?? null;
+  const testCenterName =
+    paccStr(tc.name) ?? paccStr(tc.test_center_name) ?? null;
+  const testCenterAddress = paccStr(tc.address) ?? "";
+  const testCenterCity =
+    paccStr(tc.city) ?? paccStr(tc.test_center_city) ?? fallbackCity;
+  const startAt = paccoSessionStartAt(examSession);
+  return {
+    testCenterId,
+    testCenterName,
+    testCenterAddress,
+    testCenterCity,
+    startAt,
+    time: paccoSessionTime(examSession),
+    availableSeats: paccNum(examSession.available_seats) ?? 0,
+    verificationCode: paccStr(examSession.verification_code),
+    paid: full.paid === true,
+    reservationStatus:
+      paccStr(full.reservation_status) ?? "reserved",
+    sessionObj: examSession,
+  };
 }
 
 // ---------- actions ----------
@@ -4058,6 +4549,803 @@ export const Actions = {
           language: s.language,
           availableSeats: s.availableSeats,
         })),
+      };
+    },
+  }),
+  // ---------- exam booking flow (Pacco) ----------
+  paccoBookingOccupations: defineAction({
+    description:
+      "Live occupations from Qiwa (GET /individual_labor_space/occupations, like Pacco's getOccupations). Caches them in the occupations table and returns them sorted A–Z with their PACC id and category id.",
+    request: z.object({
+      token: tokenArg,
+      credentialId: z.number().int().positive(),
+    }),
+    response: z.object({
+      occupations: z.array(
+        z.object({
+          id: z.string(),
+          name: z.string(),
+          categoryId: z.number().nullable(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
+      const raw = await paccoFetchOccupations(cred.token as string);
+      const db = ctx.db<typeof schema>();
+      const seen = new Set<string>();
+      const out: { id: string; name: string; categoryId: number | null }[] =
+        [];
+      for (const occ of raw) {
+        const id = paccNum(occ.id);
+        const name =
+          paccStr(occ.name) ??
+          paccStr(occ.english_name) ??
+          paccStr(occ.arabic_name);
+        if (id === null || !name) continue;
+        const key = String(id);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        await paccoUpsertOccupation(db, occ);
+        out.push({
+          id: key,
+          name,
+          categoryId: paccNum(occ.category_id),
+        });
+      }
+      out.sort((a, b) =>
+        a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
+      );
+      return { occupations: out };
+    },
+  }),
+
+  paccoBookingCities: defineAction({
+    description:
+      "Cities with sessions for one occupation (derived from GET /individual_labor_space/exam_sessions?category_id, like Pacco's getCities).",
+    request: z.object({
+      token: tokenArg,
+      credentialId: z.number().int().positive(),
+      categoryId: z.number().int(),
+    }),
+    response: z.object({ cities: z.array(z.string()) }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
+      const sessions = await paccoFetchSessions(cred.token as string, {
+        category_id: args.categoryId,
+      });
+      const cities = new Set<string>();
+      for (const s of sessions) {
+        const tc = paccoTestCenterOf(s);
+        const city = tc ? paccStr(tc.city) ?? paccStr(tc.test_center_city) : null;
+        if (city) cities.add(city);
+      }
+      return { cities: [...cities].sort((a, b) => a.localeCompare(b)) };
+    },
+  }),
+
+  paccoBookingDates: defineAction({
+    description:
+      "Available dates for one occupation + city (derived from GET /individual_labor_space/exam_sessions?category_id&city, like Pacco's getAvailableDates).",
+    request: z.object({
+      token: tokenArg,
+      credentialId: z.number().int().positive(),
+      categoryId: z.number().int(),
+      city: z.string().trim().min(1).max(100),
+    }),
+    response: z.object({ dates: z.array(z.string()) }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
+      const sessions = await paccoFetchSessions(cred.token as string, {
+        category_id: args.categoryId,
+        city: args.city,
+      });
+      const dates = new Set<string>();
+      for (const s of sessions) {
+        const d = paccoSessionDate(s);
+        if (d) dates.add(d);
+      }
+      return { dates: [...dates].sort() };
+    },
+  }),
+
+  paccoBookingSessions: defineAction({
+    description:
+      "Sessions for one occupation + city + date (GET /individual_labor_space/exam_sessions?category_id&city&exam_date, like Pacco's getSessions). Each session shows its time, test center and available seats, and is cached in exam_sessions / test_centers.",
+    request: z.object({
+      token: tokenArg,
+      credentialId: z.number().int().positive(),
+      categoryId: z.number().int(),
+      city: z.string().trim().min(1).max(100),
+      date: z
+        .string()
+        .trim()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
+    }),
+    response: z.object({
+      sessions: z.array(
+        z.object({
+          id: z.string(),
+          startAt: z.string().nullable(),
+          time: z.string().nullable(),
+          date: z.string().nullable(),
+          availableSeats: z.number(),
+          testCenterId: z.string().nullable(),
+          testCenterName: z.string().nullable(),
+          testCenterAddress: z.string().nullable(),
+          testCenterCity: z.string().nullable(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
+      const sessions = await paccoFetchSessions(cred.token as string, {
+        category_id: args.categoryId,
+        city: args.city,
+        exam_date: args.date,
+      });
+      const db = ctx.db<typeof schema>();
+      const out: {
+        id: string;
+        startAt: string | null;
+        time: string | null;
+        date: string | null;
+        availableSeats: number;
+        testCenterId: string | null;
+        testCenterName: string | null;
+        testCenterAddress: string | null;
+        testCenterCity: string | null;
+      }[] = [];
+      for (const s of sessions) {
+        const id = paccStr(s.id);
+        if (!id) continue;
+        const tc = paccoTestCenterOf(s);
+        await paccoSaveSession(db, s, id, null, null, null);
+        out.push({
+          id,
+          startAt: paccoSessionStartAt(s),
+          time: paccoSessionTime(s),
+          date: paccoSessionDate(s),
+          availableSeats: paccNum(s.available_seats) ?? 0,
+          testCenterId: tc
+            ? (paccStr(tc.test_center_id) ?? paccStr(tc.id))
+            : null,
+          testCenterName: tc
+            ? (paccStr(tc.name) ?? paccStr(tc.test_center_name))
+            : null,
+          testCenterAddress: tc ? paccStr(tc.address) : null,
+          testCenterCity: tc
+            ? (paccStr(tc.city) ?? paccStr(tc.test_center_city))
+            : null,
+        });
+      }
+      out.sort((a, b) => (a.startAt ?? "").localeCompare(b.startAt ?? ""));
+      return { sessions: out };
+    },
+  }),
+
+  paccoBookingLanguages: defineAction({
+    description:
+      "Exam languages for one occupation category (VEO's occupation_languages table, like Pacco's getExamLanguagesFromCategory). The table starts empty — until an admin seeds it, the usual Qiwa languages (English, Bengali, Hindi, Urdu) are returned as defaults.",
+    request: z.object({
+      token: tokenArg,
+      categoryId: z.number().int(),
+    }),
+    response: z.object({
+      languages: z.array(
+        z.object({ code: z.string(), name: z.string() }),
+      ),
+      fromDefaults: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.occupationLanguages)
+        .where(
+          and(
+            eq(schema.occupationLanguages.categoryId, args.categoryId),
+            eq(schema.occupationLanguages.isActive, 1),
+          ),
+        )
+        .orderBy(schema.occupationLanguages.languageName);
+      if (rows.length > 0) {
+        return {
+          languages: rows
+            .map((r) => ({
+              code: r.languageCode ?? r.prometricCode ?? "",
+              name: r.languageName ?? "",
+            }))
+            .filter((l) => l.code && l.name),
+          fromDefaults: false,
+        };
+      }
+      return {
+        languages: [
+          { code: "en", name: "English" },
+          { code: "bn", name: "Bengali" },
+          { code: "hi", name: "Hindi" },
+          { code: "ur", name: "Urdu" },
+        ],
+        fromDefaults: true,
+      };
+    },
+  }),
+
+  paccoBookingReserve: defineAction({
+    description:
+      "Reserves one exam session on Qiwa (POST /individual_labor_space/exam_reservations, exactly like Pacco's bookSingleSession/storeStep1) and saves the booking in VEO with payment pending. Nothing is paid here — payment happens on Qiwa. Returns the saved booking; if this session was already booked for this account it returns the existing booking instead.",
+    request: z.object({
+      token: tokenArg,
+      credentialId: z.number().int().positive(),
+      occupationId: z.string().trim().min(1).max(50),
+      categoryId: z.number().int(),
+      city: z.string().trim().min(1).max(100),
+      date: z
+        .string()
+        .trim()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
+      sessionId: z.string().trim().min(1).max(200),
+      languageCode: z.string().trim().min(1).max(20),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      alreadyBooked: z.boolean(),
+      booking: paccoBookingShape,
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
+      const token = cred.token as string;
+      const db = ctx.db<typeof schema>();
+
+      // Already booked? (Pacco bookSingleSession step 3)
+      const existing = await db
+        .select()
+        .from(schema.examBookings)
+        .where(
+          and(
+            eq(schema.examBookings.veoUserId, user.id),
+            eq(schema.examBookings.examSession, args.sessionId),
+          ),
+        )
+        .orderBy(desc(schema.examBookings.id))
+        .limit(1);
+      const live = existing[0];
+      if (
+        live &&
+        (live.paymentStatus === "pending" || live.paymentStatus === "paid")
+      ) {
+        return {
+          ok: true as const,
+          alreadyBooked: true,
+          booking: await paccoBookingPublic(db, live),
+        };
+      }
+
+      // One POST to PACC (bookSingleSession step 5 / storeStep1).
+      const post = await paccoCallApi(
+        "POST",
+        "/individual_labor_space/exam_reservations",
+        {
+          exam_session_id: args.sessionId,
+          language_code: args.languageCode,
+          methodology: "in_person",
+          credential_id: cred.id,
+          occupation_id: Number(args.occupationId),
+        },
+        token,
+      );
+      const postData = paccObj(post.data) ?? {};
+      const errMsg = paccBookingMessage(post.data);
+      // Rate limit (bookSingleSession step 6).
+      if (
+        post.status === 429 ||
+        /cannot proceed/i.test(errMsg) ||
+        /try again in/i.test(errMsg)
+      ) {
+        throw new Error(
+          `Qiwa is rate-limiting reservations: ${errMsg} Please wait a bit and try again.`,
+        );
+      }
+      if (post.status < 200 || post.status >= 300) {
+        paccoLogApiFailure("paccoBookingReserve", post);
+        throw new Error(errMsg);
+      }
+      const remoteId =
+        paccStr(postData.id) ??
+        paccStr(postData.reservation_id) ??
+        paccStr(postData.exam_reservation_id) ??
+        paccStr(paccObj(postData.data)?.id) ??
+        paccStr(paccObj(postData.data)?.reservation_id);
+      if (!remoteId) {
+        throw new Error(
+          "Qiwa answered but gave no reservation id. Nothing was saved — check the booking on Qiwa before trying again.",
+        );
+      }
+
+      // Full reservation (step 9) for the test-center details.
+      const full =
+        (await paccoFetchReservation(token, remoteId)) ?? postData;
+      const details = paccoReservationDetails(full, args.city);
+      const sessionObj = details.sessionObj;
+      const numericSessionId =
+        paccStr(sessionObj.id) ?? paccStr(full.exam_session_id);
+
+      // Save (step 13). On a DB failure, cancel the remote reservation
+      // again so Qiwa and VEO do not drift apart (bookSingleSession catch).
+      try {
+        const inserted = await db
+          .insert(schema.examBookings)
+          .values({
+            veoUserId: user.id,
+            credentialId: cred.id,
+            bookingId: remoteId,
+            occupation: args.occupationId,
+            city: args.city,
+            availableDate: args.date,
+            examLanguage: args.languageCode,
+            examSession: args.sessionId,
+            testCenterId: details.testCenterId,
+            testCenterName: details.testCenterName ?? "No Name Found",
+            testCenterAddress: details.testCenterAddress,
+            testCenterCity: details.testCenterCity,
+            examTime: details.startAt,
+            availableSeats: details.availableSeats,
+            verificationCode: details.verificationCode,
+            cardId: null,
+            paymentStatus: "pending",
+            amount: null,
+          })
+          .returning();
+        const booking = inserted[0];
+        if (!booking) throw new Error("Could not save the booking.");
+        await paccoSaveSession(
+          db,
+          sessionObj,
+          args.sessionId,
+          args.occupationId,
+          args.languageCode,
+          numericSessionId &&
+            numericSessionId !== args.sessionId
+            ? numericSessionId
+            : null,
+        );
+        await logActivity(
+          db,
+          user.id,
+          "exam-booking",
+          `Reserved ${details.testCenterName ?? "exam"} on ${args.date} (Qiwa reservation ${remoteId}).`,
+        );
+        return {
+          ok: true as const,
+          alreadyBooked: false,
+          booking: await paccoBookingPublic(db, booking),
+        };
+      } catch (e) {
+        await paccoCallApi(
+          "DELETE",
+          `/individual_labor_space/exam_reservations/${remoteId}`,
+          null,
+          token,
+        );
+        throw new Error(
+          `Could not save the booking: ${e instanceof Error ? e.message : "unknown error"}. The reservation on Qiwa was cancelled again.`,
+        );
+      }
+    },
+  }),
+
+  paccoBookingList: defineAction({
+    description:
+      "The logged-in user's exam bookings from VEO's exam_bookings table, newest first.",
+    request: z.object({ token: tokenArg }),
+    response: z.object({ bookings: z.array(paccoBookingShape) }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.examBookings)
+        .where(eq(schema.examBookings.veoUserId, user.id))
+        .orderBy(desc(schema.examBookings.id));
+      const out = [];
+      for (const b of rows) out.push(await paccoBookingPublic(db, b));
+      return { bookings: out };
+    },
+  }),
+
+  paccoBookingCancel: defineAction({
+    description:
+      "Cancels one booking on Qiwa (POST /individual_labor_space/exam_reservations/{id}/cancel {cancellation_reason}, like Pacco's cancelWithReason) and marks the VEO row cancelled.",
+    request: z.object({
+      token: tokenArg,
+      bookingId: z.number().int().positive(),
+      reason: z.string().trim().min(1).max(255),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.examBookings)
+        .where(
+          and(
+            eq(schema.examBookings.id, args.bookingId),
+            eq(schema.examBookings.veoUserId, user.id),
+          ),
+        )
+        .limit(1);
+      const booking = rows[0];
+      if (!booking) throw new Error("Booking not found.");
+      if (!booking.bookingId)
+        throw new Error("This booking has no Qiwa reservation id.");
+      const cred = booking.credentialId
+        ? await paccoLoadCredential(ctx, user.id, booking.credentialId)
+        : null;
+      if (!cred || !cred.token)
+        throw new Error(
+          "The Qiwa credential for this booking is gone — the booking can only be cancelled on the real Qiwa site.",
+        );
+      const r = await paccoCallApi(
+        "POST",
+        `/individual_labor_space/exam_reservations/${booking.bookingId}/cancel`,
+        { cancellation_reason: args.reason },
+        cred.token,
+      );
+      if (r.status === 404) {
+        throw new Error("Booking not found on Qiwa — it may already be gone.");
+      }
+      if (r.status < 200 || r.status >= 300) {
+        paccoLogApiFailure("paccoBookingCancel", r);
+        throw new Error(paccBookingMessage(r.data));
+      }
+      await db
+        .update(schema.examBookings)
+        .set({ paymentStatus: "cancelled" })
+        .where(eq(schema.examBookings.id, booking.id));
+      await logActivity(
+        db,
+        user.id,
+        "exam-booking-cancel",
+        `Cancelled Qiwa reservation ${booking.bookingId} (${args.reason}).`,
+      );
+      return { ok: true as const };
+    },
+  }),
+
+  paccoBookingReschedule: defineAction({
+    description:
+      "Moves a booking to a new session on Qiwa (POST /individual_labor_space/exam_reservations/{id}/reschedule {id, exam_session_id, language_code}, like Pacco's ReservedExamBookingController@reschedule) and saves a pending reschedule row — it stays pending until paccoBookingConfirmReschedule, and can be reverted with paccoBookingRevertReschedule.",
+    request: z.object({
+      token: tokenArg,
+      bookingId: z.number().int().positive(),
+      newSessionId: z.string().trim().min(1).max(200),
+      languageCode: z.string().trim().min(1).max(20).optional(),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      pending: z.literal(true),
+      booking: paccoBookingShape,
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.examBookings)
+        .where(
+          and(
+            eq(schema.examBookings.id, args.bookingId),
+            eq(schema.examBookings.veoUserId, user.id),
+          ),
+        )
+        .limit(1);
+      const booking = rows[0];
+      if (!booking) throw new Error("Booking not found.");
+      if (!booking.bookingId)
+        throw new Error("This booking has no Qiwa reservation id.");
+      const cred = booking.credentialId
+        ? await paccoLoadCredential(ctx, user.id, booking.credentialId)
+        : null;
+      if (!cred || !cred.token)
+        throw new Error(
+          "The Qiwa credential for this booking is gone — reschedule on the real Qiwa site.",
+        );
+      const token = cred.token;
+      const reservationId = booking.bookingId;
+
+      // Step 1: old reservation (Pacco fetches it first).
+      const old = await paccoFetchReservation(token, reservationId);
+      if (!old) throw new Error("Could not read this reservation from Qiwa.");
+      const oldSessionId =
+        paccStr(old.exam_session_id) ??
+        paccStr(paccObj(old.exam_session)?.id) ??
+        booking.examSession;
+      const langToUse =
+        args.languageCode ?? paccStr(old.language_code) ?? booking.examLanguage ?? "en";
+
+      // Pending row (Pacco updateOrInsert on reschedule_pending).
+      await db
+        .insert(schema.reschedulePending)
+        .values({
+          veoUserId: user.id,
+          reservationId,
+          oldSessionId,
+          newSessionId: args.newSessionId,
+          languageCode: langToUse,
+          status: "pending",
+        })
+        .onConflictDoUpdate({
+          target: [
+            schema.reschedulePending.veoUserId,
+            schema.reschedulePending.reservationId,
+          ],
+          set: {
+            oldSessionId,
+            newSessionId: args.newSessionId,
+            languageCode: langToUse,
+            status: "pending",
+          },
+        });
+
+      // Step 2: PACC reschedule.
+      const r = await paccoCallApi(
+        "POST",
+        `/individual_labor_space/exam_reservations/${reservationId}/reschedule`,
+        {
+          id: Number(reservationId),
+          exam_session_id: args.newSessionId,
+          language_code: langToUse,
+        },
+        token,
+      );
+      if (r.status < 200 || r.status >= 300) {
+        await db
+          .delete(schema.reschedulePending)
+          .where(
+            and(
+              eq(schema.reschedulePending.veoUserId, user.id),
+              eq(schema.reschedulePending.reservationId, reservationId),
+            ),
+          );
+        paccoLogApiFailure("paccoBookingReschedule", r);
+        throw new Error(paccBookingMessage(r.data));
+      }
+
+      // Step 3: fetch the new details and update the VEO row.
+      const updated =
+        (await paccoFetchReservation(token, reservationId)) ??
+        paccObj(r.data);
+      if (updated) {
+        const d = paccoReservationDetails(updated, booking.city ?? "");
+        await db
+          .update(schema.examBookings)
+          .set({
+            examSession: args.newSessionId,
+            examTime: d.startAt ?? booking.examTime,
+            testCenterId: d.testCenterId ?? booking.testCenterId,
+            testCenterName: d.testCenterName ?? booking.testCenterName,
+            testCenterAddress: d.testCenterAddress,
+            testCenterCity: d.testCenterCity,
+            availableSeats: d.availableSeats,
+            verificationCode: d.verificationCode ?? booking.verificationCode,
+          })
+          .where(eq(schema.examBookings.id, booking.id));
+      }
+      const fresh = await db
+        .select()
+        .from(schema.examBookings)
+        .where(eq(schema.examBookings.id, booking.id))
+        .limit(1);
+      const row = fresh[0];
+      if (!row) throw new Error("Booking vanished while rescheduling.");
+      return {
+        ok: true as const,
+        pending: true as const,
+        booking: await paccoBookingPublic(db, row),
+      };
+    },
+  }),
+
+  paccoBookingConfirmReschedule: defineAction({
+    description:
+      "Confirms a pending reschedule (flips the reschedule_pending row to confirmed, like Pacco's confirmReschedule).",
+    request: z.object({
+      token: tokenArg,
+      bookingId: z.number().int().positive(),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.examBookings)
+        .where(
+          and(
+            eq(schema.examBookings.id, args.bookingId),
+            eq(schema.examBookings.veoUserId, user.id),
+          ),
+        )
+        .limit(1);
+      const booking = rows[0];
+      if (!booking || !booking.bookingId)
+        throw new Error("Booking not found.");
+      await db
+        .update(schema.reschedulePending)
+        .set({ status: "confirmed" })
+        .where(
+          and(
+            eq(schema.reschedulePending.veoUserId, user.id),
+            eq(schema.reschedulePending.reservationId, booking.bookingId),
+          ),
+        );
+      return { ok: true as const };
+    },
+  }),
+
+  paccoBookingRevertReschedule: defineAction({
+    description:
+      "Reverts a pending reschedule: moves the reservation back to its old session on Qiwa (POST .../reschedule with the old session id, like Pacco's revertReschedule) and deletes the pending row.",
+    request: z.object({
+      token: tokenArg,
+      bookingId: z.number().int().positive(),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.examBookings)
+        .where(
+          and(
+            eq(schema.examBookings.id, args.bookingId),
+            eq(schema.examBookings.veoUserId, user.id),
+          ),
+        )
+        .limit(1);
+      const booking = rows[0];
+      if (!booking || !booking.bookingId)
+        throw new Error("Booking not found.");
+      const pending = await db
+        .select()
+        .from(schema.reschedulePending)
+        .where(
+          and(
+            eq(schema.reschedulePending.veoUserId, user.id),
+            eq(schema.reschedulePending.reservationId, booking.bookingId),
+          ),
+        )
+        .limit(1);
+      const pend = pending[0];
+      if (!pend) throw new Error("No pending reschedule for this booking.");
+      const cred = booking.credentialId
+        ? await paccoLoadCredential(ctx, user.id, booking.credentialId)
+        : null;
+      if (!cred || !cred.token)
+        throw new Error(
+          "The Qiwa credential for this booking is gone — revert on the real Qiwa site.",
+        );
+      const r = await paccoCallApi(
+        "POST",
+        `/individual_labor_space/exam_reservations/${booking.bookingId}/reschedule`,
+        {
+          id: Number(booking.bookingId),
+          exam_session_id: pend.oldSessionId,
+          language_code: pend.languageCode ?? "en",
+        },
+        cred.token,
+      );
+      if (r.status < 200 || r.status >= 300) {
+        paccoLogApiFailure("paccoBookingRevertReschedule", r);
+        throw new Error(paccBookingMessage(r.data));
+      }
+      await db
+        .delete(schema.reschedulePending)
+        .where(eq(schema.reschedulePending.id, pend.id));
+      // Refresh the VEO row from Qiwa after the revert.
+      const updated = await paccoFetchReservation(
+        cred.token,
+        booking.bookingId,
+      );
+      if (updated) {
+        const d = paccoReservationDetails(updated, booking.city ?? "");
+        await db
+          .update(schema.examBookings)
+          .set({
+            examSession: pend.oldSessionId,
+            examTime: d.startAt ?? booking.examTime,
+            testCenterName: d.testCenterName ?? booking.testCenterName,
+            testCenterAddress: d.testCenterAddress,
+            testCenterCity: d.testCenterCity,
+          })
+          .where(eq(schema.examBookings.id, booking.id));
+      }
+      return { ok: true as const };
+    },
+  }),
+
+  paccoBookingPaymentStatus: defineAction({
+    description:
+      "Read-only payment check for one booking (GET /individual_labor_space/payments, like Pacco's svpSyncPayments). Finds the payment for this reservation and reports its status. It never starts a checkout and never charges anything — Pacco's svpCheckout (HyperPay) is deliberately not ported.",
+    request: z.object({
+      token: tokenArg,
+      bookingId: z.number().int().positive(),
+    }),
+    response: z.object({
+      found: z.boolean(),
+      paymentId: z.string().nullable(),
+      amount: z.number().nullable(),
+      transactionStatus: z.string().nullable(),
+      reservationStatus: z.string().nullable(),
+      paid: z.boolean().nullable(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.examBookings)
+        .where(
+          and(
+            eq(schema.examBookings.id, args.bookingId),
+            eq(schema.examBookings.veoUserId, user.id),
+          ),
+        )
+        .limit(1);
+      const booking = rows[0];
+      if (!booking || !booking.bookingId)
+        throw new Error("Booking not found.");
+      const cred = booking.credentialId
+        ? await paccoLoadCredential(ctx, user.id, booking.credentialId)
+        : null;
+      if (!cred || !cred.token)
+        throw new Error("The Qiwa credential for this booking is gone.");
+      const r = await paccoCallApi(
+        "GET",
+        "/individual_labor_space/payments?per_page=100",
+        null,
+        cred.token,
+      );
+      if (r.status < 200 || r.status >= 300) {
+        if (r.status === 401 || r.status === 403)
+          throw new Error(
+            "This Qiwa token is expired — reboot the credential first.",
+          );
+        paccoLogApiFailure("paccoBookingPaymentStatus", r);
+        throw new Error(`Qiwa answered ${r.status}. Try again.`);
+      }
+      const payments = paccArr(paccObj(r.data)?.payments);
+      for (const p of payments) {
+        const po = paccObj(p);
+        if (!po) continue;
+        const res = paccObj(po.reservation) ?? {};
+        const resId = paccStr(res.id);
+        if (resId !== booking.bookingId) continue;
+        return {
+          found: true,
+          paymentId: paccStr(po.id),
+          amount: paccNum(po.amount),
+          transactionStatus: paccStr(po.transaction_status),
+          reservationStatus: paccStr(res.reservation_status),
+          paid: typeof res.paid === "boolean" ? res.paid : null,
+        };
+      }
+      return {
+        found: false,
+        paymentId: null,
+        amount: null,
+        transactionStatus: null,
+        reservationStatus: null,
+        paid: null,
       };
     },
   }),

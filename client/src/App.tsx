@@ -9,6 +9,7 @@ ArrowLeftRight,
 Bell,
 Briefcase,
 Building2,
+CalendarCheck,
 CheckCircle2,
 ChevronDown,
 ChevronsLeft,
@@ -1692,6 +1693,7 @@ function QiwaLoginPanel({
   rebootTarget,
   onLoginSuccess,
   onCredentialsChanged,
+  onStartBooking,
 }: {
   token: string;
   prefillEmail?: string;
@@ -1705,6 +1707,10 @@ function QiwaLoginPanel({
     savedOnServer?: boolean;
   }) => void;
   onCredentialsChanged?: () => void;
+  // Agent Panel: Start Booking opens the Exam Booking page instead of
+  // the old in-panel 4-step clone. Unset in the SVP Registration clone,
+  // where the old panel still toggles.
+  onStartBooking?: () => void;
 }) {
   const [step, setStep] = useState<"login" | "otp" | "dashboard">("login");
   const [email, setEmail] = useState("");
@@ -2454,7 +2460,13 @@ function QiwaLoginPanel({
                 <div className="mt-3">
                   <button
                     type="button"
-                    onClick={() => setBookingOpen((v) => !v)}
+                    onClick={() => {
+                      if (onStartBooking) {
+                        onStartBooking();
+                        return;
+                      }
+                      setBookingOpen((v) => !v);
+                    }}
                     className="rounded-xl bg-[#0ea5e9] px-4 py-2 text-sm font-extrabold text-white"
                   >
                     {bookingOpen ? "Close booking" : "Start Booking"}
@@ -2774,11 +2786,16 @@ function EntryView({
   token,
   user,
   adminPanel = false,
+  onNavigate,
 }: {
   token: string;
   user: SessionUser;
   stats: Stats;
   adminPanel?: boolean;
+  // Agent Panel only: where "Start Booking" goes (the new Exam Booking
+  // page). The admin's My Agent Work view has no agent nav, so it stays
+  // unset there and the old in-panel booking flow is used instead.
+  onNavigate?: (v: ViewKey) => void;
 }) {
   const queryClient = useQueryClient();
   const isAdmin = adminPanel && user.role === "admin";
@@ -2922,6 +2939,9 @@ function EntryView({
         <PageTitle>Takamol Entry</PageTitle>
         <QiwaLoginPanel
           token={token}
+          onStartBooking={
+            onNavigate ? () => onNavigate("examBooking") : undefined
+          }
           prefillEmail={prefill?.email}
           prefillKey={prefill?.at}
           rebootTarget={rebootTarget}
@@ -5757,6 +5777,7 @@ const MENU_DEFS: { key: string; label: string; section: string }[] = [
   { key: "tutorial", label: "Tutorial", section: "Main" },
   { key: "entry", label: "Takamol Entry", section: "SVP Work" },
   { key: "registration", label: "SVP Registration", section: "SVP Work" },
+  { key: "examBooking", label: "Exam Booking", section: "SVP Work" },
   { key: "logs", label: "My Logs", section: "SVP Work" },
   { key: "works", label: "Choice Works", section: "Works" },
   { key: "bills", label: "Bill Report", section: "Works" },
@@ -6077,6 +6098,7 @@ type ViewKey =
   | "tutorial"
   | "entry"
   | "registration"
+  | "examBooking"
   | "logs"
   | "works"
   | "bills"
@@ -6156,6 +6178,12 @@ const AGENT_NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
         label: "SVP Registration",
         icon: <FileText size={19} />,
         menuKey: "registration",
+      },
+      {
+        key: "examBooking",
+        label: "Exam Booking",
+        icon: <CalendarCheck size={19} />,
+        menuKey: "examBooking",
       },
       {
         key: "logs",
@@ -6744,6 +6772,795 @@ function PanelShell({
 // work; shared content (centers, price list, tutorials) is view-only here
 // because it is managed from the Admin Panel.
 
+// ---------- exam booking (Pacco flow) ----------
+//
+// Same step order as Pacco's create view (resources/views/client/
+// exam-bookings/create.blade.php): credential -> occupation -> city ->
+// language -> date -> session list -> confirm/reserve -> pay on Qiwa.
+// Every list comes live from Qiwa through the server actions; the
+// reserve call is the only thing that creates a booking, and it only
+// counts when Qiwa returns a reservation id. No payment is taken here.
+
+type BookingOccupation = ApiResponse<
+  typeof api,
+  "paccoBookingOccupations"
+>["occupations"][number];
+
+function ExamBookingView({
+  token,
+  onGoToEntry,
+}: {
+  token: string;
+  onGoToEntry: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const [credentialId, setCredentialId] = useState<number | null>(null);
+  const [occupation, setOccupation] = useState<BookingOccupation | null>(
+    null,
+  );
+  const [city, setCity] = useState("");
+  const [language, setLanguage] = useState("");
+  const [date, setDate] = useState("");
+  const [sessionId, setSessionId] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [ok, setOk] = useState<string | null>(null);
+  const [cancelFor, setCancelFor] = useState<number | null>(null);
+  const [cancelReason, setCancelReason] = useState("");
+  const [rescheduleFor, setRescheduleFor] = useState<number | null>(null);
+  const [newDate, setNewDate] = useState("");
+  const [newSessionId, setNewSessionId] = useState("");
+  const [payNote, setPayNote] = useState<Record<number, string>>({});
+  const [payBusy, setPayBusy] = useState<number | null>(null);
+
+  const creds = useQuery({
+    queryKey: ["pacco-credentials", token],
+    queryFn: () => api.paccoQiwaList({ token }),
+  });
+
+  // Default to the first Active saved credential.
+  useEffect(() => {
+    if (credentialId !== null) return;
+    const list = creds.data?.credentials ?? [];
+    if (list.length === 0) return;
+    const active = list.find((c) => c.status === "Active") ?? list[0];
+    if (active) setCredentialId(active.id);
+  }, [creds.data, credentialId]);
+
+  const categoryId = occupation?.categoryId ?? null;
+  const occupations = useQuery({
+    queryKey: ["pacco-booking-occupations", token, credentialId],
+    queryFn: () =>
+      api.paccoBookingOccupations({
+        token,
+        credentialId: credentialId as number,
+      }),
+    enabled: credentialId !== null,
+  });
+  const cities = useQuery({
+    queryKey: ["pacco-booking-cities", token, credentialId, categoryId],
+    queryFn: () =>
+      api.paccoBookingCities({
+        token,
+        credentialId: credentialId as number,
+        categoryId: categoryId as number,
+      }),
+    enabled: credentialId !== null && categoryId !== null,
+  });
+  const languages = useQuery({
+    queryKey: ["pacco-booking-languages", token, categoryId],
+    queryFn: () =>
+      api.paccoBookingLanguages({
+        token,
+        categoryId: categoryId as number,
+      }),
+    enabled: categoryId !== null,
+  });
+  // Pre-select the first language so the flow keeps moving (Pacco's
+  // form requires a language before the date step).
+  useEffect(() => {
+    const langs = languages.data?.languages ?? [];
+    if (language === "" && langs.length > 0) {
+      setLanguage(langs[0]?.code ?? "");
+    }
+  }, [languages.data, language]);
+  const dates = useQuery({
+    queryKey: ["pacco-booking-dates", token, credentialId, categoryId, city],
+    queryFn: () =>
+      api.paccoBookingDates({
+        token,
+        credentialId: credentialId as number,
+        categoryId: categoryId as number,
+        city,
+      }),
+    enabled:
+      credentialId !== null && categoryId !== null && city !== "",
+  });
+  const sessions = useQuery({
+    queryKey: [
+      "pacco-booking-sessions",
+      token,
+      credentialId,
+      categoryId,
+      city,
+      date,
+    ],
+    queryFn: () =>
+      api.paccoBookingSessions({
+        token,
+        credentialId: credentialId as number,
+        categoryId: categoryId as number,
+        city,
+        date,
+      }),
+    enabled:
+      credentialId !== null &&
+      categoryId !== null &&
+      city !== "" &&
+      date !== "",
+  });
+  const bookings = useQuery({
+    queryKey: ["pacco-bookings", token],
+    queryFn: () => api.paccoBookingList({ token }),
+  });
+
+  const refreshBookings = () => {
+    void queryClient.invalidateQueries({ queryKey: ["pacco-bookings"] });
+  };
+  const resetDownstream = () => {
+    setCity("");
+    setLanguage("");
+    setDate("");
+    setSessionId("");
+  };
+
+  const pickCredential = (id: number) => {
+    setCredentialId(id);
+    setOccupation(null);
+    resetDownstream();
+    setError(null);
+    setOk(null);
+  };
+  const pickOccupation = (id: string) => {
+    const o =
+      occupations.data?.occupations.find((x) => x.id === id) ?? null;
+    setOccupation(o);
+    resetDownstream();
+    setError(null);
+    setOk(null);
+  };
+
+  const selectedSession =
+    sessions.data?.sessions.find((s) => s.id === sessionId) ?? null;
+
+  const reserve = useMutation({
+    mutationFn: async () =>
+      await api.paccoBookingReserve({
+        token,
+        credentialId: credentialId as number,
+        occupationId: occupation?.id as string,
+        categoryId: categoryId as number,
+        city,
+        date,
+        sessionId,
+        languageCode: language,
+      }),
+    onSuccess: (r) => {
+      setOk(
+        r.alreadyBooked
+          ? `This session was already booked (Qiwa reservation ${r.booking.bookingId ?? "—"}).`
+          : `Booked on Qiwa — reservation ${r.booking.bookingId ?? "—"}. Payment is still pending; pay on the real Qiwa site.`,
+      );
+      setError(null);
+      setSessionId("");
+      refreshBookings();
+    },
+    onError: (e) =>
+      setError(e instanceof Error ? e.message : "Booking failed."),
+  });
+
+  const cancel = useMutation({
+    mutationFn: async (v: { id: number; reason: string }) =>
+      await api.paccoBookingCancel({
+        token,
+        bookingId: v.id,
+        reason: v.reason,
+      }),
+    onSuccess: () => {
+      setOk("Booking cancelled on Qiwa.");
+      setError(null);
+      setCancelFor(null);
+      setCancelReason("");
+      refreshBookings();
+    },
+    onError: (e) =>
+      setError(e instanceof Error ? e.message : "Cancel failed."),
+  });
+
+  // --- reschedule (Pacco's pending -> confirm / revert model) ---
+  const reschedBooking =
+    bookings.data?.bookings.find((b) => b.id === rescheduleFor) ?? null;
+  const reschedCategoryId =
+    reschedBooking && reschedBooking.occupation
+      ? (occupations.data?.occupations.find(
+          (o) => o.id === reschedBooking.occupation,
+        )?.categoryId ?? null)
+      : null;
+  const reschedDates = useQuery({
+    queryKey: [
+      "pacco-booking-resched-dates",
+      token,
+      reschedBooking?.credentialId,
+      reschedCategoryId,
+      reschedBooking?.city,
+    ],
+    queryFn: () =>
+      api.paccoBookingDates({
+        token,
+        credentialId: reschedBooking?.credentialId as number,
+        categoryId: reschedCategoryId as number,
+        city: reschedBooking?.city as string,
+      }),
+    enabled:
+      reschedBooking !== null &&
+      reschedCategoryId !== null &&
+      (reschedBooking.credentialId ?? null) !== null,
+  });
+  const reschedSessions = useQuery({
+    queryKey: [
+      "pacco-booking-resched-sessions",
+      token,
+      reschedBooking?.credentialId,
+      reschedCategoryId,
+      reschedBooking?.city,
+      newDate,
+    ],
+    queryFn: () =>
+      api.paccoBookingSessions({
+        token,
+        credentialId: reschedBooking?.credentialId as number,
+        categoryId: reschedCategoryId as number,
+        city: reschedBooking?.city as string,
+        date: newDate,
+      }),
+    enabled:
+      reschedBooking !== null &&
+      reschedCategoryId !== null &&
+      (reschedBooking.credentialId ?? null) !== null &&
+      newDate !== "",
+  });
+
+  const doReschedule = useMutation({
+    mutationFn: async (v: { id: number; sessionId: string }) =>
+      await api.paccoBookingReschedule({
+        token,
+        bookingId: v.id,
+        newSessionId: v.sessionId,
+      }),
+    onSuccess: () => {
+      setOk(
+        "Session changed on Qiwa — confirm below to finalize, or revert to go back to the old session.",
+      );
+      setError(null);
+      refreshBookings();
+    },
+    onError: (e) =>
+      setError(e instanceof Error ? e.message : "Reschedule failed."),
+  });
+  const confirmReschedule = useMutation({
+    mutationFn: async (id: number) =>
+      await api.paccoBookingConfirmReschedule({ token, bookingId: id }),
+    onSuccess: () => {
+      setOk("Reschedule confirmed.");
+      setError(null);
+      setRescheduleFor(null);
+      setNewDate("");
+      setNewSessionId("");
+      refreshBookings();
+    },
+    onError: (e) =>
+      setError(
+        e instanceof Error ? e.message : "Could not confirm reschedule.",
+      ),
+  });
+  const revertReschedule = useMutation({
+    mutationFn: async (id: number) =>
+      await api.paccoBookingRevertReschedule({ token, bookingId: id }),
+    onSuccess: () => {
+      setOk("Reschedule reverted — back on the old session.");
+      setError(null);
+      setRescheduleFor(null);
+      setNewDate("");
+      setNewSessionId("");
+      refreshBookings();
+    },
+    onError: (e) =>
+      setError(
+        e instanceof Error ? e.message : "Could not revert reschedule.",
+      ),
+  });
+
+  const checkPayment = async (id: number) => {
+    setPayBusy(id);
+    try {
+      const r = await api.paccoBookingPaymentStatus({ token, bookingId: id });
+      setPayNote((m) => ({
+        ...m,
+        [id]: r.found
+          ? `Payment ${r.paymentId ?? ""} — ${r.transactionStatus ?? "no status"} · reservation ${r.reservationStatus ?? "—"} · paid: ${r.paid === null ? "unknown" : r.paid ? "yes" : "no"}${r.amount !== null ? ` · amount ${r.amount}` : ""}`
+          : "No payment found on Qiwa for this reservation yet.",
+      }));
+    } catch (e) {
+      setPayNote((m) => ({
+        ...m,
+        [id]: e instanceof Error ? e.message : "Could not check payment.",
+      }));
+    } finally {
+      setPayBusy(null);
+    }
+  };
+
+  const savedCreds = creds.data?.credentials ?? [];
+  const steps = [
+    "Credential",
+    "Occupation",
+    "City",
+    "Language",
+    "Date",
+    "Session",
+    "Review",
+  ];
+  const stepNo =
+    occupation === null
+      ? 2
+      : city === ""
+        ? 3
+        : language === ""
+          ? 4
+          : date === ""
+            ? 5
+            : sessionId === ""
+              ? 6
+              : 7;
+
+  return (
+    <div>
+      <PageTitle sub="Live booking through Qiwa — pick a saved Qiwa account, then occupation, city, language, date and session. Nothing is booked until Qiwa returns a reservation id. No payment is taken here.">
+        Exam Booking
+      </PageTitle>
+
+      <div className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
+        <ol className="flex flex-wrap gap-2">
+          {steps.map((s, i) => (
+            <li
+              key={s}
+              className={`rounded-full px-3 py-1.5 text-xs font-extrabold ${
+                stepNo === i + 1
+                  ? "bg-[#0b2a5b] text-white"
+                  : "bg-[var(--surface-soft)] text-[var(--text)] ring-1 ring-[var(--border)]"
+              }`}
+            >
+              {i + 1}. {s}
+            </li>
+          ))}
+        </ol>
+
+        {savedCreds.length === 0 ? (
+          <div className="mt-4">
+            <EmptyState text="No Qiwa account saved yet — log in a Qiwa account on Takamol Entry first, then come back here to book." />
+            <div className="mt-3">
+              <PrimaryButton type="button" onClick={onGoToEntry}>
+                Go to Takamol Entry
+              </PrimaryButton>
+            </div>
+          </div>
+        ) : (
+          <div className="mt-4 grid gap-4 md:grid-cols-2">
+            <Field label="Qiwa account*">
+              <select
+                className={inputCls}
+                value={credentialId ?? ""}
+                onChange={(e) => pickCredential(Number(e.target.value))}
+              >
+                {savedCreds.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name ? `${c.name} — ` : ""}
+                    {c.email} ({c.status})
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Occupation*">
+              <select
+                className={inputCls}
+                value={occupation?.id ?? ""}
+                onChange={(e) => pickOccupation(e.target.value)}
+                disabled={occupations.isPending}
+              >
+                <option value="">
+                  {occupations.isPending
+                    ? "Loading occupations from Qiwa…"
+                    : "Select occupation"}
+                </option>
+                {occupations.data?.occupations.map((o) => (
+                  <option key={o.id} value={o.id}>
+                    {o.name}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label="City*">
+              <select
+                className={inputCls}
+                value={city}
+                onChange={(e) => {
+                  setCity(e.target.value);
+                  setDate("");
+                  setSessionId("");
+                }}
+                disabled={!occupation || cities.isPending}
+              >
+                <option value="">
+                  {!occupation
+                    ? "Select occupation first"
+                    : cities.isPending
+                      ? "Loading cities…"
+                      : "Select city"}
+                </option>
+                {cities.data?.cities.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Exam language*">
+              <select
+                className={inputCls}
+                value={language}
+                onChange={(e) => setLanguage(e.target.value)}
+                disabled={!occupation || languages.isPending}
+              >
+                <option value="">
+                  {!occupation
+                    ? "Select occupation first"
+                    : languages.isPending
+                      ? "Loading languages…"
+                      : "Select language"}
+                </option>
+                {languages.data?.languages.map((l) => (
+                  <option key={l.code} value={l.code}>
+                    {l.name}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Date*">
+              <select
+                className={inputCls}
+                value={date}
+                onChange={(e) => {
+                  setDate(e.target.value);
+                  setSessionId("");
+                }}
+                disabled={!city || dates.isPending}
+              >
+                <option value="">
+                  {!city
+                    ? "Select city first"
+                    : dates.isPending
+                      ? "Loading dates…"
+                      : "Select date"}
+                </option>
+                {dates.data?.dates.map((d) => (
+                  <option key={d} value={d}>
+                    {d}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <p className="self-end text-xs font-semibold text-[var(--dim)]">
+              {languages.data?.fromDefaults
+                ? "Languages are the usual Qiwa set — the language list on the server is empty."
+                : null}
+              {occupations.isError || cities.isError || dates.isError
+                ? " Qiwa did not answer one of the lists — check the credential's token (Reboot it on Takamol Entry) and try again."
+                : null}
+            </p>
+          </div>
+        )}
+
+        {sessions.data && sessions.data.sessions.length > 0 ? (
+          <div className="mt-4">
+            <h4 className="text-[15px] font-black text-[var(--text)]">
+              Sessions — {sessions.data.sessions.length} available on {date}
+            </h4>
+            <div className="mt-2 grid gap-3 md:grid-cols-2">
+              {sessions.data.sessions.map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => setSessionId(s.id)}
+                  className={`rounded-xl border p-3 text-left transition ${
+                    sessionId === s.id
+                      ? "border-[#0ea5e9] bg-sky-50 ring-2 ring-[#0ea5e9]/40"
+                      : "border-[var(--border)] bg-white hover:border-[#0ea5e9]"
+                  }`}
+                >
+                  <span className="block text-[15px] font-black text-[var(--text)]">
+                    {s.time ?? s.startAt ?? s.id}
+                  </span>
+                  <span className="mt-1 block text-sm font-bold text-[var(--dim)]">
+                    {s.testCenterName ?? "Test center"}
+                    {s.testCenterAddress ? ` — ${s.testCenterAddress}` : ""}
+                  </span>
+                  <span className="mt-1 block text-xs font-bold text-[var(--dim)]">
+                    {s.testCenterCity ?? city} ·{" "}
+                    {s.availableSeats} seat
+                    {s.availableSeats === 1 ? "" : "s"} available
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : date !== "" && sessions.isPending ? (
+          <p className="mt-4 text-sm font-semibold text-[var(--dim)]">
+            Loading sessions from Qiwa…
+          </p>
+        ) : date !== "" && sessions.data ? (
+          <p className="mt-4 text-sm font-semibold text-[var(--dim)]">
+            No sessions on this date — pick another date.
+          </p>
+        ) : null}
+
+        {selectedSession && occupation ? (
+          <div className="mt-4 rounded-xl bg-[var(--surface-soft)] p-4 ring-1 ring-[var(--border)]">
+            <h4 className="text-[15px] font-black text-[var(--text)]">
+              Review
+            </h4>
+            <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
+              {occupation.name} · {city} · {date} ·{" "}
+              {selectedSession.time ?? selectedSession.startAt} ·{" "}
+              {selectedSession.testCenterName ?? "Test center"}
+              {selectedSession.testCenterAddress
+                ? `, ${selectedSession.testCenterAddress}`
+                : ""}{" "}
+              · {selectedSession.availableSeats} seats · Language:{" "}
+              {language || "—"}
+            </p>
+            <p className="mt-1 text-xs font-semibold text-[var(--dim)]">
+              Reserving creates a real reservation on Qiwa for this Qiwa
+              account. Payment is not taken here — pay on the real Qiwa
+              site after reserving.
+            </p>
+            <div className="mt-3">
+              <PrimaryButton
+                type="button"
+                disabled={reserve.isPending || language === ""}
+                onClick={() => reserve.mutate()}
+              >
+                {reserve.isPending ? "Reserving on Qiwa…" : "Reserve / Book"}
+              </PrimaryButton>
+            </div>
+          </div>
+        ) : null}
+
+        <div className="mt-3 space-y-2">
+          <FormError message={error} />
+          <FormOk message={ok} />
+        </div>
+      </div>
+
+      <div className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
+        <h3 className="text-[17px] font-black text-[var(--text)]">
+          My Bookings
+        </h3>
+        {bookings.isPending ? (
+          <p className="mt-2 text-sm font-semibold text-[var(--dim)]">
+            Loading bookings…
+          </p>
+        ) : (bookings.data?.bookings ?? []).length === 0 ? (
+          <div className="mt-3">
+            <EmptyState text="No bookings yet — reserve a session above and it will show here." />
+          </div>
+        ) : (
+          <div className="mt-3 space-y-3">
+            {bookings.data?.bookings.map((b) => (
+              <div
+                key={b.id}
+                className="rounded-xl border border-[var(--border)] p-3"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <p className="text-[15px] font-black text-[var(--text)]">
+                      {b.occupationName ?? b.occupation ?? "Exam"} ·{" "}
+                      {b.availableDate ?? "—"}
+                    </p>
+                    <p className="text-sm font-semibold text-[var(--dim)]">
+                      {b.testCenterName ?? "Test center"}
+                      {b.testCenterAddress
+                        ? ` — ${b.testCenterAddress}`
+                        : ""}{" "}
+                      · {b.testCenterCity ?? b.city ?? ""}
+                      {b.examTime ? ` · ${b.examTime}` : ""}
+                    </p>
+                    <p className="text-xs font-bold text-[var(--dim)]">
+                      Qiwa reservation {b.bookingId ?? "—"} · Language{" "}
+                      {b.examLanguage ?? "—"}
+                      {b.verificationCode
+                        ? ` · Code ${b.verificationCode}`
+                        : ""}
+                    </p>
+                    {payNote[b.id] ? (
+                      <p className="mt-1 text-xs font-bold text-[var(--accent)]">
+                        {payNote[b.id]}
+                      </p>
+                    ) : null}
+                  </div>
+                  <StatusPill status={b.paymentStatus} />
+                </div>
+
+                {b.paymentStatus !== "cancelled" ? (
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <GhostButton
+                      onClick={() => void checkPayment(b.id)}
+                      disabled={payBusy === b.id}
+                    >
+                      {payBusy === b.id ? "Checking…" : "Check payment"}
+                    </GhostButton>
+                    <GhostButton
+                      onClick={() => {
+                        setRescheduleFor(
+                          rescheduleFor === b.id ? null : b.id,
+                        );
+                        setNewDate("");
+                        setNewSessionId("");
+                        if (b.credentialId !== null)
+                          setCredentialId(b.credentialId);
+                      }}
+                    >
+                      {rescheduleFor === b.id
+                        ? "Close reschedule"
+                        : "Reschedule"}
+                    </GhostButton>
+                    <GhostButton
+                      danger
+                      onClick={() => {
+                        setCancelFor(cancelFor === b.id ? null : b.id);
+                        setCancelReason("");
+                      }}
+                    >
+                      Cancel
+                    </GhostButton>
+                  </div>
+                ) : null}
+
+                {cancelFor === b.id ? (
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <input
+                      className={inputCls}
+                      style={{ maxWidth: 320 }}
+                      placeholder="Cancellation reason (required by Qiwa)"
+                      value={cancelReason}
+                      onChange={(e) => setCancelReason(e.target.value)}
+                    />
+                    <PrimaryButton
+                      type="button"
+                      disabled={cancel.isPending || cancelReason.trim() === ""}
+                      onClick={() =>
+                        cancel.mutate({ id: b.id, reason: cancelReason.trim() })
+                      }
+                    >
+                      {cancel.isPending ? "Cancelling…" : "Confirm cancel"}
+                    </PrimaryButton>
+                  </div>
+                ) : null}
+
+                {rescheduleFor === b.id ? (
+                  <div className="mt-2 rounded-xl bg-[var(--surface-soft)] p-3 ring-1 ring-[var(--border)]">
+                    <p className="text-sm font-bold text-[var(--text)]">
+                      Move to a new session (same occupation, {b.city ?? "city"}
+                      )
+                    </p>
+                    {reschedCategoryId === null ? (
+                      <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
+                        Could not find this occupation&apos;s category — open
+                        the booking flow above and pick the occupation again.
+                      </p>
+                    ) : (
+                      <div className="mt-2 grid gap-3 md:grid-cols-2">
+                        <Field label="New date*">
+                          <select
+                            className={inputCls}
+                            value={newDate}
+                            onChange={(e) => {
+                              setNewDate(e.target.value);
+                              setNewSessionId("");
+                            }}
+                          >
+                            <option value="">
+                              {reschedDates.isPending
+                                ? "Loading dates…"
+                                : "Select date"}
+                            </option>
+                            {reschedDates.data?.dates.map((d) => (
+                              <option key={d} value={d}>
+                                {d}
+                              </option>
+                            ))}
+                          </select>
+                        </Field>
+                        <Field label="New session*">
+                          <select
+                            className={inputCls}
+                            value={newSessionId}
+                            onChange={(e) => setNewSessionId(e.target.value)}
+                            disabled={newDate === ""}
+                          >
+                            <option value="">
+                              {newDate === ""
+                                ? "Select date first"
+                                : reschedSessions.isPending
+                                  ? "Loading sessions…"
+                                  : "Select session"}
+                            </option>
+                            {reschedSessions.data?.sessions.map((s) => (
+                              <option key={s.id} value={s.id}>
+                                {s.time ?? s.startAt} —{" "}
+                                {s.testCenterName ?? "Test center"} (
+                                {s.availableSeats} seats)
+                              </option>
+                            ))}
+                          </select>
+                        </Field>
+                      </div>
+                    )}
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      <PrimaryButton
+                        type="button"
+                        disabled={
+                          doReschedule.isPending || newSessionId === ""
+                        }
+                        onClick={() =>
+                          doReschedule.mutate({
+                            id: b.id,
+                            sessionId: newSessionId,
+                          })
+                        }
+                      >
+                        {doReschedule.isPending
+                          ? "Moving…"
+                          : "Move booking"}
+                      </PrimaryButton>
+                      <GhostButton
+                        onClick={() => void confirmReschedule.mutate(b.id)}
+                        disabled={confirmReschedule.isPending}
+                      >
+                        Confirm reschedule
+                      </GhostButton>
+                      <GhostButton
+                        danger
+                        onClick={() => void revertReschedule.mutate(b.id)}
+                        disabled={revertReschedule.isPending}
+                      >
+                        Revert to old session
+                      </GhostButton>
+                    </div>
+                    <p className="mt-1 text-xs font-semibold text-[var(--dim)]">
+                      Moving changes the session on Qiwa right away and
+                      leaves a pending reschedule — press Confirm reschedule
+                      to finalize it, or Revert to go back.
+                    </p>
+                  </div>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function AgentPanel({
   token,
   boot,
@@ -6784,7 +7601,9 @@ function AgentPanel({
       ) : view === "tutorial" ? (
         <TutorialView token={token} />
       ) : view === "entry" ? (
-        <EntryView token={token} user={user} stats={stats} />
+        <EntryView token={token} user={user} stats={stats} onNavigate={setView} />
+      ) : view === "examBooking" ? (
+        <ExamBookingView token={token} onGoToEntry={() => setView("entry")} />
       ) : view === "registration" ? (
         <RegistrationView token={token} user={user} />
       ) : view === "logs" ? (
