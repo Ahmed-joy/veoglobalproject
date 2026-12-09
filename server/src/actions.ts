@@ -2523,6 +2523,7 @@ function paccoReservationDetails(
   //   POST individual_labor_space/registrations/recognize_passport (passport OCR, FormData {passport: file})
   //   GET  visitor_space/countries?per_page=300              (public, no token)
   //   GET  visitor_space/nationalities?per_page=300          (public, no token)
+  //   GET  visitor_space/feature_flags                       (public, no token)
   // Every call needs header x-tenant-name: svp-international.
   // The labor flow is 4 steps (the site's own step values):
   //   passport_info -> other_details -> contact_info ->
@@ -2542,7 +2543,12 @@ function paccoReservationDetails(
   // when Qiwa answers with a recaptcha error, stops honestly as blocked
   // with the real register-page link. The operator then finishes the
   // registration on the real Qiwa site and records the Confirmation ID
-  // Qiwa issued. A reCAPTCHA *verification* snippet (siteverify with a
+  // Qiwa issued. Before spending any validate call, makeRegistration
+  // also checks the public feature flag the live page itself reads
+  // (GET /visitor_space/feature_flags — see qiwaRegSkipRecaptcha): when
+  // the flag is off the run stops as blocked at once, and when it is on
+  // the run proceeds exactly as above, because the live site skips its
+  // captcha step in that state too. A reCAPTCHA *verification* snippet (siteverify with a
   // secret) was shared with the project: it only VERIFIES a token, it
   // does not solve a challenge, and the secret in it is Google's public
   // TEST secret, which only verifies tokens for Google's test sitekey —
@@ -2795,6 +2801,53 @@ function paccoReservationDetails(
       );
     regListsCache = { at: Date.now(), countries, nationalities };
     return regListsCache;
+  }
+
+  // Feature flags the live register page reads as a visitor
+  // (GET /visitor_space/feature_flags, public, no token). The page
+  // skips its reCAPTCHA step when `skip_recaptcha_step` is true — in
+  // that state it deletes recaptcha_response from the payload and
+  // calls validate with no token, exactly what VEO already does, so a
+  // run can go through in full from VEO. Probed live 2026-12-09: the
+  // endpoint returns {"feature_flags":[{"name","state":"true"|"false"}]}
+  // (13 flags); skip_recaptcha_step is currently ABSENT, i.e. off, so
+  // complete fake-payload validates answer 422 recaptcha at every
+  // step. Cached 10 minutes in memory. A fetch failure is treated as
+  // OFF, never as on — failing open would pretend the captcha is gone
+  // and burn a validate call Qiwa will only refuse.
+  let regFeatureFlagsCache: {
+    at: number;
+    skipRecaptcha: boolean;
+  } | null = null;
+
+  async function qiwaRegSkipRecaptcha(force = false): Promise<boolean> {
+    if (
+      !force &&
+      regFeatureFlagsCache &&
+      Date.now() - regFeatureFlagsCache.at < 10 * 60 * 1000
+    )
+      return regFeatureFlagsCache.skipRecaptcha;
+    let skip = false;
+    try {
+      const r = await paccoCallApi("GET", "/visitor_space/feature_flags");
+      const flags = (r.data as Record<string, unknown> | null)
+        ?.feature_flags;
+      if (r.status >= 200 && r.status < 300 && Array.isArray(flags)) {
+        skip = flags.some(
+          (f) =>
+            typeof f === "object" &&
+            f !== null &&
+            (f as Record<string, unknown>).name ===
+              "skip_recaptcha_step" &&
+            ((f as Record<string, unknown>).state === "true" ||
+              (f as Record<string, unknown>).state === true),
+        );
+      }
+    } catch {
+      skip = false;
+    }
+    regFeatureFlagsCache = { at: Date.now(), skipRecaptcha: skip };
+    return skip;
   }
 
   // Resolves a residence/nationality value to the numeric ids Qiwa's
@@ -5519,14 +5572,18 @@ export const Actions = {
             detail: err instanceof Error ? err.message : "Could not build the registration data.",
           };
         }
-        const r = await qiwaRegCallForm(QIWA_REG_VALIDATE, form, true);
-        if (r.status >= 200 && r.status < 300) {
-          // A 2xx alone is NOT success: Qiwa can answer 2xx with an
-          // error payload (that is how a run once showed every step
-          // Done while no OTP mail was ever sent and no account was
-          // created). Check the body first — an error payload fails
-          // the step with Qiwa's real text.
+        // One bounded retry: if Qiwa answers a step with a recaptcha
+        // error, the flag may have flipped since the pre-check, so the
+        // flag is re-checked ONCE (forced refresh). Only when it is on
+        // now is the step tried a second time; a second recaptcha
+        // error ends the run as blocked with no further re-checks.
+        // No looping retries.
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const r = await qiwaRegCallForm(QIWA_REG_VALIDATE, form, true);
           if (qiwaFindRecaptcha(r.data)) {
+            qiwaLogApiFailure(`makeRegistration:${stepValue}`, r);
+            if (attempt === 0 && (await qiwaRegSkipRecaptcha(true)))
+              continue;
             return {
               ok: false,
               blocked: true,
@@ -5534,6 +5591,41 @@ export const Actions = {
                 "Qiwa asked for the reCAPTCHA check, which can only be solved on the real Qiwa site.",
             };
           }
+          if (r.status >= 200 && r.status < 300) {
+            // A 2xx alone is NOT success: Qiwa can answer 2xx with an
+            // error payload (that is how a run once showed every step
+            // Done while no OTP mail was ever sent and no account was
+            // created). Check the body first — an error payload fails
+            // the step with Qiwa's real text.
+            if (qiwaDuplicatePassport(r.data)) {
+              return {
+                ok: false,
+                blocked: false,
+                detail: QIWA_DUPLICATE_DETAIL,
+              };
+            }
+            const bodyErr = regErrorText(r.data);
+            if (bodyErr) {
+              return { ok: false, blocked: false, detail: bodyErr };
+            }
+            await db
+              .update(schema.registrations)
+              .set({ currentStep: boardStep })
+              .where(eq(schema.registrations.id, args.id));
+            await logRegEvent(
+              db,
+              reg.id,
+              boardStep,
+              "step_done",
+              `${title} — Done on the main Qiwa site`,
+            );
+            return { ok: true, data: r.data };
+          }
+          qiwaLogApiFailure(`makeRegistration:${stepValue}`, r);
+          // Qiwa reports an already-registered passport in the same
+          // errors.individual_labor shape the live site reads — surface
+          // it plainly as "already registered" instead of the raw
+          // field error.
           if (qiwaDuplicatePassport(r.data)) {
             return {
               ok: false,
@@ -5541,53 +5633,57 @@ export const Actions = {
               detail: QIWA_DUPLICATE_DETAIL,
             };
           }
-          const bodyErr = regErrorText(r.data);
-          if (bodyErr) {
-            return { ok: false, blocked: false, detail: bodyErr };
-          }
-          await db
-            .update(schema.registrations)
-            .set({ currentStep: boardStep })
-            .where(eq(schema.registrations.id, args.id));
-          await logRegEvent(
-            db,
-            reg.id,
-            boardStep,
-            "step_done",
-            `${title} — Done on the main Qiwa site`,
-          );
-          return { ok: true, data: r.data };
-        }
-        qiwaLogApiFailure(`makeRegistration:${stepValue}`, r);
-        if (qiwaFindRecaptcha(r.data)) {
-          return {
-            ok: false,
-            blocked: true,
-            detail:
-              "Qiwa asked for the reCAPTCHA check, which can only be solved on the real Qiwa site.",
-          };
-        }
-        // Qiwa reports an already-registered passport in the same
-        // errors.individual_labor shape the live site reads — surface
-        // it plainly as "already registered" instead of the raw
-        // field error.
-        if (qiwaDuplicatePassport(r.data)) {
           return {
             ok: false,
             blocked: false,
-            detail: QIWA_DUPLICATE_DETAIL,
+            detail:
+              regErrorText(r.data) ??
+              (r.status === 0
+                ? "Could not reach Qiwa. Try again."
+                : `Qiwa answered ${r.status} on the ${title} step and did not accept it. Try again.`),
           };
         }
+        // Unreachable — every path inside the loop returns. Kept for
+        // the typechecker.
         return {
           ok: false,
           blocked: false,
-          detail:
-            regErrorText(r.data) ??
-            (r.status === 0
-              ? "Could not reach Qiwa. Try again."
-              : `Qiwa answered ${r.status} on the ${title} step and did not accept it. Try again.`),
+          detail: "Could not reach Qiwa. Try again.",
         };
       };
+      // Qiwa's own register page reads a public flag before deciding
+      // whether its captcha step is needed. VEO checks the same flag
+      // first: while the captcha check is on, the run stops here as
+      // blocked without spending a validate call Qiwa would only
+      // answer with a recaptcha error. When the flag is on, the run
+      // proceeds exactly as before — no recaptcha_response is sent,
+      // which is what the live site does in that state.
+      const skipRecaptcha = await qiwaRegSkipRecaptcha();
+      if (!skipRecaptcha) {
+        await logRegEvent(
+          db,
+          reg.id,
+          1,
+          "captcha_check_on",
+          "Qiwa's captcha check is on right now — the run stops here. Solve the captcha on the real Qiwa register page, then run Make Registration again.",
+        );
+        return finishBad(
+          {
+            blocked: true,
+            detail:
+              "Qiwa asked for the reCAPTCHA check, which can only be solved on the real Qiwa site.",
+          },
+          1,
+          2,
+        );
+      }
+      await logRegEvent(
+        db,
+        reg.id,
+        1,
+        "captcha_check_off",
+        "Qiwa's captcha check is off right now — submitting the registration without it.",
+      );
       const s1 = await runValidateStep("passport_info", 2, "Passport Info");
       if (!s1.ok) return finishBad(s1, 1, 2);
       const s2 = await runValidateStep("other_details", 3, "Other Details");

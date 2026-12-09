@@ -822,7 +822,7 @@ happen, so the user suspected SVPI's data was not coming through.
   unchanged, bundle stays `main-92798wa6.js`).
 - No live site touched. No push made. No real registration created.
 
-## 10. Fake Success: email shown as the Confirmation ID — reported live 2026-12-09, fixed in staging (NOT pushed)
+## 10. Fake Success: email shown as the Confirmation ID — reported live 2026-12-09, pushed live as commit b45f7675
 
 ### What the user saw
 
@@ -935,26 +935,94 @@ SQLite DB, mock PACC server, fake data only):
   `main-h2nmm2ke.js`.
 - No live site touched. No push made. No real registration created.
 
-## 11. What remains
+## 11. Feature-flag check: Make Registration stops before the captcha wall — implemented 2026-12-09, NOT pushed
 
-1. **User approval to push**, then live check on Railway (fresh
-   accounts after the redeploy wipe; a Qiwa credential must be logged
-   in on Takamol Entry first for any end-to-end run). On the live
-   site, expect `makeRegistration` to stop as `blocked` at step 1
-   with Qiwa's recaptcha error — that is the honest, expected
-   behaviour until the operator solves the captcha on the real Qiwa
-   register page.
-2. **The already-wrong live row:** after this push deploys, an admin
-   must reset it from the Manage panel ("This Success is not
-   verified" → Reset this run) and remove the Takamol entry created
-   from the fake Success. Until then its Success box shows the
-   not-verified warning instead of the email.
-3. Suggested commit message for the push (covers the BGD fix in §8,
-   the already-registered check in §9, and the fake-Success fix in
-   §10, all in staging):
-   `Fix fake SVP Registration Success: separate the OTP confirmation identifier from the registration Confirmation ID (UUID-only from the create response, no fallback), fail 2xx responses carrying an error body, and add an admin reset for fake-success rows; also BGD country-code matching and already-registered check`
+### Why
 
-## 12. Open threads carried from the list redesign
+The user asked for the full registration process from VEO — OTP from
+VEO, Confirmation ID created from VEO — and pointed out that t2hub
+shows no operator captcha step. VEO's run used to spend a validate
+call and only learn from Qiwa's 422 recaptcha answer that the run was
+blocked. Qiwa's own register page decides the same thing up front
+from a public flag, so VEO now does the same.
+
+### Evidence (from the live site's own JS + live probe, 2026-12-09)
+
+- Qiwa's register page reads a public, no-token endpoint
+  `GET /visitor_space/feature_flags` (base
+  `https://svp-international-api.pacc.sa/api/v1`, header
+  `x-tenant-name: svp-international`) and skips the reCAPTCHA step
+  when `skip_recaptcha_step` is true — in that state it deletes
+  `recaptcha_response` from the payload and calls validate with no
+  token, exactly what VEO already does.
+- Live probe of the endpoint returned
+  `{"feature_flags":[{"name","state":"true"|"false"}]}` — 13 flags;
+  `skip_recaptcha_step` is ABSENT, i.e. currently OFF. Complete
+  fake-payload validate probes return 422 recaptcha at every step
+  while it is off, so there is no bypass-free way to run the flow
+  while it is off.
+- t2hub's method is NOT observable (server-side PHP, no public JS) —
+  not guessed, nothing copied from them. No captcha bypass was built:
+  no solving service, no token minting, no headless widget solving.
+
+### What changed (server/src/actions.ts only)
+
+- New `qiwaRegSkipRecaptcha()` helper: fetches the public flags,
+  10-minute in-memory cache, returns true only when a
+  `skip_recaptcha_step` entry has state `"true"`. Any fetch failure
+  (network, non-2xx, unparsable) is treated as OFF, never as on.
+- `makeRegistration` checks the flag BEFORE the validate steps. Flag
+  on: the run proceeds exactly as before (no `recaptcha_response`
+  sent) and the board notes "Qiwa's captcha check is off right now —
+  submitting the registration without it." Flag off: the run stops as
+  `blocked` with the same plain message as before ("Qiwa asked for
+  the reCAPTCHA check, which can only be solved on the real Qiwa
+  site..."), the board notes "Qiwa's captcha check is on right now —
+  the run stops here", and ZERO validate calls are spent.
+- Mid-run recaptcha error: the flag is re-checked ONCE (forced
+  refresh). Only if it is on now is that step retried exactly once;
+  a second recaptcha error ends the run as blocked. No looping
+  retries.
+- Unchanged: OTP stays manual (the operator reads the code from
+  Yopmail and enters it in VEO); the UUID-only Confirmation ID rules
+  and the fake-Success guards; `submitRegistrationOtp` keeps its
+  existing blocked behaviour on a recaptcha error (the flag
+  pre-check lives in `makeRegistration`).
+
+### Verification (2026-12-09, local, fake data only)
+
+- Mock tests 22/22 pass (`/tmp/reg-flag-test.ts`, throwaway SQLite
+  DBs, mock PACC server, fresh VEO server per scenario): flag off →
+  blocked with the plain message and 0 validate calls; flag on →
+  full flow to `awaiting_otp` with 3 validate calls in order and no
+  `recaptcha_response` in any request body; flag fetch failure
+  (HTTP 500) → treated as off, blocked, 0 validate calls; mid-run
+  recaptcha with the flag flipped off → blocked with exactly 2 flag
+  checks and 1 validate call; mid-run recaptcha with the flag still
+  on → one retry and the run proceeds to `awaiting_otp` (4 validate
+  calls, 2 flag checks).
+- `bun run typecheck` clean, `bun run build` clean (client unchanged,
+  bundle stays `main-h2nmm2ke.js`).
+
+## 12. What remains
+
+1. **User approval to push** the flag check in §11, then live check
+   on Railway (fresh accounts after the redeploy wipe; a Qiwa
+   credential must be logged in on Takamol Entry first for any
+   end-to-end run). On the live site, expect `makeRegistration` to
+   stop as `blocked` with the plain captcha message while the flag
+   is off — decided by the flag check before any validate call is
+   spent. If Qiwa ever turns the flag on, the same run goes through
+   in full from VEO with no code change.
+2. **The already-wrong live row:** an admin must reset it from the
+   Manage panel ("This Success is not verified" → Reset this run)
+   and remove the Takamol entry created from the fake Success. Until
+   then its Success box shows the not-verified warning instead of
+   the email.
+3. Suggested commit message for the push (flag check only):
+   `Check Qiwa's skip_recaptcha_step feature flag before Make Registration: stop as blocked with zero validate calls while the captcha check is on, run the full flow when it is off; re-check the flag once on a mid-run recaptcha error`
+
+## 13. Open threads carried from the list redesign
 
 - Exam Booking assigned-center flow (round-3 fix, commit 4a6c68eb)
   still needs a live end-to-end test once the user logs a Qiwa
