@@ -1004,7 +1004,90 @@ from a public flag, so VEO now does the same.
 - `bun run typecheck` clean, `bun run build` clean (client unchanged,
   bundle stays `main-h2nmm2ke.js`).
 
-## 12. What remains
+## 12. List bugs: stale list after create + missing Delete on Failed rows — reported live 2026-12-09, NOT pushed
+
+### Bug 1 — list does not refresh after Verify & Create
+
+What the user saw: immediately after creating an entry, the list
+still showed "No SVP registrations yet" even though the banner said
+the registration was saved and the Dashboard counter already showed
+1 SVP registration. The row only appeared after navigating away and
+back to SVP Registration.
+
+Root cause: the list relied solely on a background refetch after
+`invalidateQueries(["registrations"])`. That refetch can be slow
+(Railway answers have repeatedly hung for 30–90s) or fail
+transiently, and the list shows no fetching indicator during a
+background refetch — only the initial `isPending` spinner. So a
+slow or failed refetch leaves the stale empty state visible with no
+indication, until a remount forces a fresh fetch. (Proven at the
+cache level: with a stale list fetch in flight, plain invalidation
+alone does not guarantee the new row lands — the refetch is the only
+mechanism, and there was nothing instant.)
+
+Fix (`client/src/App.tsx`, `RegistrationView` only):
+- `PassportEntryModal.onCreated` now also receives the created row's
+  id, and the list's `onCreated` handler fetches the created row with
+  `getRegistration` and inserts it into the registrations cache with
+  `setQueryData` on the exact query key — the row appears
+  immediately, on page 1, newest-first (the server already orders
+  `listRegistrations` by `desc(id)`), without navigation and without
+  waiting for the refetch. If that fetch fails, it falls through to
+  the invalidation below.
+- Before the insert, in-flight registrations queries are cancelled
+  (`cancelQueries`), so a stale fetch that started before the create
+  cannot overwrite the inserted row with its old snapshot.
+- The shared `refresh()` now also cancels in-flight registrations
+  queries before invalidating, so delete/status-change refreshes get
+  the same protection. The invalidation itself is kept, so the server
+  stays the source of truth on the next fetch.
+
+### Bug 2 — no Delete control for a Failed row
+
+What the user saw: a Failed row in the list showed only Manage /
+View Info / OCR View — no Delete anywhere (not in the row, not in
+Manage, not in View Info).
+
+Root cause: the Delete button (list row, `App.tsx`) and the server
+gate (`deleteRegistration`) both used `ocrStatus === "failed"` as the
+deletable predicate — but `ocrStatus` is always `"success"` on a
+created row (`createRegistration` sets it unconditionally, and no
+code path ever sets it to `"failed"`). The gate could never be
+satisfied, so Delete was dead for every row.
+
+Fix: the deletable predicate is now the run outcome — `runState`
+`"failed"` or `"blocked"` — the same state the list's status pill
+shows (`regRunDisplay(...).key === "failed"`):
+- `client/src/App.tsx`: the row Delete button uses that predicate;
+  the Manage modal gains a "Delete entry" button for failed/blocked
+  rows, wired to the list's existing delete-confirmation modal via a
+  new optional `onDeleteRequest` prop. Success rows (and Ready /
+  Processing rows) show no Delete.
+- `server/src/actions.ts` (`deleteRegistration`): the gate now
+  refuses unless `runState` is `"failed"` or `"blocked"`. The
+  owner/admin check is unchanged and still enforced server-side, not
+  just in the UI. The action description was corrected (it said
+  "failed OCR entries").
+
+### Verification (2026-12-09, local, fake data only)
+
+- `bun run typecheck` — clean. `bun run build` — clean, bundle
+  `main-dv57twyt.js`.
+- Mock tests **19/19 pass** (`/tmp/reg-list-bugs-test.ts`, throwaway
+  SQLite DB, mock PACC server, fresh VEO server): create → list
+  contains the new rows newest-first on page 1; `getRegistration`
+  returns the full row for the cache insert; the exact onCreated
+  cache sequence (cancel stale fetch → `setQueryData` insert →
+  invalidate → refetch) shows the row immediately after the insert
+  and still after the refetch settles; owner deletes own Failed row;
+  admin deletes another agent's Failed row; another agent cannot
+  delete it; owner and admin both cannot delete a Success row; owner
+  cannot delete a Ready row; owner deletes own Blocked row. The
+  client-side Delete visibility (row + Manage) is covered by
+  typecheck/build, not by a browser run — it needs a live check with
+  a Failed row in the list.
+
+## 13. What remains
 
 1. **User approval to push** the flag check in §11, then live check
    on Railway (fresh accounts after the redeploy wipe; a Qiwa
@@ -1019,10 +1102,10 @@ from a public flag, so VEO now does the same.
    and remove the Takamol entry created from the fake Success. Until
    then its Success box shows the not-verified warning instead of
    the email.
-3. Suggested commit message for the push (flag check only):
-   `Check Qiwa's skip_recaptcha_step feature flag before Make Registration: stop as blocked with zero validate calls while the captcha check is on, run the full flow when it is off; re-check the flag once on a mid-run recaptcha error`
+3. Suggested commit message for the push (flag check + list bugs):
+   `Check Qiwa's skip_recaptcha_step feature flag before Make Registration: stop as blocked with zero validate calls while the captcha check is on, run the full flow when it is off; re-check the flag once on a mid-run recaptcha error. Fix SVP Registration list refresh after create (insert the new row into the cache immediately) and restore Delete for Failed rows (runState failed/blocked, owner/admin, server-enforced)`
 
-## 13. Open threads carried from the list redesign
+## 14. Open threads carried from the list redesign
 
 - Exam Booking assigned-center flow (round-3 fix, commit 4a6c68eb)
   still needs a live end-to-end test once the user logs a Qiwa

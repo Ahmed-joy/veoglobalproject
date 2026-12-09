@@ -4986,7 +4986,7 @@ export const Actions = {
 
   deleteRegistration: defineAction({
     description:
-      "Deletes an SVP registration from the list. Only failed OCR entries can be deleted — the list shows Delete only on Failed rows, like the Takamol list. The caller must own the row, or be an admin.",
+      "Deletes an SVP registration from the list. Only entries whose run Failed (run failed or blocked at the submit step) can be deleted — the list shows Delete only on Failed rows, like the Takamol list. Success rows cannot be deleted. The caller must own the row, or be an admin.",
     request: z.object({
       token: tokenArg,
       id: z.number().int().positive(),
@@ -5005,7 +5005,11 @@ export const Actions = {
       if (reg.userId !== user.id && user.role !== "admin") {
         throw new Error("You can only delete your own registrations.");
       }
-      if (reg.ocrStatus !== "failed") {
+      // "Failed" is the run outcome (runState failed/blocked) — the same
+      // state the list's status pill shows. The old gate used ocrStatus,
+      // which is always "success" on a created row, so no row could ever
+      // be deleted.
+      if (reg.runState !== "failed" && reg.runState !== "blocked") {
         throw new Error("Only failed entries can be deleted from the list.");
       }
       await db

@@ -3432,7 +3432,7 @@ function PassportEntryModal({
   user: SessionUser;
   defaultNationality: string;
   onClose: () => void;
-  onCreated: (email: string, name: string) => void;
+  onCreated: (email: string, name: string, id: number) => void;
 }) {
   const [manual, setManual] = useState(false);
   const [img, setImg] = useState<PassportImage | null>(null);
@@ -3624,7 +3624,7 @@ function PassportEntryModal({
         passportDocUrl: img?.dataUrl ?? "",
         pictureDocUrl: picture?.dataUrl ?? "",
       });
-      onCreated(res.email, fullName);
+      onCreated(res.email, fullName, res.id);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not save the entry.");
     } finally {
@@ -4093,12 +4093,16 @@ function ManageRegistrationModal({
   reg,
   onClose,
   onChanged,
+  onDeleteRequest,
 }: {
   token: string;
   user: SessionUser;
   reg: RegRow;
   onClose: () => void;
   onChanged: () => void;
+  // Asks the list to open its delete confirmation for this row. Only
+  // offered for Failed rows (see the Delete button below).
+  onDeleteRequest?: (row: RegRow) => void;
 }) {
   const queryClient = useQueryClient();
   const [error, setError] = useState<string | null>(null);
@@ -4623,9 +4627,20 @@ function ManageRegistrationModal({
                 {makeReg.isPending ? "Running..." : "Make Registration"}
               </PrimaryButton>
               {runState === "failed" || runState === "blocked" ? (
-                <GhostButton onClick={() => resetRun.mutate()} disabled={resetRun.isPending}>
-                  Reset run
-                </GhostButton>
+                <>
+                  <GhostButton onClick={() => resetRun.mutate()} disabled={resetRun.isPending}>
+                    Reset run
+                  </GhostButton>
+                  {onDeleteRequest ? (
+                    <button
+                      type="button"
+                      onClick={() => onDeleteRequest(reg)}
+                      className="flex items-center gap-1 rounded-full border border-red-200 px-3 py-2 text-sm font-extrabold text-red-600 hover:bg-red-50"
+                    >
+                      <Trash2 size={14} /> Delete entry
+                    </button>
+                  ) : null}
+                </>
               ) : null}
             </div>
             {runState === "blocked" ? (
@@ -4763,7 +4778,16 @@ function RegistrationView({
     queryFn: () =>
       api.listRegistrations({ token, scope: adminPanel ? "all" : "mine" }),
   });
-  const refresh = () => {
+  // Cancel any in-flight list fetch before invalidating: a fetch that
+  // started before the mutation snapshots the old list, and on a slow
+  // connection its late answer can leave the list showing stale data
+  // until the next navigation.
+  const refresh = async () => {
+    try {
+      await queryClient.cancelQueries({ queryKey: ["registrations"] });
+    } catch {
+      // Cancellation failing must not block the invalidation below.
+    }
     void queryClient.invalidateQueries({ queryKey: ["registrations"] });
     void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
   };
@@ -5100,7 +5124,11 @@ function RegistrationView({
               </thead>
               <tbody>
                 {pageRows.map((r) => {
-                  const failed = r.ocrStatus === "failed";
+                  // "Failed" is the run outcome (runState failed/blocked) —
+                  // the same state the status pill shows. The old gate used
+                  // ocrStatus, which is always "success" on a created row,
+                  // so no Failed row ever showed Delete.
+                  const failed = regRunDisplay(r).key === "failed";
                   return (
                     <tr
                       key={r.id}
@@ -5281,12 +5309,44 @@ function RegistrationView({
           user={user}
           defaultNationality={nationality}
           onClose={() => setEntryOpen(false)}
-          onCreated={(email, name) => {
+          onCreated={async (email, name, id) => {
             setEntryOpen(false);
             setPage(1);
             setOk(
               `Registration saved for ${name}. Candidate email prepared: ${email}. Open Manage to run Make Registration.`,
             );
+            // Put the new row in the list cache right away: the list must
+            // show it on page 1 immediately, without waiting for a
+            // background refetch — a slow or failed refetch left the list
+            // showing "No SVP registrations yet" until navigation.
+            try {
+              await queryClient.cancelQueries({
+                queryKey: ["registrations"],
+              });
+              const full = await api.getRegistration({ token, id });
+              const created: RegRow = {
+                ...full.registration,
+                agentName: user.name,
+              };
+              const key = [
+                "registrations",
+                token,
+                adminPanel ? "all" : "mine",
+              ] as const;
+              queryClient.setQueryData<{
+                registrations: RegRow[];
+              }>(key, (old) => ({
+                registrations: [
+                  created,
+                  ...(old?.registrations ?? []).filter(
+                    (r) => r.id !== created.id,
+                  ),
+                ],
+              }));
+            } catch {
+              // Fall through to the invalidation below; the refetch will
+              // pick the new row up.
+            }
             refresh();
           }}
         />
@@ -5574,6 +5634,10 @@ function RegistrationView({
           reg={manageReg}
           onClose={() => setManageReg(null)}
           onChanged={refresh}
+          onDeleteRequest={(r) => {
+            setManageReg(null);
+            setDeleteReg(r);
+          }}
         />
       ) : null}
     </div>
