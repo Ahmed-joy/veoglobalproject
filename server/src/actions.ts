@@ -16,6 +16,7 @@ import { defineAction, z, type ActionsModule, type Ctx } from "./sdk";
 import { and, desc, eq, sql } from "drizzle-orm";
 import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import * as schema from "./schema";
+import { runOcrImage } from "./passport-ocr";
 
 type Db = BunSQLiteDatabase<typeof schema>;
 
@@ -25,6 +26,28 @@ function randomHex(bytes: number): string {
   const buf = new Uint8Array(bytes);
   crypto.getRandomValues(buf);
   return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Normalises DD-MM-YYYY, DD/MM/YYYY or YYYY-MM-DD to YYYY-MM-DD.
+// Returns "" when the input is not a valid calendar date.
+function toIsoDate(s: string): string {
+  const t = s.trim();
+  let m = t.match(/^(\d{2})[-/](\d{2})[-/](\d{4})$/);
+  if (m) {
+    const dd = Number(m[1]);
+    const mm = Number(m[2]);
+    const yyyy = Number(m[3]);
+    if (mm < 1 || mm > 12 || dd < 1 || dd > 31 || yyyy < 1900) return "";
+    return `${m[3]}-${m[2]}-${m[1]}`;
+  }
+  m = t.match(/^(\d{4})[-/](\d{2})[-/](\d{2})$/);
+  if (m) {
+    const mm = Number(m[2]);
+    const dd = Number(m[3]);
+    if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return "";
+    return `${m[1]}-${m[2]}-${m[3]}`;
+  }
+  return "";
 }
 
 async function hashPassword(password: string, salt: string): Promise<string> {
@@ -2482,6 +2505,85 @@ function paccoReservationDetails(
 
 // ---------- actions ----------
 
+  // ----- Full Qiwa registration run (Takamol model) helpers -----
+
+  // The real Qiwa register page (operator opens this when VEO's run
+  // stops at the submit step — the captcha can only be solved there).
+  const QIWA_REGISTER_URL =
+    "https://svp-international.qiwa.sa/auth/register?role=labor";
+
+  // The real registration API endpoint. NULL until a live-browser check
+  // of the real register page confirms the endpoint + request body (see
+  // the long comment above createRegistration). Never guess it: a wrong
+  // endpoint would send candidate data into the void or fake a submit.
+  const QIWA_REGISTER_API: string | null = null;
+
+  const REGISTRATION_STEPS = [
+    { n: 1, title: "Navigate", detail: "Opening registration page" },
+    { n: 2, title: "Passport Info", detail: "Submitting passport info" },
+    { n: 3, title: "Other Details", detail: "Submitting other details" },
+    { n: 4, title: "Contact Info", detail: "Submitting contact info" },
+    { n: 5, title: "OTP", detail: "Waiting for OTP email" },
+    {
+      n: 6,
+      title: "Contact Confirmation",
+      detail: "Confirming OTP",
+    },
+    { n: 7, title: "Final Registration", detail: "Registration Success" },
+  ] as const;
+
+  type RegistrationRow = typeof schema.registrations.$inferSelect;
+
+  async function loadRegistrationFor(
+    ctx: Ctx,
+    token: string,
+    id: number,
+  ): Promise<{ user: UserRow; reg: RegistrationRow }> {
+    const db = ctx.db<typeof schema>();
+    const user = await requireUser(ctx, token);
+    const rows = await db
+      .select()
+      .from(schema.registrations)
+      .where(eq(schema.registrations.id, id))
+      .limit(1);
+    const reg = rows[0];
+    if (!reg) throw new Error("Registration not found.");
+    if (reg.userId !== user.id && user.role !== "admin")
+      throw new Error("You can only open your own registrations.");
+    return { user, reg };
+  }
+
+  async function logRegEvent(
+    db: Db,
+    registrationId: number,
+    step: number,
+    event: string,
+    detail: string,
+  ): Promise<void> {
+    await db.insert(schema.registrationEvents).values({
+      registrationId,
+      step,
+      event,
+      detail,
+    });
+  }
+
+  function validateRegPayload(reg: RegistrationRow): string[] {
+    const errors: string[] = [];
+    if (!reg.firstName.trim()) errors.push("First name is missing.");
+    if (!reg.lastName.trim() && !reg.candidateName.trim().split(/\s+/).slice(1).join(" "))
+      errors.push("Surname is missing (tick 'I do not have a last name' if there is none).");
+    if (!/^[A-Z0-9]{4,20}$/.test(reg.passportNo))
+      errors.push("Passport number looks wrong.");
+    if (!reg.dob) errors.push("Date of birth is missing.");
+    if (!reg.passportExpiry) errors.push("Passport expiry is missing.");
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(reg.email))
+      errors.push("Email is missing or invalid.");
+    if (!reg.sex) errors.push("Sex is missing.");
+    return errors;
+  }
+
+
 export const Actions = {
   register: defineAction({
     description:
@@ -3941,7 +4043,7 @@ export const Actions = {
           passportNo: args.passportNo.toUpperCase(),
           occupation: args.occupation,
           center: args.center,
-          phone: args.phone,
+          phone: args.phone ?? "",
           fee,
         })
         .returning({ id: schema.takamolEntries.id });
@@ -4050,22 +4152,90 @@ export const Actions = {
 
   // ---------- SVP Registration ----------
 
+  // ----- Full Qiwa registration run (Takamol model) -----
+  //
+  // The real Qiwa register page is
+  // https://svp-international.qiwa.sa/auth/register?role=labor
+  // (QIWA_REGISTER_URL). Everything in VEO is built around the Takamol
+  // 7-step run: Navigate → Passport Info → Other Details → Contact
+  // Info → OTP → Contact Confirmation → Final Registration, with the OTP
+  // kept manual from Yopmail (the operator reads the 6-digit code and
+  // enters it — never auto-handled).
+  //
+  // HONEST LIMIT, verified 2026-12-09: the real registration API
+  // endpoint could NOT be confirmed from the public site — the portal is
+  // a JS SPA (its pages return no extractable text), web search finds no
+  // API docs, and Pacco's own source has no registration call (it only
+  // logs in accounts that already exist). The login endpoint needs a
+  // reCAPTCHA token bound to Qiwa's own domain, so a registration
+  // submission from VEO would face the same wall. QIWA_REGISTER_API is
+  // therefore null: makeRegistration prepares + validates the payload
+  // (steps 1-4) and then stops honestly at the submit step with the
+  // exact manual path on the real site. A live-browser check of the real
+  // register page (read the JS bundle / Network tab) is what confirms
+  // the endpoint; once it is known, set QIWA_REGISTER_API and the
+  // guarded submit path in makeRegistration starts working. Until then
+  // NO Success state, NO Confirmation ID and NO OTP acceptance is ever
+  // faked: the run can only complete when the operator records the
+  // Confirmation ID Qiwa itself issued (recordRegistrationConfirmation).
+
   createRegistration: defineAction({
     description:
-      "Creates an SVP registration for a candidate. Generates the DakBox-style email from the passport number; a Confirmation ID is issued when an admin completes it.",
+      "Creates an SVP registration for a candidate. Email defaults to Yopmail (first name + passport number @yopmail.com) and the Qiwa password defaults to first name + passport number, stored AES-GCM encrypted like the saved Qiwa credentials — never returned to the client. Accepts the full payload from the Passport Info modal (name parts, DOB, sex, expiry, NID, mobile, phone, education, residence, occupation).",
     request: z.object({
       token: tokenArg,
       candidateName: z.string().trim().min(2).max(80),
       passportNo: z.string().trim().min(4).max(20),
       nationality: z.string().trim().min(2).max(40),
-      occupation: z.string().trim().max(60),
+      occupation: z.string().trim().max(60).default(""),
+      firstName: z.string().trim().max(40).optional(),
+      lastName: z.string().trim().max(40).optional(),
+      dob: z.string().trim().max(10).optional(),
+      sex: z.string().trim().max(10).optional(),
+      passportExpiry: z.string().trim().max(10).optional(),
+      nid: z.string().trim().max(20).optional(),
+      mobile: z.string().trim().max(20).optional(),
+      phone: z.string().trim().max(20).optional(),
+      education: z.string().trim().max(80).optional(),
+      residence: z.string().trim().max(40).optional(),
+      email: z.string().trim().max(120).optional(),
+      password: z.string().trim().max(72).optional(),
+      passportDocUrl: z.string().max(3000000).optional(),
+      pictureDocUrl: z.string().max(3000000).optional(),
     }),
     response: z.object({ id: z.number(), email: z.string() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const user = await requireUser(ctx, args.token);
       const passport = args.passportNo.toUpperCase();
-      const email = `${passport.toLowerCase()}@dakbox.net`;
+      const firstName =
+        args.firstName || args.candidateName.split(/\s+/)[0] || "";
+      const lastName =
+        args.lastName ||
+        args.candidateName.split(/\s+/).slice(1).join(" ");
+      const email = args.email
+        ? args.email
+        : `${(firstName + passport).toLowerCase().replace(/[^a-z0-9]/g, "")}@yopmail.com`;
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
+        throw new Error("Enter a valid email address.");
+      const dob = args.dob ? toIsoDate(args.dob) : "";
+      if (args.dob && !dob)
+        throw new Error("Date of birth must be a valid date.");
+      const expiry = args.passportExpiry
+        ? toIsoDate(args.passportExpiry)
+        : "";
+      if (args.passportExpiry && !expiry)
+        throw new Error("Passport expiry must be a valid date.");
+      const sex =
+        /^female$/i.test(args.sex ?? "") || args.sex === "F"
+          ? "Female"
+          : /^male$/i.test(args.sex ?? "") || args.sex === "M"
+            ? "Male"
+            : "";
+      const password =
+        args.password || `${firstName.replace(/\s+/g, "")}${passport}`;
+      const key = await paccoCredKey(ctx);
+      const passwordEnc = await paccoEncryptPassword(key, password);
       const inserted = await db
         .insert(schema.registrations)
         .values({
@@ -4075,6 +4245,23 @@ export const Actions = {
           nationality: args.nationality,
           occupation: args.occupation,
           email,
+          firstName,
+          lastName,
+          dob,
+          sex,
+          passportExpiry: expiry,
+          nid: args.nid ?? "",
+          mobile: args.mobile ?? "",
+          phone: args.phone ?? "",
+          education: args.education ?? "",
+          residence: args.residence || "Bangladesh",
+          passwordEnc,
+          passportDocUrl: args.passportDocUrl ?? "",
+          pictureDocUrl: args.pictureDocUrl ?? "",
+          entrySource: "OCR",
+          ocrStatus: "success",
+          runState: "idle",
+          currentStep: 0,
         })
         .returning({ id: schema.registrations.id });
       const row = inserted[0];
@@ -4113,6 +4300,20 @@ export const Actions = {
           passportDocUrl: z.string(),
           pictureDocUrl: z.string(),
           ocrStatus: z.string(),
+          firstName: z.string(),
+          lastName: z.string(),
+          dob: z.string(),
+          sex: z.string(),
+          passportExpiry: z.string(),
+          nid: z.string(),
+          mobile: z.string(),
+          phone: z.string(),
+          education: z.string(),
+          residence: z.string(),
+          runState: z.string(),
+          runDetail: z.string(),
+          currentStep: z.number(),
+          takamolEntryCreated: z.number(),
           createdAt: z.string(),
         }),
       ),
@@ -4150,6 +4351,20 @@ export const Actions = {
           passportDocUrl: r.passportDocUrl,
           pictureDocUrl: r.pictureDocUrl,
           ocrStatus: r.ocrStatus,
+          firstName: r.firstName,
+          lastName: r.lastName,
+          dob: r.dob,
+          sex: r.sex,
+          passportExpiry: r.passportExpiry,
+          nid: r.nid,
+          mobile: r.mobile,
+          phone: r.phone,
+          education: r.education,
+          residence: r.residence,
+          runState: r.runState,
+          runDetail: r.runDetail,
+          currentStep: r.currentStep,
+          takamolEntryCreated: r.takamolEntryCreated,
           createdAt: r.createdAt.toISOString(),
         })),
       };
@@ -4158,11 +4373,12 @@ export const Actions = {
 
   updateRegistrationStatus: defineAction({
     description:
-      "Admin: moves an SVP registration through processing → ready → completed (issues a Confirmation ID) or rejected.",
+      "Admin: moves an SVP registration through processing → ready → completed or rejected. A Confirmation ID is NEVER invented here: marking completed requires the Confirmation ID Qiwa itself issued (paste it in), otherwise the action refuses — a generated ID would be a fake success.",
     request: z.object({
       token: tokenArg,
       id: z.number().int().positive(),
       status: z.enum(["processing", "ready", "completed", "rejected"]),
+      confirmationId: z.string().trim().max(80).optional(),
     }),
     response: z.object({ ok: z.literal(true), confirmationId: z.string() }),
     async handler(ctx, args) {
@@ -4176,12 +4392,26 @@ export const Actions = {
       const reg = rows[0];
       if (!reg) throw new Error("Registration not found.");
       let confirmationId = reg.confirmationId;
-      if (args.status === "completed" && !confirmationId) {
-        confirmationId = `SVP-${randomHex(4).toUpperCase()}`;
+      if (args.status === "completed") {
+        if (!args.confirmationId?.trim())
+          throw new Error(
+            "Marking completed needs the Confirmation ID Qiwa issued — VEO never invents one.",
+          );
+        confirmationId = args.confirmationId.trim();
       }
       await db
         .update(schema.registrations)
-        .set({ status: args.status, confirmationId })
+        .set({
+          status: args.status,
+          confirmationId,
+          runState:
+            args.status === "completed"
+              ? "success"
+              : args.status === "rejected"
+                ? "failed"
+                : reg.runState,
+          currentStep: args.status === "completed" ? 7 : reg.currentStep,
+        })
         .where(eq(schema.registrations.id, args.id));
       await logActivity(
         db,
@@ -4227,6 +4457,538 @@ export const Actions = {
         "SVP registration deleted",
         `${reg.candidateName} (${reg.passportNo})`,
       );
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  getRegistration: defineAction({
+    description:
+      "Loads one SVP registration with its full payload for the Manage panel. Owner or admin only. Never returns the candidate's Qiwa password (the client recomputes the default from first name + passport number).",
+    request: z.object({ token: tokenArg, id: z.number().int().positive() }),
+    response: z.object({
+      registration: z.object({
+        id: z.number(),
+        candidateName: z.string(),
+        passportNo: z.string(),
+        nationality: z.string(),
+        occupation: z.string(),
+        email: z.string(),
+        status: z.string(),
+        confirmationId: z.string(),
+        entrySource: z.string(),
+        passportDocUrl: z.string(),
+        pictureDocUrl: z.string(),
+        ocrStatus: z.string(),
+        firstName: z.string(),
+        lastName: z.string(),
+        dob: z.string(),
+        sex: z.string(),
+        passportExpiry: z.string(),
+        nid: z.string(),
+        mobile: z.string(),
+        phone: z.string(),
+        education: z.string(),
+        residence: z.string(),
+        runState: z.string(),
+        runDetail: z.string(),
+        currentStep: z.number(),
+        takamolEntryCreated: z.number(),
+        createdAt: z.string(),
+      }),
+    }),
+    async handler(ctx, args) {
+      const { reg } = await loadRegistrationFor(ctx, args.token, args.id);
+      return {
+        registration: {
+          id: reg.id,
+          candidateName: reg.candidateName,
+          passportNo: reg.passportNo,
+          nationality: reg.nationality,
+          occupation: reg.occupation,
+          email: reg.email,
+          status: reg.status,
+          confirmationId: reg.confirmationId,
+          entrySource: reg.entrySource,
+          passportDocUrl: reg.passportDocUrl,
+          pictureDocUrl: reg.pictureDocUrl,
+          ocrStatus: reg.ocrStatus,
+          firstName: reg.firstName,
+          lastName: reg.lastName,
+          dob: reg.dob,
+          sex: reg.sex,
+          passportExpiry: reg.passportExpiry,
+          nid: reg.nid,
+          mobile: reg.mobile,
+          phone: reg.phone,
+          education: reg.education,
+          residence: reg.residence,
+          runState: reg.runState,
+          runDetail: reg.runDetail,
+          currentStep: reg.currentStep,
+          takamolEntryCreated: reg.takamolEntryCreated,
+          createdAt: reg.createdAt.toISOString(),
+        },
+      };
+    },
+  }),
+
+  listRegistrationEvents: defineAction({
+    description:
+      "Lists the Make Registration run board for one registration, oldest first. Owner or admin only.",
+    request: z.object({ token: tokenArg, id: z.number().int().positive() }),
+    response: z.object({
+      events: z.array(
+        z.object({
+          id: z.number(),
+          step: z.number(),
+          event: z.string(),
+          detail: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await loadRegistrationFor(ctx, args.token, args.id);
+      const rows = await db
+        .select()
+        .from(schema.registrationEvents)
+        .where(eq(schema.registrationEvents.registrationId, args.id))
+        .orderBy(schema.registrationEvents.id)
+        .limit(200);
+      return {
+        events: rows.map((r) => ({
+          id: r.id,
+          step: r.step,
+          event: r.event,
+          detail: r.detail,
+          createdAt: r.createdAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  updateRegistrationDetails: defineAction({
+    description:
+      "Saves the full registration payload for one entry (name parts, DOB, sex, expiry, NID, mobile, phone, education, residence, occupation, email, password). The password is stored AES-GCM encrypted, never returned. Marks the entry Ready when the payload validates, otherwise Idle with the missing fields listed.",
+    request: z.object({
+      token: tokenArg,
+      id: z.number().int().positive(),
+      firstName: z.string().trim().max(40).optional(),
+      lastName: z.string().trim().max(40).optional(),
+      candidateName: z.string().trim().min(2).max(80).optional(),
+      dob: z.string().trim().max(10).optional(),
+      sex: z.string().trim().max(10).optional(),
+      passportExpiry: z.string().trim().max(10).optional(),
+      nid: z.string().trim().max(20).optional(),
+      mobile: z.string().trim().max(20).optional(),
+      phone: z.string().trim().max(20).optional(),
+      education: z.string().trim().max(80).optional(),
+      residence: z.string().trim().max(40).optional(),
+      nationality: z.string().trim().max(40).optional(),
+      occupation: z.string().trim().max(60).optional(),
+      email: z.string().trim().max(120).optional(),
+      password: z.string().trim().max(72).optional(),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      runState: z.string(),
+      missing: z.array(z.string()),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const { reg } = await loadRegistrationFor(ctx, args.token, args.id);
+      if (reg.runState === "success")
+        throw new Error("This registration is already complete.");
+      const patch: Partial<typeof reg> = {};
+      if (args.firstName !== undefined) patch.firstName = args.firstName;
+      if (args.lastName !== undefined) patch.lastName = args.lastName;
+      if (args.candidateName !== undefined)
+        patch.candidateName = args.candidateName;
+      if (args.dob !== undefined) {
+        const iso = args.dob ? toIsoDate(args.dob) : "";
+        if (args.dob && !iso)
+          throw new Error("Date of birth must be a valid date.");
+        patch.dob = iso;
+      }
+      if (args.sex !== undefined)
+        patch.sex =
+          /^female$/i.test(args.sex) || args.sex === "F"
+            ? "Female"
+            : /^male$/i.test(args.sex) || args.sex === "M"
+              ? "Male"
+              : "";
+      if (args.passportExpiry !== undefined) {
+        const iso = args.passportExpiry
+          ? toIsoDate(args.passportExpiry)
+          : "";
+        if (args.passportExpiry && !iso)
+          throw new Error("Passport expiry must be a valid date.");
+        patch.passportExpiry = iso;
+      }
+      if (args.nid !== undefined) patch.nid = args.nid;
+      if (args.mobile !== undefined) patch.mobile = args.mobile;
+      if (args.phone !== undefined) patch.phone = args.phone;
+      if (args.education !== undefined) patch.education = args.education;
+      if (args.residence !== undefined)
+        patch.residence = args.residence || "Bangladesh";
+      if (args.nationality !== undefined)
+        patch.nationality = args.nationality;
+      if (args.occupation !== undefined) patch.occupation = args.occupation;
+      if (args.email !== undefined) {
+        if (args.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(args.email))
+          throw new Error("Enter a valid email address.");
+        if (args.email) patch.email = args.email;
+      }
+      if (args.password !== undefined && args.password) {
+        if (args.password.length < 6)
+          throw new Error("Password must be at least 6 characters.");
+        const key = await paccoCredKey(ctx);
+        patch.passwordEnc = await paccoEncryptPassword(key, args.password);
+      }
+      const merged = { ...reg, ...patch };
+      const missing = validateRegPayload(merged);
+      patch.runState = missing.length === 0 ? "ready" : "idle";
+      patch.runDetail =
+        missing.length === 0 ? "" : `Missing: ${missing.join(" ")}`;
+      await db
+        .update(schema.registrations)
+        .set(patch)
+        .where(eq(schema.registrations.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true as const, runState: patch.runState, missing };
+    },
+  }),
+
+  extractPassportOcr: defineAction({
+    description:
+      "Runs passport OCR on the server (VEO server action — never in the browser). Takes a PNG/JPEG passport image (max 2MB after the client shrinks it), extracts passport number, given name, surname, date of birth, expiry, sex, nationality, NID and mobile with per-field confidences, cross-checked against the MRZ check digits. Fields that fail their check digit are flagged, never trusted. Returns engineAvailable:false with the plain reason when the OCR engine is not enabled on this server.",
+    request: z.object({
+      token: tokenArg,
+      dataBase64: z.string().min(1).max(12000000),
+      mimeType: z.string(),
+    }),
+    response: z.object({
+      engineAvailable: z.boolean(),
+      reason: z.string(),
+      isPassport: z.boolean(),
+      confidence: z.number(),
+      fields: z
+        .object({
+          passport: z.string(),
+          givenName: z.string(),
+          surname: z.string(),
+          dob: z.string(),
+          expiry: z.string(),
+          nid: z.string(),
+          sex: z.string(),
+          mobile: z.string(),
+          nationality: z.string(),
+        })
+        .nullable(),
+      issues: z.array(z.string()),
+    }),
+    async handler(ctx, args) {
+      await requireUser(ctx, args.token);
+      if (args.mimeType !== "image/png" && args.mimeType !== "image/jpeg")
+        throw new Error("Passport upload must be a PNG or JPG/JPEG image");
+      const bytes = Buffer.from(args.dataBase64, "base64");
+      if (bytes.length === 0)
+        throw new Error("The passport image is empty.");
+      if (bytes.length > 2 * 1024 * 1024)
+        throw new Error(
+          "Passport image is over 2MB — Qiwa accepts a maximum of 2MB, so compress or re-scan it smaller",
+        );
+      const out = await runOcrImage(new Uint8Array(bytes), args.mimeType);
+      if (!out.ok) {
+        return {
+          engineAvailable: false,
+          reason: out.reason,
+          isPassport: false,
+          confidence: 0,
+          fields: null,
+          issues: [out.reason],
+        };
+      }
+      const f = out.result.fields;
+      return {
+        engineAvailable: true,
+        reason: "",
+        isPassport: out.result.isPassport,
+        confidence: out.result.confidence,
+        fields: {
+          passport: f.passport.value,
+          givenName: f.givenName.value,
+          surname: f.surname.value,
+          dob: f.dob.value,
+          expiry: f.expiry.value,
+          nid: f.nid.value,
+          sex: f.sex.value,
+          mobile: f.mobile.value,
+          nationality: f.nationality.value,
+        },
+        issues: out.result.issues,
+      };
+    },
+  }),
+
+  uploadRegistrationDoc: defineAction({
+    description:
+      "Stores a passport or picture document for a registration (PNG/JPEG, max 2MB, saved as a data URL on the row so the zoom viewer and OCR View can show it). Owner or admin only.",
+    request: z.object({
+      token: tokenArg,
+      registrationId: z.number().int().positive(),
+      kind: z.enum(["passport", "picture"]),
+      dataBase64: z.string().min(1).max(12000000),
+      mimeType: z.string(),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const { reg } = await loadRegistrationFor(
+        ctx,
+        args.token,
+        args.registrationId,
+      );
+      if (args.mimeType !== "image/png" && args.mimeType !== "image/jpeg")
+        throw new Error("Document must be a PNG or JPG/JPEG image");
+      const bytes = Buffer.from(args.dataBase64, "base64");
+      if (bytes.length === 0) throw new Error("The image is empty.");
+      if (bytes.length > 2 * 1024 * 1024)
+        throw new Error("Image is over 2MB — compress it smaller first");
+      const url = `data:${args.mimeType};base64,${args.dataBase64}`;
+      await db
+        .update(schema.registrations)
+        .set(
+          args.kind === "passport"
+            ? { passportDocUrl: url, ocrStatus: "success" }
+            : { pictureDocUrl: url },
+        )
+        .where(eq(schema.registrations.id, reg.id));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  makeRegistration: defineAction({
+    description:
+      "Make Registration (Takamol model): validates the payload and runs steps 1-4 (Navigate, Passport Info, Other Details, Contact Info) as prepared, then attempts the real submit to Qiwa. The real registration endpoint is NOT confirmed (see the comment above createRegistration), so the run stops honestly at the submit step as 'blocked' with the exact manual path on the real Qiwa site — it never fakes a submit, never accepts an OTP, and never issues a Confirmation ID. The OTP stays manual: the operator reads the 6-digit code from the candidate's Yopmail inbox on the real site.",
+    request: z.object({ token: tokenArg, id: z.number().int().positive() }),
+    response: z.object({
+      ok: z.boolean(),
+      runState: z.string(),
+      blocked: z.boolean(),
+      detail: z.string(),
+      registerUrl: z.string(),
+      email: z.string(),
+      currentStep: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const { reg } = await loadRegistrationFor(ctx, args.token, args.id);
+      if (reg.runState === "success")
+        throw new Error(
+          "This candidate is already registered — SVP Registration Status: Success",
+        );
+      if (reg.runState === "awaiting_otp")
+        throw new Error(
+          "Make Registration is already running for this candidate — waiting at the OTP step",
+        );
+      const missing = validateRegPayload(reg);
+      if (missing.length > 0) {
+        const detail = `Fix the data problems first: ${missing.join(" ")}`;
+        await db
+          .update(schema.registrations)
+          .set({ runState: "failed", runDetail: detail, currentStep: 0 })
+          .where(eq(schema.registrations.id, args.id));
+        await logRegEvent(db, reg.id, 0, "validation_failed", detail);
+        ctx.invalidateQueries();
+        return {
+          ok: false as const,
+          runState: "failed",
+          blocked: false,
+          detail,
+          registerUrl: QIWA_REGISTER_URL,
+          email: reg.email,
+          currentStep: 0,
+        };
+      }
+      await db
+        .update(schema.registrations)
+        .set({ runState: "validating", runDetail: "", currentStep: 0 })
+        .where(eq(schema.registrations.id, args.id));
+      await logRegEvent(
+        db,
+        reg.id,
+        0,
+        "make_registration_started",
+        `Make Registration pressed — running on the main Qiwa site (svp-international.qiwa.sa). OTP will be sent to ${reg.email} (Yopmail).`,
+      );
+      for (const step of REGISTRATION_STEPS.slice(0, 4)) {
+        await logRegEvent(
+          db,
+          reg.id,
+          step.n,
+          "step_done",
+          `${step.title} — ${step.detail} — Prepared in VEO, ready to submit on the main Qiwa site`,
+        );
+        await db
+          .update(schema.registrations)
+          .set({ currentStep: step.n })
+          .where(eq(schema.registrations.id, args.id));
+      }
+      if (QIWA_REGISTER_API === null) {
+        const detail =
+          "Qiwa's registration endpoint is not confirmed yet, so VEO cannot submit this registration itself. Open the real register page below, create the account with the prepared email and password, complete the OTP there (the code goes to the Yopmail inbox), then come back and record the Confirmation ID Qiwa gives you.";
+        await db
+          .update(schema.registrations)
+          .set({ runState: "blocked", runDetail: detail, currentStep: 4 })
+          .where(eq(schema.registrations.id, args.id));
+        await logRegEvent(db, reg.id, 5, "submit_blocked", detail);
+        ctx.invalidateQueries();
+        return {
+          ok: false as const,
+          runState: "blocked",
+          blocked: true,
+          detail,
+          registerUrl: QIWA_REGISTER_URL,
+          email: reg.email,
+          currentStep: 4,
+        };
+      }
+      throw new Error(
+        "QIWA_REGISTER_API is set but no submit implementation exists yet — wire it from the live-browser findings before enabling it.",
+      );
+    },
+  }),
+
+  recordRegistrationConfirmation: defineAction({
+    description:
+      "Records the Confirmation ID Qiwa itself issued after the operator submitted the registration on the real Qiwa site. Only a Qiwa-issued ID is ever stored — VEO never invents one. Sets the entry to Success (completed) with the run's final steps logged as done on the main site.",
+    request: z.object({
+      token: tokenArg,
+      id: z.number().int().positive(),
+      confirmationId: z.string().trim().min(8).max(80),
+    }),
+    response: z.object({ ok: z.literal(true), confirmationId: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const { reg } = await loadRegistrationFor(ctx, args.token, args.id);
+      if (reg.runState === "success")
+        throw new Error("This registration is already complete.");
+      if (reg.runState !== "idle" && reg.runState !== "ready" && reg.runState !== "blocked")
+        throw new Error(
+          "Record the Confirmation ID after the run is prepared or blocked at the submit step.",
+        );
+      const confirmationId = args.confirmationId.trim();
+      await logRegEvent(
+        db,
+        reg.id,
+        5,
+        "step_done",
+        "OTP — Code entered by the operator from the Yopmail inbox on the main Qiwa site — Done",
+      );
+      await logRegEvent(
+        db,
+        reg.id,
+        6,
+        "step_done",
+        "Contact Confirmation — Confirming OTP — Done",
+      );
+      await logRegEvent(
+        db,
+        reg.id,
+        7,
+        "step_done",
+        "Final Registration — Registration Success — Done",
+      );
+      await db
+        .update(schema.registrations)
+        .set({
+          status: "completed",
+          confirmationId,
+          runState: "success",
+          runDetail: "",
+          currentStep: 7,
+        })
+        .where(eq(schema.registrations.id, args.id));
+      await logRegEvent(
+        db,
+        reg.id,
+        7,
+        "registration_success",
+        `SVP Registration Status: Success — Confirmation ID ${confirmationId}`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true as const, confirmationId };
+    },
+  }),
+
+  createTakamolEntryForRegistration: defineAction({
+    description:
+      "Create Takamol Entry — the next action after a successful registration. Creates the Takamol entry row for a candidate whose SVP Registration Status is Success.",
+    request: z.object({ token: tokenArg, id: z.number().int().positive() }),
+    response: z.object({ ok: z.literal(true), takamolEntryId: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const { user, reg } = await loadRegistrationFor(
+        ctx,
+        args.token,
+        args.id,
+      );
+      if (reg.takamolEntryCreated === 1)
+        throw new Error("The Takamol entry was already created for this candidate");
+      if (reg.runState !== "success" || !reg.confirmationId)
+        throw new Error(
+          "Create Takamol Entry comes after a successful registration — run Make Registration first",
+        );
+      const inserted = await db
+        .insert(schema.takamolEntries)
+        .values({
+          userId: user.id,
+          candidateName: reg.candidateName,
+          passportNo: reg.passportNo,
+          occupation: reg.occupation,
+          center: "",
+          phone: reg.phone || reg.mobile,
+          fee: 0,
+          status: "submitted",
+        })
+        .returning({ id: schema.takamolEntries.id });
+      const row = inserted[0];
+      if (!row) throw new Error("Could not create the Takamol entry.");
+      await db
+        .update(schema.registrations)
+        .set({ takamolEntryCreated: 1 })
+        .where(eq(schema.registrations.id, args.id));
+      await logRegEvent(
+        db,
+        reg.id,
+        7,
+        "takamol_entry_created",
+        `Takamol entry created after SVP Registration Success (Confirmation ID ${reg.confirmationId})`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true as const, takamolEntryId: row.id };
+    },
+  }),
+
+  resetRegistrationRun: defineAction({
+    description:
+      "Resets a failed or blocked registration run back to idle so the operator can fix the data and run Make Registration again. A completed registration cannot be reset.",
+    request: z.object({ token: tokenArg, id: z.number().int().positive() }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const { reg } = await loadRegistrationFor(ctx, args.token, args.id);
+      if (reg.runState === "success")
+        throw new Error("A completed registration cannot be reset.");
+      await db
+        .update(schema.registrations)
+        .set({ runState: "idle", runDetail: "", currentStep: 0 })
+        .where(eq(schema.registrations.id, args.id));
+      await logRegEvent(db, reg.id, 0, "run_reset", "Run reset to idle by the operator");
       ctx.invalidateQueries();
       return { ok: true as const };
     },

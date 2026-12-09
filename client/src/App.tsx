@@ -18,17 +18,22 @@ ChevronUp,
 ChevronsLeft,
 ChevronsRight,
 ClipboardList,
+Copy,
 CreditCard,
+Crop,
 Eye,
 EyeOff,
+FileImage,
 FileText,
 Filter,
 Globe,
 HandCoins,
 Home,
+Hourglass,
 KeyRound,
 LayoutGrid,
 LayoutList,
+Loader2,
 LogOut,
 Mail,
 Megaphone,
@@ -38,16 +43,22 @@ Paperclip,
 PlayCircle,
 Plus,
 ReceiptText,
+RefreshCw,
+Repeat,
+ScanSearch,
 ScrollText,
 Search,
 Settings,
 ShieldCheck,
 Tags,
 Trash2,
+Upload,
 UserPlus,
 Users,
 Wallet,
 X,
+ZoomIn,
+ZoomOut,
 } from "lucide-react";
 import { api, type ApiResponse } from "./api";
 import { FIELDS } from "./fields";
@@ -3131,12 +3142,11 @@ function EntryView({
 
 // Takamol-style SVP Registration list page (screenshot: SVP Registration
 // > List). The rows are the SVP-backed registrations VEO already stores
-// (registrations table) — the list is step one. The + New Passport Entry
-// flow (next step) will pull the candidate's data from SVP itself, the
-// way t2hub does, instead of typed data only.
+// (registrations table), newest first. + New Passport Entry opens the
+// Passport Info modal (passport upload + server OCR + review form);
+// Manage opens the full registration run for an entry.
 
 type RegRow = ApiResponse<typeof api, "listRegistrations">["registrations"][number];
-type RegOcrStatus = "success" | "failed";
 type RegSortKey = "name" | "status";
 
 const REG_PER_PAGE_KEY = "veo-reg-per-page";
@@ -3214,6 +3224,1396 @@ function ListModal({
   );
 }
 
+// ---------- Passport Info modal (SVP Registration) ----------
+//
+// Matches the user's screenshots: two-pane Passport Info modal — left
+// the passport image (drag & drop, circular zoom magnifier, Crop /
+// Change / Reset, Upload & Extract OCR), right the extracted form with
+// OCR confidence and green checks, or the same form empty in Manual
+// Entry. Verify & Create (green) saves the entry. Colours here are
+// VEO blue only (navy #0b2a5b / sky #0ea5e9) plus the green of the
+// screenshots' Verify & Create button, checks and confidence bar.
+//
+// Extraction runs SERVER-SIDE (api.extractPassportOcr) — the browser
+// only shrinks the image first (Qiwa's 2MB limit) and shows the zoom
+// viewer. Never fake extracted fields: a field the server cannot read
+// stays empty for the operator to type.
+
+const REG_RUN_STEPS = [
+  { n: 1, title: "Navigate", detail: "Opening registration page" },
+  { n: 2, title: "Passport Info", detail: "Submitting passport info" },
+  { n: 3, title: "Other Details", detail: "Submitting other details" },
+  { n: 4, title: "Contact Info", detail: "Submitting contact info" },
+  { n: 5, title: "OTP", detail: "Waiting for OTP email" },
+  { n: 6, title: "Contact Confirmation", detail: "Confirming OTP" },
+  { n: 7, title: "Final Registration", detail: "Registration Success" },
+] as const;
+
+const QIWA_REGISTER_URL =
+  "https://svp-international.qiwa.sa/auth/register?role=labor";
+
+function defaultRegEmail(firstName: string, passportNo: string): string {
+  return `${(firstName + passportNo).toLowerCase().replace(/[^a-z0-9]/g, "")}@yopmail.com`;
+}
+
+function defaultRegPassword(firstName: string, passportNo: string): string {
+  return `${firstName.replace(/\s+/g, "")}${passportNo.toUpperCase()}`;
+}
+
+// Shrink a passport photo in the browser (longest side 2200px, JPEG
+// quality stepped down) so the upload stays under Qiwa's 2MB limit.
+async function shrinkImageFile(
+  file: File,
+): Promise<{ dataUrl: string; mimeType: string }> {
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result));
+    r.onerror = () => reject(new Error("Could not read the image."));
+    r.readAsDataURL(file);
+  });
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const im = new Image();
+    im.onload = () => resolve(im);
+    im.onerror = () => reject(new Error("Could not load the image."));
+    im.src = dataUrl;
+  });
+  const maxSide = 2200;
+  const scale = Math.min(
+    1,
+    maxSide / Math.max(img.naturalWidth, img.naturalHeight),
+  );
+  const w = Math.max(1, Math.round(img.naturalWidth * scale));
+  const h = Math.max(1, Math.round(img.naturalHeight * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Could not process the image.");
+  ctx.drawImage(img, 0, 0, w, h);
+  for (const q of [0.92, 0.8, 0.65, 0.5]) {
+    const out = canvas.toDataURL("image/jpeg", q);
+    if (out.length * 0.75 <= 2 * 1024 * 1024)
+      return { dataUrl: out, mimeType: "image/jpeg" };
+  }
+  return { dataUrl: canvas.toDataURL("image/jpeg", 0.5), mimeType: "image/jpeg" };
+}
+
+// Passport image with a circular zoom magnifier lens that follows the
+// cursor, plus zoom controls (100%–400%). Used by the entry modal and
+// the Manage / OCR View panels.
+function PassportImageViewer({ src, alt }: { src: string; alt: string }) {
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const [lens, setLens] = useState<{
+    lx: number;
+    ly: number;
+    ix: number;
+    iy: number;
+    iw: number;
+    ih: number;
+  } | null>(null);
+  const [zoom, setZoom] = useState(1);
+  const onMove = (e: React.MouseEvent) => {
+    const wrap = wrapRef.current;
+    const img = imgRef.current;
+    if (!wrap || !img) return;
+    const wr = wrap.getBoundingClientRect();
+    const ir = img.getBoundingClientRect();
+    const ix = e.clientX - ir.left;
+    const iy = e.clientY - ir.top;
+    if (ix < 0 || iy < 0 || ix > ir.width || iy > ir.height) {
+      setLens(null);
+      return;
+    }
+    setLens({
+      lx: e.clientX - wr.left,
+      ly: e.clientY - wr.top,
+      ix,
+      iy,
+      iw: ir.width,
+      ih: ir.height,
+    });
+  };
+  const Z = 2.5;
+  const R = 88;
+  return (
+    <div>
+      <div
+        ref={wrapRef}
+        onMouseMove={onMove}
+        onMouseLeave={() => setLens(null)}
+        className="relative max-h-[420px] overflow-auto rounded-xl bg-slate-900"
+      >
+        <img
+          ref={imgRef}
+          src={src}
+          alt={alt}
+          draggable={false}
+          className="mx-auto block"
+          style={{ width: `${zoom * 100}%`, maxWidth: "none" }}
+        />
+        {lens ? (
+          <div
+            className="pointer-events-none absolute z-10 h-44 w-44 overflow-hidden rounded-full border-4 border-white shadow-2xl"
+            style={{
+              left: lens.lx,
+              top: lens.ly,
+              transform: "translate(-50%, -50%)",
+            }}
+          >
+            <img
+              src={src}
+              alt=""
+              aria-hidden
+              draggable={false}
+              className="absolute max-w-none"
+              style={{
+                width: lens.iw * Z,
+                height: lens.ih * Z,
+                left: -(lens.ix * Z - R),
+                top: -(lens.iy * Z - R),
+              }}
+            />
+          </div>
+        ) : null}
+      </div>
+      <div className="mt-2 flex items-center justify-center gap-2">
+        <button
+          type="button"
+          onClick={() => setZoom((z) => Math.max(1, +(z - 0.5).toFixed(1)))}
+          className="rounded-lg border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50"
+          aria-label="Zoom out"
+        >
+          <ZoomOut size={15} />
+        </button>
+        <span className="w-12 text-center text-xs font-extrabold text-slate-600">
+          {Math.round(zoom * 100)}%
+        </span>
+        <button
+          type="button"
+          onClick={() => setZoom((z) => Math.min(4, +(z + 0.5).toFixed(1)))}
+          className="rounded-lg border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50"
+          aria-label="Zoom in"
+        >
+          <ZoomIn size={15} />
+        </button>
+        <button
+          type="button"
+          onClick={() => setZoom(1)}
+          className="rounded-lg border border-slate-200 px-2 py-1.5 text-xs font-bold text-slate-600 hover:bg-slate-50"
+        >
+          Reset
+        </button>
+      </div>
+      <p className="mt-1 text-center text-xs font-semibold text-slate-400">
+        Move the cursor over the image to magnify it.
+      </p>
+    </div>
+  );
+}
+
+type PassportImage = { dataUrl: string; mimeType: string };
+
+
+function PassportEntryModal({
+  token,
+  user,
+  defaultNationality,
+  onClose,
+  onCreated,
+}: {
+  token: string;
+  user: SessionUser;
+  defaultNationality: string;
+  onClose: () => void;
+  onCreated: (email: string, name: string) => void;
+}) {
+  const [manual, setManual] = useState(false);
+  const [img, setImg] = useState<PassportImage | null>(null);
+  const [origImg, setOrigImg] = useState<PassportImage | null>(null);
+  const [picture, setPicture] = useState<PassportImage | null>(null);
+  const [dragOver, setDragOver] = useState(false);
+  const [extracting, setExtracting] = useState(false);
+  const [extracted, setExtracted] = useState(false);
+  const [confidence, setConfidence] = useState(0);
+  const [issues, setIssues] = useState<string[]>([]);
+  const [engineNote, setEngineNote] = useState<string | null>(null);
+  const [passport, setPassport] = useState("");
+  const [givenName, setGivenName] = useState("");
+  const [surname, setSurname] = useState("");
+  const [noFirstName, setNoFirstName] = useState(false);
+  const [noLastName, setNoLastName] = useState(false);
+  const [dob, setDob] = useState("");
+  const [expiry, setExpiry] = useState("");
+  const [nid, setNid] = useState("");
+  const [sex, setSex] = useState("");
+  const [mobile, setMobile] = useState("");
+  const [nationality, setNationality] = useState(defaultNationality);
+  const [occupation, setOccupation] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [cropMode, setCropMode] = useState(false);
+  const [cropSel, setCropSel] = useState<{
+    x0: number;
+    y0: number;
+    x1: number;
+    y1: number;
+  } | null>(null);
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const pictureRef = useRef<HTMLInputElement | null>(null);
+  const cropImgRef = useRef<HTMLImageElement | null>(null);
+  const cropDrag = useRef<{ x: number; y: number } | null>(null);
+
+  const takeFile = async (file: File | undefined) => {
+    if (!file) return;
+    if (file.type !== "image/png" && file.type !== "image/jpeg") {
+      setError("Passport upload must be a PNG or JPG/JPEG image");
+      return;
+    }
+    setError(null);
+    try {
+      const shrunk = await shrinkImageFile(file);
+      setImg(shrunk);
+      setOrigImg(shrunk);
+      setExtracted(false);
+      setConfidence(0);
+      setIssues([]);
+      setEngineNote(null);
+      setCropMode(false);
+      setCropSel(null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not read the image.");
+    }
+  };
+
+  const runExtract = async () => {
+    if (!img) {
+      setError("Upload a passport image first.");
+      return;
+    }
+    setError(null);
+    setEngineNote(null);
+    setExtracting(true);
+    try {
+      const res = await api.extractPassportOcr({
+        token,
+        dataBase64: img.dataUrl.split(",")[1] ?? "",
+        mimeType: img.mimeType,
+      });
+      if (!res.engineAvailable) {
+        setEngineNote(res.reason);
+        setIssues(res.issues);
+        return;
+      }
+      if (res.fields) {
+        const f = res.fields;
+        setPassport(f.passport);
+        setGivenName(f.givenName);
+        setSurname(f.surname);
+        setDob(f.dob);
+        setExpiry(f.expiry);
+        setNid(f.nid);
+        setSex(f.sex);
+        setMobile(f.mobile);
+        if (f.nationality) setNationality(f.nationality);
+      }
+      setConfidence(res.confidence);
+      setIssues(res.issues);
+      setExtracted(true);
+      if (!res.isPassport)
+        setError("This image does not look like a passport data page.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Extraction failed.");
+    } finally {
+      setExtracting(false);
+    }
+  };
+
+  const cropPos = (e: React.MouseEvent) => {
+    const im = cropImgRef.current;
+    if (!im) return null;
+    const r = im.getBoundingClientRect();
+    return {
+      x: Math.min(100, Math.max(0, ((e.clientX - r.left) / r.width) * 100)),
+      y: Math.min(100, Math.max(0, ((e.clientY - r.top) / r.height) * 100)),
+    };
+  };
+
+  const applyCrop = async () => {
+    if (!img || !cropSel) return;
+    const x0 = Math.min(cropSel.x0, cropSel.x1);
+    const x1 = Math.max(cropSel.x0, cropSel.x1);
+    const y0 = Math.min(cropSel.y0, cropSel.y1);
+    const y1 = Math.max(cropSel.y0, cropSel.y1);
+    if (x1 - x0 < 5 || y1 - y0 < 5) {
+      setError("Select a larger crop area.");
+      return;
+    }
+    const im = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("Could not load the image."));
+      el.src = img.dataUrl;
+    });
+    const sx = (x0 / 100) * im.naturalWidth;
+    const sy = (y0 / 100) * im.naturalHeight;
+    const sw = ((x1 - x0) / 100) * im.naturalWidth;
+    const sh = ((y1 - y0) / 100) * im.naturalHeight;
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(sw);
+    canvas.height = Math.round(sh);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.drawImage(im, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+    const out = canvas.toDataURL("image/jpeg", 0.92);
+    setImg({ dataUrl: out, mimeType: "image/jpeg" });
+    setCropMode(false);
+    setCropSel(null);
+    setExtracted(false);
+    setIssues(["Image cropped — run Extract OCR again."]);
+  };
+
+  const verifyCreate = async () => {
+    setError(null);
+    if (passport.trim().length < 4) {
+      setError("Enter the passport number.");
+      return;
+    }
+    if (!noFirstName && givenName.trim().length < 1) {
+      setError("Enter the given name, or tick 'I do not have a first name'.");
+      return;
+    }
+    if (!noLastName && surname.trim().length < 1) {
+      setError("Enter the surname, or tick 'I do not have a last name'.");
+      return;
+    }
+    if (!dob) {
+      setError("Enter the date of birth.");
+      return;
+    }
+    if (!expiry) {
+      setError("Enter the passport expiry date.");
+      return;
+    }
+    const fullName =
+      `${noFirstName ? "" : givenName} ${noLastName ? "" : surname}`
+        .trim()
+        .replace(/\s+/g, " ") || passport.trim().toUpperCase();
+    setSaving(true);
+    try {
+      const res = await api.createRegistration({
+        token,
+        candidateName: fullName,
+        passportNo: passport.trim().toUpperCase(),
+        nationality: nationality || "Bangladesh",
+        occupation,
+        firstName: noFirstName ? "" : givenName.trim(),
+        lastName: noLastName ? "" : surname.trim(),
+        dob,
+        sex,
+        passportExpiry: expiry,
+        nid,
+        mobile,
+        phone: mobile,
+        education: "",
+        residence: nationality || "Bangladesh",
+        passportDocUrl: img?.dataUrl ?? "",
+        pictureDocUrl: picture?.dataUrl ?? "",
+      });
+      onCreated(res.email, fullName);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not save the entry.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const emailPreview = defaultRegEmail(
+    noFirstName ? "" : givenName,
+    passport,
+  );
+  const showForm = manual || extracted;
+  const formRow = (
+    label: string,
+    value: string,
+    onChange: (v: string) => void,
+    opts?: { type?: string; placeholder?: string; select?: string[] },
+  ) => (
+    <div className="grid grid-cols-[104px_1fr_20px] items-center gap-2 py-1.5">
+      <span className="text-[11px] font-bold tracking-wide text-slate-500">
+        {label}
+      </span>
+      {opts?.select ? (
+        <select
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-sm font-semibold text-slate-800 outline-none focus:border-[#0ea5e9]"
+        >
+          <option value="">Select</option>
+          {opts.select.map((o) => (
+            <option key={o} value={o}>
+              {o}
+            </option>
+          ))}
+        </select>
+      ) : (
+        <input
+          type={opts?.type ?? "text"}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder={opts?.placeholder}
+          className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-sm font-semibold text-slate-800 outline-none placeholder:font-normal placeholder:text-slate-400 focus:border-[#0ea5e9]"
+        />
+      )}
+      {value ? (
+        <CheckCircle2 size={16} className="text-green-600" />
+      ) : (
+        <span />
+      )}
+    </div>
+  );
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+      onClick={onClose}
+    >
+      <div
+        className="max-h-[92vh] w-full max-w-4xl overflow-y-auto rounded-2xl bg-white shadow-xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between px-5 pt-4">
+          <h3 className="text-lg font-black text-slate-900">Passport Info</h3>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
+            aria-label="Close"
+          >
+            <X size={18} />
+          </button>
+        </div>
+
+        <div className="grid gap-0 md:grid-cols-2">
+          {/* Left: image */}
+          <div className="border-b border-slate-100 p-5 md:border-b-0 md:border-r">
+            {!img ? (
+              <>
+                <div
+                  onClick={() => fileRef.current?.click()}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragOver(true);
+                  }}
+                  onDragLeave={() => setDragOver(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDragOver(false);
+                    void takeFile(e.dataTransfer.files?.[0]);
+                  }}
+                  className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed px-4 py-10 text-center ${
+                    dragOver
+                      ? "border-[#0ea5e9] bg-sky-50"
+                      : "border-slate-300 bg-white"
+                  }`}
+                >
+                  <p className="flex items-center gap-2 text-sm font-bold text-slate-700">
+                    <FileImage size={16} className="text-[#0ea5e9]" />
+                    Click or drag &amp; drop passport image
+                  </p>
+                  <p className="mt-1 text-xs font-semibold text-slate-400">
+                    JPG, PNG supported
+                  </p>
+                </div>
+                <input
+                  ref={fileRef}
+                  type="file"
+                  accept="image/png,image/jpeg"
+                  className="hidden"
+                  onChange={(e) => void takeFile(e.target.files?.[0])}
+                />
+              </>
+            ) : cropMode ? (
+              <div>
+                <div className="relative inline-block max-w-full rounded-xl bg-slate-900 p-2">
+                  <img
+                    ref={cropImgRef}
+                    src={img.dataUrl}
+                    alt="Passport to crop"
+                    draggable={false}
+                    className="block max-h-[380px] w-auto max-w-full cursor-crosshair select-none"
+                    onMouseDown={(e) => {
+                      const p = cropPos(e);
+                      if (!p) return;
+                      cropDrag.current = p;
+                      setCropSel({ x0: p.x, y0: p.y, x1: p.x, y1: p.y });
+                    }}
+                    onMouseMove={(e) => {
+                      if (!cropDrag.current) return;
+                      const p = cropPos(e);
+                      if (!p) return;
+                      setCropSel((s) =>
+                        s ? { ...s, x1: p.x, y1: p.y } : null,
+                      );
+                    }}
+                    onMouseUp={() => {
+                      cropDrag.current = null;
+                    }}
+                  />
+                  {cropSel ? (
+                    <div
+                      className="pointer-events-none absolute border-2 border-[#0ea5e9] bg-[#0ea5e9]/15"
+                      style={{
+                        left: `${Math.min(cropSel.x0, cropSel.x1)}%`,
+                        top: `${Math.min(cropSel.y0, cropSel.y1)}%`,
+                        width: `${Math.abs(cropSel.x1 - cropSel.x0)}%`,
+                        height: `${Math.abs(cropSel.y1 - cropSel.y0)}%`,
+                      }}
+                    />
+                  ) : null}
+                </div>
+                <p className="mt-2 text-xs font-semibold text-slate-500">
+                  Drag over the image to select the crop area.
+                </p>
+                <div className="mt-2 flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void applyCrop()}
+                    className="flex-1 rounded-lg bg-[#0b2a5b] px-3 py-2 text-sm font-extrabold text-white hover:brightness-110"
+                  >
+                    Apply crop
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCropMode(false);
+                      setCropSel(null);
+                    }}
+                    className="flex-1 rounded-lg border border-slate-200 px-3 py-2 text-sm font-bold text-slate-600 hover:bg-slate-50"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <PassportImageViewer src={img.dataUrl} alt="Passport" />
+            )}
+            {img && !cropMode ? (
+              <div className="mt-3 grid grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCropMode(true);
+                    setCropSel(null);
+                  }}
+                  className="flex items-center justify-center gap-1 rounded-lg border border-slate-200 px-2 py-2 text-sm font-bold text-slate-600 hover:bg-slate-50"
+                >
+                  <Crop size={14} /> Crop
+                </button>
+                <button
+                  type="button"
+                  onClick={() => fileRef.current?.click()}
+                  className="flex items-center justify-center gap-1 rounded-lg border border-slate-200 px-2 py-2 text-sm font-bold text-slate-600 hover:bg-slate-50"
+                >
+                  <Repeat size={14} /> Change
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (origImg) setImg(origImg);
+                    setCropMode(false);
+                    setCropSel(null);
+                  }}
+                  className="flex items-center justify-center gap-1 rounded-lg border border-slate-200 px-2 py-2 text-sm font-bold text-slate-600 hover:bg-slate-50"
+                >
+                  <RefreshCw size={14} /> Reset
+                </button>
+                <input
+                  ref={fileRef}
+                  type="file"
+                  accept="image/png,image/jpeg"
+                  className="hidden"
+                  onChange={(e) => void takeFile(e.target.files?.[0])}
+                />
+              </div>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => void runExtract()}
+              disabled={!img || extracting}
+              className={`mt-3 flex w-full items-center justify-center gap-2 rounded-lg px-3 py-2.5 text-sm font-extrabold text-white ${
+                !img
+                  ? "cursor-not-allowed bg-[#0b2a5b]/15 text-[#0b2a5b]/50"
+                  : "bg-[#0b2a5b] hover:brightness-110"
+              }`}
+            >
+              {extracting ? (
+                <>
+                  <Hourglass size={15} className="animate-pulse" />
+                  Extracting...
+                </>
+              ) : (
+                <>
+                  <ScanSearch size={15} />
+                  Upload &amp; Extract OCR
+                </>
+              )}
+            </button>
+            {extracting ? (
+              <p className="mt-2 text-center text-xs font-bold text-[#0ea5e9]">
+                Extracting passport data...
+              </p>
+            ) : null}
+            {extracted ? (
+              <p className="mt-2 text-center text-xs font-bold text-green-600">
+                Extraction complete. Review and correct below.
+              </p>
+            ) : null}
+            {issues.length > 0 ? (
+              <div className="mt-2 space-y-1">
+                {issues.map((iss, i) => (
+                  <p
+                    key={i}
+                    className="rounded-lg bg-sky-50 px-3 py-2 text-xs font-semibold text-sky-800"
+                  >
+                    {iss}
+                  </p>
+                ))}
+              </div>
+            ) : null}
+          </div>
+
+          {/* Right: form */}
+          <div className="p-5">
+            <div className="flex flex-wrap items-center justify-end gap-3 border-b border-slate-100 pb-3">
+              <label className="flex cursor-pointer items-center gap-1.5 text-xs font-bold text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={manual}
+                  onChange={(e) => setManual(e.target.checked)}
+                  className="h-4 w-4 accent-[#0b2a5b]"
+                />
+                Manual Entry (skip OCR, fill form manually)
+              </label>
+              <span className="text-xs font-semibold text-slate-500">
+                Agent: <span className="font-bold text-slate-700">{user.name}</span>
+              </span>
+            </div>
+
+            {!showForm ? (
+              <div className="flex min-h-[300px] flex-col items-center justify-center text-center">
+                <span className="flex h-14 w-14 items-center justify-center rounded-xl bg-[#0b2a5b] text-white">
+                  <FileImage size={26} />
+                </span>
+                <p className="mt-4 max-w-xs text-sm font-semibold text-slate-500">
+                  Upload a passport image to extract data, or tick Manual
+                  Entry above
+                </p>
+                {engineNote ? (
+                  <div className="mt-4 rounded-xl bg-sky-50 px-3 py-2 text-left text-xs font-semibold text-sky-800">
+                    {engineNote}
+                    <button
+                      type="button"
+                      onClick={() => setManual(true)}
+                      className="mt-1 block font-extrabold text-[#0b2a5b] hover:underline"
+                    >
+                      Fill the form manually →
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <div>
+                {extracted ? (
+                  <>
+                    <div className="mt-1 flex items-center justify-between text-[11px] font-extrabold tracking-wide text-slate-500">
+                      <span>OCR CONFIDENCE</span>
+                      <span>{confidence}%</span>
+                    </div>
+                    <div className="mt-1 h-2 overflow-hidden rounded-full bg-slate-200">
+                      <div
+                        className="h-full rounded-full bg-green-600 transition-all"
+                        style={{ width: `${confidence}%` }}
+                      />
+                    </div>
+                    <h4 className="mt-4 border-b border-slate-100 pb-2 text-[13px] font-black tracking-wide text-[#0b2a5b]">
+                      EXTRACTED DATA — REVIEW &amp; CORRECT
+                    </h4>
+                  </>
+                ) : (
+                  <h4 className="mt-1 border-b border-slate-100 pb-2 text-[13px] font-black tracking-wide text-[#0b2a5b]">
+                    MANUAL ENTRY — FILL THE FORM
+                  </h4>
+                )}
+                <div className="mt-2">
+                  {formRow("PASSPORT", passport, setPassport, {
+                    placeholder: "e.g. A01234567",
+                  })}
+                  {formRow("GIVEN NAME", givenName, setGivenName, {
+                    placeholder: "First name as on passport",
+                  })}
+                  <label className="mb-1 ml-[104px] flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-slate-500">
+                    <input
+                      type="checkbox"
+                      checked={noFirstName}
+                      onChange={(e) => {
+                        setNoFirstName(e.target.checked);
+                        if (e.target.checked) setGivenName("");
+                      }}
+                      className="h-3.5 w-3.5 accent-[#0b2a5b]"
+                    />
+                    I do not have a first name
+                  </label>
+                  {formRow("SURNAME", surname, setSurname, {
+                    placeholder: "Surname as on passport",
+                  })}
+                  <label className="mb-1 ml-[104px] flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-slate-500">
+                    <input
+                      type="checkbox"
+                      checked={noLastName}
+                      onChange={(e) => {
+                        setNoLastName(e.target.checked);
+                        if (e.target.checked) setSurname("");
+                      }}
+                      className="h-3.5 w-3.5 accent-[#0b2a5b]"
+                    />
+                    I do not have a last name
+                  </label>
+                  {formRow("DATE OF BIRTH", dob, setDob, { type: "date" })}
+                  {formRow("PASSPORT EXPIRY", expiry, setExpiry, {
+                    type: "date",
+                  })}
+                  {formRow("NID NUMBER", nid, setNid, {
+                    placeholder: "National ID number",
+                  })}
+                  {formRow("SEX", sex, setSex, {
+                    select: ["Male", "Female"],
+                  })}
+                  {formRow("MOBILE", mobile, setMobile, {
+                    placeholder: "e.g. 01700000000",
+                  })}
+                  {formRow("OCCUPATION", occupation, setOccupation, {
+                    placeholder: "e.g. Farm Worker",
+                  })}
+                  <div className="grid grid-cols-[104px_1fr_20px] items-center gap-2 py-1.5">
+                    <span className="text-[11px] font-bold tracking-wide text-slate-500">
+                      PICTURE DOC (OPTIONAL)
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => pictureRef.current?.click()}
+                        className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                      >
+                        <Upload size={13} /> Choose File
+                      </button>
+                      <span className="truncate text-xs font-semibold text-slate-400">
+                        {picture ? "Picture attached" : "No file chosen"}
+                      </span>
+                      <input
+                        ref={pictureRef}
+                        type="file"
+                        accept="image/png,image/jpeg"
+                        className="hidden"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (!f) return;
+                          void shrinkImageFile(f)
+                            .then(setPicture)
+                            .catch((err) =>
+                              setError(
+                                err instanceof Error
+                                  ? err.message
+                                  : "Could not read the picture.",
+                              ),
+                            );
+                        }}
+                      />
+                    </div>
+                    {picture ? (
+                      <CheckCircle2 size={16} className="text-green-600" />
+                    ) : (
+                      <span />
+                    )}
+                  </div>
+                  <div className="mt-3 rounded-xl bg-sky-50 px-3 py-2 text-xs font-semibold text-sky-800">
+                    Email:{" "}
+                    <span className="font-extrabold">
+                      {emailPreview || "—"}
+                    </span>
+                    <br />
+                    Password defaults to first name + passport number.
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-3 border-t border-slate-100 bg-slate-50 px-5 py-3">
+          <div className="min-w-0">
+            {error ? (
+              <p role="alert" className="text-xs font-bold text-red-600">
+                {error}
+              </p>
+            ) : (
+              <p className="text-xs font-semibold text-slate-400">
+                Nationality / residence defaults to {nationality || "Bangladesh"}.
+              </p>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => void verifyCreate()}
+            disabled={saving}
+            className="flex shrink-0 items-center gap-1.5 rounded-lg bg-green-600 px-4 py-2.5 text-sm font-extrabold text-white shadow-sm hover:bg-green-700 disabled:opacity-50"
+          >
+            {saving ? (
+              <Loader2 size={15} className="animate-spin" />
+            ) : (
+              <span aria-hidden>✓</span>
+            )}
+            {saving ? "Saving..." : "Verify & Create"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Manage one registration: edit the payload, see the documents, run
+// Make Registration (Takamol 7-step board), and — when the run stops at
+// the submit step — finish it on the real Qiwa site and record the
+// Confirmation ID Qiwa issued. The OTP is never entered here: it goes
+// to the candidate's Yopmail inbox and is used on the real site.
+function ManageRegistrationModal({
+  token,
+  user,
+  reg,
+  onClose,
+  onChanged,
+}: {
+  token: string;
+  user: SessionUser;
+  reg: RegRow;
+  onClose: () => void;
+  onChanged: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const [error, setError] = useState<string | null>(null);
+  const [ok, setOk] = useState<string | null>(null);
+  const [firstName, setFirstName] = useState(reg.firstName);
+  const [lastName, setLastName] = useState(reg.lastName);
+  const [dob, setDob] = useState(reg.dob);
+  const [sex, setSex] = useState(reg.sex);
+  const [expiry, setExpiry] = useState(reg.passportExpiry);
+  const [nid, setNid] = useState(reg.nid);
+  const [mobile, setMobile] = useState(reg.mobile);
+  const [phone, setPhone] = useState(reg.phone);
+  const [education, setEducation] = useState(reg.education);
+  const [residence, setResidence] = useState(reg.residence || "Bangladesh");
+  const [nationality, setNationality] = useState(reg.nationality);
+  const [occupation, setOccupation] = useState(reg.occupation);
+  const [email, setEmail] = useState(reg.email);
+  const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [confirmationId, setConfirmationId] = useState("");
+  const [copied, setCopied] = useState("");
+  const docFileRef = useRef<HTMLInputElement | null>(null);
+  const [docKind, setDocKind] = useState<"passport" | "picture">("passport");
+
+  const detail = useQuery({
+    queryKey: ["registration", token, reg.id],
+    queryFn: () => api.getRegistration({ token, id: reg.id }),
+  });
+  const events = useQuery({
+    queryKey: ["registration-events", token, reg.id],
+    queryFn: () => api.listRegistrationEvents({ token, id: reg.id }),
+  });
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: ["registration"] });
+    void queryClient.invalidateQueries({ queryKey: ["registration-events"] });
+    void queryClient.invalidateQueries({ queryKey: ["registrations"] });
+    onChanged();
+  };
+
+  const row = detail.data?.registration ?? reg;
+  const copy = async (text: string, what: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(what);
+      setTimeout(() => setCopied(""), 2000);
+    } catch {
+      setError("Could not copy — select and copy it manually.");
+    }
+  };
+
+  const saveDetails = useMutation({
+    mutationFn: async () =>
+      await api.updateRegistrationDetails({
+        token,
+        id: reg.id,
+        firstName,
+        lastName,
+        candidateName: `${firstName} ${lastName}`.trim() || row.candidateName,
+        dob,
+        sex,
+        passportExpiry: expiry,
+        nid,
+        mobile,
+        phone,
+        education,
+        residence,
+        nationality,
+        occupation,
+        email,
+        password: password || undefined,
+      }),
+    onSuccess: (res) => {
+      setOk(
+        res.missing.length === 0
+          ? "Details saved — entry is Ready for Make Registration."
+          : `Details saved, but still missing: ${res.missing.join(" ")}`,
+      );
+      setPassword("");
+      refresh();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+
+  const makeReg = useMutation({
+    mutationFn: async () => await api.makeRegistration({ token, id: reg.id }),
+    onSuccess: (res) => {
+      if (res.blocked) {
+        setError(null);
+        setOk("Run prepared — now finish it on the real Qiwa site below.");
+      } else {
+        setOk("Run finished.");
+      }
+      refresh();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+
+  const recordConf = useMutation({
+    mutationFn: async () =>
+      await api.recordRegistrationConfirmation({
+        token,
+        id: reg.id,
+        confirmationId: confirmationId.trim(),
+      }),
+    onSuccess: (res) => {
+      setOk(`SVP Registration Status: Success — Confirmation ID ${res.confirmationId}`);
+      setConfirmationId("");
+      refresh();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+
+  const createTakamol = useMutation({
+    mutationFn: async () =>
+      await api.createTakamolEntryForRegistration({ token, id: reg.id }),
+    onSuccess: () => {
+      setOk("Takamol entry created.");
+      refresh();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+
+  const resetRun = useMutation({
+    mutationFn: async () => await api.resetRegistrationRun({ token, id: reg.id }),
+    onSuccess: () => {
+      setOk("Run reset — fix the data and run again.");
+      refresh();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+
+  const uploadDoc = useMutation({
+    mutationFn: async (f: { kind: "passport" | "picture"; dataUrl: string; mimeType: string }) =>
+      await api.uploadRegistrationDoc({
+        token,
+        registrationId: reg.id,
+        kind: f.kind,
+        dataBase64: f.dataUrl.split(",")[1] ?? "",
+        mimeType: f.mimeType,
+      }),
+    onSuccess: () => {
+      setOk("Document attached.");
+      refresh();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+
+  const runState = row.runState;
+  const doneSteps =
+    runState === "success" ? 7 : Math.max(0, row.currentStep);
+  const preparedPassword = defaultRegPassword(
+    row.firstName || row.candidateName.split(/\s+/)[0] || "",
+    row.passportNo,
+  );
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+      onClick={onClose}
+    >
+      <div
+        className="max-h-[92vh] w-full max-w-2xl overflow-y-auto rounded-2xl bg-white p-5 shadow-xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="mb-4 flex items-center justify-between gap-3">
+          <h3 className="text-lg font-black text-[var(--accent)]">
+            Manage Registration — {row.candidateName}
+          </h3>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg p-1.5 text-[var(--dim)] hover:bg-slate-100"
+            aria-label="Close"
+          >
+            <X size={18} />
+          </button>
+        </div>
+
+        {error ? <FormError message={error} /> : null}
+        {ok ? <FormOk message={ok} /> : null}
+
+        {/* Passport info */}
+        <h4 className="mb-2 text-sm font-black text-[#0b2a5b]">
+          Passport Info
+        </h4>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label="Given name">
+            <input className={inputCls} value={firstName} onChange={(e) => setFirstName(e.target.value)} />
+          </Field>
+          <Field label="Surname">
+            <input className={inputCls} value={lastName} onChange={(e) => setLastName(e.target.value)} />
+          </Field>
+          <Field label="Date of birth">
+            <input type="date" className={inputCls} value={dob} onChange={(e) => setDob(e.target.value)} />
+          </Field>
+          <Field label="Passport expiry">
+            <input type="date" className={inputCls} value={expiry} onChange={(e) => setExpiry(e.target.value)} />
+          </Field>
+          <Field label="Sex">
+            <select className={inputCls} value={sex} onChange={(e) => setSex(e.target.value)}>
+              <option value="">Select</option>
+              <option value="Male">Male</option>
+              <option value="Female">Female</option>
+            </select>
+          </Field>
+          <Field label="NID number">
+            <input className={inputCls} value={nid} onChange={(e) => setNid(e.target.value)} />
+          </Field>
+          <Field label="Mobile">
+            <input className={inputCls} value={mobile} onChange={(e) => setMobile(e.target.value)} />
+          </Field>
+          <Field label="Phone">
+            <input className={inputCls} value={phone} onChange={(e) => setPhone(e.target.value)} />
+          </Field>
+          <Field label="Education level">
+            <input className={inputCls} value={education} onChange={(e) => setEducation(e.target.value)} placeholder="e.g. SSC" />
+          </Field>
+          <Field label="Nationality / residence">
+            <input className={inputCls} value={nationality} onChange={(e) => setNationality(e.target.value)} />
+          </Field>
+          <Field label="Country of residence">
+            <input className={inputCls} value={residence} onChange={(e) => setResidence(e.target.value)} />
+          </Field>
+          <Field label="Occupation">
+            <input className={inputCls} value={occupation} onChange={(e) => setOccupation(e.target.value)} />
+          </Field>
+          <Field label="Email (Yopmail)">
+            <input className={inputCls} value={email} onChange={(e) => setEmail(e.target.value)} />
+          </Field>
+          <Field label="Qiwa password (blank = keep)">
+            <div className="relative">
+              <input
+                type={showPassword ? "text" : "password"}
+                className={inputCls}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder={preparedPassword}
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((s) => !s)}
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400"
+                aria-label={showPassword ? "Hide password" : "Show password"}
+              >
+                {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+              </button>
+            </div>
+          </Field>
+        </div>
+        <p className="mt-2 rounded-xl bg-sky-50 px-3 py-2 text-xs font-semibold text-sky-800">
+          Email defaults to {defaultRegEmail(row.firstName || row.candidateName.split(/\s+/)[0] || "", row.passportNo)}.
+          Password defaults to first name + passport number.
+          <button
+            type="button"
+            onClick={() => void copy(preparedPassword, "password")}
+            className="ml-2 font-extrabold text-[#0b2a5b] hover:underline"
+          >
+            {copied === "password" ? "Copied!" : "Copy password"}
+          </button>
+        </p>
+        <div className="mt-3 flex justify-end">
+          <PrimaryButton onClick={() => saveDetails.mutate()} disabled={saveDetails.isPending}>
+            {saveDetails.isPending ? "Saving..." : "Save Details"}
+          </PrimaryButton>
+        </div>
+
+        {/* Documents */}
+        <h4 className="mb-2 mt-5 text-sm font-black text-[#0b2a5b]">Documents</h4>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="rounded-xl border border-slate-200 p-3">
+            <p className="text-xs font-extrabold text-slate-500">PASSPORT DOC</p>
+            {row.passportDocUrl ? (
+              <div className="mt-2">
+                <PassportImageViewer src={row.passportDocUrl} alt="Passport document" />
+              </div>
+            ) : (
+              <p className="mt-2 text-sm font-semibold text-slate-400">Not attached yet</p>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setDocKind("passport");
+                docFileRef.current?.click();
+              }}
+              className="mt-2 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-bold text-slate-600 hover:bg-slate-50"
+            >
+              {row.passportDocUrl ? "Replace passport doc" : "Attach passport doc"}
+            </button>
+          </div>
+          <div className="rounded-xl border border-slate-200 p-3">
+            <p className="text-xs font-extrabold text-slate-500">PICTURE DOC</p>
+            {row.pictureDocUrl ? (
+              <div className="mt-2">
+                <PassportImageViewer src={row.pictureDocUrl} alt="Picture document" />
+              </div>
+            ) : (
+              <p className="mt-2 text-sm font-semibold text-slate-400">Not attached yet</p>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setDocKind("picture");
+                docFileRef.current?.click();
+              }}
+              className="mt-2 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-bold text-slate-600 hover:bg-slate-50"
+            >
+              {row.pictureDocUrl ? "Replace picture doc" : "Attach picture doc"}
+            </button>
+          </div>
+        </div>
+        <input
+          ref={docFileRef}
+          type="file"
+          accept="image/png,image/jpeg"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            e.target.value = "";
+            if (!f) return;
+            void shrinkImageFile(f)
+              .then((shrunk) => uploadDoc.mutate({ kind: docKind, ...shrunk }))
+              .catch((err) =>
+                setError(err instanceof Error ? err.message : "Could not read the image."),
+              );
+          }}
+        />
+
+        {/* Run board */}
+        <h4 className="mb-2 mt-5 text-sm font-black text-[#0b2a5b]">
+          Make Registration
+        </h4>
+        <ol className="space-y-1.5">
+          {REG_RUN_STEPS.map((s) => {
+            const done = s.n <= doneSteps;
+            const current =
+              !done &&
+              ((runState === "validating" && s.n === doneSteps + 1) ||
+                (runState === "blocked" && s.n === 5));
+            return (
+              <li
+                key={s.n}
+                className={`flex items-center gap-3 rounded-xl px-3 py-2 text-sm ${
+                  done
+                    ? "bg-green-50 font-bold text-green-800"
+                    : current
+                      ? "bg-sky-50 font-bold text-[#0b2a5b]"
+                      : "bg-slate-50 font-semibold text-slate-500"
+                }`}
+              >
+                <span
+                  className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-black ${
+                    done
+                      ? "bg-green-600 text-white"
+                      : current
+                        ? "bg-[#0ea5e9] text-white"
+                        : "bg-slate-200 text-slate-500"
+                  }`}
+                >
+                  {done ? "✓" : s.n}
+                </span>
+                <span className="flex-1">
+                  {s.title}
+                  <span className="ml-2 font-semibold opacity-70">{s.detail}</span>
+                </span>
+                <span className="text-xs font-extrabold">
+                  {done ? "Done" : current ? "Waiting" : "—"}
+                </span>
+              </li>
+            );
+          })}
+        </ol>
+        {events.data?.events?.length ? (
+          <div className="mt-2 max-h-32 space-y-1 overflow-y-auto rounded-xl bg-slate-50 p-3">
+            {events.data.events.map((ev) => (
+              <p key={ev.id} className="text-xs font-semibold text-slate-600">
+                <span className="font-extrabold text-slate-800">
+                  {ev.step > 0 ? `Step ${ev.step} — ` : ""}
+                </span>
+                {ev.detail}
+              </p>
+            ))}
+          </div>
+        ) : null}
+
+        {runState === "success" && row.confirmationId ? (
+          <div className="mt-3 rounded-xl border border-green-200 bg-green-50 px-4 py-3">
+            <p className="text-sm font-black text-green-800">
+              SVP Registration Status: Success
+            </p>
+            <p className="mt-1 flex flex-wrap items-center gap-2 text-sm font-bold text-green-800">
+              Confirmation ID: {row.confirmationId}
+              <button
+                type="button"
+                onClick={() => void copy(row.confirmationId, "confirmation")}
+                className="flex items-center gap-1 rounded-lg border border-green-300 px-2 py-1 text-xs font-extrabold text-green-800 hover:bg-green-100"
+              >
+                <Copy size={12} /> {copied === "confirmation" ? "Copied!" : "Copy"}
+              </button>
+            </p>
+            {row.takamolEntryCreated === 1 ? (
+              <p className="mt-2 text-xs font-bold text-green-700">
+                Takamol entry created.
+              </p>
+            ) : (
+              <button
+                type="button"
+                onClick={() => createTakamol.mutate()}
+                disabled={createTakamol.isPending}
+                className="mt-2 rounded-lg bg-green-600 px-3 py-2 text-sm font-extrabold text-white hover:bg-green-700 disabled:opacity-50"
+              >
+                {createTakamol.isPending ? "Creating..." : "Create Takamol Entry"}
+              </button>
+            )}
+          </div>
+        ) : (
+          <>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <PrimaryButton
+                onClick={() => makeReg.mutate()}
+                disabled={makeReg.isPending || runState === "success"}
+              >
+                {makeReg.isPending ? "Running..." : "Make Registration"}
+              </PrimaryButton>
+              {runState === "failed" || runState === "blocked" ? (
+                <GhostButton onClick={() => resetRun.mutate()} disabled={resetRun.isPending}>
+                  Reset run
+                </GhostButton>
+              ) : null}
+            </div>
+            {runState === "blocked" ? (
+              <div className="mt-3 rounded-xl border border-sky-200 bg-sky-50 px-4 py-3">
+                <p className="text-sm font-bold text-sky-900">{row.runDetail}</p>
+                <a
+                  href={QIWA_REGISTER_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="mt-2 inline-block rounded-lg bg-[#0b2a5b] px-3 py-2 text-sm font-extrabold text-white hover:brightness-110"
+                >
+                  Open the real Qiwa register page →
+                </a>
+                <div className="mt-3 space-y-1 text-sm font-semibold text-sky-900">
+                  <p>
+                    Email: {row.email}{" "}
+                    <button
+                      type="button"
+                      onClick={() => void copy(row.email, "email")}
+                      className="font-extrabold text-[#0b2a5b] hover:underline"
+                    >
+                      {copied === "email" ? "Copied!" : "Copy"}
+                    </button>
+                  </p>
+                  <p>
+                    Password: {preparedPassword}{" "}
+                    <button
+                      type="button"
+                      onClick={() => void copy(preparedPassword, "password2")}
+                      className="font-extrabold text-[#0b2a5b] hover:underline"
+                    >
+                      {copied === "password2" ? "Copied!" : "Copy"}
+                    </button>
+                  </p>
+                  <p>
+                    OTP: the 6-digit code goes to this Yopmail inbox — read it
+                    there and enter it on the real Qiwa site.{" "}
+                    <a
+                      href={YOPMAIL_URL}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="font-extrabold text-[#0b2a5b] hover:underline"
+                    >
+                      Open Yopmail inbox →
+                    </a>
+                  </p>
+                </div>
+                <div className="mt-3 flex gap-2">
+                  <input
+                    value={confirmationId}
+                    onChange={(e) => setConfirmationId(e.target.value)}
+                    placeholder="Paste the Confirmation ID Qiwa gave you"
+                    className="min-w-0 flex-1 rounded-xl border border-sky-200 bg-white px-3 py-2 text-sm font-semibold text-slate-800 outline-none focus:border-[#0ea5e9]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => recordConf.mutate()}
+                    disabled={recordConf.isPending || confirmationId.trim().length < 8}
+                    className="shrink-0 rounded-lg bg-green-600 px-3 py-2 text-sm font-extrabold text-white hover:bg-green-700 disabled:opacity-50"
+                  >
+                    {recordConf.isPending ? "Saving..." : "Record Confirmation ID"}
+                  </button>
+                </div>
+              </div>
+            ) : null}
+            {runState === "failed" && row.runDetail ? (
+              <p className="mt-3 rounded-xl bg-red-50 px-3 py-2 text-sm font-bold text-red-600">
+                {row.runDetail}
+              </p>
+            ) : null}
+            {runState === "idle" || runState === "ready" ? (
+              <p className="mt-3 rounded-xl bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-500">
+                Make Registration prepares steps 1–4 in VEO, then stops at the
+                submit step: the registration itself happens on the main Qiwa
+                site (the captcha can only be solved there), and the OTP is
+                read from the Yopmail inbox. VEO never fakes a submit or a
+                Confirmation ID.
+              </p>
+            ) : null}
+          </>
+        )}
+        <p className="mt-3 text-xs font-semibold text-slate-400">
+          Signed in as {user.name} ({user.role}).
+        </p>
+      </div>
+    </div>
+  );
+}
+
 function RegistrationView({
   token,
   user,
@@ -3226,7 +4626,9 @@ function RegistrationView({
   const queryClient = useQueryClient();
   const isAdmin = adminPanel && user.role === "admin";
   const [search, setSearch] = useState("");
-  const [statusFilter, setStatusFilter] = useState<"all" | RegOcrStatus>("all");
+  const [statusFilter, setStatusFilter] = useState<
+    "all" | "success" | "failed" | "processing" | "ready"
+  >("all");
   const [filterOpen, setFilterOpen] = useState(false);
   const [sortKey, setSortKey] = useState<RegSortKey | null>(null);
   const [sortDir, setSortDir] = useState<1 | -1>(1);
@@ -3240,10 +4642,9 @@ function RegistrationView({
   const [infoReg, setInfoReg] = useState<RegRow | null>(null);
   const [ocrReg, setOcrReg] = useState<RegRow | null>(null);
   const [deleteReg, setDeleteReg] = useState<RegRow | null>(null);
-  const [candidateName, setCandidateName] = useState("");
-  const [passportNo, setPassportNo] = useState("");
+  const [manageReg, setManageReg] = useState<RegRow | null>(null);
+  const [adminConfirmId, setAdminConfirmId] = useState("");
   const [nationality, setNationality] = useState(readStoredNationality);
-  const [occupation, setOccupation] = useState("");
   const [settingsNationality, setSettingsNationality] =
     useState(readStoredNationality);
   const [settingsPerPage, setSettingsPerPage] = useState(readStoredPerPage);
@@ -3260,39 +4661,21 @@ function RegistrationView({
     void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
   };
 
-  const create = useMutation({
-    mutationFn: async () =>
-      await api.createRegistration({
-        token,
-        candidateName,
-        passportNo,
-        nationality,
-        occupation,
-      }),
-    onSuccess: (res) => {
-      setOk(
-        `Registration saved. Candidate email prepared: ${res.email}. Status starts as Processing — it becomes Ready, then Completed with a Confirmation ID.`,
-      );
-      setEntryOpen(false);
-      setCandidateName("");
-      setPassportNo("");
-      setOccupation("");
-      refresh();
-    },
-    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
-  });
   const setStatus = useMutation({
     mutationFn: async (v: {
       id: number;
       status: "processing" | "ready" | "completed" | "rejected";
+      confirmationId?: string;
     }) =>
       await api.updateRegistrationStatus({
         token,
         id: v.id,
         status: v.status,
+        confirmationId: v.confirmationId ?? "",
       }),
     onSuccess: () => {
       setInfoReg(null);
+      setAdminConfirmId("");
       refresh();
     },
   });
@@ -3307,11 +4690,34 @@ function RegistrationView({
     onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
   });
 
+  // List Status shows the real run outcome: Success only when Qiwa
+  // confirmed (Confirmation ID recorded), Failed with the reason when
+  // the run failed or is blocked at the submit step, Processing while a
+  // run is in flight, Ready otherwise. The OCR result stays visible in
+  // OCR View and View Info.
+  const regRunDisplay = (
+    r: RegRow,
+  ): { key: string; label: string; cls: string } => {
+    const st = r.runState;
+    if (st === "success")
+      return { key: "success", label: "Success", cls: "bg-green-100 text-green-700" };
+    if (st === "failed" || st === "blocked")
+      return { key: "failed", label: "Failed", cls: "bg-red-100 text-red-600" };
+    if (st === "validating" || st === "awaiting_otp")
+      return {
+        key: "processing",
+        label: "Processing",
+        cls: "bg-amber-100 text-amber-700",
+      };
+    return { key: "ready", label: "Ready", cls: "bg-sky-100 text-sky-700" };
+  };
+
   const rows = regs.data?.registrations ?? [];
   const activeFilters =
     (search.trim() ? 1 : 0) + (statusFilter === "all" ? 0 : 1);
   const filtered = rows.filter((r) => {
-    if (statusFilter !== "all" && r.ocrStatus !== statusFilter) return false;
+    if (statusFilter !== "all" && regRunDisplay(r).key !== statusFilter)
+      return false;
     const q = search.trim().toLowerCase();
     if (!q) return true;
     return (
@@ -3324,7 +4730,10 @@ function RegistrationView({
     if (!sortKey) return 0;
     if (sortKey === "name")
       return sortDir * a.candidateName.localeCompare(b.candidateName);
-    return sortDir * a.ocrStatus.localeCompare(b.ocrStatus);
+    return (
+      sortDir *
+      regRunDisplay(a).label.localeCompare(regRunDisplay(b).label)
+    );
   });
   const totalPages = Math.max(1, Math.ceil(sorted.length / perPage));
   const currentPage = Math.max(1, Math.min(page, totalPages));
@@ -3361,21 +4770,6 @@ function RegistrationView({
     setSettingsOpen(false);
     setOk("Settings saved.");
   };
-  const submitEntry = (ev: FormEvent) => {
-    ev.preventDefault();
-    setError(null);
-    setOk(null);
-    if (candidateName.trim().length < 2) {
-      setError("Enter the candidate's full name.");
-      return;
-    }
-    if (passportNo.trim().length < 4) {
-      setError("Enter the passport number.");
-      return;
-    }
-    create.mutate();
-  };
-
   const cellPad = compact ? "px-4 py-2" : "px-4 py-3.5";
 
   return (
@@ -3461,7 +4855,9 @@ function RegistrationView({
             </button>
             {filterOpen ? (
               <div className="absolute right-0 z-20 mt-1 w-44 overflow-hidden rounded-xl border border-slate-200 bg-white py-1 shadow-lg">
-                {(["all", "success", "failed"] as const).map((s) => (
+                {(
+                  ["all", "success", "failed", "processing", "ready"] as const
+                ).map((s) => (
                   <button
                     key={s}
                     type="button"
@@ -3479,7 +4875,11 @@ function RegistrationView({
                       ? "All statuses"
                       : s === "success"
                         ? "Success"
-                        : "Failed"}
+                        : s === "failed"
+                          ? "Failed"
+                          : s === "processing"
+                            ? "Processing"
+                            : "Ready"}
                     {statusFilter === s ? <CheckCircle2 size={15} /> : null}
                   </button>
                 ))}
@@ -3633,17 +5033,21 @@ function RegistrationView({
                       </td>
                       <td className={cellPad}>
                         <span
-                          className={`inline-block rounded-full px-2.5 py-0.5 text-xs font-extrabold ${
-                            failed
-                              ? "bg-red-100 text-red-600"
-                              : "bg-green-100 text-green-700"
-                          }`}
+                          title={r.runDetail || undefined}
+                          className={`inline-block rounded-full px-2.5 py-0.5 text-xs font-extrabold ${regRunDisplay(r).cls}`}
                         >
-                          {failed ? "Failed" : "Success"}
+                          {regRunDisplay(r).label}
                         </span>
                       </td>
                       <td className={cellPad}>
                         <div className="flex items-center justify-end gap-3 whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => setManageReg(r)}
+                            className="flex items-center gap-1 font-bold text-[#0b2a5b] hover:underline"
+                          >
+                            <Settings size={14} /> Manage
+                          </button>
                           <button
                             type="button"
                             onClick={() => setInfoReg(r)}
@@ -3745,63 +5149,20 @@ function RegistrationView({
       </div>
 
       {entryOpen ? (
-        <ListModal title="New Passport Entry" onClose={() => setEntryOpen(false)}>
-          <form onSubmit={submitEntry} className="space-y-3">
-            <Field label="Candidate name">
-              <input
-                {...FIELDS.createRegistration.candidateName}
-                className={inputCls}
-                value={candidateName}
-                onChange={(e) => setCandidateName(e.target.value)}
-                placeholder="Full name as on passport"
-              />
-            </Field>
-            <Field label="Passport number">
-              <input
-                {...FIELDS.createRegistration.passportNo}
-                className={inputCls}
-                value={passportNo}
-                onChange={(e) => setPassportNo(e.target.value)}
-                placeholder="e.g. A01234567"
-              />
-            </Field>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <Field label="Nationality / residence">
-                <input
-                  {...FIELDS.createRegistration.nationality}
-                  className={inputCls}
-                  aria-label="Nationality"
-                  value={nationality}
-                  onChange={(e) => setNationality(e.target.value)}
-                />
-              </Field>
-              <Field label="Occupation">
-                <input
-                  {...FIELDS.createRegistration.occupation}
-                  className={inputCls}
-                  value={occupation}
-                  onChange={(e) => setOccupation(e.target.value)}
-                  placeholder="e.g. Farm Worker"
-                />
-              </Field>
-            </div>
-            <p className="rounded-xl bg-slate-50 px-3 py-2 text-xs font-semibold text-[var(--dim)]">
-              Next step: this entry will pull the candidate&apos;s data from
-              SVP itself, the way t2hub does — passport upload + OCR. For
-              now the entry is saved from the typed passport data, and the
-              candidate email is prepared from the passport number.
-            </p>
-            <FormError message={error} />
-            <div className="flex justify-end gap-2">
-              <GhostButton onClick={() => setEntryOpen(false)}>
-                Cancel
-              </GhostButton>
-              <PrimaryButton disabled={create.isPending}>
-                Save Entry
-              </PrimaryButton>
-            </div>
-          </form>
-        </ListModal>
+        <PassportEntryModal
+          token={token}
+          user={user}
+          defaultNationality={nationality}
+          onClose={() => setEntryOpen(false)}
+          onCreated={(email, name) => {
+            setEntryOpen(false);
+            setPage(1);
+            setOk(
+              `Registration saved for ${name}. Candidate email prepared: ${email}. Open Manage to run Make Registration.`,
+            );
+            refresh();
+          }}
+        />
       ) : null}
 
       {settingsOpen ? (
@@ -3909,17 +5270,44 @@ function RegistrationView({
             </div>
           </dl>
           {isAdmin ? (
-            <div className="mt-4 flex flex-wrap gap-2">
-              {(["processing", "ready", "completed", "rejected"] as const).map(
-                (s) => (
-                  <GhostButton
-                    key={s}
-                    onClick={() => setStatus.mutate({ id: infoReg.id, status: s })}
-                  >
-                    Mark {s}
-                  </GhostButton>
-                ),
-              )}
+            <div className="mt-4 space-y-2">
+              <input
+                value={adminConfirmId}
+                onChange={(e) => setAdminConfirmId(e.target.value)}
+                placeholder="Qiwa Confirmation ID (required to mark completed)"
+                className={inputCls}
+              />
+              <div className="flex flex-wrap gap-2">
+                {(["processing", "ready", "completed", "rejected"] as const).map(
+                  (s) => (
+                    <GhostButton
+                      key={s}
+                      onClick={() => {
+                        if (
+                          s === "completed" &&
+                          adminConfirmId.trim().length < 8
+                        ) {
+                          setError(
+                            "Marking completed needs the Confirmation ID Qiwa issued.",
+                          );
+                          return;
+                        }
+                        setStatus.mutate({
+                          id: infoReg.id,
+                          status: s,
+                          confirmationId: adminConfirmId.trim(),
+                        });
+                      }}
+                    >
+                      Mark {s}
+                    </GhostButton>
+                  ),
+                )}
+              </div>
+              <p className="text-xs font-semibold text-slate-400">
+                A Confirmation ID is never invented here — paste the one Qiwa
+                issued.
+              </p>
             </div>
           ) : null}
         </ListModal>
@@ -3967,9 +5355,18 @@ function RegistrationView({
               </div>
             ))}
           </dl>
+          {ocrReg.passportDocUrl ? (
+            <div className="mt-3">
+              <PassportImageViewer
+                src={ocrReg.passportDocUrl}
+                alt="Passport document"
+              />
+            </div>
+          ) : null}
           <p className="mt-3 rounded-xl bg-slate-50 px-3 py-2 text-xs font-semibold text-[var(--dim)]">
-            Passport image OCR upload is the next step — after that this view
-            will show the scanned passport image and the extracted text.
+            Fields come from the server OCR run (or Manual Entry). Use the
+            magnifier above to check the scan against the extracted text,
+            and correct any field from Manage.
           </p>
         </ListModal>
       ) : null}
@@ -3998,6 +5395,16 @@ function RegistrationView({
             </button>
           </div>
         </ListModal>
+      ) : null}
+
+      {manageReg ? (
+        <ManageRegistrationModal
+          token={token}
+          user={user}
+          reg={manageReg}
+          onClose={() => setManageReg(null)}
+          onChanged={refresh}
+        />
       ) : null}
     </div>
   );

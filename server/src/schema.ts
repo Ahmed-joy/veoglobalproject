@@ -82,6 +82,38 @@ export const registrations = sqliteTable("registrations", {
   passportDocUrl: text("passport_doc_url").notNull().default(""),
   pictureDocUrl: text("picture_doc_url").notNull().default(""),
   ocrStatus: text("ocr_status").notNull().default("success"),
+  // Full Qiwa registration run (Takamol model): the whole registration
+  // payload, and the run state. runState is idle | ready | validating |
+  // blocked | awaiting_otp | success | failed; runDetail carries the
+  // plain-words reason when a run is blocked or failed; currentStep is
+  // the 1-7 Takamol step the run reached. passwordEnc holds the
+  // candidate's Qiwa password AES-GCM encrypted (never returned).
+  firstName: text("first_name").notNull().default(""),
+  lastName: text("last_name").notNull().default(""),
+  dob: text("dob").notNull().default(""),
+  sex: text("sex").notNull().default(""),
+  passportExpiry: text("passport_expiry").notNull().default(""),
+  phone: text("phone").notNull().default(""),
+  education: text("education").notNull().default(""),
+  residence: text("residence").notNull().default("Bangladesh"),
+  passwordEnc: text("password_enc").notNull().default(""),
+  runState: text("run_state").notNull().default("idle"),
+  runDetail: text("run_detail").notNull().default(""),
+  currentStep: integer("current_step").notNull().default(0),
+  takamolEntryCreated: integer("takamol_entry_created").notNull().default(0),
+  nid: text("nid").notNull().default(""),
+  mobile: text("mobile").notNull().default(""),
+  createdAt: ts("created_at"),
+});
+
+export const registrationEvents = sqliteTable("registration_events", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  registrationId: integer("registration_id")
+    .notNull()
+    .references(() => registrations.id, { onDelete: "cascade" }),
+  step: integer("step").notNull().default(0),
+  event: text("event").notNull().default(""),
+  detail: text("detail").notNull().default(""),
   createdAt: ts("created_at"),
 });
 

@@ -6,6 +6,7 @@
     "react": "19.2.5",
     "react-dom": "19.2.5",
     "recharts": "2.15.3",
+    "tesseract.js": "^7.0.0",
     "zod": "4.4.3"
   },
   "devDependencies": {
@@ -23,7 +24,7 @@
   "scripts": {
     "build": "bun run build:server && bun run build:client",
     "build:client": "bun ./client/build.mjs",
-    "build:server": "bun build ./server/index.ts --target=bun --outfile=./server/dist/server.js",
+    "build:server": "bun build ./server/index.ts --target=bun --external tesseract.js --outfile=./server/dist/server.js",
     "start": "bun ./server/dist/server.js",
     "typecheck": "bun x tsc --noEmit -p client/tsconfig.json && bun x tsc --noEmit -p server/tsconfig.json"
   },
