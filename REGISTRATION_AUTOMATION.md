@@ -365,7 +365,7 @@ existing MRZ parser + visual-zone fallback.
   trusted). The operator corrects flagged fields in the modal's
   review form using the zoom viewer.
 
-### Open-passport photo failure — reported 2026-12-09, fixed in staging (not yet pushed)
+### Open-passport photo failure — reported 2026-12-09, fixed and pushed live as commit 7542422c
 
 The user reported a real photo of an OPEN Bangladeshi passport
 (emergency-contact page on top, data page below with photo and MRZ
@@ -582,7 +582,7 @@ server on port 3459 standing in for
 - Nothing booked, reserved, paid or registered for real. No live
   site touched. No push made.
 
-## 7. OTP auto-fetch, Occupation removal, document viewer (2026-12-09, staging, NOT pushed)
+## 7. OTP auto-fetch, Occupation removal, document viewer (2026-12-09, pushed live as commit e5918063)
 
 ### OTP auto-fetch — investigated, NOT built; manual OTP stays
 
@@ -691,7 +691,138 @@ inbox `veotest123xyz`, invented name, no real inbox touched):
 - No live site touched. No push made. No real registration created.
   No real inbox touched (test inbox name only).
 
-## 8. What remains
+## 8. Make Registration "BGD" country failure — reported live 2026-12-09, fixed in staging (NOT pushed)
+
+The user ran Make Registration live and it stopped at step 2 with
+`Could not find the country "BGD" in Qiwa's list — fix the country of
+residence and try again.` The run never reached the later steps, so the
+NID (national_id / personal no) and telephone (phone_number) were never
+sent — that is why the user reported them "not filling". The Manage
+form itself held the values; the submit died before sending them.
+
+### Root cause
+
+`qiwaRegResolveGeo` (server/src/actions.ts) matched list entries ONLY
+by `english_name` (e.g. "Bangladesh"), but VEO stores residence /
+nationality as the alpha-3 code "BGD" — that is what the MRZ parser
+returns and what the form shows. The list fetch SUCCEEDED, so the
+catch-fallback to the known Bangladesh ids (78/261) never ran, and
+`findId(countries, "BGD")` returned null. Live probe of the public
+endpoint `GET /visitor_space/countries?per_page=300` (header
+`x-tenant-name: svp-international`, no token, 2026-12-09) confirmed the
+entry shape: countries carry `country_code` ("BGD") + `english_name`
+("Bangladesh") + `id` (78); nationalities carry `nationality_code`
+("BGD") + `english_name` + `id` (261). A second live issue: the form
+showed Education level EMPTY, and `mapEducationLevel("")` returned
+"learned" — the wrong default (t2hub's default is Primary).
+
+### Fix
+
+- `qiwaRegResolveGeo` now matches a stored value against
+  `english_name` OR any code field the live entries carry
+  (`country_code`, `nationality_code`, plus `code`/`iso`/`alpha3`/
+  `alpha_3`), case-insensitively. A Bangladesh value ("Bangladesh" or
+  "BGD") that is not found in a fetched list now falls back to the
+  live-probed ids (78/261) instead of failing; the fallback also still
+  applies when the lists cannot be fetched at all. An unknown
+  non-Bangladesh country still fails honestly with the same plain
+  message.
+- Empty education now defaults to Primary: `createRegistration` stores
+  "Primary" when the field is blank, and `mapEducationLevel("")`
+  returns "between_6_and_8" (the Primary enum) so existing rows with
+  empty education also send the right value. Values the operator
+  actually entered still map by keyword (SSC → between_10_and_12,
+  BSc → bachelors_degree_or_more).
+- Verified (not changed): `updateRegistrationDetails` really persists
+  nid, mobile and phone from the Manage form (Save Details), and
+  `buildRegFormData` sends `national_id` (from nid) at step ≥
+  other_details and `phone_number` (from mobile||phone, normalized) at
+  step ≥ contact_info. OTP flow untouched (stays manual); captcha
+  handling untouched.
+
+### Verification (2026-12-09, after the fix)
+
+- Mock tests — **33/33 pass** (`/tmp/reg-geo-fix-test.ts`, throwaway
+  SQLite DBs, mock PACC server with the live entry shapes, fake data
+  only): residence/nationality "BGD" resolves to country 78 /
+  nationality 261 and the run lands at awaiting_otp (was: step-2
+  country error); "Bangladesh" and lowercase "bgd" still resolve;
+  generic code matching works ("IND" → 100); an unknown country
+  ("Atlantis") fails honestly with the plain message; empty education
+  stored as "Primary" at create and sent as between_6_and_8, entered
+  "SSC" kept; Save Details persists nid/mobile/phone and the next run
+  sends the new national_id + phone_number; with a fresh server process
+  whose lists omit Bangladesh entirely, "BGD" still resolves via the
+  fallback to 78/261.
+- `bun run typecheck` — clean. `bun run build` — clean (client
+  unchanged, bundle stays `main-92798wa6.js`).
+- No live site touched. No push made. No real registration created.
+
+## 9. "Already registered" check — reported live 2026-12-09, fixed in staging (NOT pushed)
+
+The user reported: on t2hub.app, OCR'ing a passport that already
+has an account says "already registered" — in VEO that check did not
+happen, so the user suspected SVPI's data was not coming through.
+`createRegistration` had no duplicate-passport check at all.
+
+### Evidence (from the live register page's own JS, fetched 2026-12-09)
+
+- `Register-DqNG6V9h.js` (129,982 bytes, same hash as before):
+  validate is `POST individual_labor_space/registrations/validate`;
+  on failure the site reads `e?.data?.errors?.individual_labor`
+  (field -> message array) and shows the first message per field
+  via `showErrorNotify`. So a duplicate passport comes back in that
+  shape.
+- `api-DEyywb0U.js` (locale bundle) carries a dedicated duplicate
+  string for phone numbers: `phoneNumberError: "This phone number is
+  already in use with another account"` — the live site has a
+  duplicate concept; the backend's own uniqueness message ("has
+  already been taken") is server-generated and therefore NOT in the
+  bundles, so the mapping matches on the `passport_number` field
+  with "already" in the message instead of guessing the exact string.
+- No duplicate-passport endpoint was invented; no live probe was run
+  with a real passport number (forbidden), and a fake-number probe
+  cannot prove the duplicate path, so the bundle evidence decides.
+
+### Design
+
+- **Local check (certain):** `createRegistration` (Verify & Create)
+  refuses a second row for a passport that already has an entry the
+  user can see — own entries for an agent, all entries for an admin
+  — with the plain message "This passport is already registered —
+  an entry for it already exists in VEO. Open the existing entry
+  from the list instead of creating a new one." No second row is
+  created. A failed row can be deleted from the list and re-created;
+  a live row is reused via Manage.
+- **Live Qiwa check:** `makeRegistration` step-1 validate (and the
+  final create in `submitRegistrationOtp`) map a
+  `passport_number` error containing "already" to the plain
+  "This passport is already registered on the main Qiwa site — it
+  already has an account there, so it cannot be registered again."
+  Any other passport error (format, missing) keeps Qiwa's real text.
+- **Run pre-check:** `makeRegistration` fails fast with the local
+  duplicate message when another visible row already has the same
+  passport, without spending a Qiwa call; the detail lands on the
+  run board via `runDetail` like any other run failure.
+- OTP stays manual; captcha handling untouched.
+
+### Verification (2026-12-09, after the fix)
+
+- Mock tests — **11/11 pass** (`/tmp/reg-dup-test.ts`, throwaway DB,
+  mock PACC server, fake data only): duplicate blocked at Verify &
+  Create (same agent); different passport allowed; admin blocked on
+  another agent's passport; another agent's passport allowed locally
+  (own scope); Qiwa 422 `passport_number: ["has already been
+  taken"]` surfaces as the plain already-registered message (raw
+  text never shown); non-duplicate passport error ("is invalid")
+  keeps Qiwa's real text; run on a locally-duplicated entry fails
+  fast with zero Qiwa validate calls; run board shows the duplicate
+  detail.
+- `bun run typecheck` — clean. `bun run build` — clean (client
+  unchanged, bundle stays `main-92798wa6.js`).
+- No live site touched. No push made. No real registration created.
+
+## 10. What remains
 
 1. **User approval to push**, then live check on Railway (fresh
    accounts after the redeploy wipe; a Qiwa credential must be logged
@@ -700,10 +831,11 @@ inbox `veotest123xyz`, invented name, no real inbox touched):
    with Qiwa's recaptcha error — that is the honest, expected
    behaviour until the operator solves the captcha on the real Qiwa
    register page.
-2. Suggested commit message for the push:
-   `Remove Occupation from SVP registration form; clickable Passport/Picture doc viewer popups; OTP stays manual (no reliable Yopmail/Dakbox read path — scraping is captcha-gated and the reference client is broken)`
+2. Suggested commit message for the push (covers the BGD fix in §8
+   and the already-registered check in §9, both in staging):
+   `Fix Make Registration "BGD" country failure and add already-registered check: match Qiwa list entries by country_code/nationality_code as well as name, Bangladesh-ids fallback on lookup failure; empty education defaults to Primary; duplicate passport blocked at Verify & Create and surfaced plainly from Qiwa validate/create errors`
 
-## 9. Open threads carried from the list redesign
+## 11. Open threads carried from the list redesign
 
 - Exam Booking assigned-center flow (round-3 fix, commit 4a6c68eb)
   still needs a live end-to-end test once the user logs a Qiwa

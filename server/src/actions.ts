@@ -2649,6 +2649,49 @@ function paccoReservationDetails(
     return null;
   }
 
+  // Whether Qiwa's error payload reports the passport as already
+  // registered. Evidence from the live register page's own JS
+  // (Register-DqNG6V9h.js, fetched 2026-12-09): on a failed validate
+  // the site reads `errors.individual_labor` (field -> message
+  // array) and shows the first message per field, and the locale
+  // bundle carries a dedicated duplicate string for phone numbers
+  // ("This phone number is already in use with another account").
+  // The backend's own uniqueness message ("has already been taken")
+  // is server-generated, so it is NOT in the bundles — match on the
+  // passport_number field with "already" in the message so any
+  // wording variant ("already taken", "already registered", "already
+  // exists") is caught. Any other passport error (format, missing)
+  // is NOT a duplicate and keeps Qiwa's real text.
+  function qiwaDuplicatePassport(data: unknown): boolean {
+    if (!data || typeof data !== "object") return false;
+    const errs = (data as Record<string, unknown>).errors;
+    if (!errs || typeof errs !== "object") return false;
+    const il = (errs as Record<string, unknown>).individual_labor;
+    const src =
+      il && typeof il === "object"
+        ? (il as Record<string, unknown>)
+        : (errs as Record<string, unknown>);
+    const msgs = src.passport_number;
+    const list = Array.isArray(msgs)
+      ? msgs
+      : typeof msgs === "string"
+        ? [msgs]
+        : [];
+    return list.some((m) => {
+      if (typeof m === "string") return /already/i.test(m);
+      if (
+        m &&
+        typeof m === "object" &&
+        typeof (m as Record<string, unknown>).en === "string"
+      )
+        return /already/i.test(String((m as Record<string, unknown>).en));
+      return false;
+    });
+  }
+
+  const QIWA_DUPLICATE_DETAIL =
+    "This passport is already registered on the main Qiwa site — it already has an account there, so it cannot be registered again.";
+
   // The confirmation_id Qiwa returns (contact_info validate, or the
   // final create response) — the Qiwa-issued Confirmation ID. Never
   // generated locally.
@@ -2707,29 +2750,61 @@ function paccoReservationDetails(
     return regListsCache;
   }
 
-  // Resolves a residence/nationality name (e.g. "Bangladesh") to the
-  // numeric ids Qiwa's API wants. Falls back to the live-probed
-  // Bangladesh ids when the lists cannot be fetched.
+  // Resolves a residence/nationality value to the numeric ids Qiwa's
+  // API wants. VEO stores the alpha-3 code ("BGD" — what the MRZ
+  // parser returns and what the form shows) as often as the name
+  // ("Bangladesh"), so the live lists are matched on english_name OR
+  // any code field the entries carry (country_code / nationality_code,
+  // probed live 2026-12-09: countries carry country_code, nationalities
+  // carry nationality_code; Bangladesh is country 78 / nationality 261).
+  // When a Bangladesh value (name or "BGD") is not found in a fetched
+  // list, the live-probed Bangladesh ids are used instead of failing;
+  // the fallback also applies when the lists cannot be fetched at all.
+  // An unknown non-Bangladesh value still fails honestly with the same
+  // plain message.
   async function qiwaRegResolveGeo(
     residence: string,
     nationality: string,
   ): Promise<{ countryId: number; nationalityId: number }> {
-    const isBD = (s: string) => s.trim().toLowerCase() === "bangladesh";
+    const norm = (s: string) => s.trim().toLowerCase();
+    const isBD = (s: string) => norm(s) === "bangladesh" || norm(s) === "bgd";
+    const codeOf = (e: Record<string, unknown>): string[] => {
+      const out: string[] = [];
+      for (const k of [
+        "country_code",
+        "nationality_code",
+        "code",
+        "iso",
+        "alpha3",
+        "alpha_3",
+      ]) {
+        const v = e[k];
+        if (typeof v === "string" && v.trim()) out.push(v.trim().toLowerCase());
+      }
+      return out;
+    };
+    const findId = (
+      list: Record<string, unknown>[],
+      value: string,
+    ): number | null => {
+      const want = norm(value);
+      const hit = list.find((e) => {
+        if (
+          typeof e.english_name === "string" &&
+          norm(e.english_name) === want
+        )
+          return true;
+        return codeOf(e).includes(want);
+      });
+      return hit && typeof hit.id === "number" ? hit.id : null;
+    };
     try {
       const { countries, nationalities } = await qiwaRegLists();
-      const findId = (
-        list: Record<string, unknown>[],
-        name: string,
-      ): number | null => {
-        const hit = list.find(
-          (e) =>
-            typeof e.english_name === "string" &&
-            e.english_name.trim().toLowerCase() === name.trim().toLowerCase(),
-        );
-        return hit && typeof hit.id === "number" ? hit.id : null;
-      };
-      const countryId = findId(countries, residence);
-      const nationalityId = findId(nationalities, nationality);
+      let countryId = findId(countries, residence);
+      let nationalityId = findId(nationalities, nationality);
+      if (countryId === null && isBD(residence)) countryId = BD_COUNTRY_ID;
+      if (nationalityId === null && isBD(nationality))
+        nationalityId = BD_NATIONALITY_ID;
       if (countryId === null)
         throw new Error(
           `Could not find the country "${residence}" in Qiwa's list — fix the country of residence and try again.`,
@@ -2752,6 +2827,10 @@ function paccoReservationDetails(
   // modal before running. Unknown text maps to "learned".
   function mapEducationLevel(education: string): string {
     const e = education.toLowerCase();
+    // Empty (never filled in) defaults to Primary — the t2hub
+    // registration default — not "learned". Values the operator
+    // actually entered still map by keyword below.
+    if (!e.trim()) return "between_6_and_8";
     if (/bachelor|degree|honou?rs|masters?|mba|msc|bsc|bba|b\.?com|b\.?a\b/.test(e))
       return "bachelors_degree_or_more";
     if (/diploma/.test(e)) return "educational_diploma";
@@ -2857,6 +2936,34 @@ function paccoReservationDetails(
   }
 
   type RegistrationRow = typeof schema.registrations.$inferSelect;
+
+  // Rows with this passport number that the user can see (own rows
+  // for an agent, all rows for an admin). Used by the "already
+  // registered" check: the live site tells the operator when a
+  // passport already has an account, and VEO must not create a
+  // second row for the same passport.
+  async function findVisiblePassportRows(
+    db: Db,
+    user: UserRow,
+    passport: string,
+  ): Promise<{ id: number }[]> {
+    return user.role === "admin"
+      ? await db
+          .select({ id: schema.registrations.id })
+          .from(schema.registrations)
+          .where(eq(schema.registrations.passportNo, passport))
+          .limit(5)
+      : await db
+          .select({ id: schema.registrations.id })
+          .from(schema.registrations)
+          .where(
+            and(
+              eq(schema.registrations.passportNo, passport),
+              eq(schema.registrations.userId, user.id),
+            ),
+          )
+          .limit(5);
+  }
 
   async function loadRegistrationFor(
     ctx: Ctx,
@@ -4565,6 +4672,16 @@ export const Actions = {
             : "";
       const password =
         args.password || `${firstName.replace(/\s+/g, "")}${passport}`;
+      // "Already registered": refuse a second row for a passport that
+      // already has an entry the user can see (own entries for an
+      // agent, all entries for an admin). A failed row can be deleted
+      // from the list and re-created; a live row is reused via Manage
+      // instead of duplicated.
+      const dup = await findVisiblePassportRows(db, user, passport);
+      if (dup.length > 0)
+        throw new Error(
+          "This passport is already registered — an entry for it already exists in VEO. Open the existing entry from the list instead of creating a new one.",
+        );
       const key = await paccoCredKey(ctx);
       const passwordEnc = await paccoEncryptPassword(key, password);
       const inserted = await db
@@ -4583,7 +4700,7 @@ export const Actions = {
           nid: args.nid ?? "",
           mobile: args.mobile ?? "",
           phone: args.phone ?? "",
-          education: args.education ?? "",
+          education: args.education || "Primary",
           residence: args.residence || "Bangladesh",
           passwordEnc,
           passportDocUrl: args.passportDocUrl ?? "",
@@ -5201,7 +5318,7 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const { reg } = await loadRegistrationFor(ctx, args.token, args.id);
+      const { user, reg } = await loadRegistrationFor(ctx, args.token, args.id);
       if (reg.runState === "success")
         throw new Error(
           "This candidate is already registered — SVP Registration Status: Success",
@@ -5210,6 +5327,32 @@ export const Actions = {
         throw new Error(
           "Make Registration is already running for this candidate — waiting at the OTP step. Enter the code below.",
         );
+      // Another entry for this passport already exists in VEO — do
+      // not spend a Qiwa call on a duplicate; the operator reuses
+      // the existing entry instead.
+      const otherDup = (await findVisiblePassportRows(db, user, reg.passportNo)).filter(
+        (r) => r.id !== reg.id,
+      );
+      if (otherDup.length > 0) {
+        const detail =
+          "This passport is already registered — another entry for it already exists in VEO. Open that entry instead of running this one again.";
+        await db
+          .update(schema.registrations)
+          .set({ runState: "failed", runDetail: detail, currentStep: 0 })
+          .where(eq(schema.registrations.id, args.id));
+        await logRegEvent(db, reg.id, 0, "duplicate_passport", detail);
+        ctx.invalidateQueries();
+        return {
+          ok: false as const,
+          runState: "failed",
+          blocked: false,
+          needsOtp: false,
+          detail,
+          registerUrl: QIWA_REGISTER_URL,
+          email: reg.email,
+          currentStep: 0,
+        };
+      }
       const missing = validateRegPayload(reg);
       if (missing.length > 0) {
         const detail = `Fix the data problems first: ${missing.join(" ")}`;
@@ -5338,6 +5481,17 @@ export const Actions = {
             blocked: true,
             detail:
               "Qiwa asked for the reCAPTCHA check, which can only be solved on the real Qiwa site.",
+          };
+        }
+        // Qiwa reports an already-registered passport in the same
+        // errors.individual_labor shape the live site reads — surface
+        // it plainly as "already registered" instead of the raw
+        // field error.
+        if (qiwaDuplicatePassport(r.data)) {
+          return {
+            ok: false,
+            blocked: false,
+            detail: QIWA_DUPLICATE_DETAIL,
           };
         }
         return {
@@ -5489,6 +5643,9 @@ export const Actions = {
       if (!(create.status >= 200 && create.status < 300)) {
         qiwaLogApiFailure("submitRegistrationOtp:create", create);
         const msg =
+          (qiwaDuplicatePassport(create.data)
+            ? QIWA_DUPLICATE_DETAIL
+            : null) ??
           regErrorText(create.data) ??
           (create.status === 0
             ? "Could not reach Qiwa for the final step. The code was accepted — run Make Registration again to retry the final step."
