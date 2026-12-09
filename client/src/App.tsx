@@ -3449,7 +3449,6 @@ function PassportEntryModal({
   const [sex, setSex] = useState("");
   const [mobile, setMobile] = useState("");
   const [nationality, setNationality] = useState(defaultNationality);
-  const [occupation, setOccupation] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [cropMode, setCropMode] = useState(false);
@@ -3606,7 +3605,6 @@ function PassportEntryModal({
         candidateName: fullName,
         passportNo: passport.trim().toUpperCase(),
         nationality: nationality || "Bangladesh",
-        occupation,
         firstName: noFirstName ? "" : givenName.trim(),
         lastName: noLastName ? "" : surname.trim(),
         dob,
@@ -3992,9 +3990,6 @@ function PassportEntryModal({
                   {formRow("MOBILE", mobile, setMobile, {
                     placeholder: "e.g. 01700000000",
                   })}
-                  {formRow("OCCUPATION", occupation, setOccupation, {
-                    placeholder: "e.g. Farm Worker",
-                  })}
                   <div className="grid grid-cols-[104px_1fr_20px] items-center gap-2 py-1.5">
                     <span className="text-[11px] font-bold tracking-wide text-slate-500">
                       PICTURE DOC (OPTIONAL)
@@ -4113,7 +4108,6 @@ function ManageRegistrationModal({
   const [education, setEducation] = useState(reg.education);
   const [residence, setResidence] = useState(reg.residence || "Bangladesh");
   const [nationality, setNationality] = useState(reg.nationality);
-  const [occupation, setOccupation] = useState(reg.occupation);
   const [email, setEmail] = useState(reg.email);
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -4166,7 +4160,6 @@ function ManageRegistrationModal({
         education,
         residence,
         nationality,
-        occupation,
         email,
         password: password || undefined,
       }),
@@ -4350,9 +4343,6 @@ function ManageRegistrationModal({
           </Field>
           <Field label="Country of residence">
             <input className={inputCls} value={residence} onChange={(e) => setResidence(e.target.value)} />
-          </Field>
-          <Field label="Occupation">
-            <input className={inputCls} value={occupation} onChange={(e) => setOccupation(e.target.value)} />
           </Field>
           <Field label="Email (Yopmail)">
             <input className={inputCls} value={email} onChange={(e) => setEmail(e.target.value)} />
@@ -4724,6 +4714,10 @@ function RegistrationView({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [infoReg, setInfoReg] = useState<RegRow | null>(null);
   const [ocrReg, setOcrReg] = useState<RegRow | null>(null);
+  const [docReg, setDocReg] = useState<{
+    row: RegRow;
+    kind: "passport" | "picture";
+  } | null>(null);
   const [deleteReg, setDeleteReg] = useState<RegRow | null>(null);
   const [manageReg, setManageReg] = useState<RegRow | null>(null);
   const [adminConfirmId, setAdminConfirmId] = useState("");
@@ -5102,14 +5096,34 @@ function RegistrationView({
                       </td>
                       <td className={cellPad}>
                         {r.passportDocUrl ? (
-                          <Paperclip size={18} className="text-[#e8960f]" />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDocReg({ row: r, kind: "passport" })
+                            }
+                            className="rounded-lg p-1 hover:bg-slate-100"
+                            title="View passport document"
+                            aria-label="View passport document"
+                          >
+                            <Paperclip size={18} className="text-[#e8960f]" />
+                          </button>
                         ) : (
                           <span className="text-slate-300">—</span>
                         )}
                       </td>
                       <td className={cellPad}>
                         {r.pictureDocUrl ? (
-                          <Paperclip size={18} className="text-[#e8960f]" />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDocReg({ row: r, kind: "picture" })
+                            }
+                            className="rounded-lg p-1 hover:bg-slate-100"
+                            title="View picture document"
+                            aria-label="View picture document"
+                          >
+                            <Paperclip size={18} className="text-[#e8960f]" />
+                          </button>
                         ) : (
                           <span className="text-slate-300">—</span>
                         )}
@@ -5296,7 +5310,6 @@ function RegistrationView({
                 ["Candidate", infoReg.candidateName],
                 ["Passport", infoReg.passportNo],
                 ["Nationality / residence", infoReg.nationality],
-                ["Occupation", infoReg.occupation || "—"],
                 ["Email", infoReg.email],
                 ["Entry", infoReg.entrySource || "OCR"],
                 [
@@ -5416,7 +5429,6 @@ function RegistrationView({
                 ["Name (OCR)", ocrReg.candidateName],
                 ["Passport no (OCR)", ocrReg.passportNo],
                 ["Nationality (OCR)", ocrReg.nationality],
-                ["Occupation (OCR)", ocrReg.occupation || "—"],
                 [
                   "Passport doc",
                   ocrReg.passportDocUrl ? "Attached" : "Not attached yet",
@@ -5440,9 +5452,23 @@ function RegistrationView({
           </dl>
           {ocrReg.passportDocUrl ? (
             <div className="mt-3">
+              <p className="mb-2 text-[11px] font-bold tracking-wide text-slate-500">
+                PASSPORT DOCUMENT
+              </p>
               <PassportImageViewer
                 src={ocrReg.passportDocUrl}
                 alt="Passport document"
+              />
+            </div>
+          ) : null}
+          {ocrReg.pictureDocUrl ? (
+            <div className="mt-3">
+              <p className="mb-2 text-[11px] font-bold tracking-wide text-slate-500">
+                PICTURE DOCUMENT
+              </p>
+              <PassportImageViewer
+                src={ocrReg.pictureDocUrl}
+                alt="Picture document"
               />
             </div>
           ) : null}
@@ -5451,6 +5477,33 @@ function RegistrationView({
             magnifier above to check the scan against the extracted text,
             and correct any field from Manage.
           </p>
+        </ListModal>
+      ) : null}
+
+      {docReg ? (
+        <ListModal
+          title={
+            docReg.kind === "passport"
+              ? "Passport Document"
+              : "Picture Document"
+          }
+          onClose={() => setDocReg(null)}
+        >
+          <p className="mb-3 text-sm font-semibold text-[var(--dim)]">
+            {docReg.row.candidateName} · {docReg.row.passportNo}
+          </p>
+          <PassportImageViewer
+            src={
+              docReg.kind === "passport"
+                ? docReg.row.passportDocUrl
+                : docReg.row.pictureDocUrl
+            }
+            alt={
+              docReg.kind === "passport"
+                ? "Passport document"
+                : "Picture document"
+            }
+          />
         </ListModal>
       ) : null}
 

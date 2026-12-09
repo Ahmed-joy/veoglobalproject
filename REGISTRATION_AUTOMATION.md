@@ -582,7 +582,116 @@ server on port 3459 standing in for
 - Nothing booked, reserved, paid or registered for real. No live
   site touched. No push made.
 
-## 7. What remains
+## 7. OTP auto-fetch, Occupation removal, document viewer (2026-12-09, staging, NOT pushed)
+
+### OTP auto-fetch — investigated, NOT built; manual OTP stays
+
+User decision 2026-12-09 17:11 +06: "if Yopmail's API can be
+connected, fetch it, otherwise keep manual". Investigation (test
+inbox `veotest123xyz`, invented name, no real inbox touched):
+
+**Yopmail — no official read API, scraping unreliable:**
+- No official Yopmail API for reading inbox mail. The
+  `/en/yapi/domain-access` link is about domain access/aliases, not
+  inbox reading; the page itself failed to fetch.
+- Raw probes from this VM:
+  - `GET https://yopmail.com/en/inbox?login=veotest123xyz` → HTTP
+    400, empty body.
+  - `GET https://yopmail.com/en/inbox` (with homepage session
+    cookies) → HTTP 400, empty body.
+  - `GET https://yopmail.com/en/?login=veotest123xyz` → connection
+    failed (HTTP 000) once.
+  - `POST https://yopmail.com/en/` with the homepage's hidden `yp`
+    token + `login=veotest123xyz` → HTTP 200 and the server-rendered
+    webmail page ("YOPmail: Temporary email inbox", "Empty inbox") —
+    the login step works, but the message list is loaded by the
+    page's JavaScript (`/ver/16.110021/webmail.js`); there is no
+    stable GET endpoint for messages.
+  - The inbox page contains 112 "captcha" mentions,
+    `data-captcha-context="Inbox"`, and captcha retry keys
+    (`ywm.captcha-retry.inbox.v1`, `ywm.captcha-retry.mail.v1`); the
+    homepage loads `home-captcha.js`. A captcha can be triggered on
+    the inbox/mail reads.
+- The maintained unofficial client `yopmail-client` 1.2.2 (PyPI,
+  drives the same web endpoints) is broken against the live site:
+  `check_inbox("veotest123xyz")` fails with `YOPMailError ...
+  Invalid port: ':1]'` — its URL parsing no longer matches the live
+  site. Evidence the scraping surface changes and scrapers rot.
+- Conclusion: only an unofficial, HTML-scraping path exists, it is
+  captcha-gated and already broken in the reference client. Not
+  reliable for an unattended server-side flow. **No scraper was
+  built, nothing faked. OTP stays manual** — the operator reads the
+  6-digit code from Yopmail/Dakbox and enters it in the existing
+  manual OTP box (which remains the fallback).
+
+**Dakbox — token API only, no no-auth read path:**
+- `GET https://dakbox.net/` → HTTP 200 (homepage, Laravel app). No
+  `/api` references on the homepage;
+  `GET https://dakbox.net/inbox/veotest123xyz` → HTTP 404 (wrong
+  path; the real inbox URL pattern was not exposed by the homepage).
+- The "DakBox - Temporary Email & OTP Helper" Chrome extension
+  documents that DakBox has an official API but it requires a DakBox
+  API token ("A DakBox.net API token is required to use OTP
+  fetching"). That is a new credential the operator would have to
+  create and hand over — outside this task's no-new-credential rule.
+  Note: DakNode (daknode.com, a separate service with a real API key
+  + inbox UUID) is NOT DakBox (dakbox.net); do not confuse them.
+- Conclusion: no usable no-auth path; a token path exists only if
+  the user creates a DakBox account + API token. Not built. If the
+  user later supplies a Dakbox API token, auto-fetch can be wired to
+  it then.
+
+### Occupation removed from the registration form
+
+- User: occupation is not needed in registration (registration needs
+  education/experience levels, not occupation; occupation belongs to
+  Exam Booking).
+- Removed from the Passport Info modal (`OCCUPATION` form row +
+  state + `occupation` arg in `createRegistration`), from Manage
+  Registration (Occupation field + state + `occupation` arg in
+  `updateRegistrationDetails`), and from the View Info / OCR View
+  rows.
+- Server: `occupation` removed from the `createRegistration` and
+  `updateRegistrationDetails` request schemas and from the
+  insert/patch writes. `validateRegPayload` never required it. The
+  `registrations` DB column is kept (no migration; old rows keep
+  their values) and the response shapes still return it, so nothing
+  else breaks.
+- Kept deliberately: Exam Booking's occupation select/flow and
+  Takamol Entry's occupation (a Takamol Entry is a candidate record
+  with an occupation).
+
+### Document viewer popups
+
+- The Passport Doc / Picture Doc columns in the SVP Registration
+  list were static paperclip icons. Both cells are now clickable
+  buttons (only when the doc exists; "—" when missing) that open a
+  popup modal titled "Passport Document" / "Picture Document"
+  showing that document with the existing `PassportImageViewer`
+  (zoom magnifier), plus candidate name + passport for context.
+- The OCR View modal now renders the picture doc viewer too
+  (labelled PICTURE DOCUMENT) alongside the passport doc viewer
+  (labelled PASSPORT DOCUMENT).
+- Client-only, blue-only palette, existing `ListModal` /
+  `PassportImageViewer` components, no new dependencies.
+
+### Verification (2026-12-09, after these changes)
+
+- Mock test `/tmp/reg-doc-occupation-test.ts` — **19/19 pass**
+  (fake data only; source + render-condition checks): Occupation
+  gone from both registration forms, both server request schemas,
+  both info rows, and the insert/patch writes; Takamol Entry and
+  Exam Booking occupation untouched; both paperclip cells are
+  buttons only when the URL exists ("—" when missing); doc popup
+  renders with titles, candidate context and kind-selected viewer;
+  OCR View shows both doc viewers; render condition URL → button,
+  empty → "—".
+- `bun run typecheck` — clean. `bun run build` — clean, bundle
+  `main-92798wa6.js` + theme.css.
+- No live site touched. No push made. No real registration created.
+  No real inbox touched (test inbox name only).
+
+## 8. What remains
 
 1. **User approval to push**, then live check on Railway (fresh
    accounts after the redeploy wipe; a Qiwa credential must be logged
@@ -592,9 +701,9 @@ server on port 3459 standing in for
    behaviour until the operator solves the captcha on the real Qiwa
    register page.
 2. Suggested commit message for the push:
-   `Wire real Qiwa registration submit into VEO: step-by-step validate, manual OTP + final create, Qiwa recognize_passport as primary OCR; honest reCAPTCHA block, Confirmation ID only from Qiwa`
+   `Remove Occupation from SVP registration form; clickable Passport/Picture doc viewer popups; OTP stays manual (no reliable Yopmail/Dakbox read path — scraping is captcha-gated and the reference client is broken)`
 
-## 8. Open threads carried from the list redesign
+## 9. Open threads carried from the list redesign
 
 - Exam Booking assigned-center flow (round-3 fix, commit 4a6c68eb)
   still needs a live end-to-end test once the user logs a Qiwa

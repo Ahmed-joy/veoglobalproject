@@ -4513,13 +4513,12 @@ export const Actions = {
 
   createRegistration: defineAction({
     description:
-      "Creates an SVP registration for a candidate. Email defaults to Yopmail (first name + passport number @yopmail.com) and the Qiwa password defaults to first name + passport number, stored AES-GCM encrypted like the saved Qiwa credentials — never returned to the client. Accepts the full payload from the Passport Info modal (name parts, DOB, sex, expiry, NID, mobile, phone, education, residence, occupation).",
+      "Creates an SVP registration for a candidate. Email defaults to Yopmail (first name + passport number @yopmail.com) and the Qiwa password defaults to first name + passport number, stored AES-GCM encrypted like the saved Qiwa credentials — never returned to the client. Accepts the full payload from the Passport Info modal (name parts, DOB, sex, expiry, NID, mobile, phone, education, residence). Occupation is not part of registration (it belongs to Exam Booking).",
     request: z.object({
       token: tokenArg,
       candidateName: z.string().trim().min(2).max(80),
       passportNo: z.string().trim().min(4).max(20),
       nationality: z.string().trim().min(2).max(40),
-      occupation: z.string().trim().max(60).default(""),
       firstName: z.string().trim().max(40).optional(),
       lastName: z.string().trim().max(40).optional(),
       dob: z.string().trim().max(10).optional(),
@@ -4575,7 +4574,6 @@ export const Actions = {
           candidateName: args.candidateName,
           passportNo: passport,
           nationality: args.nationality,
-          occupation: args.occupation,
           email,
           firstName,
           lastName,
@@ -4903,7 +4901,7 @@ export const Actions = {
 
   updateRegistrationDetails: defineAction({
     description:
-      "Saves the full registration payload for one entry (name parts, DOB, sex, expiry, NID, mobile, phone, education, residence, occupation, email, password). The password is stored AES-GCM encrypted, never returned. Marks the entry Ready when the payload validates, otherwise Idle with the missing fields listed.",
+      "Saves the full registration payload for one entry (name parts, DOB, sex, expiry, NID, mobile, phone, education, residence, email, password). The password is stored AES-GCM encrypted, never returned. Marks the entry Ready when the payload validates, otherwise Idle with the missing fields listed.",
     request: z.object({
       token: tokenArg,
       id: z.number().int().positive(),
@@ -4919,7 +4917,6 @@ export const Actions = {
       education: z.string().trim().max(80).optional(),
       residence: z.string().trim().max(40).optional(),
       nationality: z.string().trim().max(40).optional(),
-      occupation: z.string().trim().max(60).optional(),
       email: z.string().trim().max(120).optional(),
       password: z.string().trim().max(72).optional(),
     }),
@@ -4967,7 +4964,6 @@ export const Actions = {
         patch.residence = args.residence || "Bangladesh";
       if (args.nationality !== undefined)
         patch.nationality = args.nationality;
-      if (args.occupation !== undefined) patch.occupation = args.occupation;
       if (args.email !== undefined) {
         if (args.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(args.email))
           throw new Error("Enter a valid email address.");
