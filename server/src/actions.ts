@@ -5034,6 +5034,10 @@ export const Actions = {
         );
       // Qiwa's own passport recognition first (main server data, like
       // the booking system). No login, no captcha — verified live.
+      // Track whether it failed, so the operator gets a plain-language
+      // note when BOTH recognition paths fail (previously the Qiwa
+      // failure was swallowed silently and the modal just said 0%).
+      let qiwaFailed = false;
       try {
         const form = new FormData();
         form.set(
@@ -5042,6 +5046,7 @@ export const Actions = {
           "passport.jpg",
         );
         const recog = await qiwaRegCallForm(QIWA_REG_RECOGNIZE, form, true);
+        if (recog.status < 200 || recog.status >= 300) qiwaFailed = true;
         if (recog.status >= 200 && recog.status < 300) {
           const d = recog.data as Record<string, unknown>;
           const str = (v: unknown) => (typeof v === "string" ? v : "");
@@ -5096,8 +5101,12 @@ export const Actions = {
               issues,
             };
           }
+          // Qiwa answered but returned no passport number — recognition
+          // did not read this photo.
+          qiwaFailed = true;
         }
       } catch {
+        qiwaFailed = true;
         // Fall through to the local engine below.
       }
       const out = await runOcrImage(new Uint8Array(bytes), args.mimeType);
@@ -5112,6 +5121,15 @@ export const Actions = {
         };
       }
       const f = out.result.fields;
+      const issues = [...out.result.issues];
+      // Both paths failed: say so plainly, with the practical next step.
+      // No internal detail (no status codes, no endpoint names) is shown.
+      const localFields = Object.values(f).filter((v) => v.value).length;
+      if (localFields === 0 && qiwaFailed) {
+        issues.push(
+          "Qiwa's own recognition could not read this photo either — try a clearer, straight-on photo of the data page only (not the open booklet), or fill the form manually.",
+        );
+      }
       return {
         engineAvailable: true,
         reason: "",
@@ -5128,7 +5146,7 @@ export const Actions = {
           mobile: f.mobile.value,
           nationality: f.nationality.value,
         },
-        issues: out.result.issues,
+        issues,
       };
     },
   }),

@@ -365,6 +365,79 @@ existing MRZ parser + visual-zone fallback.
   trusted). The operator corrects flagged fields in the modal's
   review form using the zoom viewer.
 
+### Open-passport photo failure — reported 2026-12-09, fixed in staging (not yet pushed)
+
+The user reported a real photo of an OPEN Bangladeshi passport
+(emergency-contact page on top, data page below with photo and MRZ
+at the bottom) returning 0% confidence — "No machine-readable zone
+(MRZ) found on the image", "This image does not look like a passport
+data page", "No passport fields could be read" — even though the MRZ
+is visible in the photo.
+
+**Root causes (reproduced with a synthetic open-passport photo,
+`/tmp/synth-open-passport.jpg`, PIL-generated, fake data only):**
+1. `findMrzLines` was too strict: it needed two ADJACENT lines, each
+   ≥44 chars after whitespace removal, the first starting with `P<`.
+   Tesseract read the MRZ fine but dropped one filler `<`, so line 1
+   was 43 chars, and read filler `<` as `K`/`L`/`S` in the tail — the
+   whole MRZ was rejected. A PSM sweep (3, 6, 4, 11) showed all modes
+   read the same text, so segmentation was NOT the cause here.
+2. The visual-zone fallback also missed: "Passport No." (with a
+   period) did not match `/passport\s*no[:\s]*/`, and "Given Names"
+   (plural) was captured as "S FAKE".
+3. No MRZ-zone retry existed: the MRZ is small relative to the whole
+   two-page photo. Server-side cropping was considered but is not
+   possible without a new dependency — no image library (sharp,
+   jpeg-js, jimp) is in `package.json`, and none was added.
+4. `extractPassportOcr` swallowed the Qiwa recognition failure
+   silently (`catch {}`), so when BOTH paths failed the operator got
+   no hint which path was tried.
+
+**Fix (`server/src/passport-ocr.ts`, `server/src/actions.ts`):**
+- `runOcrImage` now reads the image twice (PSM 3 then PSM 6,
+  `worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO /
+  PSM.SINGLE_BLOCK })`) and keeps the pass whose parsed result is
+  strongest (MRZ-valid fields score 2, others 1); a fully
+  check-digit-valid MRZ on the first pass stops the second pass
+  early. Timeouts (180s) and worker queue/serialization unchanged.
+- Tolerant MRZ reassembly (`findMrzLines`): adjacent raw lines are
+  padded to 44 chars; MRZ-material fragments (≥15 chars, ≥80% in
+  `[A-Z0-9<]`) are joined and the 88 chars after the `P<` start are
+  read as the pair (covers split lines); single-character insertions
+  are retried by deleting each character once; digit-zone misreads
+  are normalized in stages (`O`→`0`, `I`→`1`, `S`→`5`, `C`/`G`→`0`).
+  Every candidate is scored by the four ICAO check digits + `P<`
+  start + known nationality (max 6); a pair is accepted at score ≥5,
+  or ≥4 with `P<` + known nationality.
+- Two guards against confidently-wrong reconstructions: (a) a
+  modified (normalized/deleted/reassembled) pair must ALSO pass the
+  composite check digit — the independent witness that the
+  reconstruction is the true line; (b) a reconstruction must not
+  destroy the document number's leading letter (deleting the `A` of
+  a Bangladeshi passport number leaves an all-digit number whose
+  all-zero check digit trivially validates). Both guards were needed:
+  without them a shifted read produced passport `000000000` at
+  confidence 1.0, and a `C`→`0` normalization made a deliberately
+  corrupted check digit validate.
+- `parseNames` now ends the given name at the first `<<` (double
+  filler) and takes only the leading run of letters / single-`<`
+  separators, so filler-tail misreads (`K`/`L`/`S`) never pollute
+  the name.
+- MRZ fragments count as passport evidence for `isPassport` even
+  when the word "passport" never appears in the OCR text; a
+  partly-readable MRZ lists a plain issue instead of "No MRZ found".
+- Visual fallback regexes fixed: `Passport No.` (period) and
+  `Passport Number`, `Given Names` (plural).
+- `extractPassportOcr` tracks whether Qiwa recognition failed; when
+  BOTH Qiwa and local OCR return no fields, the issues now say
+  plainly that Qiwa's recognition could not read the photo either
+  and suggest a clearer straight-on photo of the data page only, or
+  Manual Entry. No status codes or endpoint names are shown.
+- Honesty rules unchanged: no faked fields, misreads flagged at
+  0.3 with an issue, blank image yields no fields, a corrupted
+  check digit is still distrusted (verified: flipping the passport
+  check digit keeps the value at 0.3 with an issue).
+
 ## 6. Verification (local only, 2026-12-09)
 
 - `bun run typecheck` — clean (server + client).
@@ -426,6 +499,38 @@ cache, fake data only) — **24/24 pass**:
   isPassport true, surname/dob correct, misreads flagged the same
   way, blank image honest — the `--external tesseract.js` build
   works end-to-end.
+
+### Open-passport OCR fix verification (2026-12-09, after the fix)
+
+Test script `/tmp/ocr-fix-test.ts` (fake data only, no real passport
+data) — **51/51 pass**:
+
+- Synthetic two-page open-passport photo
+  (`/tmp/synth-open-passport.jpg`: emergency-contact page on top,
+  data page below, valid TD3 MRZ, 1.5° rotation, contrast 0.75,
+  JPEG q=0.65, 2200px — the reported failure, reproduced first with
+  the old code: "No MRZ found", 0% confidence): now extracts
+  passport, given name, surname, DOB, expiry, sex and nationality
+  with all check digits valid, 96% confidence, no MRZ issue.
+- Clean single-page synth, re-rendered at 2200px with bold mono
+  (`/tmp/synth-passport-clean.png`, valid composite check digit):
+  all fields correct, all check digits valid, no issues.
+- Old small (1200px) synth, heavily degraded for tesseract (MRZ
+  reads shifted with two insertions): the finder recovers it by
+  deleting the extra character — passport validates at confidence 1,
+  the misread DOB is kept at 0.3 with a check-digit issue, expiry
+  left empty rather than invented.
+- Blank white image: no fields, not a passport, confidence 0.
+- Pure-text parser cases: MRZ split across two lines per line still
+  parses; `O` read as `0` inside the DOB recovers with a valid check
+  digit; a 43-char first line (one filler dropped) parses; MRZ
+  fragments without the word "passport" still count as a passport;
+  "Passport No." (period) + "Given Names" (plural) visual fallback
+  extracts the passport and the correct given name (not "S FAKE");
+  a deliberately corrupted passport check digit keeps the value at
+  0.3 with an issue.
+- `bun run typecheck` clean, `bun run build` clean (client bundle
+  still `main-13qy5tky.js` — the client did not change).
 
 ### Wired submit-path verification (2026-12-09, after wiring)
 

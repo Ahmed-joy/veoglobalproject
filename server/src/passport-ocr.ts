@@ -97,19 +97,176 @@ const ISO_ALPHA3_CODES = new Set(
   ).split(" "),
 );
 
-function findMrzLines(text: string): [string, string] | null {
-  const lines = text
-    .split(/\r?\n/)
-    .map((l) => l.trim().replace(/\s+/g, ""))
-    .filter((l) => l.length >= 30);
-  for (let i = 0; i + 1 < lines.length; i++) {
-    const a = lines[i] ?? "";
-    const b = lines[i + 1] ?? "";
-    if (a.length >= 44 && b.length >= 44 && a.startsWith("P<")) {
-      return [a.slice(0, 44), b.slice(0, 44)];
+function mrzLineScore(l1: string, l2: string): {
+  score: number;
+  compositeOk: boolean;
+  digitZonesClean: boolean;
+} {
+  // How well a candidate MRZ pair validates: the "P<" start, a known
+  // nationality code, and the four ICAO check digits. This score is the
+  // arbiter for a reassembled MRZ — random text cannot pass several
+  // check digits at once. Maximum 6.
+  let score = 0;
+  if (l1.startsWith("P<")) score += 1;
+  const nat = l2.slice(10, 13);
+  if (/^[A-Z]{3}$/.test(nat) && ISO_ALPHA3_CODES.has(nat)) score += 1;
+  let compositeOk = false;
+  if (l2.length >= 44) {
+    if (mrzCheckDigit(l2.slice(0, 9)) === l2[9]) score += 1;
+    if (mrzCheckDigit(l2.slice(13, 19)) === l2[19]) score += 1;
+    if (mrzCheckDigit(l2.slice(21, 27)) === l2[27]) score += 1;
+    const composite =
+      l2.slice(0, 10) + l2.slice(13, 20) + l2.slice(21, 28) + l2.slice(28, 42);
+    compositeOk = Boolean(l2[43]) && mrzCheckDigit(composite) === l2[43];
+    if (compositeOk) score += 1;
+  }
+  // The digit-only zones (DOB, expiry and every check digit) must hold
+  // digits. A letter there proves a misread, so an un-normalized pair
+  // with dirty digit zones is never trusted on score alone.
+  const digitZonesClean =
+    /^\d$/.test(l2[9] ?? "") &&
+    /^\d{6}$/.test(l2.slice(13, 19)) &&
+    /^\d$/.test(l2[19] ?? "") &&
+    /^\d{6}$/.test(l2.slice(21, 27)) &&
+    /^\d$/.test(l2[27] ?? "") &&
+    /^\d$/.test(l2[43] ?? "");
+  return { score, compositeOk, digitZonesClean };
+}
+
+// Normalize tesseract's common digit misreads inside MRZ line 2's
+// digit-only zones (passport number, DOB, expiry and their check digits):
+// 0 read as O, 1 as I, 5 as S. The check digits arbitrate — a
+// substitution is only kept when it makes the digits validate.
+function normalizeMrzDigits(
+  l2: string,
+  map: Record<string, string>,
+): string {
+  const zones: Array<[number, number]> = [
+    [0, 10],
+    [13, 20],
+    [21, 28],
+  ];
+  const chars = l2.split("");
+  for (const [from, to] of zones) {
+    for (let i = from; i < to && i < chars.length; i++) {
+      const c = chars[i] ?? "";
+      const rep = map[c];
+      if (rep) chars[i] = rep;
     }
   }
-  return null;
+  return chars.join("");
+}
+
+function padMrzLine(s: string): string {
+  // A dropped filler ("<") makes a line 43 chars; pad with fillers.
+  return (s + "<".repeat(44)).slice(0, 44);
+}
+
+function isMrzMaterial(s: string): boolean {
+  if (s.length < 15) return false;
+  return s.replace(/[^A-Z0-9<]/g, "").length / s.length >= 0.8;
+}
+
+function findMrzLines(text: string): {
+  pair: [string, string] | null;
+  fragments: boolean;
+} {
+  const norm = text
+    .split(/\r?\n/)
+    .map((l) => l.trim().toUpperCase().replace(/\s+/g, ""));
+  const candidates: Array<[string, string]> = [];
+  // (a) Adjacent raw lines: the common case, tolerating a dropped filler
+  // ("<" read as K/L/S, or one filler dropped so the line is 43 chars).
+  // Kept raw here — padding and single-deletion retries happen below.
+  for (let i = 0; i + 1 < norm.length; i++) {
+    const a = norm[i] ?? "";
+    if (a.startsWith("P")) {
+      candidates.push([a, norm[i + 1] ?? ""]);
+    }
+  }
+  // (b) Reassembled fragments: tesseract sometimes splits an MRZ line in
+  // two or merges the two lines. Join consecutive MRZ-material fragments
+  // and read the 88 chars after the "P<" start.
+  const frags = norm.filter(isMrzMaterial);
+  const fragments = frags.length > 0;
+  for (let i = 0; i < frags.length; i++) {
+    const blob = frags.slice(i).join("");
+    let at = blob.indexOf("P<");
+    if (at < 0) {
+      const m = blob.match(/P[<K][A-Z]{3}/);
+      at = m?.index ?? -1;
+    }
+    if (at < 0) continue;
+    const window = (blob.slice(at) + "<".repeat(88)).slice(0, 88);
+    candidates.push([window.slice(0, 44), window.slice(44, 88)]);
+  }
+  // Holder object (not a plain variable) so the closure updates below are
+  // visible to the type checker.
+  const bestRef: { cur: { l1: string; l2: string; score: number } | null } = {
+    cur: null,
+  };
+  const normalizations: Array<Record<string, string>> = [
+    {},
+    { O: "0" },
+    { O: "0", I: "1" },
+    { O: "0", I: "1", S: "5" },
+    // "0" is also read as C or G in this font. The check digits
+    // arbitrate: a substitution only wins when it makes digits validate,
+    // and the un-normalized attempt is tried first and wins ties.
+    { O: "0", I: "1", S: "5", C: "0", G: "0" },
+  ];
+  const consider = (a: string, b: string, modified: boolean, rawFirstChar: string) => {
+    for (const map of normalizations) {
+      const l2n = normalizeMrzDigits(b, map);
+      const { score, compositeOk, digitZonesClean } = mrzLineScore(a, l2n);
+      // A pair is acceptable on score alone only when it is unmodified
+      // AND its digit zones are clean. A modified pair — normalized
+      // (a letter read as a digit) or reassembled (a character deleted
+      // or fragments joined) — must ALSO pass the composite check digit:
+      // the independent witness that the reconstruction is the true
+      // line, not a fabrication that happens to satisfy one check digit
+      // (e.g. a real "C" read as 0 making a corrupted check digit match
+      // by coincidence).
+      const scoreOk =
+        score >= 5 ||
+        (score >= 4 && a.startsWith("P<") && /^[A-Z]{3}$/.test(l2n.slice(10, 13)) && ISO_ALPHA3_CODES.has(l2n.slice(10, 13)));
+      if (!scoreOk) continue;
+      const mapModified = modified || Object.keys(map).length > 0;
+      if (mapModified && !compositeOk) continue;
+      if (!digitZonesClean && !compositeOk) continue;
+      // A reconstruction must not destroy the document number's leading
+      // letter: deleting it (e.g. the "A" of a Bangladeshi passport
+      // number) leaves an all-digit number whose all-zero check digit
+      // trivially validates, so a confidently-wrong passport number
+      // would be trusted. If the raw line starts with a letter, the
+      // reconstructed passport number must still contain one.
+      const passportNo = l2n.slice(0, 9).replace(/</g, "");
+      if (/^[A-Z]/.test(rawFirstChar) && !/[A-Z]/.test(passportNo)) continue;
+      if (!bestRef.cur || score > bestRef.cur.score)
+        bestRef.cur = { l1: a, l2: l2n, score };
+    }
+  };
+  for (const [a, b] of candidates) {
+    consider(padMrzLine(a), padMrzLine(b), false, b.charAt(0));
+    // Single-insertion retry: tesseract sometimes inserts one extra
+    // character, shifting the whole line so no check digit validates.
+    // Try deleting each character once from the RAW line; the check
+    // digits arbitrate.
+    if (a.length >= 43) {
+      for (let i = 0; i < a.length; i++)
+        consider(padMrzLine(a.slice(0, i) + a.slice(i + 1)), padMrzLine(b), true, b.charAt(0));
+    }
+    if (b.length >= 43) {
+      for (let i = 0; i < b.length; i++)
+        consider(padMrzLine(a), padMrzLine(b.slice(0, i) + b.slice(i + 1)), true, b.charAt(0));
+    }
+  }
+  // Accept the best acceptable pair. `consider` already enforces the
+  // score and composite/digit-zone rules, so anything stored here is
+  // a genuinely validated MRZ — never a reassembled guess.
+  const best = bestRef.cur;
+  if (!best) return { pair: null, fragments };
+  return { pair: [best.l1, best.l2], fragments };
 }
 
 function parseNames(line1: string): { surname: string; given: string } {
@@ -117,7 +274,15 @@ function parseNames(line1: string): { surname: string; given: string } {
   const rest = line1.slice(5);
   const parts = rest.split("<<");
   const surname = (parts[0] ?? "").replace(/</g, " ").trim();
-  const given = (parts[1] ?? "").replace(/</g, " ").trim();
+  // Given names end at the first "<<": a single "<" separates words, a
+  // double "<" is the filler run. Tesseract often misreads the filler
+  // tail ("<" as K/L/S), so the given name is the leading run of letters
+  // and single-"<" separators only — the filler tail is never trusted.
+  let givenRaw = parts[1] ?? "";
+  const end = givenRaw.indexOf("<<");
+  if (end >= 0) givenRaw = givenRaw.slice(0, end);
+  const m = givenRaw.match(/^[A-Za-z]+(?:<[A-Za-z]+)*/);
+  const given = (m?.[0] ?? "").replace(/</g, " ").trim();
   return { surname, given };
 }
 
@@ -125,12 +290,20 @@ export function parseMrz(text: string): {
   fields: OcrFields;
   issues: string[];
   found: boolean;
+  mrzFragments: boolean;
 } {
   const fields = emptyFields();
   const issues: string[] = [];
-  const mrz = findMrzLines(text);
-  if (!mrz) return { fields, issues: ["No machine-readable zone (MRZ) found on the image"], found: false };
-  const [l1, l2] = mrz;
+  const found = findMrzLines(text);
+  if (!found.pair) {
+    if (found.fragments)
+      issues.push(
+        "The passport's machine-readable zone was only partly readable — check the MRZ lines and fill in any missing fields",
+      );
+    else issues.push("No machine-readable zone (MRZ) found on the image");
+    return { fields, issues, found: false, mrzFragments: found.fragments };
+  }
+  const [l1, l2] = found.pair;
 
   const { surname, given } = parseNames(l1);
   if (surname) fields.surname = { value: surname, confidence: 0.9 };
@@ -188,7 +361,7 @@ export function parseMrz(text: string): {
   if (l2[43] && mrzCheckDigit(composite) !== l2[43])
     issues.push("MRZ composite check digit failed — some fields may be misread");
 
-  return { fields, issues, found: true };
+  return { fields, issues, found: true, mrzFragments: true };
 }
 
 // ---------- Visual-zone fallback (labels printed on the passport) ----------
@@ -208,14 +381,19 @@ function toIsoDate(s: string): string {
 }
 
 export function extractFieldsFromText(text: string): OcrResult {
-  const { fields, issues, found } = parseMrz(text);
+  const { fields, issues, found, mrzFragments } = parseMrz(text);
   const allIssues = [...issues];
 
   // Visual-zone fallbacks, only where the MRZ did not already give a
   // trusted value. Never overwrite a check-digit-valid MRZ field.
   const norm = text.replace(/\r/g, "");
   if (!fields.passport.value) {
-    const v = visualField(norm, /passport\s*no[:\s]*([A-Z0-9]{5,12})/i);
+    // "Passport No." carries a period after "No" on real passports, and
+    // some print "Passport Number" — both must match.
+    const v = visualField(
+      norm,
+      /passport\s*(?:no\.?|number)\s*:?\s*([A-Z0-9]{5,12})/i,
+    );
     if (v) fields.passport = { value: v.toUpperCase(), confidence: 0.5 };
   }
   if (!fields.dob.value) {
@@ -236,7 +414,12 @@ export function extractFieldsFromText(text: string): OcrResult {
     if (v) fields.surname = { value: v.toUpperCase(), confidence: 0.5 };
   }
   if (!fields.givenName.value) {
-    const v = visualField(norm, /given\s*name[:\s]*([A-Za-z][A-Za-z' -]{1,40})/i);
+    // Passports print "Given Names" (plural) — the old pattern missed it
+    // and captured the trailing "s" as part of the name ("S FAKE").
+    const v = visualField(
+      norm,
+      /given\s*names?\s*:?\s*([A-Za-z][A-Za-z' -]{1,40})/i,
+    );
     if (v) fields.givenName = { value: v.toUpperCase(), confidence: 0.5 };
   }
   const nid = visualField(norm, /NID[:\s]*(\d{6,17})/i);
@@ -256,8 +439,14 @@ export function extractFieldsFromText(text: string): OcrResult {
       : Math.round(
           (present.reduce((s, f) => s + f.confidence, 0) / present.length) * 100,
         );
+  // MRZ fragments count as passport evidence even when the word
+  // "passport" never appears in the OCR text (e.g. a two-page photo
+  // where the header is cropped or misread).
   const isPassport =
-    found || /passport/i.test(text) || Boolean(fields.passport.value);
+    found ||
+    mrzFragments ||
+    /passport/i.test(text) ||
+    Boolean(fields.passport.value);
   if (!isPassport)
     allIssues.push("This image does not look like a passport data page");
   if (present.length === 0)
@@ -269,7 +458,7 @@ export function extractFieldsFromText(text: string): OcrResult {
 
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { createWorker, OEM, type Worker } from "tesseract.js";
+import { createWorker, OEM, PSM, type Worker } from "tesseract.js";
 
 export type OcrEngineStatus =
   | { available: true }
@@ -358,12 +547,17 @@ function engineError(reason: string): {
 /**
  * Runs the OCR engine over a passport image and extracts the fields.
  *
- * Server-side only (tesseract.js worker). The raw recognized text is
- * passed to `extractFieldsFromText`; a field whose MRZ check digit
- * fails is reported at low confidence with an issue, never trusted.
- * An image with no readable text returns an honest empty result
- * (isPassport false, no fields, issues listed) — never fake fields.
- * A worker/start failure returns engine-unavailable with a plain
+ * Server-side only (tesseract.js worker). The image is read twice with
+ * different page-segmentation modes (PSM 3, the automatic default, then
+ * PSM 6, uniform text block) and the pass whose parsed result is
+ * strongest wins — a two-page or skewed photo reads differently per
+ * mode, and the MRZ check digits arbitrate which pass to trust. A fully
+ * check-digit-valid MRZ on the first pass stops the second pass early.
+ * The raw recognized text is passed to `extractFieldsFromText`; a field
+ * whose MRZ check digit fails is reported at low confidence with an
+ * issue, never trusted. An image with no readable text returns an honest
+ * empty result (isPassport false, no fields, issues listed) — never fake
+ * fields. A worker/start failure returns engine-unavailable with a plain
  * reason, and the modal falls back to Manual Entry.
  */
 export async function runOcrImage(
@@ -377,24 +571,46 @@ export async function runOcrImage(
     return engineError("the passport image is empty");
   }
   try {
-    const text = await enqueue(async () => {
+    const result = await enqueue(async () => {
       const worker = await withTimeout(getWorker(), 180_000, "OCR engine start");
-      let out;
+      let best: OcrResult | null = null;
+      let bestScore = -1;
       try {
-        out = await withTimeout(
-          worker.recognize(Buffer.from(image)),
-          180_000,
-          "OCR read",
-        );
+        for (const psm of [PSM.AUTO, PSM.SINGLE_BLOCK]) {
+          await worker.setParameters({ tessedit_pageseg_mode: psm });
+          const out = await withTimeout(
+            worker.recognize(Buffer.from(image)),
+            180_000,
+            "OCR read",
+          );
+          const parsed = extractFieldsFromText(out.data?.text ?? "");
+          // Score a pass by its trusted (MRZ check-digit-valid) fields.
+          const score = Object.values(parsed.fields).reduce(
+            (s, f) => s + (f.value && f.confidence >= 0.9 ? 2 : f.value ? 1 : 0),
+            0,
+          );
+          if (score > bestScore) {
+            bestScore = score;
+            best = parsed;
+          }
+          // A fully valid MRZ needs no second pass.
+          const f = parsed.fields;
+          if (
+            f.passport.confidence === 1 &&
+            f.dob.confidence === 1 &&
+            f.expiry.confidence === 1
+          )
+            break;
+        }
       } catch (err) {
         // The worker may be wedged — drop it so the next call starts fresh.
         workerPromise = null;
         await worker.terminate().catch(() => undefined);
         throw err;
       }
-      return out.data?.text ?? "";
+      return best ?? extractFieldsFromText("");
     });
-    return { ok: true, result: extractFieldsFromText(text) };
+    return { ok: true, result };
   } catch (err) {
     workerPromise = null;
     return engineError(err instanceof Error ? err.message : String(err));
