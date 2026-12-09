@@ -283,3 +283,156 @@ CD7036mj.js`, `api-DEyywb0U.js`):
   session's center is what Review shows and what Qiwa puts on
   the slip; the Test Center step shows it read-only once
   assigned.
+
+---
+
+## Round 3 — load-balancer Test Center step must not block (2026-12-07)
+
+### Live facts that forced this round
+
+Live check 2026-12-07 01:34–01:43 +06 (agent check-agent-13,
+MD RAJU AHAMED Active, commit 0b8bff58, bundle
+`main-4mm0bfav.js`): the stepper order was right and the date
+was no longer blocked on a center — but the Test Center
+dropdown stayed EMPTY for every date/city tried (Dhaka
+2026-12-20/21/22/23/24, Chattogram 2026-12-29/30, Sylhet
+2026-12-13; 215–221 items answered, NOT ONE naming a test
+center), the stepper stayed stuck on step 6, and Review was
+unreachable. Each date pick burned a temporary seat hold until
+Qiwa refused with 422 "You have exceeded the maximum number
+of temporary seat holds. Please try again after 30 minutes."
+
+### Root cause (three defects, not one)
+
+1. **Numeric ids were read as "missing".** Qiwa's Rails API
+   returns ids as INTEGERS — the temporary reservation's
+   assigned `exam_session_id` and the assigned session's own
+   `id` are numbers, not strings. VEO's `paccStr` returns null
+   for a number, so every assign dropped the id Qiwa had just
+   given it and reported "Qiwa created the temporary hold but
+   did not assign a session" — while the hold itself WAS created
+   (and burned). Same class of bug in `paccoSessionToOut`
+   (numeric session id → null → "its details could not be
+   read"), the slot-hold id, the reserve `remoteId`, and every
+   other id read. Pacco (PHP) never noticed because it is
+   type-agnostic. This is the main reason no assign ever landed
+   live: 8 date picks = 8 burned holds = 422.
+2. **The client guard key used the raw placeholder-id order.**
+   Every sessions refetch (language auto-select, adopting the
+   assigned center — the sessions query key includes
+   `testCenter?.name`) could return the same ids in a different
+   order, and the old `lbSessionIds.join(",")` key treated that
+   as a new date → a NEW temp hold. That is how the hold limit
+   was burned even without picking many dates.
+3. **The adoption effect was gated on the centers query.**
+   It required `centers.data` to exist AND be empty before
+   adopting the assigned center — so a pending or errored
+   centers query blocked the adoption even after the assign had
+   landed. And the step itself was still a manual `<select>`
+   whose empty list blocked step 6, contradicting the page's own
+   intro ("for Bangladesh Qiwa assigns it automatically").
+
+### Fix
+
+**Server (`server/src/actions.ts`):**
+- New `paccIdStr(v)`: accepts a finite integer (stringified)
+  or a non-empty string; used for ALL id-typed reads (35
+  sites): temp-response `exam_session_id` (plus deeper nesting
+  — `data.exam_session.id`,
+  `data.temporary_seat.exam_session.id`), session/slot/site/
+  center/reservation/payment ids. Names, dates, times and
+  statuses still go through strict `paccStr`.
+- `paccoBookingAssignSession`: server-side idempotency cache —
+  one temp hold per (credential, category, city, date, SORTED
+  placeholder set); a repeat call (re-render, double submit,
+  re-pick) inside the hold window returns the cached assigned
+  session with NO new POST. Entries live until the hold's
+  `expired_at` (capped 15 min, 5 min when Qiwa gives no
+  expiry); failed assigns are never cached, so a retry can run.
+- Assign now sleeps 1s after the temp hold (like Pacco's
+  `ReservedExamBookingController`) and retries the GET-by-id
+  once on 404 only; any other failure (401, 422, 500) fails
+  straight away with Qiwa's real error.
+
+**Client (`client/src/App.tsx`, `ExamBookingView`):**
+- For load-balancer countries the Test Center step is now
+  READ-ONLY — no dropdown at all. It shows "Assigned by Qiwa:
+  <name> — <address>" once assigned, "assigning…" while
+  pending, Qiwa's real error + a **Retry assigning** button on
+  failure, and a plain "pick a date first" note before that.
+  Never a blank step, never a fake center.
+- The manual `<select>` renders ONLY for non-load-balancer
+  countries, where dated sessions actually carry centers.
+- Adoption no longer waits on the centers query: the assigned
+  center is adopted as soon as `assignedSession.testCenterName`
+  exists, so `stepNo` advances past 6 and Review becomes
+  reachable.
+- Guard key is built from the SORTED placeholder ids (+ a retry
+  nonce); the ids are still SENT to Qiwa in list order. The
+  guard ref stays set on failure (no auto-retry loop); the
+  Retry button bumps the nonce so the same date can be assigned
+  again on purpose. Nonce resets on credential / occupation /
+  city / date change and after a successful reserve.
+- The red "Qiwa listed no test centers" box and the centers
+  `detail` line ("221 items but none named a test center") are
+  hidden for load-balancer countries — for Bangladesh an empty
+  center list is the normal state, not an error.
+
+### Verification (mock harness, `/tmp/centerfetch/`)
+
+New mock modes: `lb-num` (numeric assigned id + numeric
+session id), `lb-422` (422 hold limit), `lb-slow` (first
+GET-by-id 404s, then succeeds); new `POST /temporary_seats`
+(422s when the ids are not sent as an array), `GET
+/exam_sessions/{id}`, and a `/counts` endpoint proving how many
+temp holds the mock actually saw. New driver sections H–L plus
+a G extension. Full run: **79 passed, 0 failed** (all round-1/2
+sections still pass, plus):
+
+- **H — LB assign 12/12:** 2 placeholders, `loadBalancer:
+  true` → assign returns `s-assigned`, center "Bangladesh
+  German TTC", address "Mirpur -2, Dhaka 1216, Bangladesh",
+  city Dhaka, start 09:30, hold expiry returned, exactly **1**
+  temp hold, assigned session cached in `exam_sessions` with
+  the center name.
+- **I — idempotency 3/3:** repeat assign + reordered ids return
+  the same assigned id; still exactly **1** temp hold.
+- **J — lb-num 4/4:** numeric assigned id `987` read as a
+  string, center name present, exactly 1 temp hold. (This is
+  the live bug, reproduced and fixed.)
+- **K — lb-422 5/5:** no data; error contains "exceeded the
+  maximum number of temporary seat holds", "30 minutes", and
+  "422"; the failed POST happened once.
+- **L — lb-slow 5/5:** 404 retried, assign succeeds, center
+  name present, exactly 1 temp hold, by-id read twice.
+- **G — real PACC API, dummy token 3/3:** centers 0 with
+  honest "token is expired", and now also assign → honest
+  "token is expired".
+- **E — non-LB unchanged 1/1:** dhaka mode sessions report
+  `loadBalancer: false`, so the manual dropdown still shows
+  there (sections A/E: 3 centers).
+
+Build: `bun run build` clean (bundle `main-tq3m9287.js`);
+`bun run typecheck` (client + server) clean.
+
+### Honest limits (round 3)
+
+- **Not pushed.** The parent asks the user before pushing.
+- **No live end-to-end test yet.** The mock proves the assign
+  path end to end (temp hold → assigned session → center name →
+  cache), but the live proof still needs a real credential after
+  push: pick a date in Exam Booking and the Test Center step
+  should show "Assigned by Qiwa: <center name>" read-only, then
+  Review and Reserve become reachable. The client-side step
+  advance (adoption → `stepNo` past 6) is verified by build +
+  typecheck + code review only — no live browser run was
+  possible from this task.
+- **The 422 hold limit from the 01:43 +06 live check is still
+  in force for ~30 minutes from then** — the first live retest
+  may still hit it until the window passes; that is Qiwa's
+  limit, not a VEO bug, and the UI now shows its real message
+  with a Retry button.
+- **Reschedule for a load-balancer booking** still uses the
+  plain session dropdown (no assign step) — the same
+  placeholder problem would apply there; not fixed in any
+  round so far.

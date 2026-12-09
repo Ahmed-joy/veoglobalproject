@@ -50,6 +50,13 @@
       "when": 1796545139496,
       "tag": "0007_add_exam_booking_tables",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1797026400000,
+      "tag": "0008_svp_registration_entry_docs",
+      "breakpoints": true
     }
   ]
 }

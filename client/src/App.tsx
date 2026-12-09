@@ -12,6 +12,9 @@ Building2,
 CalendarCheck,
 CheckCircle2,
 ChevronDown,
+ChevronLeft,
+ChevronRight,
+ChevronUp,
 ChevronsLeft,
 ChevronsRight,
 ClipboardList,
@@ -19,21 +22,28 @@ CreditCard,
 Eye,
 EyeOff,
 FileText,
+Filter,
 Globe,
 HandCoins,
 Home,
 KeyRound,
 LayoutGrid,
+LayoutList,
 LogOut,
 Mail,
 Megaphone,
 Menu as MenuIcon,
 MonitorSmartphone,
+Paperclip,
 PlayCircle,
+Plus,
 ReceiptText,
 ScrollText,
+Search,
+Settings,
 ShieldCheck,
 Tags,
+Trash2,
 UserPlus,
 Users,
 Wallet,
@@ -100,26 +110,6 @@ const YOPMAIL_URL = "https://yopmail.com/en/";
 // explicitly: that view is recorded only as a local manual entry in this
 // browser, never claimed as a saved credential, and cannot be used for
 // booking.
-function saveLaborAccountLocal(email: string, name: string) {
-  try {
-    const parsed = JSON.parse(
-      localStorage.getItem("veo-labor-accounts") ?? "[]",
-    ) as LaborAccount[];
-    const prev = Array.isArray(parsed) ? parsed : [];
-    const next = [
-      {
-        email,
-        name,
-        role: "Labor",
-        lastLogin: new Date().toISOString(),
-      },
-      ...prev.filter((p) => p.email.toLowerCase() !== email.toLowerCase()),
-    ];
-    localStorage.setItem("veo-labor-accounts", JSON.stringify(next));
-  } catch {
-    // Storage unavailable — the list just won't persist.
-  }
-}
 
 // ---------- shared UI ----------
 
@@ -3139,1309 +3129,88 @@ function EntryView({
 
 // ---------- svp registration ----------
 
-// ---------- qiwa home clone (svp registration) ----------
+// Takamol-style SVP Registration list page (screenshot: SVP Registration
+// > List). The rows are the SVP-backed registrations VEO already stores
+// (registrations table) — the list is step one. The + New Passport Entry
+// flow (next step) will pull the candidate's data from SVP itself, the
+// way t2hub does, instead of typed data only.
 
-type QiwaRole = "labor" | "assessor";
-type QiwaHomePage =
-  | "home"
-  | "cert"
-  | "result"
-  | "assessors"
-  | "login"
-  | "register"
-  | "otp"
-  | "dashboard";
+type RegRow = ApiResponse<typeof api, "listRegistrations">["registrations"][number];
+type RegOcrStatus = "success" | "failed";
+type RegSortKey = "name" | "status";
 
-function QiwaHomeClone({ token }: { token: string }) {
-  const [page, setPage] = useState<QiwaHomePage>("home");
-  const [role, setRole] = useState<QiwaRole>("labor");
-  const [signInOpen, setSignInOpen] = useState(false);
-  const [signUpOpen, setSignUpOpen] = useState(false);
-  const [joinOpen, setJoinOpen] = useState(false);
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [passportNo, setPassportNo] = useState("");
-  const [bookingOpen, setBookingOpen] = useState(false);
-  const [showPassword, setShowPassword] = useState(false);
-  const [rememberMe, setRememberMe] = useState(false);
-  // Token from the real reCAPTCHA widget solved manually on VEO; sent
-  // as recaptcha_response to Qiwa's own API. Null until solved.
-  const [captchaToken, setCaptchaToken] = useState<string | null>(null);
-  const [otp, setOtp] = useState("");
-  const [secondsLeft, setSecondsLeft] = useState(120);
-  const [resendCooldown, setResendCooldown] = useState(0);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  // Manual-OTP fallback: true when the SVP API answered 401 for a real
-  // Qiwa labor account (it is not an SVP-panel account, so the API cannot
-  // send its code). The operator then gets the code from the real Qiwa
-  // site and enters it here — the code is verified against Qiwa for real
-  // (paccoQiwaManualOtp) and the credential saved on success.
-  const [apiRejected, setApiRejected] = useState(false);
-  const [manualOtp, setManualOtp] = useState(false);
-  // Real Qiwa API: true when the OTP page was opened by Qiwa's own API
-  // (POST /sessions/login) instead of the SVP panel API. The code is
-  // then verified with POST /sessions/otp and resent with
-  // POST /sessions/resend_otp.
-  const [realLogin, setRealLogin] = useState(false);
-  // Pacco login: true when the OTP page was opened by the Pacco login
-  // (paccoQiwaLogin — POST /sessions/login with no fe_app and no
-  // recaptcha_response, exactly like Pacco). The code is then verified
-  // with paccoQiwaOtp, which saves the credential (token + encrypted
-  // password) on the server.
-  const [paccoLogin, setPaccoLogin] = useState(false);
-  const [dashTab, setDashTab] = useState<"dashboard" | "transactions">(
-    "dashboard",
-  );
-  const [bookingsTab, setBookingsTab] = useState<"bookings" | "requests">(
-    "bookings",
-  );
-  const [certNo, setCertNo] = useState("");
-  const [certPassport, setCertPassport] = useState("");
-  const [certMsg, setCertMsg] = useState<string | null>(null);
-  const [resPassport, setResPassport] = useState("");
-  const [resNationality, setResNationality] = useState("Bangladesh");
-  const [resOccupation, setResOccupation] = useState("");
-  const [resMsg, setResMsg] = useState<string | null>(null);
-  const [regName, setRegName] = useState("");
-  const [regMsg, setRegMsg] = useState<string | null>(null);
+const REG_PER_PAGE_KEY = "veo-reg-per-page";
+const REG_NATIONALITY_KEY = "veo-reg-nationality";
+const REG_COMPACT_KEY = "veo-reg-compact";
 
-  const roleLabel = role === "assessor" ? "Assessor" : "Labor";
-  const displayName =
-    (email.split("@")[0] ?? "")
-      .replace(/[._-]+/g, " ")
-      .trim()
-      .toUpperCase() || "LABOR";
-  const emailValid = /^\S+@\S+\.\S+$/.test(email.trim());
-  // Sign in is never blocked on the captcha: the widget cannot load on
-  // VEO (Google only allows Qiwa's key on Qiwa's own domain), so the
-  // login tries without a token and Qiwa answers if it wants one.
-  const loginValid = emailValid && password.length >= 6;
+function readStoredPerPage(): number {
+  const raw = Number(window.localStorage.getItem(REG_PER_PAGE_KEY) ?? "10");
+  return raw === 20 || raw === 50 ? raw : 10;
+}
 
-  useEffect(() => {
-    if (page !== "otp" || secondsLeft <= 0) return;
-    const t = setInterval(
-      () => setSecondsLeft((s) => Math.max(0, s - 1)),
-      1000,
-    );
-    return () => clearInterval(t);
-  }, [page, secondsLeft]);
+function readStoredNationality(): string {
+  return window.localStorage.getItem(REG_NATIONALITY_KEY) ?? "Bangladesh";
+}
 
-  useEffect(() => {
-    if (resendCooldown <= 0) return;
-    const t = setInterval(
-      () => setResendCooldown((s) => Math.max(0, s - 1)),
-      1000,
-    );
-    return () => clearInterval(t);
-  }, [resendCooldown]);
+function pageNumbers(total: number, current: number): (number | "…")[] {
+  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
+  const pages = new Set<number>([
+    1,
+    2,
+    3,
+    4,
+    total - 1,
+    total,
+    current - 1,
+    current,
+    current + 1,
+  ]);
+  const sorted = [...pages]
+    .filter((p) => p >= 1 && p <= total)
+    .sort((a, b) => a - b);
+  const out: (number | "…")[] = [];
+  for (let i = 0; i < sorted.length; i++) {
+    const p = sorted[i];
+    if (p === undefined) continue;
+    const prev = sorted[i - 1];
+    if (prev !== undefined && p - prev > 1) out.push("…");
+    out.push(p);
+  }
+  return out;
+}
 
-  const mmss = (s: number) =>
-    `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
-
-  // Wake the SVP API while the operator is still typing, so Sign in
-  // does not pay the free-tier cold start. Silent on failure.
-  useEffect(() => {
-    void api.qiwaSvpWarmUp({ token }).catch(() => undefined);
-    // Warm up once when the clone opens.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const closeMenus = () => {
-    setSignInOpen(false);
-    setSignUpOpen(false);
-    setJoinOpen(false);
-  };
-  const go = (p: QiwaHomePage) => {
-    closeMenus();
-    setError(null);
-    setPage(p);
-  };
-  const openLogin = (r: QiwaRole) => {
-    setRole(r);
-    setError(null);
-    closeMenus();
-    setPage("login");
-  };
-  const openRegister = (r: QiwaRole) => {
-    setRole(r);
-    setRegMsg(null);
-    closeMenus();
-    setPage("register");
-  };
-
-  // Real sign in, Qiwa's own API first — exactly like the main SVPI
-  // site: POST /sessions/login through the server is the step that sends
-  // the OTP to the email, with the same id/pass the candidate signed up
-  // with on the real site — and unlike the SVP panel API, Qiwa's own API
-  // knows real Qiwa labor accounts. A 401 here does NOT stop the chain:
-  // the Pacco login is tried next, then the SVP panel API. Only when
-  // every path has failed is an error shown, saying which logins were
-  // checked. The operator's reCAPTCHA token (solved manually on VEO)
-  // goes with it as recaptcha_response, exactly like Qiwa's own login
-  // page. The OTP page only appears when a code was sent. If Qiwa still
-  // demands a reCAPTCHA (for example the token was rejected), the
-  // operator is told to get the code from the real Qiwa site instead.
-  // Any other failure falls through to the next API below.
-  const requestOtp = async (): Promise<boolean> => {
-    try {
-      const real = await api.qiwaRealLogin({
-        token,
-        email: email.trim(),
-        password,
-        role,
-        recaptchaToken: captchaToken ?? undefined,
-      });
-      if (real.otpSent) {
-        setRealLogin(true);
-        setPaccoLogin(false);
-        setApiRejected(false);
-        return true;
-      }
-      if (real.recaptchaRequired) {
-        setRealLogin(false);
-        setPaccoLogin(false);
-        setError(real.message);
-        setApiRejected(true);
-        return false;
-      }
-      // Real SVPI login did not send a code — try the Pacco login
-      // (POST /sessions/login Pacco's way). A 401 here does not stop
-      // the chain either.
-      const pacco = await api.paccoQiwaLogin({
-        token,
-        email: email.trim(),
-        password,
-      });
-      if (pacco.otpSent) {
-        setPaccoLogin(true);
-        setRealLogin(false);
-        setApiRejected(false);
-        return true;
-      }
-      // Pacco did not send a code either — try the SVP panel API as
-      // the last fallback.
-      const r = await api.qiwaSvpLogin({
-        token,
-        email: email.trim(),
-        password,
-      });
-      if (r.otpSent) {
-        setRealLogin(false);
-        setPaccoLogin(false);
-        setApiRejected(false);
-        return true;
-      }
-      // Every login path failed — only now say the login was not
-      // accepted, and say which logins were checked.
-      if (r.status === 401) {
-        setError(
-          "Qiwa did not accept this login — the real SVPI login, the Pacco login and the panel login were all checked. Get the code from the real Qiwa site, then enter it here.",
-        );
-      } else {
-        setError(r.message);
-      }
-      setApiRejected(r.status === 401);
-      // The "Send OTP via Qiwa" / "I already have the code" buttons
-      // are always visible under the login form, so the operator is
-      // never stuck with the API's generic error text and no way
-      // forward — no special handling is needed for a 5xx here.
-      return false;
-    } catch (e) {
-      setError(
-        e instanceof Error
-          ? e.message
-          : "Could not reach the server. Try again, or use Send OTP via Qiwa below.",
-      );
-      return false;
-    }
-  };
-
-  // Manual-OTP fallback: open the OTP page without a pending SVP token.
-  // The operator already has a code from the real Qiwa site.
-  const openManualOtp = () => {
-    // The code is verified together with the password
-    // (paccoQiwaManualOtp) — opening the step with an empty password
-    // used to fail with a raw validation error. Ask for it first, in
-    // plain words.
-    if (password.length === 0) {
-      setError(
-        "Please enter your Qiwa password first — the code can only be checked together with the password.",
-      );
-      return;
-    }
-    setOtp("");
-    setSecondsLeft(120);
-    setResendCooldown(0);
-    setManualOtp(true);
-    setRealLogin(false);
-    setPaccoLogin(false);
-    setError(null);
-    setPage("otp");
-  };
-
-  const signIn = async (ev: FormEvent) => {
-    ev.preventDefault();
-    setError(null);
-    setApiRejected(false);
-    setManualOtp(false);
-    setRealLogin(false);
-    setPaccoLogin(false);
-    if (!emailValid) {
-      setError("Enter the candidate's Qiwa email address.");
-      return;
-    }
-    if (password.length < 6) {
-      setError("Enter the candidate's Qiwa password.");
-      return;
-    }
-    // Sign in is never blocked on the captcha (see loginValid above).
-    setBusy(true);
-    try {
-      const sent = await requestOtp();
-      if (!sent) return;
-      setOtp("");
-      setSecondsLeft(120);
-      setResendCooldown(0);
-      setPage("otp");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const verifyOtp = async (ev: FormEvent) => {
-    ev.preventDefault();
-    setError(null);
-    if (!/^\d{6}$/.test(otp.trim())) {
-      setError("Enter the 6-digit code sent to the email above.");
-      return;
-    }
-    if (secondsLeft <= 0) {
-      setError("The code expired. Ask for a new code with Resend code.");
-      return;
-    }
-    // Manual-OTP fallback: the code came from the real Qiwa site. It
-    // is now verified against Qiwa for real (paccoQiwaManualOtp) and
-    // the credential is saved on success — the old code accepted ANY
-    // 6-digit code here without calling the server at all, so the
-    // account never appeared in the Labor Listing and booking could
-    // not start. A wrong code stays on this page with Qiwa's real
-    // error.
-    if (manualOtp && password.length === 0) {
-      setError(
-        "Please enter your Qiwa password first — the code can only be checked together with the password.",
-      );
-      return;
-    }
-    if (manualOtp) {
-      setBusy(true);
-      try {
-        const r = await api.paccoQiwaManualOtp({
-          token,
-          email: email.trim(),
-          password,
-          otp: otp.trim(),
-        });
-        if (!r.loggedIn) {
-          setError(r.message);
-          return;
-        }
-        if (r.passport) setPassportNo(r.passport);
-        setManualOtp(false);
-        setPage("dashboard");
-      } catch (e) {
-        setError(
-          e instanceof Error
-            ? e.message
-            : "Could not reach the server. Try again.",
-        );
-      } finally {
-        setBusy(false);
-      }
-      return;
-    }
-    setBusy(true);
-    try {
-      // Pacco login in progress: verify the code with paccoQiwaOtp
-      // (POST /sessions/otp, Pacco's way). On success the credential
-      // is saved on the server so it can be used for booking.
-      if (paccoLogin) {
-        const r = await api.paccoQiwaOtp({
-          token,
-          email: email.trim(),
-          otp: otp.trim(),
-        });
-        if (!r.loggedIn) {
-          setError(r.message);
-          return;
-        }
-        if (r.passport) setPassportNo(r.passport);
-        setPage("dashboard");
-        return;
-      }
-      // Real Qiwa login in progress: verify the code with Qiwa's own
-      // API (POST /sessions/otp). SVP-panel login: verify with the SVP
-      // server instead.
-      const r = realLogin
-        ? await api.qiwaRealOtp({
-            token,
-            email: email.trim(),
-            otp: otp.trim(),
-          })
-        : await api.qiwaSvpOtp({
-            token,
-            email: email.trim(),
-            otp: otp.trim(),
-          });
-      if (!r.loggedIn) {
-        setError(r.message);
-        return;
-      }
-      setPage("dashboard");
-    } catch (e) {
-      setError(
-        e instanceof Error
-          ? e.message
-          : "Could not reach the server. Try again.",
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const qiwaLoginUrl = `https://svp-international.qiwa.sa/auth/login?role=${role}`;
-  const openQiwaLogin = () => {
-    window.open(qiwaLoginUrl, "_blank", "noopener,noreferrer");
-  };
-  const openYopmail = () => {
-    window.open(YOPMAIL_URL, "_blank", "noopener,noreferrer");
-  };
-
-  // Resend = a fresh code from whichever API opened the OTP page.
-  // Real Qiwa login: POST /sessions/resend_otp through the server.
-  // SVP-panel login: a fresh /svp-login through the server. (The
-  // fallback "Send OTP via Qiwa" button does the same thing on the real
-  // Qiwa site instead.)
-  const resend = async () => {
-    if (resendCooldown > 0 || busy) return;
-    // Manual-OTP fallback: the SVP server cannot send a code for this
-    // account, so Resend re-opens the real Qiwa login (role-appropriate)
-    // for a fresh code.
-    if (manualOtp) {
-      openQiwaLogin();
-      setOtp("");
-      setSecondsLeft(120);
-      setResendCooldown(60);
-      setError(null);
-      return;
-    }
-    // Pacco login in progress: Pacco has no resend endpoint — a fresh
-    // /sessions/login (requestOtp, real SVPI login first) sends a new
-    // code.
-    if (paccoLogin) {
-      setBusy(true);
-      try {
-        const sent = await requestOtp();
-        if (!sent) return;
-        setOtp("");
-        setSecondsLeft(120);
-        setResendCooldown(60);
-        setError(null);
-      } finally {
-        setBusy(false);
-      }
-      return;
-    }
-    // Real Qiwa login in progress: ask Qiwa for a new code directly.
-    // The reCAPTCHA token is sent again if the operator solved the
-    // check here (it is short-lived, so it may already be spent).
-    if (realLogin) {
-      setBusy(true);
-      try {
-        const r = await api.qiwaRealResend({
-          token,
-          email: email.trim(),
-          recaptchaToken: captchaToken ?? undefined,
-        });
-        if (!r.otpSent) {
-          setError(r.message);
-          return;
-        }
-        setOtp("");
-        setSecondsLeft(120);
-        setResendCooldown(60);
-        setError(null);
-      } finally {
-        setBusy(false);
-      }
-      return;
-    }
-    setBusy(true);
-    try {
-      const sent = await requestOtp();
-      if (!sent) return;
-      setOtp("");
-      setSecondsLeft(120);
-      setResendCooldown(60);
-      setError(null);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const signOut = () => {
-    void api.qiwaSvpLogout({ token }).catch(() => undefined);
-    void api.qiwaRealLogout({ token }).catch(() => undefined);
-    setPage("login");
-    setPassword("");
-    setPassportNo("");
-    setBookingOpen(false);
-    setOtp("");
-    setCaptchaToken(null);
-    setError(null);
-    setManualOtp(false);
-    setRealLogin(false);
-    setPaccoLogin(false);
-    setApiRejected(false);
-    setDashTab("dashboard");
-    setBookingsTab("bookings");
-  };
-
-  const navBtn = (p: QiwaHomePage, label: string) => (
-    <button
-      key={p}
-      type="button"
-      onClick={() => go(p)}
-      className={`rounded-full px-3 py-1.5 text-sm font-extrabold ${
-        page === p
-          ? "bg-white/15 text-white underline decoration-white underline-offset-4"
-          : "text-white/85 hover:bg-white/10 hover:text-white"
-      }`}
-    >
-      {label}
-    </button>
-  );
-
+function ListModal({
+  title,
+  onClose,
+  children,
+}: {
+  title: string;
+  onClose: () => void;
+  children: ReactNode;
+}) {
   return (
-    <section className="mb-5 overflow-hidden rounded-2xl border border-[var(--border)] bg-white shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
-      <p className="bg-sky-50 px-4 py-2 text-sm font-semibold text-[var(--accent)]">
-        Qiwa home clone — a copy of svp-international.qiwa.sa/home with its
-        Sign In option. Sign in now really triggers the OTP through Qiwa's
-        own API first, exactly like the real SVPI site (Pacco login, then
-        SVP panel as fallback) — the code is sent to the email. reCAPTCHA
-        is a real Google check solved manually here, on this page.
-      </p>
-
-      {/* teal header, as on the real Qiwa home */}
-      <header className="bg-[#0f766e] px-4 py-3 text-white">
-        <div className="flex flex-wrap items-center gap-3">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+      onClick={onClose}
+    >
+      <div
+        className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-white p-5 shadow-xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="mb-4 flex items-center justify-between gap-3">
+          <h3 className="text-lg font-black text-[var(--accent)]">{title}</h3>
           <button
             type="button"
-            onClick={() => go("home")}
-            className="flex items-center gap-2"
-            aria-label="SVP home"
+            onClick={onClose}
+            className="rounded-lg p-1.5 text-[var(--dim)] hover:bg-slate-100"
+            aria-label="Close"
           >
-            <span className="flex h-9 w-9 items-center justify-center rounded-full bg-white text-[#0f766e]">
-              <Globe size={20} />
-            </span>
-            <span className="text-left leading-tight">
-              <span className="block text-[16px] font-black">SVP</span>
-              <span className="block text-[11px] font-bold text-white/80">
-                Skills Verification Program
-              </span>
-            </span>
+            <X size={18} />
           </button>
-          <nav className="ml-2 flex flex-wrap items-center gap-1">
-            {navBtn("home", "Home")}
-            {navBtn("cert", "Certificate Verification")}
-            {navBtn("result", "Applicant Result")}
-            {navBtn("assessors", "Assessors")}
-          </nav>
-          <div className="ml-auto flex flex-wrap items-center gap-2">
-            <span className="text-sm font-bold text-white/85">العربية</span>
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => {
-                  setSignInOpen((v) => !v);
-                  setSignUpOpen(false);
-                  setJoinOpen(false);
-                }}
-                className="flex items-center gap-1 rounded-full border border-white/70 px-4 py-2 text-sm font-extrabold text-white hover:bg-white/10"
-                aria-haspopup="true"
-                aria-expanded={signInOpen}
-              >
-                Sign In <ChevronDown size={16} />
-              </button>
-              {signInOpen ? (
-                <div className="absolute right-0 z-20 mt-2 w-48 overflow-hidden rounded-xl bg-white text-[var(--text)] shadow-xl ring-1 ring-black/10">
-                  <button
-                    type="button"
-                    onClick={() => openLogin("labor")}
-                    className="block w-full px-4 py-2.5 text-left text-sm font-extrabold hover:bg-teal-50"
-                  >
-                    Applicants
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => openLogin("assessor")}
-                    className="block w-full px-4 py-2.5 text-left text-sm font-extrabold hover:bg-teal-50"
-                  >
-                    Assessors
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => openLogin("labor")}
-                    className="block w-full px-4 py-2.5 text-left text-sm font-extrabold hover:bg-teal-50"
-                  >
-                    Partners
-                  </button>
-                  <p className="border-t border-[var(--border)] px-4 py-2 text-xs font-semibold text-[var(--dim)]">
-                    On the real site Partners uses the same login as
-                    Applicants.
-                  </p>
-                </div>
-              ) : null}
-            </div>
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => {
-                  setSignUpOpen((v) => !v);
-                  setSignInOpen(false);
-                  setJoinOpen(false);
-                }}
-                className="flex items-center gap-1 rounded-full bg-white px-4 py-2 text-sm font-extrabold text-[#0f766e] hover:bg-teal-50"
-                aria-haspopup="true"
-                aria-expanded={signUpOpen}
-              >
-                Sign Up <ChevronDown size={16} />
-              </button>
-              {signUpOpen ? (
-                <div className="absolute right-0 z-20 mt-2 w-48 overflow-hidden rounded-xl bg-white text-[var(--text)] shadow-xl ring-1 ring-black/10">
-                  <button
-                    type="button"
-                    onClick={() => openRegister("labor")}
-                    className="block w-full px-4 py-2.5 text-left text-sm font-extrabold hover:bg-teal-50"
-                  >
-                    Applicants
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => openRegister("assessor")}
-                    className="block w-full px-4 py-2.5 text-left text-sm font-extrabold hover:bg-teal-50"
-                  >
-                    Assessors
-                  </button>
-                </div>
-              ) : null}
-            </div>
-          </div>
         </div>
-      </header>
-
-      {page === "home" ? (
-        <div className="bg-gradient-to-br from-[#14b8a6] to-[#0f766e] px-5 py-10 text-white">
-          <h3 className="text-[28px] font-black leading-tight">
-            Skills Verification Program
-          </h3>
-          <p className="mt-3 max-w-2xl text-[15px] font-semibold text-white/90">
-            The Skills Verification Program aims at verifying that
-            professional workers possess the qualifications and skills
-            required to perform their jobs in Saudi Arabia, which contributes
-            to raising the quality of skill level in the labor market and
-            raising productivity.
-          </p>
-          <div className="relative mt-5 inline-block">
-            <button
-              type="button"
-              onClick={() => {
-                setJoinOpen((v) => !v);
-                setSignInOpen(false);
-                setSignUpOpen(false);
-              }}
-              className="flex items-center gap-2 rounded-full bg-white px-5 py-2.5 text-sm font-extrabold text-[#0f766e]"
-              aria-haspopup="true"
-              aria-expanded={joinOpen}
-            >
-              Join the program <ChevronDown size={16} />
-            </button>
-            {joinOpen ? (
-              <div className="absolute left-0 z-20 mt-2 w-48 overflow-hidden rounded-xl bg-white text-[var(--text)] shadow-xl ring-1 ring-black/10">
-                <button
-                  type="button"
-                  onClick={() => openRegister("labor")}
-                  className="block w-full px-4 py-2.5 text-left text-sm font-extrabold hover:bg-teal-50"
-                >
-                  Applicants
-                </button>
-                <button
-                  type="button"
-                  onClick={() => openRegister("assessor")}
-                  className="block w-full px-4 py-2.5 text-left text-sm font-extrabold hover:bg-teal-50"
-                >
-                  Assessors
-                </button>
-              </div>
-            ) : null}
-          </div>
-        </div>
-      ) : null}
-
-      <div className="p-5">
-        {page === "cert" ? (
-          <div>
-            <h3 className="text-[18px] font-black text-[var(--accent)]">
-              Verify your certificate
-            </h3>
-            <p className="mt-0.5 text-sm font-semibold text-[var(--dim)]">
-              Enter the certificate and passport numbers to check a
-              certificate.
-            </p>
-            <form
-              className="mt-4 grid gap-3 sm:grid-cols-2"
-              onSubmit={(ev) => {
-                ev.preventDefault();
-                setCertMsg(
-                  "This is a clone — it does not verify with Qiwa. Check the certificate on the real Qiwa site.",
-                );
-              }}
-            >
-              <Field label="Certificate No.*">
-                <input
-                  className={inputCls}
-                  value={certNo}
-                  onChange={(e) => setCertNo(e.target.value)}
-                  placeholder="Certificate number"
-                />
-              </Field>
-              <Field label="Passport No.*">
-                <input
-                  className={inputCls}
-                  value={certPassport}
-                  onChange={(e) => setCertPassport(e.target.value)}
-                  placeholder="Passport number"
-                />
-              </Field>
-              <div className="sm:col-span-2">
-                <PrimaryButton
-                  disabled={
-                    certNo.trim().length < 2 || certPassport.trim().length < 4
-                  }
-                >
-                  Verify
-                </PrimaryButton>
-                {certMsg ? (
-                  <p className="mt-2 text-sm font-bold text-[var(--accent)]">
-                    {certMsg}
-                  </p>
-                ) : null}
-              </div>
-            </form>
-          </div>
-        ) : null}
-
-        {page === "result" ? (
-          <div>
-            <h3 className="text-[18px] font-black text-[var(--accent)]">
-              Check Your Applicant Result
-            </h3>
-            <p className="mt-0.5 text-sm font-semibold text-[var(--dim)]">
-              Enter the passport, nationality and occupation to check a
-              result.
-            </p>
-            <form
-              className="mt-4 grid gap-3 sm:grid-cols-3"
-              onSubmit={(ev) => {
-                ev.preventDefault();
-                setResMsg(
-                  "This is a clone — it does not check results with Qiwa. Check the result on the real Qiwa site.",
-                );
-              }}
-            >
-              <Field label="Passport No.*">
-                <input
-                  className={inputCls}
-                  value={resPassport}
-                  onChange={(e) => setResPassport(e.target.value)}
-                  placeholder="Passport number"
-                />
-              </Field>
-              <Field label="Nationality*">
-                <select
-                  className={inputCls}
-                  value={resNationality}
-                  onChange={(e) => setResNationality(e.target.value)}
-                >
-                  {[
-                    "Bangladesh",
-                    "India",
-                    "Pakistan",
-                    "Nepal",
-                    "Sri Lanka",
-                    "Philippines",
-                    "Egypt",
-                    "Sudan",
-                  ].map((n) => (
-                    <option key={n} value={n}>
-                      {n}
-                    </option>
-                  ))}
-                </select>
-              </Field>
-              <Field label="Occupation*">
-                <select
-                  className={inputCls}
-                  value={resOccupation}
-                  onChange={(e) => setResOccupation(e.target.value)}
-                >
-                  <option value="">Select occupation</option>
-                  {[
-                    "Car Driver",
-                    "Offices and Facilities Cleaning Worker",
-                    "Farm Worker",
-                    "Welder",
-                    "Plumber",
-                    "Electrician",
-                    "Mason",
-                    "Cook",
-                  ].map((o) => (
-                    <option key={o} value={o}>
-                      {o}
-                    </option>
-                  ))}
-                </select>
-              </Field>
-              <div className="sm:col-span-3">
-                <PrimaryButton
-                  disabled={
-                    resPassport.trim().length < 4 || resOccupation === ""
-                  }
-                >
-                  Verify
-                </PrimaryButton>
-                {resMsg ? (
-                  <p className="mt-2 text-sm font-bold text-[var(--accent)]">
-                    {resMsg}
-                  </p>
-                ) : null}
-              </div>
-            </form>
-          </div>
-        ) : null}
-
-        {page === "assessors" ? (
-          <div>
-            <h3 className="text-[18px] font-black text-[var(--accent)]">
-              Assessors Program
-            </h3>
-            <p className="mt-0.5 text-sm font-semibold text-[var(--dim)]">
-              Assessors verify the skills of professional workers. Join the
-              program or sign in with an assessor account.
-            </p>
-            <div className="mt-4 flex flex-wrap gap-3">
-              <PrimaryButton onClick={() => openRegister("assessor")}>
-                Sign up as Assessor
-              </PrimaryButton>
-              <GhostButton onClick={() => openLogin("assessor")}>
-                Sign in as Assessor
-              </GhostButton>
-            </div>
-          </div>
-        ) : null}
-
-        {page === "login" ? (
-          <div className="mx-auto max-w-md">
-            <div className="text-center">
-              <h3 className="text-[20px] font-black text-[var(--accent)]">
-                Welcome back
-              </h3>
-              <p className="mt-0.5 text-sm font-semibold text-[var(--dim)]">
-                Please login to your account
-              </p>
-              <span className="mt-2 inline-block rounded-full bg-sky-100 px-2.5 py-1 text-xs font-extrabold text-sky-700">
-                Role: {roleLabel}
-              </span>
-            </div>
-            <form className="mt-4 space-y-3" onSubmit={signIn}>
-              <Field label="Email*">
-                <input
-                  type="email"
-                  className={inputCls}
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="Enter your email"
-                  autoComplete="email"
-                />
-              </Field>
-              <Field label="Password*">
-                <div className="relative">
-                  <input
-                    type={showPassword ? "text" : "password"}
-                    className={`${inputCls} pr-12`}
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Enter your password"
-                    autoComplete="current-password"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword((v) => !v)}
-                    aria-label={
-                      showPassword ? "Hide password" : "Show password"
-                    }
-                    title={showPassword ? "Hide password" : "Show password"}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 text-[var(--dim)] hover:text-[var(--accent)]"
-                  >
-                    {showPassword ? <EyeOff size={20} /> : <Eye size={20} />}
-                  </button>
-                </div>
-              </Field>
-              <Field label="Passport No. (optional — shown on the dashboard)">
-                <input
-                  className={inputCls}
-                  value={passportNo}
-                  onChange={(e) => setPassportNo(e.target.value)}
-                  placeholder="e.g. A01234567"
-                  autoComplete="off"
-                />
-              </Field>
-              <QiwaRecaptcha
-                onSolved={(t) => {
-                  setCaptchaToken(t);
-                }}
-                onCleared={() => {
-                  setCaptchaToken(null);
-                }}
-              />
-              <label className="flex cursor-pointer items-center gap-2 text-sm font-bold text-[var(--dim)]">
-                <input
-                  type="checkbox"
-                  checked={rememberMe}
-                  onChange={(e) => setRememberMe(e.target.checked)}
-                  className="h-4 w-4 accent-[#0b2a5b]"
-                />
-                Remember me
-              </label>
-              <PrimaryButton disabled={!loginValid || busy}>
-                {busy ? "Sending code…" : "Sign in"}
-              </PrimaryButton>
-              {/* Always visible: the operator is never stuck on this
-                  form. "Send OTP via Qiwa" opens the real Qiwa login
-                  for a code from Qiwa itself; "I already have the
-                  code" opens the OTP page for a code the operator
-                  already got there. */}
-              <div className="flex flex-wrap items-center gap-3">
-                <PrimaryButton type="button" onClick={openQiwaLogin}>
-                  Send OTP via Qiwa
-                </PrimaryButton>
-                <GhostButton onClick={openManualOtp}>
-                  I already have the code
-                </GhostButton>
-                <GhostButton onClick={openYopmail}>
-                  <span className="inline-flex items-center gap-1.5">
-                    <Mail size={15} /> Open Yopmail inbox
-                  </span>
-                </GhostButton>
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 text-sm font-bold">
-                <button
-                  type="button"
-                  className="text-[var(--accent)] underline"
-                  onClick={() =>
-                    setError(
-                      "Use Forgot password on the real Qiwa site to reset a Qiwa password.",
-                    )
-                  }
-                >
-                  Forgot password?
-                </button>
-                <button
-                  type="button"
-                  className="text-[var(--accent)] underline"
-                  onClick={() => openRegister(role)}
-                >
-                  Don&apos;t have an account? Sign up
-                </button>
-              </div>
-              <FormError message={error} />
-              {apiRejected ? (
-                <div className="rounded-xl bg-sky-50 px-3 py-3">
-                  <p className="text-sm font-bold text-[var(--accent)]">
-                    This account logs in on the real Qiwa site, but the SVP
-                    server does not know it, so it could not send a code. Get
-                    the code from the real Qiwa site, then enter it here.
-                  </p>
-                  <div className="mt-3 flex flex-wrap items-center gap-3">
-                    <PrimaryButton type="button" onClick={openQiwaLogin}>
-                      Get the code from the real Qiwa site
-                    </PrimaryButton>
-                    <GhostButton onClick={openManualOtp}>
-                      I already have the code
-                    </GhostButton>
-                  </div>
-                </div>
-              ) : null}
-            </form>
-          </div>
-        ) : null}
-
-        {page === "register" ? (
-          <div className="mx-auto max-w-md">
-            <div className="text-center">
-              <h3 className="text-[20px] font-black text-[var(--accent)]">
-                Create your account
-              </h3>
-              <p className="mt-0.5 text-sm font-semibold text-[var(--dim)]">
-                Sign up as {roleLabel}
-              </p>
-            </div>
-            <form
-              className="mt-4 space-y-3"
-              onSubmit={(ev) => {
-                ev.preventDefault();
-                setRegMsg(
-                  "Registration is completed on the real Qiwa site — this clone does not create a Qiwa account.",
-                );
-              }}
-            >
-              <Field label="Full name*">
-                <input
-                  className={inputCls}
-                  value={regName}
-                  onChange={(e) => setRegName(e.target.value)}
-                  placeholder="Full name as on passport"
-                />
-              </Field>
-              <Field label="Email*">
-                <input
-                  type="email"
-                  className={inputCls}
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="Enter your email"
-                  autoComplete="email"
-                />
-              </Field>
-              <Field label="Password*">
-                <div className="relative">
-                  <input
-                    type={showPassword ? "text" : "password"}
-                    className={`${inputCls} pr-12`}
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Enter your password"
-                    autoComplete="new-password"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword((v) => !v)}
-                    aria-label={
-                      showPassword ? "Hide password" : "Show password"
-                    }
-                    title={showPassword ? "Hide password" : "Show password"}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 text-[var(--dim)] hover:text-[var(--accent)]"
-                  >
-                    {showPassword ? <EyeOff size={20} /> : <Eye size={20} />}
-                  </button>
-                </div>
-              </Field>
-              <PrimaryButton
-                disabled={
-                  regName.trim().length < 2 ||
-                  !emailValid ||
-                  password.length < 6
-                }
-              >
-                Sign up
-              </PrimaryButton>
-              <button
-                type="button"
-                className="block w-full text-center text-sm font-bold text-[var(--accent)] underline"
-                onClick={() => openLogin(role)}
-              >
-                Already have an account? Sign in
-              </button>
-              {regMsg ? (
-                <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
-                  {regMsg}
-                </p>
-              ) : null}
-            </form>
-          </div>
-        ) : null}
-
-        {page === "otp" ? (
-          <form
-            className="mx-auto max-w-md space-y-3"
-            onSubmit={verifyOtp}
-          >
-            <div className="flex items-center gap-2 text-[15px] font-extrabold text-[var(--text)]">
-              <KeyRound size={18} className="text-[#0ea5e9]" />
-              Please enter the verification code sent to {email.trim()}
-            </div>
-            <p className="text-sm font-semibold text-[var(--dim)]">
-              Code expires in{" "}
-              <span className="font-black text-[var(--accent)]">
-                {mmss(secondsLeft)}
-              </span>
-              {secondsLeft <= 0 ? " — expired, ask for a new code below." : ""}
-            </p>
-            {manualOtp ? (
-              <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
-                Manual entry — the SVP server does not know this Qiwa labor
-                account, so it could not send the code. You signed in on the
-                real Qiwa site and Qiwa sent the code to your email. Enter
-                that 6-digit code here — it is checked against Qiwa, and
-                when it checks out the account is saved, so it can be used
-                for booking.
-              </p>
-            ) : (
-              <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
-                The code was sent to your email by the SVP server. Enter the
-                6-digit code here — or get a code from the real Qiwa site with
-                the buttons below.
-              </p>
-            )}
-            <div className="flex flex-wrap items-center gap-3">
-              <PrimaryButton type="button" onClick={openQiwaLogin}>
-                Send OTP via Qiwa
-              </PrimaryButton>
-              <GhostButton onClick={openYopmail}>
-                <span className="inline-flex items-center gap-1.5">
-                  <Mail size={15} /> Open Yopmail inbox
-                </span>
-              </GhostButton>
-            </div>
-            <Field label="Verification code (6 digits)">
-              <input
-                className={`${inputCls} tracking-[0.4em]`}
-                value={otp}
-                onChange={(e) =>
-                  setOtp(e.target.value.replace(/\D/g, "").slice(0, 6))
-                }
-                placeholder="••••••"
-                inputMode="numeric"
-                autoComplete="one-time-code"
-              />
-            </Field>
-            <div className="flex flex-wrap items-center gap-3">
-              <PrimaryButton disabled={busy}>
-                {busy ? "Verifying…" : "Verify & sign in"}
-              </PrimaryButton>
-              <GhostButton onClick={resend}>
-                {resendCooldown > 0
-                  ? `Resend code (${resendCooldown}s)`
-                  : "Resend code"}
-              </GhostButton>
-              <GhostButton onClick={() => openLogin(role)}>
-                Back to login
-              </GhostButton>
-              {manualOtp ? (
-                <GhostButton
-                  onClick={() => {
-                    // Explicit opt-in only: view the dashboard WITHOUT
-                    // the code being verified and WITHOUT saving the
-                    // account. It will NOT appear in the Labor Listing
-                    // and cannot be used for booking.
-                    saveLaborAccountLocal(email.trim(), displayName);
-                    setPage("dashboard");
-                  }}
-                >
-                  Continue without saving
-                </GhostButton>
-              ) : null}
-            </div>
-            <FormError message={error} />
-          </form>
-        ) : null}
-
-        {page === "dashboard" ? (
-          <div>
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-soft)] px-3 py-2">
-              <div className="flex items-center gap-2">
-                <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[#0b2a5b] text-sm font-black text-white">
-                  {initial(displayName)}
-                </span>
-                <span className="text-[15px] font-black text-[var(--text)]">
-                  {displayName}{" "}
-                  <span className="font-bold text-[var(--dim)]">
-                    / {roleLabel}
-                  </span>
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="text-sm font-bold text-[var(--dim)]">
-                  العربية
-                </span>
-                <span className="relative rounded-full border border-[var(--border)] bg-white p-2">
-                  <Bell size={16} />
-                  <span className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-[#0ea5e9] text-[10px] font-black text-white">
-                    2
-                  </span>
-                </span>
-                <GhostButton onClick={signOut}>Log out</GhostButton>
-              </div>
-            </div>
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-white px-3 py-2">
-              <span className="truncate text-[15px] font-black text-[var(--text)]">
-                {displayName} — Passport: {passportNo.trim() || "—"}
-              </span>
-              <span className="flex flex-wrap items-center gap-2 text-sm font-bold text-[var(--dim)]">
-                ID: {email.trim()}
-                <span>
-                  Status:{" "}
-                  <span className="rounded-full bg-emerald-100 px-2.5 py-1 text-xs font-extrabold text-emerald-700">
-                    Active
-                  </span>
-                </span>
-              </span>
-            </div>
-            {manualOtp ? (
-              <p className="mt-3 rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
-                Signed in manually — the code was entered after a real Qiwa
-                login and was not verified by the SVP server.
-              </p>
-            ) : null}
-            <div className="mt-3 flex flex-wrap gap-2">
-              {(
-                [
-                  ["dashboard", "Account Dashboard"],
-                  ["transactions", "Transactions History"],
-                ] as const
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => setDashTab(key)}
-                  className={`rounded-full px-4 py-2 text-sm font-extrabold ${
-                    dashTab === key
-                      ? "bg-[#0b2a5b] text-white"
-                      : "bg-white text-[var(--text)] ring-1 ring-[var(--border)]"
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-            {dashTab === "dashboard" ? (
-              <div className="mt-3">
-                <div className="rounded-xl bg-[#0b2a5b] p-4 text-white">
-                  <p className="text-[16px] font-black">
-                    Advance your career through professional accreditation
-                  </p>
-                  <p className="mt-1 text-sm font-semibold text-white/80">
-                    Start Verification — 4 steps
-                  </p>
-                  <ol className="mt-3 space-y-1 text-sm font-bold">
-                    {QIWA_STEPS.map((s, i) => (
-                      <li key={s}>
-                        <span className="mr-2 inline-flex h-5 w-5 items-center justify-center rounded-full bg-[#0ea5e9] text-xs font-black">
-                          {i + 1}
-                        </span>
-                        {s}
-                      </li>
-                    ))}
-                  </ol>
-                  <div className="mt-3">
-                    <button
-                      type="button"
-                      onClick={() => setBookingOpen((v) => !v)}
-                      className="rounded-xl bg-[#0ea5e9] px-4 py-2 text-sm font-extrabold text-white"
-                    >
-                      {bookingOpen ? "Close booking" : "Start Booking"}
-                    </button>
-                  </div>
-                </div>
-                {bookingOpen ? (
-                  <QiwaBookingFlow
-                    name={displayName}
-                    passportNo={passportNo}
-                    email={email.trim()}
-                    roleLabel={roleLabel}
-                  />
-                ) : null}
-                <div className="mt-3 flex gap-2">
-                  {(
-                    [
-                      ["bookings", "Bookings"],
-                      ["requests", "Requests"],
-                    ] as const
-                  ).map(([key, label]) => (
-                    <button
-                      key={key}
-                      type="button"
-                      onClick={() => setBookingsTab(key)}
-                      className={`rounded-full px-4 py-2 text-sm font-extrabold ${
-                        bookingsTab === key
-                          ? "bg-[#0b2a5b] text-white"
-                          : "bg-white text-[var(--text)] ring-1 ring-[var(--border)]"
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-                {bookingsTab === "bookings" ? (
-                  <div className="mt-3 overflow-x-auto rounded-xl border border-[var(--border)] bg-white">
-                    <table className="w-full min-w-[720px] text-left text-sm">
-                      <thead>
-                        <tr className="border-b border-[var(--border)] text-[var(--dim)]">
-                          {[
-                            "Occupation",
-                            "Booking No.",
-                            "Occupation Code",
-                            "Booking Status",
-                            "Methodology",
-                            "Online",
-                            "Test Date",
-                            "",
-                          ].map((h) => (
-                            <th key={h} className="px-3 py-2 font-extrabold">
-                              {h}
-                            </th>
-                          ))}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        <tr>
-                          <td
-                            colSpan={8}
-                            className="px-3 py-6 text-center font-semibold text-[var(--dim)]"
-                          >
-                            No bookings yet for this account. Bookings from
-                            the real Qiwa account show here after verification.
-                          </td>
-                        </tr>
-                      </tbody>
-                    </table>
-                  </div>
-                ) : (
-                  <EmptyState text="No requests available at the moment." />
-                )}
-              </div>
-            ) : (
-              <div className="mt-3">
-                <EmptyState text="You don't have any transactions yet." />
-              </div>
-            )}
-          </div>
-        ) : null}
+        {children}
       </div>
-
-      <footer className="border-t border-[var(--border)] bg-white px-4 py-3">
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm font-bold text-[var(--dim)]">
-          <span>PACC Program</span>
-          <span>Knowledge center</span>
-          <span>Privacy Policy</span>
-          <span>Terms Of Use</span>
-          <span className="ml-auto">All Rights Reserved For PACC © 2026</span>
-        </div>
-        <p className="mt-1 text-xs font-semibold text-[var(--dim)]">
-          Takamol · HRSD
-        </p>
-      </footer>
-    </section>
+    </div>
   );
 }
 
@@ -4456,10 +3225,28 @@ function RegistrationView({
 }) {
   const queryClient = useQueryClient();
   const isAdmin = adminPanel && user.role === "admin";
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<"all" | RegOcrStatus>("all");
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [sortKey, setSortKey] = useState<RegSortKey | null>(null);
+  const [sortDir, setSortDir] = useState<1 | -1>(1);
+  const [page, setPage] = useState(1);
+  const [perPage, setPerPage] = useState(readStoredPerPage);
+  const [compact, setCompact] = useState(
+    () => window.localStorage.getItem(REG_COMPACT_KEY) === "1",
+  );
+  const [entryOpen, setEntryOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [infoReg, setInfoReg] = useState<RegRow | null>(null);
+  const [ocrReg, setOcrReg] = useState<RegRow | null>(null);
+  const [deleteReg, setDeleteReg] = useState<RegRow | null>(null);
   const [candidateName, setCandidateName] = useState("");
   const [passportNo, setPassportNo] = useState("");
-  const [nationality, setNationality] = useState("Bangladesh");
+  const [nationality, setNationality] = useState(readStoredNationality);
   const [occupation, setOccupation] = useState("");
+  const [settingsNationality, setSettingsNationality] =
+    useState(readStoredNationality);
+  const [settingsPerPage, setSettingsPerPage] = useState(readStoredPerPage);
   const [error, setError] = useState<string | null>(null);
   const [ok, setOk] = useState<string | null>(null);
 
@@ -4486,6 +3273,7 @@ function RegistrationView({
       setOk(
         `Registration saved. Candidate email prepared: ${res.email}. Status starts as Processing — it becomes Ready, then Completed with a Confirmation ID.`,
       );
+      setEntryOpen(false);
       setCandidateName("");
       setPassportNo("");
       setOccupation("");
@@ -4503,146 +3291,718 @@ function RegistrationView({
         id: v.id,
         status: v.status,
       }),
-    onSuccess: refresh,
+    onSuccess: () => {
+      setInfoReg(null);
+      refresh();
+    },
+  });
+  const removeReg = useMutation({
+    mutationFn: async (id: number) =>
+      await api.deleteRegistration({ token, id }),
+    onSuccess: () => {
+      setDeleteReg(null);
+      setOk("Failed entry deleted from the list.");
+      refresh();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
   });
 
-  return (
-    <div>
-      <PageTitle
-        sub={
-          adminPanel
-            ? "Admin Panel — every agent's SVP registrations. Move each one through Processing → Ready → Completed."
-            : "Prepare Qiwa SVP registrations from passport data. The candidate email is generated from the passport number."
-        }
-      >
-        {adminPanel ? "All SVP Registrations" : "SVP Registration"}
-      </PageTitle>
-      {adminPanel ? null : (
-      <>
-      <QiwaHomeClone token={token} />
-      <form
-        className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
-        onSubmit={(ev) => {
-          ev.preventDefault();
-          setError(null);
-          setOk(null);
-          if (candidateName.trim().length < 2) {
-            setError("Enter the candidate's full name.");
-            return;
-          }
-          if (passportNo.trim().length < 4) {
-            setError("Enter the passport number.");
-            return;
-          }
-          create.mutate();
-        }}
-      >
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          <Field label="Candidate name">
-            <input
-              {...FIELDS.createRegistration.candidateName}
-              className={inputCls}
-              value={candidateName}
-              onChange={(e) => setCandidateName(e.target.value)}
-              placeholder="Full name as on passport"
-            />
-          </Field>
-          <Field label="Passport number">
-            <input
-              {...FIELDS.createRegistration.passportNo}
-              className={inputCls}
-              value={passportNo}
-              onChange={(e) => setPassportNo(e.target.value)}
-              placeholder="e.g. A01234567"
-            />
-          </Field>
-          <Field label="Nationality / residence">
-            <input
-              {...FIELDS.createRegistration.nationality}
-              className={inputCls}
-              aria-label="Nationality"
-              value={nationality}
-              onChange={(e) => setNationality(e.target.value)}
-            />
-          </Field>
-          <Field label="Occupation">
-            <input
-              {...FIELDS.createRegistration.occupation}
-              className={inputCls}
-              value={occupation}
-              onChange={(e) => setOccupation(e.target.value)}
-              placeholder="e.g. Farm Worker"
-            />
-          </Field>
-        </div>
-        <div className="mt-4">
-          <PrimaryButton disabled={create.isPending}>
-            Create Registration
-          </PrimaryButton>
-        </div>
-        <div className="mt-2 space-y-2">
-          <FormError message={error} />
-          <FormOk message={ok} />
-        </div>
-      </form>
-      </>
-      )}
+  const rows = regs.data?.registrations ?? [];
+  const activeFilters =
+    (search.trim() ? 1 : 0) + (statusFilter === "all" ? 0 : 1);
+  const filtered = rows.filter((r) => {
+    if (statusFilter !== "all" && r.ocrStatus !== statusFilter) return false;
+    const q = search.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      r.candidateName.toLowerCase().includes(q) ||
+      r.passportNo.toLowerCase().includes(q) ||
+      r.email.toLowerCase().includes(q)
+    );
+  });
+  const sorted = [...filtered].sort((a, b) => {
+    if (!sortKey) return 0;
+    if (sortKey === "name")
+      return sortDir * a.candidateName.localeCompare(b.candidateName);
+    return sortDir * a.ocrStatus.localeCompare(b.ocrStatus);
+  });
+  const totalPages = Math.max(1, Math.ceil(sorted.length / perPage));
+  const currentPage = Math.max(1, Math.min(page, totalPages));
+  const from = sorted.length === 0 ? 0 : (currentPage - 1) * perPage + 1;
+  const to = Math.min(sorted.length, currentPage * perPage);
+  const pageRows = sorted.slice(
+    (currentPage - 1) * perPage,
+    currentPage * perPage,
+  );
 
-      {regs.isPending ? (
-        <p className="font-semibold text-[var(--dim)]">Loading registrations…</p>
-      ) : (regs.data?.registrations.length ?? 0) === 0 ? (
-        <EmptyState
-          text={
-            adminPanel
-              ? "No SVP registrations from any agent yet."
-              : "No SVP registrations yet. Create the first one with the form above."
-          }
-        />
-      ) : (
-        <div className="space-y-3">
-          {regs.data?.registrations.map((r) => (
-            <article
-              key={r.id}
-              className="rounded-2xl border border-[var(--border)] bg-white p-4 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-[16px] font-black">{r.candidateName}</h3>
-                <StatusPill status={r.status} />
-              </div>
-              <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
-                Passport {r.passportNo} · {r.nationality}
-                {r.occupation ? ` · ${r.occupation}` : ""} · {fmtDate(r.createdAt)}
-                {isAdmin ? ` · Agent: ${r.agentName}` : ""}
-              </p>
-              <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
-                Email: <span className="font-bold text-[var(--text)]">{r.email}</span>
-              </p>
-              {r.confirmationId ? (
-                <p className="mt-2 inline-flex items-center gap-2 rounded-xl bg-[var(--accent-soft)] px-3 py-1.5 text-sm font-black text-[var(--accent)]">
-                  <CheckCircle2 size={16} /> Confirmation ID: {r.confirmationId}
-                </p>
-              ) : null}
-              {isAdmin ? (
-                <div className="mt-2 flex flex-wrap gap-2">
-                  {(["processing", "ready", "completed", "rejected"] as const).map(
-                    (s) => (
-                      <GhostButton
-                        key={s}
-                        onClick={() => setStatus.mutate({ id: r.id, status: s })}
-                      >
-                        Mark {s}
-                      </GhostButton>
-                    ),
-                  )}
-                </div>
-              ) : null}
-            </article>
-          ))}
+  useEffect(() => {
+    setPage(1);
+  }, [search, statusFilter, perPage]);
+
+  const toggleSort = (key: RegSortKey) => {
+    if (sortKey === key) setSortDir((d) => (d === 1 ? -1 : 1));
+    else {
+      setSortKey(key);
+      setSortDir(1);
+    }
+  };
+  const toggleCompact = () => {
+    setCompact((c) => {
+      window.localStorage.setItem(REG_COMPACT_KEY, c ? "0" : "1");
+      return !c;
+    });
+  };
+  const saveSettings = () => {
+    const nat = settingsNationality.trim() || "Bangladesh";
+    window.localStorage.setItem(REG_NATIONALITY_KEY, nat);
+    window.localStorage.setItem(REG_PER_PAGE_KEY, String(settingsPerPage));
+    setNationality(nat);
+    setPerPage(settingsPerPage);
+    setSettingsOpen(false);
+    setOk("Settings saved.");
+  };
+  const submitEntry = (ev: FormEvent) => {
+    ev.preventDefault();
+    setError(null);
+    setOk(null);
+    if (candidateName.trim().length < 2) {
+      setError("Enter the candidate's full name.");
+      return;
+    }
+    if (passportNo.trim().length < 4) {
+      setError("Enter the passport number.");
+      return;
+    }
+    create.mutate();
+  };
+
+  const cellPad = compact ? "px-4 py-2" : "px-4 py-3.5";
+
+  return (
+    <div className="-mx-4 -my-6 min-h-[75vh] bg-[#e9f5f0] px-4 py-6 sm:-mx-6 sm:px-6 lg:-mx-8 lg:px-8">
+      <nav className="text-sm font-semibold text-slate-500">
+        SVP Registration <span className="mx-1 text-slate-400">›</span> List
+      </nav>
+      <div className="mt-1 flex flex-wrap items-center justify-between gap-3">
+        <h2 className="text-[28px] font-black leading-tight text-[#0b2a5b]">
+          <span className="bg-[linear-gradient(transparent_62%,#fde047_62%)] px-0.5">
+            SVP Registration
+          </span>
+        </h2>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setError(null);
+              setEntryOpen(true);
+            }}
+            className="flex items-center gap-1.5 rounded-full bg-[#f5a623] px-4 py-2 text-sm font-extrabold text-[#1f2937] shadow-sm hover:bg-[#e8960f]"
+          >
+            <Plus size={16} /> New Passport Entry
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSettingsNationality(nationality);
+              setSettingsPerPage(perPage);
+              setSettingsOpen(true);
+            }}
+            className="flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-4 py-2 text-sm font-extrabold text-[#0b2a5b] shadow-sm hover:bg-slate-50"
+          >
+            <Settings size={16} /> Setting
+          </button>
         </div>
-      )}
+      </div>
+
+      <div className="mt-4 space-y-2">
+        <FormError message={error} />
+        {ok ? (
+          <div className="flex items-start justify-between gap-3 rounded-2xl border border-green-200 bg-green-50 px-4 py-3 text-sm font-bold text-green-800">
+            <span>{ok}</span>
+            <button
+              type="button"
+              onClick={() => setOk(null)}
+              className="rounded-lg p-1 hover:bg-green-100"
+              aria-label="Dismiss"
+            >
+              <X size={16} />
+            </button>
+          </div>
+        ) : null}
+      </div>
+
+      <div className="mt-4 overflow-hidden rounded-2xl border border-slate-100 bg-white shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
+        <div className="flex items-center justify-end gap-2 px-4 py-3">
+          <div className="relative">
+            <Search
+              size={16}
+              className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400"
+            />
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search"
+              aria-label="Search registrations"
+              className="w-56 rounded-full border border-slate-200 bg-white py-2 pl-9 pr-3 text-sm font-semibold text-[var(--text)] outline-none placeholder:text-slate-400 focus:border-[#0ea5e9]"
+            />
+          </div>
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setFilterOpen((o) => !o)}
+              className="relative rounded-full p-2.5 text-slate-500 hover:bg-slate-100"
+              aria-label="Filter by status"
+            >
+              <Filter size={18} />
+              <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#0b2a5b] px-1 text-[10px] font-black text-white">
+                {activeFilters}
+              </span>
+            </button>
+            {filterOpen ? (
+              <div className="absolute right-0 z-20 mt-1 w-44 overflow-hidden rounded-xl border border-slate-200 bg-white py-1 shadow-lg">
+                {(["all", "success", "failed"] as const).map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => {
+                      setStatusFilter(s);
+                      setFilterOpen(false);
+                    }}
+                    className={`flex w-full items-center justify-between px-4 py-2 text-left text-sm font-bold hover:bg-slate-50 ${
+                      statusFilter === s
+                        ? "text-[#0b2a5b]"
+                        : "text-slate-600"
+                    }`}
+                  >
+                    {s === "all"
+                      ? "All statuses"
+                      : s === "success"
+                        ? "Success"
+                        : "Failed"}
+                    {statusFilter === s ? <CheckCircle2 size={15} /> : null}
+                  </button>
+                ))}
+                {activeFilters > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearch("");
+                      setStatusFilter("all");
+                      setFilterOpen(false);
+                    }}
+                    className="w-full border-t border-slate-100 px-4 py-2 text-left text-sm font-bold text-red-600 hover:bg-slate-50"
+                  >
+                    Clear filters
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+          <button
+            type="button"
+            onClick={toggleCompact}
+            className={`rounded-full p-2.5 hover:bg-slate-100 ${
+              compact ? "text-[#0b2a5b]" : "text-slate-500"
+            }`}
+            aria-label="Toggle compact rows"
+            title="Toggle compact rows"
+          >
+            <LayoutList size={18} />
+          </button>
+        </div>
+
+        {regs.isPending ? (
+          <p className="px-4 py-8 text-center font-semibold text-[var(--dim)]">
+            Loading registrations…
+          </p>
+        ) : rows.length === 0 ? (
+          <div className="px-4 py-10 text-center">
+            <p className="font-bold text-[var(--text)]">
+              No SVP registrations yet.
+            </p>
+            <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
+              Add the first one with + New Passport Entry.
+            </p>
+          </div>
+        ) : sorted.length === 0 ? (
+          <div className="px-4 py-10 text-center">
+            <p className="font-bold text-[var(--text)]">
+              No registrations match this search or filter.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setSearch("");
+                setStatusFilter("all");
+              }}
+              className="mt-2 text-sm font-bold text-[#0ea5e9] hover:underline"
+            >
+              Clear search and filters
+            </button>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[820px] text-left text-sm">
+              <thead>
+                <tr className="bg-[#eef4f6] text-[#0b2a5b]">
+                  <th className="px-4 py-3 font-extrabold">Entry</th>
+                  <th className="px-4 py-3 font-extrabold">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort("name")}
+                      className="flex items-center gap-1 hover:text-[#0ea5e9]"
+                    >
+                      Name
+                      {sortKey === "name" ? (
+                        sortDir === 1 ? (
+                          <ChevronUp size={14} />
+                        ) : (
+                          <ChevronDown size={14} />
+                        )
+                      ) : (
+                        <ChevronDown size={14} className="opacity-40" />
+                      )}
+                    </button>
+                  </th>
+                  <th className="px-4 py-3 font-extrabold">Passport</th>
+                  <th className="px-4 py-3 font-extrabold">Passport Doc</th>
+                  <th className="px-4 py-3 font-extrabold">Picture Doc</th>
+                  <th className="px-4 py-3 font-extrabold">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort("status")}
+                      className="flex items-center gap-1 hover:text-[#0ea5e9]"
+                    >
+                      Status
+                      {sortKey === "status" ? (
+                        sortDir === 1 ? (
+                          <ChevronUp size={14} />
+                        ) : (
+                          <ChevronDown size={14} />
+                        )
+                      ) : (
+                        <ChevronDown size={14} className="opacity-40" />
+                      )}
+                    </button>
+                  </th>
+                  <th className="px-4 py-3">
+                    <span className="sr-only">Actions</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {pageRows.map((r) => {
+                  const failed = r.ocrStatus === "failed";
+                  return (
+                    <tr
+                      key={r.id}
+                      className="border-t border-slate-100 hover:bg-slate-50/60"
+                    >
+                      <td className={cellPad}>
+                        <span className="inline-block rounded-full border border-sky-300 bg-sky-50 px-2 py-0.5 text-[11px] font-extrabold text-sky-600">
+                          {r.entrySource || "OCR"}
+                        </span>
+                      </td>
+                      <td className={cellPad}>
+                        <p className="font-bold uppercase text-[var(--text)]">
+                          {r.candidateName}
+                        </p>
+                        {isAdmin && r.agentName ? (
+                          <p className="text-xs font-semibold text-[var(--dim)]">
+                            Agent: {r.agentName}
+                          </p>
+                        ) : null}
+                      </td>
+                      <td className={`${cellPad} font-bold text-[var(--text)]`}>
+                        {r.passportNo}
+                      </td>
+                      <td className={cellPad}>
+                        {r.passportDocUrl ? (
+                          <Paperclip size={18} className="text-[#e8960f]" />
+                        ) : (
+                          <span className="text-slate-300">—</span>
+                        )}
+                      </td>
+                      <td className={cellPad}>
+                        {r.pictureDocUrl ? (
+                          <Paperclip size={18} className="text-[#e8960f]" />
+                        ) : (
+                          <span className="text-slate-300">—</span>
+                        )}
+                      </td>
+                      <td className={cellPad}>
+                        <span
+                          className={`inline-block rounded-full px-2.5 py-0.5 text-xs font-extrabold ${
+                            failed
+                              ? "bg-red-100 text-red-600"
+                              : "bg-green-100 text-green-700"
+                          }`}
+                        >
+                          {failed ? "Failed" : "Success"}
+                        </span>
+                      </td>
+                      <td className={cellPad}>
+                        <div className="flex items-center justify-end gap-3 whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => setInfoReg(r)}
+                            className="flex items-center gap-1 font-bold text-[#c77f0a] hover:underline"
+                          >
+                            <FileText size={14} /> View Info
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setOcrReg(r)}
+                            className="flex items-center gap-1 font-bold text-sky-600 hover:underline"
+                          >
+                            <Search size={14} /> OCR View
+                          </button>
+                          {failed ? (
+                            <button
+                              type="button"
+                              onClick={() => setDeleteReg(r)}
+                              className="flex items-center gap-1 font-bold text-red-600 hover:underline"
+                            >
+                              <Trash2 size={14} /> Delete
+                            </button>
+                          ) : null}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {sorted.length > 0 ? (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 px-4 py-3">
+            <p className="text-sm font-semibold text-slate-600">
+              Showing {from} to {to} of {sorted.length} results
+            </p>
+            <label className="flex items-center gap-2 text-sm font-semibold text-slate-600">
+              Per page
+              <select
+                value={perPage}
+                onChange={(e) => setPerPage(Number(e.target.value))}
+                className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-sm font-bold text-[var(--text)] outline-none focus:border-[#0ea5e9]"
+                aria-label="Results per page"
+              >
+                {[10, 20, 50].map((n) => (
+                  <option key={n} value={n}>
+                    {n}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                disabled={currentPage <= 1}
+                className="rounded-lg border border-slate-200 p-2 text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+                aria-label="Previous page"
+              >
+                <ChevronLeft size={16} />
+              </button>
+              {pageNumbers(totalPages, currentPage).map((p, i) =>
+                p === "…" ? (
+                  <span
+                    key={`gap-${i}`}
+                    className="px-1 text-sm font-bold text-slate-400"
+                  >
+                    …
+                  </span>
+                ) : (
+                  <button
+                    key={p}
+                    type="button"
+                    onClick={() => setPage(p)}
+                    className={`min-w-9 rounded-lg border px-2 py-1.5 text-sm font-extrabold ${
+                      p === currentPage
+                        ? "border-[#f5a623] text-[#b45309]"
+                        : "border-slate-200 text-slate-600 hover:bg-slate-50"
+                    }`}
+                  >
+                    {p}
+                  </button>
+                ),
+              )}
+              <button
+                type="button"
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                disabled={currentPage >= totalPages}
+                className="rounded-lg border border-slate-200 p-2 text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+                aria-label="Next page"
+              >
+                <ChevronRight size={16} />
+              </button>
+            </div>
+          </div>
+        ) : null}
+      </div>
+
+      {entryOpen ? (
+        <ListModal title="New Passport Entry" onClose={() => setEntryOpen(false)}>
+          <form onSubmit={submitEntry} className="space-y-3">
+            <Field label="Candidate name">
+              <input
+                {...FIELDS.createRegistration.candidateName}
+                className={inputCls}
+                value={candidateName}
+                onChange={(e) => setCandidateName(e.target.value)}
+                placeholder="Full name as on passport"
+              />
+            </Field>
+            <Field label="Passport number">
+              <input
+                {...FIELDS.createRegistration.passportNo}
+                className={inputCls}
+                value={passportNo}
+                onChange={(e) => setPassportNo(e.target.value)}
+                placeholder="e.g. A01234567"
+              />
+            </Field>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="Nationality / residence">
+                <input
+                  {...FIELDS.createRegistration.nationality}
+                  className={inputCls}
+                  aria-label="Nationality"
+                  value={nationality}
+                  onChange={(e) => setNationality(e.target.value)}
+                />
+              </Field>
+              <Field label="Occupation">
+                <input
+                  {...FIELDS.createRegistration.occupation}
+                  className={inputCls}
+                  value={occupation}
+                  onChange={(e) => setOccupation(e.target.value)}
+                  placeholder="e.g. Farm Worker"
+                />
+              </Field>
+            </div>
+            <p className="rounded-xl bg-slate-50 px-3 py-2 text-xs font-semibold text-[var(--dim)]">
+              Next step: this entry will pull the candidate&apos;s data from
+              SVP itself, the way t2hub does — passport upload + OCR. For
+              now the entry is saved from the typed passport data, and the
+              candidate email is prepared from the passport number.
+            </p>
+            <FormError message={error} />
+            <div className="flex justify-end gap-2">
+              <GhostButton onClick={() => setEntryOpen(false)}>
+                Cancel
+              </GhostButton>
+              <PrimaryButton disabled={create.isPending}>
+                Save Entry
+              </PrimaryButton>
+            </div>
+          </form>
+        </ListModal>
+      ) : null}
+
+      {settingsOpen ? (
+        <ListModal title="Setting" onClose={() => setSettingsOpen(false)}>
+          <div className="space-y-3">
+            <Field label="Default nationality / residence">
+              <input
+                className={inputCls}
+                value={settingsNationality}
+                onChange={(e) => setSettingsNationality(e.target.value)}
+                placeholder="Bangladesh"
+              />
+            </Field>
+            <Field label="Default entries per page">
+              <select
+                className={inputCls}
+                value={settingsPerPage}
+                onChange={(e) => setSettingsPerPage(Number(e.target.value))}
+              >
+                {[10, 20, 50].map((n) => (
+                  <option key={n} value={n}>
+                    {n}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <p className="rounded-xl bg-slate-50 px-3 py-2 text-xs font-semibold text-[var(--dim)]">
+              Saved in this browser and applied to the list.
+            </p>
+            <div className="flex justify-end gap-2">
+              <GhostButton onClick={() => setSettingsOpen(false)}>
+                Cancel
+              </GhostButton>
+              <PrimaryButton onClick={saveSettings}>Save Settings</PrimaryButton>
+            </div>
+          </div>
+        </ListModal>
+      ) : null}
+
+      {infoReg ? (
+        <ListModal
+          title="Registration Info"
+          onClose={() => setInfoReg(null)}
+        >
+          <dl className="space-y-2 text-sm">
+            {(
+              [
+                ["Candidate", infoReg.candidateName],
+                ["Passport", infoReg.passportNo],
+                ["Nationality / residence", infoReg.nationality],
+                ["Occupation", infoReg.occupation || "—"],
+                ["Email", infoReg.email],
+                ["Entry", infoReg.entrySource || "OCR"],
+                [
+                  "Passport doc",
+                  infoReg.passportDocUrl ? "Attached" : "Not attached yet",
+                ],
+                [
+                  "Picture doc",
+                  infoReg.pictureDocUrl ? "Attached" : "Not attached yet",
+                ],
+                ["Created", fmtDate(infoReg.createdAt)],
+                ...(isAdmin ? [["Agent", infoReg.agentName || "—"]] : []),
+              ] as [string, string][]
+            ).map(([label, value]) => (
+              <div
+                key={label}
+                className="flex items-start justify-between gap-4 border-b border-slate-100 pb-2"
+              >
+                <dt className="font-semibold text-[var(--dim)]">{label}</dt>
+                <dd className="text-right font-bold text-[var(--text)]">
+                  {value}
+                </dd>
+              </div>
+            ))}
+            <div className="flex items-start justify-between gap-4 border-b border-slate-100 pb-2">
+              <dt className="font-semibold text-[var(--dim)]">OCR result</dt>
+              <dd>
+                <span
+                  className={`inline-block rounded-full px-2.5 py-0.5 text-xs font-extrabold ${
+                    infoReg.ocrStatus === "failed"
+                      ? "bg-red-100 text-red-600"
+                      : "bg-green-100 text-green-700"
+                  }`}
+                >
+                  {infoReg.ocrStatus === "failed" ? "Failed" : "Success"}
+                </span>
+              </dd>
+            </div>
+            <div className="flex items-start justify-between gap-4 border-b border-slate-100 pb-2">
+              <dt className="font-semibold text-[var(--dim)]">
+                Workflow status
+              </dt>
+              <dd>
+                <StatusPill status={infoReg.status} />
+              </dd>
+            </div>
+            <div className="flex items-start justify-between gap-4">
+              <dt className="font-semibold text-[var(--dim)]">
+                Confirmation ID
+              </dt>
+              <dd className="text-right font-bold text-[var(--text)]">
+                {infoReg.confirmationId || "—"}
+              </dd>
+            </div>
+          </dl>
+          {isAdmin ? (
+            <div className="mt-4 flex flex-wrap gap-2">
+              {(["processing", "ready", "completed", "rejected"] as const).map(
+                (s) => (
+                  <GhostButton
+                    key={s}
+                    onClick={() => setStatus.mutate({ id: infoReg.id, status: s })}
+                  >
+                    Mark {s}
+                  </GhostButton>
+                ),
+              )}
+            </div>
+          ) : null}
+        </ListModal>
+      ) : null}
+
+      {ocrReg ? (
+        <ListModal title="OCR View" onClose={() => setOcrReg(null)}>
+          <p className="mb-3 flex items-center gap-2 text-sm font-bold text-[var(--text)]">
+            OCR result:
+            <span
+              className={`inline-block rounded-full px-2.5 py-0.5 text-xs font-extrabold ${
+                ocrReg.ocrStatus === "failed"
+                  ? "bg-red-100 text-red-600"
+                  : "bg-green-100 text-green-700"
+              }`}
+            >
+              {ocrReg.ocrStatus === "failed" ? "Failed" : "Success"}
+            </span>
+          </p>
+          <dl className="space-y-2 text-sm">
+            {(
+              [
+                ["Name (OCR)", ocrReg.candidateName],
+                ["Passport no (OCR)", ocrReg.passportNo],
+                ["Nationality (OCR)", ocrReg.nationality],
+                ["Occupation (OCR)", ocrReg.occupation || "—"],
+                [
+                  "Passport doc",
+                  ocrReg.passportDocUrl ? "Attached" : "Not attached yet",
+                ],
+                [
+                  "Picture doc",
+                  ocrReg.pictureDocUrl ? "Attached" : "Not attached yet",
+                ],
+              ] as [string, string][]
+            ).map(([label, value]) => (
+              <div
+                key={label}
+                className="flex items-start justify-between gap-4 border-b border-slate-100 pb-2"
+              >
+                <dt className="font-semibold text-[var(--dim)]">{label}</dt>
+                <dd className="text-right font-bold text-[var(--text)]">
+                  {value}
+                </dd>
+              </div>
+            ))}
+          </dl>
+          <p className="mt-3 rounded-xl bg-slate-50 px-3 py-2 text-xs font-semibold text-[var(--dim)]">
+            Passport image OCR upload is the next step — after that this view
+            will show the scanned passport image and the extracted text.
+          </p>
+        </ListModal>
+      ) : null}
+
+      {deleteReg ? (
+        <ListModal title="Delete entry?" onClose={() => setDeleteReg(null)}>
+          <p className="text-sm font-semibold text-[var(--dim)]">
+            Delete the failed entry for{" "}
+            <span className="font-black text-[var(--text)]">
+              {deleteReg.candidateName} ({deleteReg.passportNo})
+            </span>
+            ? This cannot be undone.
+          </p>
+          <FormError message={error} />
+          <div className="mt-4 flex justify-end gap-2">
+            <GhostButton onClick={() => setDeleteReg(null)}>
+              Cancel
+            </GhostButton>
+            <button
+              type="button"
+              onClick={() => removeReg.mutate(deleteReg.id)}
+              disabled={removeReg.isPending}
+              className="rounded-full bg-red-600 px-4 py-2 text-sm font-extrabold text-white hover:bg-red-700 disabled:opacity-50"
+            >
+              Delete
+            </button>
+          </div>
+        </ListModal>
+      ) : null}
     </div>
   );
 }
+
 
 // ---------- my logs ----------
 
@@ -7061,8 +6421,18 @@ function ExamBookingView({
   const [assignError, setAssignError] = useState<string | null>(null);
   const [assignPending, setAssignPending] = useState(false);
   // Guards the assign call so a re-render never creates a second
-  // temporary hold for the same date.
+  // temporary hold for the same date. The key is built from the
+  // SORTED placeholder ids: a sessions refetch (language auto-select,
+  // adopting the assigned center) can return the same ids in a
+  // different order, and the old raw-join key treated that as a new
+  // date and burned a new hold each time — that is how the 422 hold
+  // limit was hit live. The ids are still SENT to Qiwa in list
+  // order; only the guard key is sorted.
   const assignKeyRef = useRef("");
+  // Retry nonce: a failed assign leaves the guard ref set (so a
+  // re-render never retries on its own); the Retry button bumps this
+  // so the same date can be assigned again on purpose.
+  const [assignRetry, setAssignRetry] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [ok, setOk] = useState<string | null>(null);
   const [cancelFor, setCancelFor] = useState<number | null>(null);
@@ -7239,6 +6609,7 @@ function ExamBookingView({
     setAssignedSession(null);
     setAssignedExpiresAt(null);
     setAssignError(null);
+    setAssignRetry(0);
     assignKeyRef.current = "";
   };
 
@@ -7279,9 +6650,14 @@ function ExamBookingView({
 
   const assignKey =
     loadBalancer && date !== "" && lbSessionIds.length > 0
-      ? [credentialId, categoryId, city, date, lbSessionIds.join(",")].join(
-          "|",
-        )
+      ? [
+          credentialId,
+          categoryId,
+          city,
+          date,
+          [...lbSessionIds].sort().join(","),
+          assignRetry,
+        ].join("|")
       : "";
   useEffect(() => {
     if (assignKey === "" || assignKeyRef.current === assignKey) return;
@@ -7318,24 +6694,24 @@ function ExamBookingView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [assignKey]);
 
-  // Load balancer: the center list for a date is usually empty —
-  // placeholders carry no test_center — so the Test Center step
-  // shows the ASSIGNED center instead of a picker. Adopt it as the
-  // step's center once the assignment lands (only when the list
-  // came back empty, so a real list always wins over the assigned
-  // one).
+  // Load balancer: there IS no center list — the placeholders carry
+  // no test_center, so waiting on the centers query left the step
+  // stuck forever (the old gate required centers.data to exist AND
+  // be empty, so a pending or errored centers query blocked the
+  // adoption even after the assign had landed). Adopt the ASSIGNED
+  // center as soon as Qiwa assigns it; the assigned center is the
+  // step's center, and the manual list is irrelevant for LB.
   useEffect(() => {
     if (!loadBalancer) return;
     if (testCenter !== null) return;
     if (!assignedSession?.testCenterName) return;
-    if (!centers.data || centers.data.centers.length !== 0) return;
     setTestCenter({
       id: assignedSession.testCenterId,
       name: assignedSession.testCenterName,
       address: assignedSession.testCenterAddress,
       city: assignedSession.testCenterCity,
     });
-  }, [loadBalancer, assignedSession, testCenter, centers.data]);
+  }, [loadBalancer, assignedSession, testCenter]);
 
   // The session Review + Reserve show: the ASSIGNED session for load
   // balancer (real time + test center name), the picked session
@@ -7389,6 +6765,7 @@ function ExamBookingView({
       setAssignedSession(null);
       setAssignedExpiresAt(null);
       setAssignError(null);
+      setAssignRetry(0);
       assignKeyRef.current = "";
       refreshBookings();
     },
@@ -7648,6 +7025,7 @@ function ExamBookingView({
                   setAssignedSession(null);
                   setAssignedExpiresAt(null);
                   setAssignError(null);
+                  setAssignRetry(0);
                   assignKeyRef.current = "";
                 }}
                 disabled={!occupation || cities.isPending}
@@ -7679,6 +7057,7 @@ function ExamBookingView({
                   setAssignedSession(null);
                   setAssignedExpiresAt(null);
                   setAssignError(null);
+                  setAssignRetry(0);
                   assignKeyRef.current = "";
                 }}
                 disabled={!city || dates.isPending}
@@ -7719,62 +7098,87 @@ function ExamBookingView({
               </select>
             </Field>
             <Field label="Test center*">
-              <select
-                className={inputCls}
-                value={testCenter?.name ?? ""}
-                onChange={(e) => {
-                  const picked =
-                    centers.data?.centers.find(
-                      (x) => x.name === e.target.value,
-                    ) ?? null;
-                  setTestCenter(picked);
-                  // The date stays — the center comes after it.
-                  setSessionId("");
-                  setAssignedSession(null);
-                  setAssignedExpiresAt(null);
-                  setAssignError(null);
-                  assignKeyRef.current = "";
-                }}
-                disabled={!date || centers.isPending}
-              >
-                <option value="">
-                  {!date
-                    ? "Select date first"
-                    : centers.isPending
-                      ? "Loading test centers from Qiwa…"
-                      : "Select test center"}
-                </option>
-                {centers.data?.centers.map((c) => (
-                  <option key={c.id ?? c.name} value={c.name}>
-                    {c.name}
-                    {c.address ? ` — ${c.address}` : ""}
+              {loadBalancer ? (
+                // Load balancer (Bangladesh): there is NO center list
+                // to pick from — the placeholders carry no test_center,
+                // and the center only exists on the ASSIGNED session.
+                // The old empty dropdown blocked the whole flow at
+                // this step, so the step is read-only here: the
+                // assigned center once Qiwa assigns it, the real
+                // error with a Retry button when the assign fails,
+                // never a blank step and never a fake center.
+                <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-soft)] px-3 py-2.5">
+                  {assignPending ? (
+                    <p className="text-sm font-bold text-[var(--dim)]">
+                      Qiwa assigns the test center automatically after
+                      the date is picked — assigning…
+                    </p>
+                  ) : assignedSession?.testCenterName ? (
+                    <p className="text-sm font-bold text-[var(--text)]">
+                      Assigned by Qiwa: {assignedSession.testCenterName}
+                      {assignedSession.testCenterAddress
+                        ? ` — ${assignedSession.testCenterAddress}`
+                        : ""}
+                    </p>
+                  ) : assignError ? (
+                    <div>
+                      <p className="text-sm font-bold text-red-600">
+                        {assignError}
+                      </p>
+                      <button
+                        type="button"
+                        className="mt-2 rounded-lg border border-[#0b2a5b] px-3 py-1.5 text-xs font-extrabold text-[#0b2a5b]"
+                        onClick={() => {
+                          setAssignError(null);
+                          setAssignRetry((n) => n + 1);
+                        }}
+                      >
+                        Retry assigning
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="text-sm font-bold text-[var(--dim)]">
+                      {!date
+                        ? "Select a date first — Qiwa assigns the test center automatically."
+                        : "Waiting for the session list — Qiwa assigns the test center automatically after the date is picked."}
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <select
+                  className={inputCls}
+                  value={testCenter?.name ?? ""}
+                  onChange={(e) => {
+                    const picked =
+                      centers.data?.centers.find(
+                        (x) => x.name === e.target.value,
+                      ) ?? null;
+                    setTestCenter(picked);
+                    // The date stays — the center comes after it.
+                    setSessionId("");
+                    setAssignedSession(null);
+                    setAssignedExpiresAt(null);
+                    setAssignError(null);
+                    setAssignRetry(0);
+                    assignKeyRef.current = "";
+                  }}
+                  disabled={!date || centers.isPending}
+                >
+                  <option value="">
+                    {!date
+                      ? "Select date first"
+                      : centers.isPending
+                        ? "Loading test centers from Qiwa…"
+                        : "Select test center"}
                   </option>
-                ))}
-              </select>
-              {/* Load balancer: no center list exists before the
-                  assign step, so show the assigned center here
-                  (read-only) once Qiwa assigns it. */}
-              {loadBalancer &&
-              (centers.data?.centers.length ?? 0) === 0 &&
-              !centers.isPending &&
-              assignedSession?.testCenterName ? (
-                <p className="mt-1 text-xs font-bold text-[var(--dim)]">
-                  Assigned by Qiwa: {assignedSession.testCenterName}
-                  {assignedSession.testCenterAddress
-                    ? ` — ${assignedSession.testCenterAddress}`
-                    : ""}
-                </p>
-              ) : null}
-              {loadBalancer &&
-              (centers.data?.centers.length ?? 0) === 0 &&
-              !centers.isPending &&
-              !assignedSession?.testCenterName &&
-              assignPending ? (
-                <p className="mt-1 text-xs font-bold text-[var(--dim)]">
-                  Qiwa assigns the test center automatically after the
-                  date is picked — assigning…
-                </p>
-              ) : null}
+                  {centers.data?.centers.map((c) => (
+                    <option key={c.id ?? c.name} value={c.name}>
+                      {c.name}
+                      {c.address ? ` — ${c.address}` : ""}
+                    </option>
+                  ))}
+                </select>
+              )}
             </Field>
                         <p className="self-end text-xs font-semibold text-[var(--dim)]">
               {languages.data?.fromDefaults
@@ -7797,7 +7201,11 @@ function ExamBookingView({
                   (languages.error as Error | null)?.message ??
                   cities.data?.error ??
                   centers.data?.error ??
-                  centers.data?.detail ??
+                  // The centers `detail` ("N items but none named a
+                  // test center") is meaningless for load balancer —
+                  // the list is placeholders by design — so it is
+                  // only shown for non-LB countries.
+                  (!loadBalancer ? centers.data?.detail : null) ??
                   null;
                 return msg ? ` ${msg}` : null;
               })()}
@@ -7805,16 +7213,18 @@ function ExamBookingView({
           </div>
         )}
 
-        {/* No centers for the picked date: show the REAL reason —
-            the server's `detail` says how many sessions came back
-            without a center. Never a blank step. Hidden when the
-            load-balancer assignment already supplied a center. */}
+        {/* No centers for the picked date: show the REAL reason — the
+            server's `detail` says how many sessions came back without
+            a center. Never a blank step. NOT shown for load-balancer
+            countries at all: there the center never comes in a list,
+            so "no centers" is the normal state and the assigned
+            center (or the assign error) is shown in the Test Center
+            step instead. */}
         {date !== "" &&
+        !loadBalancer &&
         !centers.isPending &&
         (centers.isError ||
-          (centers.isSuccess &&
-            centers.data.centers.length === 0 &&
-            !(loadBalancer && assignedSession?.testCenterName))) ? (
+          (centers.isSuccess && centers.data.centers.length === 0)) ? (
           <div className="mt-4 rounded-xl border border-red-200 bg-red-50 p-3">
             <p className="text-sm font-bold text-red-700">
               {centers.isError

@@ -76,6 +76,12 @@ export const registrations = sqliteTable("registrations", {
   email: text("email").notNull().default(""),
   status: text("status").notNull().default("processing"),
   confirmationId: text("confirmation_id").notNull().default(""),
+  // SVP Registration list columns (Takamol-style list page): how the
+  // entry was made, attached docs, and the OCR result.
+  entrySource: text("entry_source").notNull().default("OCR"),
+  passportDocUrl: text("passport_doc_url").notNull().default(""),
+  pictureDocUrl: text("picture_doc_url").notNull().default(""),
+  ocrStatus: text("ocr_status").notNull().default("success"),
   createdAt: ts("created_at"),
 });
 

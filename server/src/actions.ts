@@ -1411,6 +1411,22 @@ function paccStr(v: unknown): string | null {
   return typeof v === "string" && v.length > 0 ? v : null;
 }
 
+// Ids from the Rails API are usually INTEGERS, not strings — paccStr
+// returns null for a number, so every numeric id read as "missing".
+// That is what broke the load-balancer assign live: Qiwa's temporary
+// reservation returns the assigned exam_session_id as a number, and
+// the assigned session itself carries a numeric id, so the assign
+// dropped the id it was given and reported "did not assign a
+// session" even though the hold was created (and burned). Pacco (PHP)
+// never noticed because it is type-agnostic. Ids accept a finite
+// integer or a non-empty string; names, dates and other text still
+// go through paccStr.
+function paccIdStr(v: unknown): string | null {
+  if (typeof v === "number" && Number.isInteger(v)) return String(v);
+  if (typeof v === "string" && v.length > 0) return v;
+  return null;
+}
+
 function paccNum(v: unknown): number | null {
   if (typeof v === "number" && Number.isFinite(v)) return v;
   if (typeof v === "string" && v.trim() !== "" && !Number.isNaN(Number(v)))
@@ -1603,7 +1619,7 @@ async function paccoFetchPrometricSites(
   const sites = paccArr(data.sites)
     .map((s) => paccObj(s))
     .filter((s): s is PaccObj => s !== null);
-  return { sites, examId: paccStr(data.exam_id) };
+  return { sites, examId: paccIdStr(data.exam_id) };
 }
 
 // Prometric slots for one day (live getAvailableSlots). site_ids is
@@ -1641,13 +1657,13 @@ async function paccoFetchSlots(
   for (const group of list) {
     const g = paccObj(group);
     if (!g) continue;
-    const siteId = paccStr(g.site_id);
+    const siteId = paccIdStr(g.site_id);
     for (const slot of paccArr(g.slots)) {
       const s = paccObj(slot);
       if (!s) continue;
       // The slot itself carries no site info — the site_id comes from
       // its group (live getSortedSlots does the same flattening).
-      out.push({ ...s, site_id: siteId ?? paccStr(s.site_id) });
+      out.push({ ...s, site_id: siteId ?? paccIdStr(s.site_id) });
     }
   }
   return out;
@@ -1676,7 +1692,7 @@ function paccoSlotToSession(
 } {
   const siteTestCenter = site ? paccObj(site.test_center) : null;
   const siteId =
-    paccStr(slot.site_id) ?? paccStr(site?.site_id) ?? null;
+    paccIdStr(slot.site_id) ?? paccIdStr(site?.site_id) ?? null;
   const name =
     (siteTestCenter ? paccStr(siteTestCenter.name) : null) ??
     paccStr(slot.site_name) ??
@@ -1697,7 +1713,7 @@ function paccoSlotToSession(
   if (address && !merged.site_address) merged.site_address = address;
   if (city && !merged.site_city) merged.site_city = city;
   return {
-    id: paccStr(slot.id) ?? "",
+    id: paccIdStr(slot.id) ?? "",
     startAt: paccoSessionStartAt(merged),
     time: paccoSessionTimeRange(merged),
     date: paccoSessionDate(merged),
@@ -1733,7 +1749,7 @@ type PaccoSessionOut = {
 };
 
 function paccoSessionToOut(s: PaccObj): PaccoSessionOut | null {
-  const id = paccStr(s.id);
+  const id = paccIdStr(s.id);
   if (!id) return null;
   const tc = paccoSessionTestCenter(s);
   return {
@@ -1776,7 +1792,7 @@ async function paccoCreateSlotHold(
       `Qiwa answered ${r.status} on the slot hold. ${paccBookingMessage(r.data)}`,
     );
   }
-  return paccStr(paccObj(r.data)?.id) ?? null;
+  return paccIdStr(paccObj(r.data)?.id) ?? null;
 }
 
 // Temporary reservation (live BookingSummary on mount):
@@ -1820,11 +1836,22 @@ async function paccoCreateTemporaryReservation(
   }
   const data = paccObj(r.data) ?? {};
   const nested = paccObj(data.data) ?? paccObj(data.temporary_seat) ?? {};
+  // The assigned id is usually a Rails INTEGER, not a string — read
+  // it with paccIdStr, and look deeper than the top level: the live
+  // site reads n.exam_session_id off the body, but the id has also
+  // been seen nested as data.exam_session.id and
+  // data.temporary_seat.exam_session.id. A null here used to mean
+  // "did not assign a session" even though the hold was created.
+  const dataEx = paccObj(data.data);
   return {
     expiredAt: paccStr(data.expired_at) ?? paccStr(nested.expired_at) ?? null,
     examSessionId:
-      paccStr(data.exam_session_id) ??
-      paccStr(nested.exam_session_id) ??
+      paccIdStr(data.exam_session_id) ??
+      paccIdStr(nested.exam_session_id) ??
+      paccIdStr(dataEx?.exam_session_id) ??
+      paccIdStr(paccObj(dataEx?.exam_session)?.id) ??
+      paccIdStr(paccObj(nested.exam_session)?.id) ??
+      paccIdStr(paccObj(data.temporary_seat)?.exam_session_id) ??
       null,
   };
 }
@@ -1859,6 +1886,39 @@ async function paccoFetchExamSessionById(
     paccObj(data.data) ??
     (Object.keys(data).length > 0 ? data : null)
   );
+}
+
+// Load-balancer assign cache (round 3): ONE temporary hold per
+// (credential, category, city, date, placeholder set). A re-render,
+// a double submit, or re-picking the same date inside the hold
+// window must NOT burn another hold on Qiwa — the 422 hold limit is
+// real and the live flow burned one hold per date pick (and per
+// sessions refetch that reordered the placeholder ids). The key
+// sorts the ids; the POST itself still sends them in list order.
+// Entries live until the hold's expired_at (capped at 15 minutes,
+// 5 minutes when Qiwa gives no expiry). A FAILED assign is never
+// cached, so a retry can run. In-memory only: a server restart
+// simply means the next assign creates a fresh hold.
+type AssignCacheEntry = {
+  until: number;
+  assignedSession: PaccoSessionOut;
+  expiredAt: string | null;
+};
+const assignCache = new Map<string, AssignCacheEntry>();
+function assignCacheKey(
+  credentialId: number,
+  categoryId: number,
+  city: string,
+  date: string,
+  sessionIds: string[],
+): string {
+  return [
+    credentialId,
+    categoryId,
+    city,
+    date,
+    [...sessionIds].sort().join(","),
+  ].join("|");
 }
 
 // Dates the live site shows: GET /individual_labor_space/
@@ -2159,10 +2219,10 @@ function paccoSessionTestCenter(s: PaccObj): {
   const tc = paccoTestCenterOf(s);
   return {
     id:
-      (tc ? (paccStr(tc.test_center_id) ?? paccStr(tc.id)) : null) ??
-      paccStr(s.test_center_id) ??
-      paccStr(s.site_id) ??
-      paccStr(s.siteId),
+      (tc ? (paccIdStr(tc.test_center_id) ?? paccIdStr(tc.id)) : null) ??
+      paccIdStr(s.test_center_id) ??
+      paccIdStr(s.site_id) ??
+      paccIdStr(s.siteId),
     name:
       (tc ? (paccStr(tc.name) ?? paccStr(tc.test_center_name)) : null) ??
       paccStr(s.test_center_name) ??
@@ -2201,7 +2261,7 @@ async function paccoUpsertTestCenter(
   db: Db,
   tc: PaccObj,
 ): Promise<number | null> {
-  const centerId = paccStr(tc.test_center_id) ?? paccStr(tc.id);
+  const centerId = paccIdStr(tc.test_center_id) ?? paccIdStr(tc.id);
   const name = paccStr(tc.name) ?? paccStr(tc.test_center_name);
   if (!centerId || !name) return null;
   const address = paccoTestCenterAddress(tc) ?? "";
@@ -2397,7 +2457,7 @@ function paccoReservationDetails(
     paccObj(paccObj(full.reservation)?.test_center) ??
     {};
   const testCenterId =
-    paccStr(tc.test_center_id) ?? paccStr(tc.id) ?? null;
+    paccIdStr(tc.test_center_id) ?? paccIdStr(tc.id) ?? null;
   const testCenterName =
     paccStr(tc.name) ?? paccStr(tc.test_center_name) ?? null;
   const testCenterAddress = paccoTestCenterAddress(tc) ?? "";
@@ -4049,6 +4109,10 @@ export const Actions = {
           email: z.string(),
           status: z.string(),
           confirmationId: z.string(),
+          entrySource: z.string(),
+          passportDocUrl: z.string(),
+          pictureDocUrl: z.string(),
+          ocrStatus: z.string(),
           createdAt: z.string(),
         }),
       ),
@@ -4082,6 +4146,10 @@ export const Actions = {
           email: r.email,
           status: r.status,
           confirmationId: r.confirmationId,
+          entrySource: r.entrySource,
+          passportDocUrl: r.passportDocUrl,
+          pictureDocUrl: r.pictureDocUrl,
+          ocrStatus: r.ocrStatus,
           createdAt: r.createdAt.toISOString(),
         })),
       };
@@ -4123,6 +4191,44 @@ export const Actions = {
       );
       ctx.invalidateQueries();
       return { ok: true as const, confirmationId };
+    },
+  }),
+
+  deleteRegistration: defineAction({
+    description:
+      "Deletes an SVP registration from the list. Only failed OCR entries can be deleted — the list shows Delete only on Failed rows, like the Takamol list. The caller must own the row, or be an admin.",
+    request: z.object({
+      token: tokenArg,
+      id: z.number().int().positive(),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const user = await requireUser(ctx, args.token);
+      const rows = await db
+        .select()
+        .from(schema.registrations)
+        .where(eq(schema.registrations.id, args.id))
+        .limit(1);
+      const reg = rows[0];
+      if (!reg) throw new Error("Registration not found.");
+      if (reg.userId !== user.id && user.role !== "admin") {
+        throw new Error("You can only delete your own registrations.");
+      }
+      if (reg.ocrStatus !== "failed") {
+        throw new Error("Only failed entries can be deleted from the list.");
+      }
+      await db
+        .delete(schema.registrations)
+        .where(eq(schema.registrations.id, args.id));
+      await logActivity(
+        db,
+        user.id,
+        "SVP registration deleted",
+        `${reg.candidateName} (${reg.passportNo})`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true as const };
     },
   }),
 
@@ -5928,7 +6034,7 @@ export const Actions = {
           if (sites.length > 0) {
             const sitesById = new Map<string, PaccObj>();
             for (const site of sites) {
-              const sid = paccStr(site.site_id);
+              const sid = paccIdStr(site.site_id);
               if (sid && !sitesById.has(sid)) sitesById.set(sid, site);
             }
             const daySiteIds = sites
@@ -5940,7 +6046,7 @@ export const Actions = {
                     typeof d === "string" && d.slice(0, 10) === args.date,
                 );
               })
-              .map((site) => paccStr(site.site_id))
+              .map((site) => paccIdStr(site.site_id))
               .filter((id): id is string => id !== null);
             const siteIds =
               daySiteIds.length > 0
@@ -5954,10 +6060,10 @@ export const Actions = {
             });
             const out: PaccoSessionOut[] = [];
             for (const slot of slots) {
-              const id = paccStr(slot.id);
+              const id = paccIdStr(slot.id);
               if (!id) continue;
               const site =
-                sitesById.get(paccStr(slot.site_id) ?? "") ?? null;
+                sitesById.get(paccIdStr(slot.site_id) ?? "") ?? null;
               const normalized = paccoSlotToSession(slot, site);
               if (!matchesChosenCenter(normalized)) continue;
               // Cache the merged slot like an exam session (best effort).
@@ -6023,7 +6129,7 @@ export const Actions = {
       const sessions = await paccoFetchSessions(token, sessionsParams);
       const out: PaccoSessionOut[] = [];
       for (const s of sessions) {
-        const id = paccStr(s.id);
+        const id = paccIdStr(s.id);
         if (!id) continue;
         // A cache failure must never blank the live list (the
         // Prometric path already guards this the same way) — a
@@ -6096,6 +6202,26 @@ export const Actions = {
       const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
       const token = cred.token as string;
       const db = ctx.db<typeof schema>();
+      // Idempotency (round 3): the same date + placeholder set inside
+      // the hold window returns the SAME assigned session without a
+      // new POST to Qiwa. The client guard (sorted assign key) stops
+      // re-render duplicates; this stops double submits and
+      // re-picks from burning a second hold.
+      const cacheKey = assignCacheKey(
+        args.credentialId,
+        args.categoryId,
+        args.city,
+        args.date,
+        args.sessionIds,
+      );
+      const cached = assignCache.get(cacheKey);
+      if (cached && cached.until > Date.now()) {
+        return {
+          assignedSession: cached.assignedSession,
+          expiredAt: cached.expiredAt,
+        };
+      }
+      if (cached) assignCache.delete(cacheKey);
       // The live site ALWAYS sends the ids as an array for load
       // balancer (BookingAppointment.getTemporaryReservationParams:
       // `selectedSession.map(e => e.id)` — even for a single
@@ -6112,7 +6238,28 @@ export const Actions = {
           "Qiwa created the temporary hold but did not assign a session — try another date.",
         );
       }
-      const raw = await paccoFetchExamSessionById(token, assignedId);
+      // Pacco sleeps 1s after the temp hold before reading the
+      // assigned session (ReservedExamBookingController) — without
+      // it the GET can 404 on a not-yet-readable session. One retry
+      // on 404 only; any other failure (401, 422, 500) fails
+      // straight away with Qiwa's real error.
+      await new Promise((r) => setTimeout(r, 1000));
+      let raw: PaccObj | null = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          raw = await paccoFetchExamSessionById(token, assignedId);
+          break;
+        } catch (e) {
+          if (
+            attempt === 1 ||
+            !(e instanceof Error) ||
+            !e.message.includes("answered 404")
+          ) {
+            throw e;
+          }
+          await new Promise((r) => setTimeout(r, 1000));
+        }
+      }
       if (!raw) {
         throw new Error(
           "Qiwa assigned a session but its details could not be read — try again.",
@@ -6135,6 +6282,24 @@ export const Actions = {
         );
       } catch {
         // Cache failures must not block the assignment.
+      }
+      // Remember the assignment until the hold expires so a repeat
+      // call for the same date does not create a second hold.
+      const expiryMs = temp.expiredAt ? Date.parse(temp.expiredAt) : NaN;
+      const until = Number.isFinite(expiryMs)
+        ? Math.min(expiryMs, Date.now() + 15 * 60 * 1000)
+        : Date.now() + 5 * 60 * 1000;
+      if (until > Date.now()) {
+        if (assignCache.size > 500) {
+          for (const [k, v] of assignCache) {
+            if (v.until <= Date.now()) assignCache.delete(k);
+          }
+        }
+        assignCache.set(cacheKey, {
+          until,
+          assignedSession: assigned,
+          expiredAt: temp.expiredAt,
+        });
       }
       return { assignedSession: assigned, expiredAt: temp.expiredAt };
     },
@@ -6446,11 +6611,11 @@ export const Actions = {
         );
       }
       const remoteId =
-        paccStr(postData.id) ??
-        paccStr(postData.reservation_id) ??
-        paccStr(postData.exam_reservation_id) ??
-        paccStr(paccObj(postData.data)?.id) ??
-        paccStr(paccObj(postData.data)?.reservation_id);
+        paccIdStr(postData.id) ??
+        paccIdStr(postData.reservation_id) ??
+        paccIdStr(postData.exam_reservation_id) ??
+        paccIdStr(paccObj(postData.data)?.id) ??
+        paccIdStr(paccObj(postData.data)?.reservation_id);
       if (!remoteId) {
         throw new Error(
           "Qiwa answered but gave no reservation id. Nothing was saved — check the booking on Qiwa before trying again.",
@@ -6463,7 +6628,7 @@ export const Actions = {
       const details = paccoReservationDetails(full, args.city);
       const sessionObj = details.sessionObj;
       const numericSessionId =
-        paccStr(sessionObj.id) ?? paccStr(full.exam_session_id);
+        paccIdStr(sessionObj.id) ?? paccIdStr(full.exam_session_id);
 
       // Save (step 13). On a DB failure, cancel the remote reservation
       // again so Qiwa and VEO do not drift apart (bookSingleSession catch).
@@ -6664,8 +6829,8 @@ export const Actions = {
       const old = await paccoFetchReservation(token, reservationId);
       if (!old) throw new Error("Could not read this reservation from Qiwa.");
       const oldSessionId =
-        paccStr(old.exam_session_id) ??
-        paccStr(paccObj(old.exam_session)?.id) ??
+        paccIdStr(old.exam_session_id) ??
+        paccIdStr(paccObj(old.exam_session)?.id) ??
         booking.examSession;
       const langToUse =
         args.languageCode ?? paccStr(old.language_code) ?? booking.examLanguage ?? "en";
@@ -6927,11 +7092,11 @@ export const Actions = {
         const po = paccObj(p);
         if (!po) continue;
         const res = paccObj(po.reservation) ?? {};
-        const resId = paccStr(res.id);
+        const resId = paccIdStr(res.id);
         if (resId !== booking.bookingId) continue;
         return {
           found: true,
-          paymentId: paccStr(po.id),
+          paymentId: paccIdStr(po.id),
           amount: paccNum(po.amount),
           transactionStatus: paccStr(po.transaction_status),
           reservationStatus: paccStr(res.reservation_status),
