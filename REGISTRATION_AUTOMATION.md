@@ -12,38 +12,111 @@ has been submitted to Qiwa. All test data below is fake
   `https://svp-international-api.pacc.sa/api/v1`, header
   `x-tenant-name: svp-international` on every call, never send
   `Content-Type: application/json` on a GET (PACC answers HTTP 529).
-- **The registration POST endpoint is NOT confirmed.** Checked 2026-12-09:
-  browser fetch of qiwa.sa/home timed out; the register page fetched but
-  is a JS SPA with no extractable text; the API base is reachable (404 at
-  root, expected); web search finds no API docs; Pacco's source has no
-  registration call (it only logs in accounts that already exist); no saved
-  Qiwa JS bundles remain on disk (`/tmp/qiwa-js*` gone).
-- User-facing flow (from the Nov 29 system + the real site): Sign Up as
-  Applicant → email + mobile → profile (name, DOB, passport exactly as
-  printed, photo, ID number, education level, password) → confirm OTP by
-  email/SMS → Start Verification. The old run design notes a reCAPTCHA
-  pause, so the register page **probably needs a captcha like login** —
-  and login's captcha is bound to Qiwa's own domain (Google sitekey
-  `6Ld_AwktAAAAAKAPK-1BGolix7oeSFA7ibXEhYQy`), which is why VEO can
-  never send an OTP itself.
-- **Still needed (live browser, parent agent's job):** open the real
-  register page, read its JS bundle / Network tab, confirm the endpoint +
-  request body + captcha requirement. Until then `makeRegistration` must
-  NOT guess the endpoint — it stops honestly as `blocked` (see §3).
+- **The registration endpoints ARE confirmed (2026-12-09).** The live
+  register page's own JS bundles (`assets/Register-DqNG6V9h.js`,
+  `assets/registration-BZDu8D7K.js`, `assets/api-DEyywb0U.js`,
+  `assets/app-CfaexlRD.js`) name them, and live probes confirmed each
+  route exists. Same base as login/booking:
+  `https://svp-international-api.pacc.sa/api/v1`, header
+  `x-tenant-name: svp-international` on every call, multipart FormData
+  (never set Content-Type by hand — fetch adds the boundary), never
+  `Content-Type: application/json` on a GET (PACC answers HTTP 529):
+  - Validate (per step, and OTP verify):
+    `POST individual_labor_space/registrations/validate`. Probe with
+    `{}` → HTTP 422 `{"error":"I18n::ArgumentError"}`; probe with
+    `step=passport_info` only → HTTP 422
+    `{"errors":{"individual_labor":{"recaptcha":[{"en":"Recaptcha is not solved"}]}}}`.
+  - Resend OTP: `POST individual_labor_space/registrations/resend_otp`.
+    Probe with `{}` → HTTP 422 recaptcha error (route exists AND
+    proves reCAPTCHA is required).
+  - Final create: `POST individual_labor_space/registrations`. Probe
+    with `{}` → HTTP 529 "something went wrong" (route exists, empty
+    body fails). NOT `POST /api/v1/auth/register` — that returns 404.
+  - Passport recognition (the site's own OCR):
+    `POST individual_labor_space/registrations/recognize_passport`,
+    FormData `{passport: <file>}`. Probed live 2026-12-09 with a
+    synthetic fake passport image (passport A00000000, TESTER/FAKE):
+    **HTTP 200**, parsed first_name, last_name, passport_number,
+    country (object, id 78 Bangladesh), nationality (object, id 261),
+    sex, date_of_birth ("01/01/1990"), passport_expiration_date, and
+    `passport_image_hash`. No login, no captcha needed.
+  - Public lists (no token): `GET visitor_space/countries?per_page=300`
+    → HTTP 200, 126 countries; **Bangladesh id 78**, country_code
+    "BGD", load_balancer true, targeted true, test_price 85.
+    `GET visitor_space/nationalities?per_page=300` → HTTP 200, 248
+    nationalities; **Bangladesh nationality id 261**, nationality_code
+    "BGD". (`GET individual_labor_space/countries` → 401 "Token is not
+    found" — must use `visitor_space`.)
+- Labor flow is 4 steps, each validated server-side BEFORE proceeding
+  (from `Register-DqNG6V9h.js`): 1. Passport Information → 2. Other
+  Details → 3. Contact Information → 4. Account Verification.
+  Step payloads (FormData): step 1 `passport_info` — `file` (passport
+  image), `country_id`, `sex`, `passport_expiration_date`,
+  `passport_number`, `first_name`, `first_name_not_specified`,
+  `last_name`, `last_name_not_specified`, `nationality_id`,
+  `date_of_birth`, `country_code` (dial code), `passport_image_hash`
+  (if present). Step 2 `other_details` — `image` (personal photo),
+  `education_level`, `knowledge_level` (site derives it: "erudite" +
+  ",experienced" if experience selected + ",certificated" if institutes
+  selected), `password`, `password_confirmation`,
+  `data_accuracy_acknowledged`, `terms_and_privacy_accepted`,
+  `national_id` (NID), optional `experience_level` / `institute_name`.
+  Step 3 `contact_info` — `preferable_contact`, `email`,
+  `phone_number`, `country_code`; the validate returns
+  `{confirmation_id, otp_code?}` — `otp_code` is dev-only. Step 4
+  `contact_confirmation` — `otp_attempt` (6-digit code),
+  `contact_to_confirm=email`, `recaptcha_response` only if the site's
+  widget is ready (otherwise the site deletes the field). On OTP
+  validate success the site calls the final create with the same
+  accumulated payload.
+- Education enum values: `no_educational_qualification`, `learned`,
+  `between_6_and_8`, `between_10_and_12`, `more_than_12`,
+  `educational_diploma`, `bachelors_degree_or_more`.
+- OTP: AccountVerification component, email + phone codes, 120-second
+  timer, resend via resend_otp. OTP is MANUAL (operator reads the code
+  from Yopmail and enters it) — never auto-handled.
+- reCAPTCHA: required — step 1 shows an "I'm not a robot" widget
+  (browser check 2026-12-09 also saw the notice "This site is
+  exceeding reCAPTCHA Enterprise free quota"), and the OTP
+  validate/resend calls send recaptcha_response. **Live probe
+  2026-12-09: validate step 1 with a complete fake payload returned
+  ONLY the recaptcha error** — so VEO's submit stops honestly at step
+  1. The token is bound to Qiwa's sitekey/domain (same as login) —
+  VEO cannot generate a valid token itself.
+
+### reCAPTCHA — decided limit (2026-12-09)
+
+The user shared a Python snippet that POSTs to
+`google.com/recaptcha/api/siteverify` with a secret and a
+`g-recaptcha-response` token, asking to "solve the captcha" with it.
+Facts: (1) that code only VERIFIES a token — it does not solve a
+captcha challenge; the token must first come from a human solving the
+challenge in a browser. (2) That secret is Google's PUBLIC TEST secret
+key — it only verifies tokens for Google's test sitekey, never real
+tokens from Qiwa's real sitekey; only Qiwa/PACC's real secret can
+verify real Qiwa tokens, and we do not have it. (3) **Do NOT use this
+snippet, the test secret, or any faked "success" to bypass Qiwa's
+reCAPTCHA in makeRegistration or anywhere else** — no captcha-solving
+bypass, no hard-coded token, no fake verification. (The secret value
+itself is never recorded anywhere in this repo.) Keep the honest
+recaptcha handling: surface Qiwa's real recaptcha error and stop at
+that step with the real register-page link, exactly like the proven
+login pattern (operator solves the captcha on the real Qiwa site).
 
 ### Can real submission work from Railway?
-Not yet, for two independent reasons:
-1. **No confirmed endpoint.** There is no registration POST to call.
-   Guessing one would risk submitting garbage to a real person's account.
-2. **reCAPTCHA is domain-bound.** Even if the endpoint were known, a
-   captcha token generated on VEO's domain is expected to be rejected,
-   exactly as with login. The proven path (login, 2026-12-06) is: the
-   operator solves the captcha on the real Qiwa site, gets the 6-digit
-   code by email, and enters it on VEO — the code then verifies against
-   Qiwa for real. Registration will need the same pattern once the
-   endpoint is known: VEO prepares + validates everything, the operator
-   does the captcha/OTP step on the real site, VEO records only the
-   Confirmation ID Qiwa itself issued.
+The endpoint is confirmed and wired (see §2 steps 5–6), but one
+independent blocker remains:
+1. **reCAPTCHA is domain-bound.** A captcha token generated on VEO's
+   domain is expected to be rejected, exactly as with login — and the
+   live probes prove Qiwa enforces it on validate (a complete fake
+   step-1 payload got ONLY the recaptcha error). VEO never sends a
+   `recaptcha_response` (it cannot mint one) and never fakes one. The
+   proven path (login, 2026-12-06) is: the operator solves the captcha
+   on the real Qiwa site, gets the 6-digit code by email, and enters it
+   on VEO — the code then verifies against Qiwa for real. Registration
+   follows the same pattern: VEO prepares + validates everything it
+   can, and when Qiwa answers with a recaptcha error the run stops
+   honestly as `blocked` with the real register-page link.
 
 ## 2. Full flow (as built)
 
@@ -67,15 +140,36 @@ Agent panel → **SVP Registration** (Takamol-style list, newest first).
    7-step run board (Navigate → Passport Info → Other Details →
    Contact Info → OTP → Contact Confirmation → Final Registration),
    **Make Registration**.
-5. **Make Registration** validates the payload, logs steps 1–4 as
-   prepared, then — endpoint null — stops as `blocked` with the exact
-   legitimate manual step: a link to the real Qiwa register page, the
-   prepared email/password (copy buttons) and the Yopmail inbox link.
-   It never fakes a submit, an OTP or a Confirmation ID.
-6. **Manual OTP (when the endpoint exists):** operator reads the 6-digit
-   code from Yopmail and enters it on VEO; the code is verified against
-   Qiwa for real. Until the endpoint is confirmed there is no OTP step
-   to run — the blocked box says so in plain words.
+5. **Make Registration** (wired to the real Qiwa API since 2026-12-09,
+   see §1) submits step by step, only when the operator clicks it:
+   validates Passport Info → Other Details → Contact Info against
+   `POST individual_labor_space/registrations/validate` (multipart
+   FormData, passport file + personal photo as files, all fields as
+   the live site sends them; Bangladesh country 78 / nationality 261
+   resolved from the public lists, education mapped to Qiwa's enum,
+   phone normalised, password = first name + passport number).
+   The Contact Info validate sends the 6-digit OTP to the candidate's
+   Yopmail inbox and returns a Qiwa-issued `confirmation_id`, which
+   VEO stores; the run then waits at **awaiting_otp** (step 5) with an
+   OTP box in the modal (6-digit input, Verify code, Open Yopmail
+   inbox, Resend code). If Qiwa answers ANY step with a recaptcha
+   error, the run stops honestly as `blocked` with Qiwa's exact
+   message + the real register-page link — never a fake token.
+   Other Qiwa errors → `failed` with Qiwa's real flattened error text.
+   A missing passport document or personal photo fails locally first
+   with a plain message (no call is made). The final create is never
+   retried.
+6. **OTP step (manual, operator-entered only):** `submitRegistrationOtp`
+   verifies the 6-digit code against Qiwa for real (step
+   `contact_confirmation`, `otp_attempt`, `contact_to_confirm=email`);
+   on validate success it calls the final create
+   `POST individual_labor_space/registrations` with the accumulated
+   payload. Success ONLY when Qiwa returns a real Confirmation ID
+   (from the create response, else the stored one) — if no ID comes
+   back anywhere, the run is `blocked` in plain words, never invented.
+   `resendRegistrationOtp` calls `resend_otp`; a recaptcha error there
+   returns `blocked: true` and the run stays `awaiting_otp` (the
+   original code is still valid).
 7. **On real success:** the operator records the Confirmation ID Qiwa
    issued (`recordRegistrationConfirmation`); only then the entry
    becomes **Success** (green) with the ID in a green box + Copy +
@@ -94,8 +188,17 @@ Agent panel → **SVP Registration** (Takamol-style list, newest first).
 - `updateRegistrationStatus`: marking **completed now REQUIRES the
   Qiwa-issued Confirmation ID** — the old `SVP-XXXX` self-generated ID
   code was deleted. Without an ID the server refuses.
-- `recordRegistrationConfirmation`: stores only a Qiwa-issued ID.
-- `makeRegistration`: no endpoint → `blocked`, never Success.
+- `recordRegistrationConfirmation`: stores only a Qiwa-issued ID. Its
+  guard was relaxed: any non-success state may record the ID (the
+  operator may have finished on the real site after a
+  blocked/awaiting_otp/failed run).
+- `makeRegistration`: wired to the real Qiwa endpoints (see §2 steps
+  5–6). It never sends a `recaptcha_response`, never invents a token,
+  never generates a Confirmation ID; the final create is never
+  retried; missing passport/photo documents fail locally first.
+- `submitRegistrationOtp` / `resendRegistrationOtp` (new): OTP verify
+  + final create, and OTP resend — both against Qiwa for real, OTP
+  only from the operator's manual entry.
 - `resetRegistrationRun`: a completed registration is locked and
   cannot be reset.
 - No action accepts "any 6-digit code" and no Confirmation ID is ever
@@ -118,20 +221,29 @@ Agent panel → **SVP Registration** (Takamol-style list, newest first).
   trusted, never silently dropped. NID/mobile come from the visual zone
   only, else empty. `runOcrImage` is the engine boundary (see §5).
 - `server/src/actions.ts` — helpers before `export const Actions`
-  (`QIWA_REGISTER_URL`, `QIWA_REGISTER_API = null`, `REGISTRATION_STEPS`
-  7-step constants, `loadRegistrationFor`, `logRegEvent`,
-  `validateRegPayload`, `toIsoDate`); fixed `createRegistration`
-  (Yopmail default, full payload, encrypted password) and
-  `updateRegistrationStatus` (no invented Confirmation ID);
-  `listRegistrations` extended with all new fields. New actions:
-  `getRegistration`, `listRegistrationEvents`,
+  (real endpoint constants `QIWA_REG_VALIDATE` / `QIWA_REG_CREATE` /
+  `QIWA_REG_RESEND_OTP` / `QIWA_REG_RECOGNIZE`, Bangladesh fallback
+  ids 78/261, `qiwaRegCallForm` multipart POST, `regErrorText` error
+  flattener, `findConfirmationId`, `qiwaRegLists` public
+  visitor_space lists with 24h cache, `qiwaRegResolveGeo`,
+  `mapEducationLevel` free-text → Qiwa enum, `normalizeRegPhone`,
+  `dataUrlToFile`, `buildRegFormData` per-step payloads exactly like
+  the live site, `loadRegistrationFor`, `logRegEvent`,
+  `validateRegPayload` — now also requires the passport document);
+  fixed `createRegistration` (Yopmail default, full payload,
+  encrypted password) and `updateRegistrationStatus` (no invented
+  Confirmation ID); `listRegistrations` extended with all new fields.
+  New actions: `getRegistration`, `listRegistrationEvents`,
   `updateRegistrationDetails` (Ready when the payload validates, else
   Idle with the missing fields), `extractPassportOcr` (PNG/JPEG ≤2MB,
-  calls the engine boundary), `uploadRegistrationDoc`
-  (passport/picture data URL), `makeRegistration` (validates, logs
-  steps 1–4 as prepared, then blocked with the manual path),
-  `recordRegistrationConfirmation`, `createTakamolEntryForRegistration`,
-  `resetRegistrationRun`.
+  **Qiwa recognize_passport first**, tesseract fallback — see §5),
+  `uploadRegistrationDoc` (passport/picture data URL),
+  `makeRegistration` (real step-by-step validates → awaiting_otp, or
+  blocked/failed honestly), `submitRegistrationOtp`,
+  `resendRegistrationOtp`, `recordRegistrationConfirmation`,
+  `createTakamolEntryForRegistration`, `resetRegistrationRun`.
+  (The old `QIWA_REGISTER_API = null` placeholder and the unused
+  `REGISTRATION_STEPS` constant are gone.)
 - `client/src/App.tsx` — `PassportImageViewer` (circular magnifier lens
   following the cursor + zoom 100%–400% + reset), `PassportEntryModal`
   (two-pane per the user's screenshots: drag & drop, Crop/Change/Reset
@@ -149,6 +261,11 @@ Agent panel → **SVP Registration** (Takamol-style list, newest first).
   outcome, **Manage** button per row, View Info admin "Mark completed"
   now takes a Confirmation ID input (server enforces it), OCR View
   shows the passport image in the zoom viewer.
+  `ManageRegistrationModal` now has an OTP box when the run is
+  `awaiting_otp` (6-digit input, Verify code, Open Yopmail inbox link,
+  Resend code) and handles the `needsOtp` / blocked responses from
+  `makeRegistration`; the idle note describes the real submit +
+  recaptcha stop.
   New lucide imports (Copy, Crop, FileImage, Hourglass, Loader2,
   RefreshCw, Repeat, ScanSearch, Upload, ZoomIn, ZoomOut) and the
   `registrationDetails` group in `client/src/fields.ts`. Helpers
@@ -186,7 +303,22 @@ Agent panel → **SVP Registration** (Takamol-style list, newest first).
   number, DOB, NID or phone from them appears in code, tests, reports
   or memory. All tests use clearly fake data (passport A00000000).
 
-## 5. OCR engine — ENABLED 2026-12-09 (user approved in plain words)
+## 5. OCR — Qiwa recognition first, tesseract fallback
+
+`extractPassportOcr` now tries **Qiwa's own passport recognition
+first** (`POST individual_labor_space/registrations/recognize_passport`
+— the same endpoint the real register page calls, no login or captcha
+needed, verified live 2026-12-09 on a synthetic image: HTTP 200 with
+passport, names, DOB, expiry, sex, country/nationality objects and
+`passport_image_hash`). Its fields are mapped into VEO's OCR shape
+(dates DD/MM/YYYY → ISO, sex male/female → Male/Female, nationality
+from the returned object's english_name); confidence is the share of
+core fields present, missing fields are listed as issues. Only if
+that call fails does it fall back to the local tesseract engine
+(below). The `passport_image_hash` from a successful recognition is
+stored and sent with the step-1 validate, exactly like the live site.
+
+### OCR engine — ENABLED 2026-12-09 (user approved in plain words)
 
 The user approved enabling tesseract.js on 2026-12-09 ("Ha, OCR engine
 enable koro"). `bun install` confirmed the package is installed
@@ -295,17 +427,67 @@ cache, fake data only) — **24/24 pass**:
   way, blank image honest — the `--external tesseract.js` build
   works end-to-end.
 
+### Wired submit-path verification (2026-12-09, after wiring)
+
+Test script `/tmp/reg-submit-test.ts` (throwaway SQLite DB, mock PACC
+server on port 3459 standing in for
+`svp-international-api.pacc.sa`, fake data only, VEO server on port
+3458) — **50/50 pass**:
+
+- `extractPassportOcr` uses Qiwa recognition: mock recognize returns
+  passport A00000000, FAKE/TESTER, DOB 1990-01-01, expiry 2035-01-01,
+  sex Male, nationality Bangladesh.
+- Recaptcha-required mode: `makeRegistration` → `blocked` with
+  Qiwa's recaptcha detail + the real register URL, no Confirmation ID
+  stored, status not completed; manual `recordRegistrationConfirmation`
+  from blocked still works (Qiwa-issued ID).
+- Recaptcha-off mode, full wired flow: `makeRegistration` →
+  `awaiting_otp` (`needsOtp: true`), `confirmation_id: MOCK-CONF-0001`
+  from the contact validate stored, run at step 4; mock recorded
+  `step=contact_info`, country_id 78, nationality_id 261,
+  `education_level=between_10_and_12` (SSC), password present (never
+  logged in plain), and **no `recaptcha_response` sent** (VEO never
+  invents one). Wrong OTP 000000 → `failed` ("Wrong or expired code");
+  reset → re-run lands at `awaiting_otp` again. Resend in required
+  mode → `blocked: true`, run stays `awaiting_otp`; resend in off
+  mode → ok. Right OTP 123456 → `success` with the create response's
+  Confirmation ID `MOCK-CONF-0002` (not invented), status completed;
+  final create called with `step=contact_confirmation`; Create
+  Takamol Entry ok; completed run refuses a second Make Registration.
+- Missing documents fail honestly: no passport doc → `failed`
+  ("passport document"); no picture doc → `failed` ("personal
+  photo").
+- Education mapping: "BSc Honours" → `bachelors_degree_or_more`
+  (verified from the mock's recorded payload).
+- Tesseract fallback (mock recognize forced to fail): local engine
+  runs, MRZ names/sex parse (FAKE/TESTER/Male), the misread passport
+  number is flagged via its check digit (never trusted), dates are
+  dropped, never faked — same honest behaviour as the 24/24 OCR
+  verification above.
+- List ordering + details Ready (previous-round regressions):
+  newest first, count 7 after 7 creates; complete payload with a
+  passport doc → Ready.
+- Real PACC API (empty/invalid payloads, nothing created): validate
+  with `step=passport_info` only → HTTP 422 recaptcha; resend_otp
+  `{}` → HTTP 422 recaptcha (PACC intermittently answers 529
+  "something went wrong" under rapid successive calls instead —
+  still an honest error, no code sent); create `{}` → HTTP 529.
+- `bun run typecheck` — clean (server + client).
+- `bun run build` — clean, bundle `main-13qy5tky.js` + theme.css.
+- Nothing booked, reserved, paid or registered for real. No live
+  site touched. No push made.
+
 ## 7. What remains
 
-1. **Live-browser check of the real register page** (parent agent):
-   confirm the registration endpoint + request body + captcha
-   requirement; then wire the guarded submit path in
-   `makeRegistration` (currently `QIWA_REGISTER_API = null`).
-2. **User approval to push**, then live check on Railway (fresh
+1. **User approval to push**, then live check on Railway (fresh
    accounts after the redeploy wipe; a Qiwa credential must be logged
-   in on Takamol Entry first for any end-to-end run).
-3. Suggested commit message for the push:
-   `Add Qiwa SVP registration automation: Passport Info modal with server OCR + zoom viewer, 7-step run board, honest blocked submit, Confirmation ID only from Qiwa; list newest first. Enable tesseract.js OCR engine (server-side, cached tessdata) + ISO country-code check on MRZ nationality`
+   in on Takamol Entry first for any end-to-end run). On the live
+   site, expect `makeRegistration` to stop as `blocked` at step 1
+   with Qiwa's recaptcha error — that is the honest, expected
+   behaviour until the operator solves the captcha on the real Qiwa
+   register page.
+2. Suggested commit message for the push:
+   `Wire real Qiwa registration submit into VEO: step-by-step validate, manual OTP + final create, Qiwa recognize_passport as primary OCR; honest reCAPTCHA block, Confirmation ID only from Qiwa`
 
 ## 8. Open threads carried from the list redesign
 

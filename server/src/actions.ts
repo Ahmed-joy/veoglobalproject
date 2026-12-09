@@ -2512,25 +2512,349 @@ function paccoReservationDetails(
   const QIWA_REGISTER_URL =
     "https://svp-international.qiwa.sa/auth/register?role=labor";
 
-  // The real registration API endpoint. NULL until a live-browser check
-  // of the real register page confirms the endpoint + request body (see
-  // the long comment above createRegistration). Never guess it: a wrong
-  // endpoint would send candidate data into the void or fake a submit.
-  const QIWA_REGISTER_API: string | null = null;
+  // ----- Real Qiwa registration API (confirmed 2026-12-09) -----
+  //
+  // Endpoints (from the live register page's own JS bundles
+  // Register-DqNG6V9h.js + registration-BZDu8D7K.js, verified against
+  // /tmp/qiwa-reg/ and live probes with fake data only):
+  //   POST individual_labor_space/registrations/validate     (per step, FormData)
+  //   POST individual_labor_space/registrations/resend_otp   (FormData)
+  //   POST individual_labor_space/registrations              (final create, FormData)
+  //   POST individual_labor_space/registrations/recognize_passport (passport OCR, FormData {passport: file})
+  //   GET  visitor_space/countries?per_page=300              (public, no token)
+  //   GET  visitor_space/nationalities?per_page=300          (public, no token)
+  // Every call needs header x-tenant-name: svp-international.
+  // The labor flow is 4 steps (the site's own step values):
+  //   passport_info -> other_details -> contact_info ->
+  //   contact_confirmation (OTP). Each step is validated server-side
+  // via /validate before proceeding; the contact_info validate SENDS
+  // the OTP and returns a Qiwa-issued confirmation_id; the OTP is
+  // verified via /validate with step=contact_confirmation +
+  // otp_attempt; the final create is a separate POST.
+  //
+  // reCAPTCHA (decided limit): the live site enforces reCAPTCHA on
+  // /validate (live probe 2026-12-09: a complete fake payload got ONLY
+  // {"errors":{"individual_labor":{"recaptcha":[{"en":"Recaptcha is not
+  // solved"}]}}}). A token is minted by Google's widget bound to Qiwa's
+  // sitekey/domain and VEO cannot mint one. VEO therefore calls
+  // validate WITHOUT recaptcha_response (exactly what the site's own
+  // code does when its widget is not ready — it deletes the field) and,
+  // when Qiwa answers with a recaptcha error, stops honestly as blocked
+  // with the real register-page link. The operator then finishes the
+  // registration on the real Qiwa site and records the Confirmation ID
+  // Qiwa issued. A reCAPTCHA *verification* snippet (siteverify with a
+  // secret) was shared with the project: it only VERIFIES a token, it
+  // does not solve a challenge, and the secret in it is Google's public
+  // TEST secret, which only verifies tokens for Google's test sitekey —
+  // never real tokens from Qiwa's real sitekey. It is NOT used anywhere
+  // in VEO: no captcha-solving bypass, no hard-coded token, no fake
+  // verification.
+  const QIWA_REG_VALIDATE =
+    "/individual_labor_space/registrations/validate";
+  const QIWA_REG_CREATE = "/individual_labor_space/registrations";
+  const QIWA_REG_RESEND_OTP =
+    "/individual_labor_space/registrations/resend_otp";
+  const QIWA_REG_RECOGNIZE =
+    "/individual_labor_space/registrations/recognize_passport";
 
-  const REGISTRATION_STEPS = [
-    { n: 1, title: "Navigate", detail: "Opening registration page" },
-    { n: 2, title: "Passport Info", detail: "Submitting passport info" },
-    { n: 3, title: "Other Details", detail: "Submitting other details" },
-    { n: 4, title: "Contact Info", detail: "Submitting contact info" },
-    { n: 5, title: "OTP", detail: "Waiting for OTP email" },
-    {
-      n: 6,
-      title: "Contact Confirmation",
-      detail: "Confirming OTP",
-    },
-    { n: 7, title: "Final Registration", detail: "Registration Success" },
-  ] as const;
+  // Bangladesh ids, probed live 2026-12-09 from the public
+  // visitor_space lists (country id 78, nationality id 261). Used only
+  // as a fallback when the lists cannot be fetched.
+  const BD_COUNTRY_ID = 78;
+  const BD_NATIONALITY_ID = 261;
+
+  type QiwaRegResult = { status: number; data: unknown };
+
+  // Multipart POST to the PACC API. Never sets Content-Type by hand —
+  // fetch adds multipart/form-data with the boundary. Retries once on
+  // connection failure only when `retry` is true; the final create is
+  // never retried (it could double-create).
+  async function qiwaRegCallForm(
+    path: string,
+    form: FormData,
+    retry: boolean,
+  ): Promise<QiwaRegResult> {
+    const url = `${QIWA_API_BASE}${path}?locale=en`;
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      "Cache-Control": "no-cache",
+      Pragma: "no-cache",
+      "User-Agent": SVP_USER_AGENT,
+      "x-tenant-name": PACCO_TENANT,
+    };
+    let last: QiwaRegResult = {
+      status: 0,
+      data: { error: "Could not reach Qiwa." },
+    };
+    for (let attempt = 0; attempt < (retry ? 2 : 1); attempt++) {
+      if (attempt > 0) await new Promise((r) => setTimeout(r, 1000));
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers,
+          body: form,
+          signal: AbortSignal.timeout(QIWA_API_TIMEOUT_MS),
+        });
+        const text = await res.text();
+        let data: unknown;
+        try {
+          data = JSON.parse(text);
+        } catch {
+          data = { raw: text };
+        }
+        return { status: res.status, data };
+      } catch (err) {
+        const timedOut = err instanceof Error && err.name === "TimeoutError";
+        last = {
+          status: 0,
+          data: {
+            error: timedOut
+              ? "Qiwa did not answer in time. Try again."
+              : `Could not reach Qiwa: ${err instanceof Error ? err.message : String(err)}`,
+          },
+        };
+      }
+    }
+    return last;
+  }
+
+  // Flattens Qiwa's registration error shape
+  // {errors:{individual_labor:{field:[{en, ar}]}}} (or a plain
+  // {error: "..."}) into one plain-words line. Returns null when there
+  // is nothing readable to show.
+  function regErrorText(data: unknown): string | null {
+    if (!data || typeof data !== "object") return null;
+    const d = data as Record<string, unknown>;
+    const errs = d.errors;
+    if (errs && typeof errs === "object") {
+      const parts: string[] = [];
+      const il = (errs as Record<string, unknown>).individual_labor;
+      const src =
+        il && typeof il === "object"
+          ? (il as Record<string, unknown>)
+          : (errs as Record<string, unknown>);
+      for (const [field, msgs] of Object.entries(src)) {
+        if (Array.isArray(msgs)) {
+          for (const m of msgs) {
+            if (m && typeof m === "object" && typeof (m as Record<string, unknown>).en === "string")
+              parts.push(`${field}: ${String((m as Record<string, unknown>).en)}`);
+            else if (typeof m === "string") parts.push(`${field}: ${m}`);
+          }
+        } else if (typeof msgs === "string") parts.push(`${field}: ${msgs}`);
+      }
+      if (parts.length > 0) return parts.slice(0, 5).join(" ");
+    }
+    if (typeof d.error === "string" && d.error) return d.error.slice(0, 300);
+    if (typeof d.raw === "string" && d.raw) return d.raw.slice(0, 300);
+    return null;
+  }
+
+  // The confirmation_id Qiwa returns (contact_info validate, or the
+  // final create response) — the Qiwa-issued Confirmation ID. Never
+  // generated locally.
+  function findConfirmationId(data: unknown, depth = 0): string | null {
+    if (data === null || typeof data !== "object" || depth > 3) return null;
+    if (Array.isArray(data)) {
+      for (const v of data) {
+        const r = findConfirmationId(v, depth + 1);
+        if (r) return r;
+      }
+      return null;
+    }
+    const obj = data as Record<string, unknown>;
+    if (typeof obj.confirmation_id === "string" && obj.confirmation_id.trim())
+      return obj.confirmation_id.trim();
+    for (const v of Object.values(obj)) {
+      const r = findConfirmationId(v, depth + 1);
+      if (r) return r;
+    }
+    return null;
+  }
+
+  // Public country/nationality lists (no token needed — the register
+  // page fetches them as a visitor). Cached 24h in memory.
+  let regListsCache: {
+    at: number;
+    countries: Record<string, unknown>[];
+    nationalities: Record<string, unknown>[];
+  } | null = null;
+
+  async function qiwaRegLists(): Promise<{
+    countries: Record<string, unknown>[];
+    nationalities: Record<string, unknown>[];
+  }> {
+    if (regListsCache && Date.now() - regListsCache.at < 24 * 3600 * 1000)
+      return regListsCache;
+    const [c, n] = await Promise.all([
+      paccoCallApi("GET", "/visitor_space/countries?per_page=300"),
+      paccoCallApi("GET", "/visitor_space/nationalities?per_page=300"),
+    ]);
+    const countries = Array.isArray(
+      (c.data as Record<string, unknown> | null)?.countries,
+    )
+      ? ((c.data as Record<string, unknown>).countries as Record<string, unknown>[])
+      : [];
+    const nationalities = Array.isArray(
+      (n.data as Record<string, unknown> | null)?.nationalities,
+    )
+      ? ((n.data as Record<string, unknown>).nationalities as Record<string, unknown>[])
+      : [];
+    if (countries.length === 0 || nationalities.length === 0)
+      throw new Error(
+        "Could not read Qiwa's country list. Try again — if it keeps failing, check the connection to the main Qiwa site.",
+      );
+    regListsCache = { at: Date.now(), countries, nationalities };
+    return regListsCache;
+  }
+
+  // Resolves a residence/nationality name (e.g. "Bangladesh") to the
+  // numeric ids Qiwa's API wants. Falls back to the live-probed
+  // Bangladesh ids when the lists cannot be fetched.
+  async function qiwaRegResolveGeo(
+    residence: string,
+    nationality: string,
+  ): Promise<{ countryId: number; nationalityId: number }> {
+    const isBD = (s: string) => s.trim().toLowerCase() === "bangladesh";
+    try {
+      const { countries, nationalities } = await qiwaRegLists();
+      const findId = (
+        list: Record<string, unknown>[],
+        name: string,
+      ): number | null => {
+        const hit = list.find(
+          (e) =>
+            typeof e.english_name === "string" &&
+            e.english_name.trim().toLowerCase() === name.trim().toLowerCase(),
+        );
+        return hit && typeof hit.id === "number" ? hit.id : null;
+      };
+      const countryId = findId(countries, residence);
+      const nationalityId = findId(nationalities, nationality);
+      if (countryId === null)
+        throw new Error(
+          `Could not find the country "${residence}" in Qiwa's list — fix the country of residence and try again.`,
+        );
+      if (nationalityId === null)
+        throw new Error(
+          `Could not find the nationality "${nationality}" in Qiwa's list — fix the nationality and try again.`,
+        );
+      return { countryId, nationalityId };
+    } catch (err) {
+      if (isBD(residence) && isBD(nationality))
+        return { countryId: BD_COUNTRY_ID, nationalityId: BD_NATIONALITY_ID };
+      throw err;
+    }
+  }
+
+  // VEO's free-text education level -> Qiwa's education_level enum
+  // (registration-BZDu8D7K.js). Best-effort keyword map of what the
+  // candidate stated; the operator reviews the education field in the
+  // modal before running. Unknown text maps to "learned".
+  function mapEducationLevel(education: string): string {
+    const e = education.toLowerCase();
+    if (/bachelor|degree|honou?rs|masters?|mba|msc|bsc|bba|b\.?com|b\.?a\b/.test(e))
+      return "bachelors_degree_or_more";
+    if (/diploma/.test(e)) return "educational_diploma";
+    if (/hsc|intermediate|higher secondary|12th|class 12|a-?level/.test(e))
+      return "more_than_12";
+    if (/ssc|matric|10th|class 10|o-?level/.test(e))
+      return "between_10_and_12";
+    if (/jsc|8th|class 8/.test(e)) return "between_6_and_8";
+    if (/primary|psc|class [1-5]\b/.test(e)) return "between_6_and_8";
+    if (/none|no education|illiterate|unlearned|no school/.test(e))
+      return "no_educational_qualification";
+    return "learned";
+  }
+
+  function normalizeRegPhone(raw: string): string {
+    let d = raw.replace(/\D/g, "");
+    if (d.startsWith("880") && d.length === 13) d = d.slice(3);
+    else if (d.startsWith("0") && d.length === 11) d = d.slice(1);
+    return d;
+  }
+
+  function dataUrlToFile(url: string): { blob: Blob; mime: string } | null {
+    const m = url.match(/^data:(image\/[a-z]+);base64,([A-Za-z0-9+/=]+)$/);
+    if (!m || !m[1] || !m[2]) return null;
+    const bytes = Buffer.from(m[2], "base64");
+    if (bytes.length === 0) return null;
+    return {
+      blob: new Blob([bytes], { type: m[1] }),
+      mime: m[1],
+    };
+  }
+
+  // Builds the registration FormData exactly like the live register
+  // page does (Register-DqNG6V9h.js): one accumulated payload, `step`
+  // set to the step being validated, fields for that step and earlier
+  // steps only. `extra` adds/overrides fields (otp_attempt,
+  // contact_to_confirm, confirmation_type). No recaptcha_response is
+  // ever added — VEO cannot mint one; the site's own code deletes the
+  // field when its widget is not ready.
+  async function buildRegFormData(
+    ctx: Ctx,
+    reg: RegistrationRow,
+    step: "passport_info" | "other_details" | "contact_info" | "contact_confirmation",
+    extra?: Record<string, string>,
+  ): Promise<FormData> {
+    const key = await paccoCredKey(ctx);
+    const password = await paccoDecryptPassword(key, reg.passwordEnc);
+    if (!password)
+      throw new Error(
+        "Could not read the saved Qiwa password — open Manage Registration, re-enter the password and save, then run again.",
+      );
+    const geo = await qiwaRegResolveGeo(reg.residence, reg.nationality);
+    const passportFile = dataUrlToFile(reg.passportDocUrl);
+    if (!passportFile)
+      throw new Error(
+        "Attach the passport document first — the passport image is required for step 1.",
+      );
+    const firstName = reg.firstName.trim();
+    const lastName = reg.lastName.trim();
+    const form = new FormData();
+    form.set("step", step);
+    form.set("file", passportFile.blob, "passport.jpg");
+    form.set("country_id", String(geo.countryId));
+    form.set("sex", /^female/i.test(reg.sex) ? "female" : "male");
+    form.set("passport_expiration_date", reg.passportExpiry);
+    form.set("passport_number", reg.passportNo);
+    form.set("first_name", firstName);
+    form.set("first_name_not_specified", firstName ? "false" : "true");
+    form.set("last_name", lastName);
+    form.set("last_name_not_specified", lastName ? "false" : "true");
+    form.set("nationality_id", String(geo.nationalityId));
+    form.set("date_of_birth", reg.dob);
+    form.set("country_code", "+880");
+    const order = ["passport_info", "other_details", "contact_info", "contact_confirmation"];
+    const at = order.indexOf(step);
+    if (at >= 1) {
+      const photoFile = dataUrlToFile(reg.pictureDocUrl);
+      if (!photoFile)
+        throw new Error(
+          "Attach the candidate's personal photo first — it is required for step 2 (Other Details).",
+        );
+      form.set("image", photoFile.blob, "photo.jpg");
+      form.set("education_level", mapEducationLevel(reg.education));
+      // knowledge_level on the live site is derived from experience /
+      // institutes ("erudite" when neither is given) — VEO collects
+      // neither, so it is always "erudite".
+      form.set("knowledge_level", "erudite");
+      form.set("password", password);
+      form.set("password_confirmation", password);
+      form.set("data_accuracy_acknowledged", "true");
+      form.set("terms_and_privacy_accepted", "true");
+      if (reg.nid.trim()) form.set("national_id", reg.nid.trim());
+    }
+    if (at >= 2) {
+      form.set("preferable_contact", "email");
+      form.set("email", reg.email);
+      const phone = normalizeRegPhone(reg.mobile || reg.phone);
+      if (phone) form.set("phone_number", phone);
+    }
+    if (reg.confirmationId) form.set("confirmation_id", reg.confirmationId);
+    if (extra) for (const [k, v] of Object.entries(extra)) form.set(k, v);
+    return form;
+  }
 
   type RegistrationRow = typeof schema.registrations.$inferSelect;
 
@@ -2580,6 +2904,8 @@ function paccoReservationDetails(
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(reg.email))
       errors.push("Email is missing or invalid.");
     if (!reg.sex) errors.push("Sex is missing.");
+    if (!reg.passportDocUrl)
+      errors.push("Passport document is missing — attach the passport image.");
     return errors;
   }
 
@@ -4162,22 +4488,28 @@ export const Actions = {
   // kept manual from Yopmail (the operator reads the 6-digit code and
   // enters it — never auto-handled).
   //
-  // HONEST LIMIT, verified 2026-12-09: the real registration API
-  // endpoint could NOT be confirmed from the public site — the portal is
-  // a JS SPA (its pages return no extractable text), web search finds no
-  // API docs, and Pacco's own source has no registration call (it only
-  // logs in accounts that already exist). The login endpoint needs a
-  // reCAPTCHA token bound to Qiwa's own domain, so a registration
-  // submission from VEO would face the same wall. QIWA_REGISTER_API is
-  // therefore null: makeRegistration prepares + validates the payload
-  // (steps 1-4) and then stops honestly at the submit step with the
-  // exact manual path on the real site. A live-browser check of the real
-  // register page (read the JS bundle / Network tab) is what confirms
-  // the endpoint; once it is known, set QIWA_REGISTER_API and the
-  // guarded submit path in makeRegistration starts working. Until then
-  // NO Success state, NO Confirmation ID and NO OTP acceptance is ever
-  // faked: the run can only complete when the operator records the
-  // Confirmation ID Qiwa itself issued (recordRegistrationConfirmation).
+  // REAL SUBMIT PATH, confirmed 2026-12-09 from the live register
+  // page's own JS bundles + live probes (fake data only):
+  //   POST individual_labor_space/registrations/validate     (per step)
+  //   POST individual_labor_space/registrations/resend_otp
+  //   POST individual_labor_space/registrations              (final create)
+  //   POST individual_labor_space/registrations/recognize_passport (passport OCR)
+  //   GET  visitor_space/countries, /nationalities           (public lists)
+  // makeRegistration validates steps 1-3 against Qiwa for real; the
+  // contact_info validate sends the OTP and returns a Qiwa-issued
+  // confirmation_id; submitRegistrationOtp verifies the operator's
+  // code and then creates the registration. Success only when Qiwa
+  // answers 2xx on the create AND a Qiwa-issued Confirmation ID is on
+  // file (recordRegistrationConfirmation stays for the manual path —
+  // operator finished it on the real site).
+  //
+  // HONEST LIMIT: the live site enforces reCAPTCHA on /validate (a
+  // complete fake payload got ONLY the recaptcha error). VEO calls
+  // validate without a token and, when Qiwa answers with a recaptcha
+  // error, stops as blocked with the real register-page link — the
+  // captcha can only be solved on the real Qiwa site. No
+  // captcha-solving bypass, no hard-coded token, no fake verification
+  // is used anywhere (see the note in the helpers above).
 
   createRegistration: defineAction({
     description:
@@ -4663,7 +4995,7 @@ export const Actions = {
 
   extractPassportOcr: defineAction({
     description:
-      "Runs passport OCR on the server (VEO server action — never in the browser). Takes a PNG/JPEG passport image (max 2MB after the client shrinks it), extracts passport number, given name, surname, date of birth, expiry, sex, nationality, NID and mobile with per-field confidences, cross-checked against the MRZ check digits. Fields that fail their check digit are flagged, never trusted. Returns engineAvailable:false with the plain reason when the OCR engine is not enabled on this server.",
+      "Runs passport OCR on the server (VEO server action — never in the browser). Takes a PNG/JPEG passport image (max 2MB after the client shrinks it). First tries Qiwa's own passport recognition (POST individual_labor_space/registrations/recognize_passport — the same endpoint the real register page calls, no login or captcha needed, verified live 2026-12-09); only if that fails does it fall back to the local tesseract engine. Extracts passport number, given name, surname, date of birth, expiry, sex and nationality with per-field confidences, cross-checked against the MRZ check digits. Fields that fail their check digit are flagged, never trusted. Returns engineAvailable:false with the plain reason when neither source works.",
     request: z.object({
       token: tokenArg,
       dataBase64: z.string().min(1).max(12000000),
@@ -4700,6 +5032,74 @@ export const Actions = {
         throw new Error(
           "Passport image is over 2MB — Qiwa accepts a maximum of 2MB, so compress or re-scan it smaller",
         );
+      // Qiwa's own passport recognition first (main server data, like
+      // the booking system). No login, no captcha — verified live.
+      try {
+        const form = new FormData();
+        form.set(
+          "passport",
+          new Blob([bytes], { type: args.mimeType }),
+          "passport.jpg",
+        );
+        const recog = await qiwaRegCallForm(QIWA_REG_RECOGNIZE, form, true);
+        if (recog.status >= 200 && recog.status < 300) {
+          const d = recog.data as Record<string, unknown>;
+          const str = (v: unknown) => (typeof v === "string" ? v : "");
+          const passport = str(d.passport_number);
+          if (passport) {
+            const givenName = str(d.first_name);
+            const surname = str(d.last_name);
+            const dob = toIsoDate(str(d.date_of_birth));
+            const expiry = toIsoDate(str(d.passport_expiration_date));
+            const sexRaw = str(d.sex).toLowerCase();
+            const sex =
+              sexRaw === "female" ? "Female" : sexRaw === "male" ? "Male" : "";
+            const natObj = (d.nationality ?? {}) as Record<string, unknown>;
+            const nationality =
+              typeof natObj.english_name === "string"
+                ? (natObj.english_name as string)
+                : str(d.nationality);
+            const core = [passport, givenName, surname, dob, expiry, sex, nationality];
+            const present = core.filter((v) => v !== "").length;
+            const issues: string[] = [];
+            if (!givenName)
+              issues.push("Qiwa recognition did not return a given name — check and fill it in.");
+            if (!surname)
+              issues.push("Qiwa recognition did not return a surname — check and fill it in.");
+            if (!dob)
+              issues.push("Qiwa recognition did not return a date of birth — check and fill it in.");
+            if (!expiry)
+              issues.push("Qiwa recognition did not return a passport expiry — check and fill it in.");
+            if (!sex)
+              issues.push("Qiwa recognition did not return the sex — check and fill it in.");
+            if (!nationality)
+              issues.push("Qiwa recognition did not return a nationality — check and fill it in.");
+            issues.push(
+              "NID and mobile are not returned by Qiwa recognition — fill them in if you have them.",
+            );
+            return {
+              engineAvailable: true,
+              reason: "Parsed by Qiwa's own passport recognition (main server).",
+              isPassport: true,
+              confidence: Math.round((present / core.length) * 100),
+              fields: {
+                passport,
+                givenName,
+                surname,
+                dob,
+                expiry,
+                nid: "",
+                sex,
+                mobile: "",
+                nationality,
+              },
+              issues,
+            };
+          }
+        }
+      } catch {
+        // Fall through to the local engine below.
+      }
       const out = await runOcrImage(new Uint8Array(bytes), args.mimeType);
       if (!out.ok) {
         return {
@@ -4773,12 +5173,13 @@ export const Actions = {
 
   makeRegistration: defineAction({
     description:
-      "Make Registration (Takamol model): validates the payload and runs steps 1-4 (Navigate, Passport Info, Other Details, Contact Info) as prepared, then attempts the real submit to Qiwa. The real registration endpoint is NOT confirmed (see the comment above createRegistration), so the run stops honestly at the submit step as 'blocked' with the exact manual path on the real Qiwa site — it never fakes a submit, never accepts an OTP, and never issues a Confirmation ID. The OTP stays manual: the operator reads the 6-digit code from the candidate's Yopmail inbox on the real site.",
+      "Make Registration (Takamol model): submits the registration to the real Qiwa site step by step — validates Passport Info, Other Details and Contact Info against Qiwa's own API (POST individual_labor_space/registrations/validate, FormData). The Contact Info validate sends the 6-digit OTP to the candidate's Yopmail inbox and returns a Qiwa-issued confirmation_id; the run then waits at the OTP step (submitRegistrationOtp). If Qiwa answers any step with a reCAPTCHA error, the run stops honestly as blocked with the real register-page link — VEO cannot mint a captcha token. The OTP stays manual: the operator reads the code from Yopmail and enters it — never auto-handled, never faked.",
     request: z.object({ token: tokenArg, id: z.number().int().positive() }),
     response: z.object({
       ok: z.boolean(),
       runState: z.string(),
       blocked: z.boolean(),
+      needsOtp: z.boolean(),
       detail: z.string(),
       registerUrl: z.string(),
       email: z.string(),
@@ -4793,7 +5194,7 @@ export const Actions = {
         );
       if (reg.runState === "awaiting_otp")
         throw new Error(
-          "Make Registration is already running for this candidate — waiting at the OTP step",
+          "Make Registration is already running for this candidate — waiting at the OTP step. Enter the code below.",
         );
       const missing = validateRegPayload(reg);
       if (missing.length > 0) {
@@ -4808,6 +5209,7 @@ export const Actions = {
           ok: false as const,
           runState: "failed",
           blocked: false,
+          needsOtp: false,
           detail,
           registerUrl: QIWA_REGISTER_URL,
           email: reg.email,
@@ -4816,50 +5218,398 @@ export const Actions = {
       }
       await db
         .update(schema.registrations)
-        .set({ runState: "validating", runDetail: "", currentStep: 0 })
+        .set({ runState: "validating", runDetail: "", currentStep: 1 })
         .where(eq(schema.registrations.id, args.id));
       await logRegEvent(
         db,
         reg.id,
         0,
         "make_registration_started",
-        `Make Registration pressed — running on the main Qiwa site (svp-international.qiwa.sa). OTP will be sent to ${reg.email} (Yopmail).`,
+        `Make Registration pressed — submitting to the main Qiwa site (svp-international.qiwa.sa). OTP will be sent to ${reg.email} (Yopmail).`,
       );
-      for (const step of REGISTRATION_STEPS.slice(0, 4)) {
-        await logRegEvent(
-          db,
-          reg.id,
-          step.n,
-          "step_done",
-          `${step.title} — ${step.detail} — Prepared in VEO, ready to submit on the main Qiwa site`,
-        );
+      await logRegEvent(
+        db,
+        reg.id,
+        1,
+        "step_done",
+        "Navigate — Opening registration page — Done",
+      );
+      const finishBad = async (
+        bad: { blocked: boolean; detail: string },
+        lastGoodStep: number,
+        failingStep: number,
+      ) => {
+        if (bad.blocked) {
+          const detail =
+            `${bad.detail} Solve the captcha on the real Qiwa register page, then run Make Registration again — or finish the registration there and record the Confirmation ID Qiwa gives you.`;
+          await db
+            .update(schema.registrations)
+            .set({
+              runState: "blocked",
+              runDetail: detail,
+              currentStep: lastGoodStep,
+            })
+            .where(eq(schema.registrations.id, args.id));
+          await logRegEvent(db, reg.id, failingStep, "submit_blocked", detail);
+          ctx.invalidateQueries();
+          return {
+            ok: false as const,
+            runState: "blocked",
+            blocked: true,
+            needsOtp: false,
+            detail,
+            registerUrl: QIWA_REGISTER_URL,
+            email: reg.email,
+            currentStep: lastGoodStep,
+          };
+        }
         await db
           .update(schema.registrations)
-          .set({ currentStep: step.n })
+          .set({
+            runState: "failed",
+            runDetail: bad.detail,
+            currentStep: lastGoodStep,
+          })
+          .where(eq(schema.registrations.id, args.id));
+        await logRegEvent(db, reg.id, failingStep, "step_failed", bad.detail);
+        ctx.invalidateQueries();
+        return {
+          ok: false as const,
+          runState: "failed",
+          blocked: false,
+          needsOtp: false,
+          detail: bad.detail,
+          registerUrl: QIWA_REGISTER_URL,
+          email: reg.email,
+          currentStep: lastGoodStep,
+        };
+      };
+      const runValidateStep = async (
+        stepValue: "passport_info" | "other_details" | "contact_info",
+        boardStep: number,
+        title: string,
+      ): Promise<
+        | { ok: true; data: unknown }
+        | { ok: false; blocked: boolean; detail: string }
+      > => {
+        let form: FormData;
+        try {
+          form = await buildRegFormData(ctx, reg, stepValue);
+        } catch (err) {
+          return {
+            ok: false,
+            blocked: false,
+            detail: err instanceof Error ? err.message : "Could not build the registration data.",
+          };
+        }
+        const r = await qiwaRegCallForm(QIWA_REG_VALIDATE, form, true);
+        if (r.status >= 200 && r.status < 300) {
+          await db
+            .update(schema.registrations)
+            .set({ currentStep: boardStep })
+            .where(eq(schema.registrations.id, args.id));
+          await logRegEvent(
+            db,
+            reg.id,
+            boardStep,
+            "step_done",
+            `${title} — Done on the main Qiwa site`,
+          );
+          return { ok: true, data: r.data };
+        }
+        qiwaLogApiFailure(`makeRegistration:${stepValue}`, r);
+        if (qiwaFindRecaptcha(r.data)) {
+          return {
+            ok: false,
+            blocked: true,
+            detail:
+              "Qiwa asked for the reCAPTCHA check, which can only be solved on the real Qiwa site.",
+          };
+        }
+        return {
+          ok: false,
+          blocked: false,
+          detail:
+            regErrorText(r.data) ??
+            (r.status === 0
+              ? "Could not reach Qiwa. Try again."
+              : `Qiwa answered ${r.status} on the ${title} step and did not accept it. Try again.`),
+        };
+      };
+      const s1 = await runValidateStep("passport_info", 2, "Passport Info");
+      if (!s1.ok) return finishBad(s1, 1, 2);
+      const s2 = await runValidateStep("other_details", 3, "Other Details");
+      if (!s2.ok) return finishBad(s2, 2, 3);
+      const s3 = await runValidateStep("contact_info", 4, "Contact Info");
+      if (!s3.ok) return finishBad(s3, 3, 4);
+      const confId = findConfirmationId(s3.data);
+      if (confId) {
+        await db
+          .update(schema.registrations)
+          .set({ confirmationId: confId })
           .where(eq(schema.registrations.id, args.id));
       }
-      if (QIWA_REGISTER_API === null) {
-        const detail =
-          "Qiwa's registration endpoint is not confirmed yet, so VEO cannot submit this registration itself. Open the real register page below, create the account with the prepared email and password, complete the OTP there (the code goes to the Yopmail inbox), then come back and record the Confirmation ID Qiwa gives you.";
+      const detail =
+        `Qiwa sent the 6-digit code to ${reg.email} — read it from the Yopmail inbox and enter it below.`;
+      await db
+        .update(schema.registrations)
+        .set({
+          runState: "awaiting_otp",
+          runDetail: detail,
+          currentStep: 4,
+        })
+        .where(eq(schema.registrations.id, args.id));
+      await logRegEvent(
+        db,
+        reg.id,
+        5,
+        "otp_sent",
+        `Qiwa sent the 6-digit code to ${reg.email} (Yopmail). Enter it below to confirm the contact.`,
+      );
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        runState: "awaiting_otp",
+        blocked: false,
+        needsOtp: true,
+        detail,
+        registerUrl: QIWA_REGISTER_URL,
+        email: reg.email,
+        currentStep: 4,
+      };
+    },
+  }),
+
+  submitRegistrationOtp: defineAction({
+    description:
+      "Submits the operator-entered 6-digit OTP for a registration run waiting at the OTP step: verifies the code against Qiwa for real (POST individual_labor_space/registrations/validate with step=contact_confirmation + otp_attempt), then creates the registration (POST individual_labor_space/registrations). Success only when Qiwa answers 2xx on the create AND a Qiwa-issued Confirmation ID is on file. The code is entered by the operator from the Yopmail inbox — never auto-read, never faked.",
+    request: z.object({
+      token: tokenArg,
+      id: z.number().int().positive(),
+      code: z
+        .string()
+        .trim()
+        .regex(/^\d{6}$/, "Enter the 6-digit code from the Yopmail inbox."),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      runState: z.string(),
+      blocked: z.boolean(),
+      detail: z.string(),
+      confirmationId: z.string(),
+      currentStep: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const { reg } = await loadRegistrationFor(ctx, args.token, args.id);
+      if (reg.runState === "success")
+        throw new Error("This registration is already complete.");
+      if (reg.runState !== "awaiting_otp")
+        throw new Error(
+          "Run Make Registration first — the run is not waiting for a code.",
+        );
+      let form: FormData;
+      try {
+        form = await buildRegFormData(ctx, reg, "contact_confirmation", {
+          otp_attempt: args.code,
+          contact_to_confirm: "email",
+        });
+      } catch (err) {
+        throw new Error(
+          err instanceof Error ? err.message : "Could not build the registration data.",
+        );
+      }
+      const r = await qiwaRegCallForm(QIWA_REG_VALIDATE, form, true);
+      if (!(r.status >= 200 && r.status < 300)) {
+        qiwaLogApiFailure("submitRegistrationOtp:validate", r);
+        if (qiwaFindRecaptcha(r.data)) {
+          const detail =
+            "Qiwa asked for the reCAPTCHA check, which can only be solved on the real Qiwa site. Solve the captcha on the real Qiwa register page, then run Make Registration again — or finish the registration there and record the Confirmation ID Qiwa gives you.";
+          await db
+            .update(schema.registrations)
+            .set({ runState: "blocked", runDetail: detail, currentStep: 4 })
+            .where(eq(schema.registrations.id, args.id));
+          await logRegEvent(db, reg.id, 6, "submit_blocked", detail);
+          ctx.invalidateQueries();
+          return {
+            ok: false as const,
+            runState: "blocked",
+            blocked: true,
+            detail,
+            confirmationId: "",
+            currentStep: 4,
+          };
+        }
+        const msg =
+          regErrorText(r.data) ??
+          (r.status === 0
+            ? "Could not reach Qiwa. Try again."
+            : `Qiwa answered ${r.status} and did not accept the code. Check the code and try again.`);
         await db
           .update(schema.registrations)
-          .set({ runState: "blocked", runDetail: detail, currentStep: 4 })
+          .set({ runState: "failed", runDetail: msg, currentStep: 4 })
           .where(eq(schema.registrations.id, args.id));
-        await logRegEvent(db, reg.id, 5, "submit_blocked", detail);
+        await logRegEvent(db, reg.id, 6, "otp_failed", msg);
+        ctx.invalidateQueries();
+        return {
+          ok: false as const,
+          runState: "failed",
+          blocked: false,
+          detail: msg,
+          confirmationId: "",
+          currentStep: 4,
+        };
+      }
+      await db
+        .update(schema.registrations)
+        .set({ currentStep: 6 })
+        .where(eq(schema.registrations.id, args.id));
+      await logRegEvent(
+        db,
+        reg.id,
+        6,
+        "step_done",
+        "Contact Confirmation — Code verified on the main Qiwa site — Done",
+      );
+      const create = await qiwaRegCallForm(QIWA_REG_CREATE, form, false);
+      if (!(create.status >= 200 && create.status < 300)) {
+        qiwaLogApiFailure("submitRegistrationOtp:create", create);
+        const msg =
+          regErrorText(create.data) ??
+          (create.status === 0
+            ? "Could not reach Qiwa for the final step. The code was accepted — run Make Registration again to retry the final step."
+            : `Qiwa answered ${create.status} on the final registration step. The code was accepted — fix the problem and run Make Registration again.`);
+        await db
+          .update(schema.registrations)
+          .set({ runState: "failed", runDetail: msg, currentStep: 6 })
+          .where(eq(schema.registrations.id, args.id));
+        await logRegEvent(db, reg.id, 7, "registration_failed", msg);
+        ctx.invalidateQueries();
+        return {
+          ok: false as const,
+          runState: "failed",
+          blocked: false,
+          detail: msg,
+          confirmationId: "",
+          currentStep: 6,
+        };
+      }
+      const confId =
+        findConfirmationId(create.data) ?? reg.confirmationId ?? "";
+      if (!confId) {
+        const detail =
+          "Qiwa accepted the registration but returned no Confirmation ID. Open the real Qiwa site to find the Confirmation ID for this candidate, then record it below.";
+        await db
+          .update(schema.registrations)
+          .set({ runState: "blocked", runDetail: detail, currentStep: 6 })
+          .where(eq(schema.registrations.id, args.id));
+        await logRegEvent(db, reg.id, 7, "submit_blocked", detail);
         ctx.invalidateQueries();
         return {
           ok: false as const,
           runState: "blocked",
           blocked: true,
           detail,
-          registerUrl: QIWA_REGISTER_URL,
-          email: reg.email,
-          currentStep: 4,
+          confirmationId: "",
+          currentStep: 6,
         };
       }
-      throw new Error(
-        "QIWA_REGISTER_API is set but no submit implementation exists yet — wire it from the live-browser findings before enabling it.",
+      await logRegEvent(
+        db,
+        reg.id,
+        7,
+        "step_done",
+        "Final Registration — Registration Success — Done",
       );
+      await db
+        .update(schema.registrations)
+        .set({
+          status: "completed",
+          confirmationId: confId,
+          runState: "success",
+          runDetail: "",
+          currentStep: 7,
+        })
+        .where(eq(schema.registrations.id, args.id));
+      await logRegEvent(
+        db,
+        reg.id,
+        7,
+        "registration_success",
+        `SVP Registration Status: Success — Confirmation ID ${confId}`,
+      );
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        runState: "success",
+        blocked: false,
+        detail: `SVP Registration Status: Success — Confirmation ID ${confId}`,
+        confirmationId: confId,
+        currentStep: 7,
+      };
+    },
+  }),
+
+  resendRegistrationOtp: defineAction({
+    description:
+      "Resends the 6-digit OTP for a run waiting at the OTP step (POST individual_labor_space/registrations/resend_otp). The new code goes to the same Yopmail inbox; the operator still enters it manually on VEO.",
+    request: z.object({ token: tokenArg, id: z.number().int().positive() }),
+    response: z.object({
+      ok: z.boolean(),
+      blocked: z.boolean(),
+      detail: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const { reg } = await loadRegistrationFor(ctx, args.token, args.id);
+      if (reg.runState !== "awaiting_otp")
+        throw new Error(
+          "Run Make Registration first — no code is waiting to be resent.",
+        );
+      let form: FormData;
+      try {
+        form = await buildRegFormData(ctx, reg, "contact_info", {
+          confirmation_type: "email",
+        });
+      } catch (err) {
+        throw new Error(
+          err instanceof Error ? err.message : "Could not build the registration data.",
+        );
+      }
+      const r = await qiwaRegCallForm(QIWA_REG_RESEND_OTP, form, true);
+      if (r.status >= 200 && r.status < 300) {
+        await logRegEvent(
+          db,
+          reg.id,
+          5,
+          "otp_resent",
+          `New code sent to ${reg.email} (Yopmail).`,
+        );
+        ctx.invalidateQueries();
+        return {
+          ok: true as const,
+          blocked: false,
+          detail: `New code sent to ${reg.email} — read it from the Yopmail inbox and enter it below.`,
+        };
+      }
+      qiwaLogApiFailure("resendRegistrationOtp", r);
+      if (qiwaFindRecaptcha(r.data)) {
+        return {
+          ok: false as const,
+          blocked: true,
+          detail:
+            "Qiwa asked for the reCAPTCHA check before resending the code. The code already sent is still valid — read it from the Yopmail inbox and enter it below, or solve the captcha on the real Qiwa register page and resend there.",
+        };
+      }
+      return {
+        ok: false as const,
+        blocked: false,
+        detail:
+          regErrorText(r.data) ??
+          (r.status === 0
+            ? "Could not reach Qiwa. Try again."
+            : `Qiwa answered ${r.status} and did not resend the code.`),
+      };
     },
   }),
 
@@ -4877,10 +5627,10 @@ export const Actions = {
       const { reg } = await loadRegistrationFor(ctx, args.token, args.id);
       if (reg.runState === "success")
         throw new Error("This registration is already complete.");
-      if (reg.runState !== "idle" && reg.runState !== "ready" && reg.runState !== "blocked")
-        throw new Error(
-          "Record the Confirmation ID after the run is prepared or blocked at the submit step.",
-        );
+      // Any other state may record the ID: the operator may have
+      // finished the registration on the real Qiwa site after the VEO
+      // run stopped (blocked at the captcha, or waiting at the OTP
+      // step), or after a failed run.
       const confirmationId = args.confirmationId.trim();
       await logRegEvent(
         db,

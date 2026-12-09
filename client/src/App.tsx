@@ -4118,6 +4118,7 @@ function ManageRegistrationModal({
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [confirmationId, setConfirmationId] = useState("");
+  const [otpCode, setOtpCode] = useState("");
   const [copied, setCopied] = useState("");
   const docFileRef = useRef<HTMLInputElement | null>(null);
   const [docKind, setDocKind] = useState<"passport" | "picture">("passport");
@@ -4186,10 +4187,39 @@ function ManageRegistrationModal({
     onSuccess: (res) => {
       if (res.blocked) {
         setError(null);
-        setOk("Run prepared — now finish it on the real Qiwa site below.");
+        setOk("Run stopped at the reCAPTCHA check — finish it on the real Qiwa site below.");
+      } else if (res.needsOtp) {
+        setError(null);
+        setOk(res.detail);
       } else {
         setOk("Run finished.");
       }
+      refresh();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+
+  const submitOtp = useMutation({
+    mutationFn: async () =>
+      await api.submitRegistrationOtp({ token, id: reg.id, code: otpCode }),
+    onSuccess: (res) => {
+      if (res.runState === "success") {
+        setOk(res.detail);
+        setOtpCode("");
+      } else {
+        setError(res.detail);
+      }
+      refresh();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+
+  const resendOtp = useMutation({
+    mutationFn: async () =>
+      await api.resendRegistrationOtp({ token, id: reg.id }),
+    onSuccess: (res) => {
+      if (res.ok) setOk(res.detail);
+      else setError(res.detail);
       refresh();
     },
     onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
@@ -4435,7 +4465,8 @@ function ManageRegistrationModal({
             const current =
               !done &&
               ((runState === "validating" && s.n === doneSteps + 1) ||
-                (runState === "blocked" && s.n === 5));
+                (runState === "awaiting_otp" && s.n === 5) ||
+                (runState === "blocked" && s.n === doneSteps + 1));
             return (
               <li
                 key={s.n}
@@ -4479,6 +4510,56 @@ function ManageRegistrationModal({
                 {ev.detail}
               </p>
             ))}
+          </div>
+        ) : null}
+
+        {runState === "awaiting_otp" ? (
+          <div className="mt-3 rounded-xl border border-sky-200 bg-sky-50 px-4 py-3">
+            <p className="text-sm font-black text-sky-900">
+              Enter the 6-digit code
+            </p>
+            <p className="mt-1 text-sm font-semibold text-sky-900">
+              {row.runDetail ||
+                `Qiwa sent the code to ${row.email} — read it from the Yopmail inbox and enter it below.`}
+            </p>
+            <div className="mt-3 flex gap-2">
+              <input
+                value={otpCode}
+                onChange={(e) =>
+                  setOtpCode(e.target.value.replace(/\D/g, "").slice(0, 6))
+                }
+                placeholder="6-digit code"
+                inputMode="numeric"
+                className="min-w-0 flex-1 rounded-xl border border-sky-200 bg-white px-3 py-2 text-sm font-semibold text-slate-800 outline-none focus:border-[#0ea5e9]"
+              />
+              <button
+                type="button"
+                onClick={() => submitOtp.mutate()}
+                disabled={submitOtp.isPending || otpCode.length !== 6}
+                className="shrink-0 rounded-lg bg-[#0b2a5b] px-3 py-2 text-sm font-extrabold text-white hover:brightness-110 disabled:opacity-50"
+              >
+                {submitOtp.isPending ? "Verifying..." : "Verify code"}
+              </button>
+            </div>
+            <p className="mt-2 text-xs font-semibold text-sky-900">
+              The code goes to this Yopmail inbox —{" "}
+              <a
+                href={YOPMAIL_URL}
+                target="_blank"
+                rel="noreferrer"
+                className="font-extrabold text-[#0b2a5b] hover:underline"
+              >
+                Open Yopmail inbox →
+              </a>{" "}
+              <button
+                type="button"
+                onClick={() => resendOtp.mutate()}
+                disabled={resendOtp.isPending}
+                className="ml-2 font-extrabold text-[#0b2a5b] hover:underline disabled:opacity-50"
+              >
+                {resendOtp.isPending ? "Resending..." : "Resend code"}
+              </button>
+            </p>
           </div>
         ) : null}
 
@@ -4597,11 +4678,13 @@ function ManageRegistrationModal({
             ) : null}
             {runState === "idle" || runState === "ready" ? (
               <p className="mt-3 rounded-xl bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-500">
-                Make Registration prepares steps 1–4 in VEO, then stops at the
-                submit step: the registration itself happens on the main Qiwa
-                site (the captcha can only be solved there), and the OTP is
-                read from the Yopmail inbox. VEO never fakes a submit or a
-                Confirmation ID.
+                Make Registration submits the data to the real Qiwa site,
+                step by step — Qiwa then sends the 6-digit code to the
+                Yopmail inbox, which you enter here. If Qiwa asks for the
+                reCAPTCHA check, the run stops here with the real
+                register-page link: the captcha can only be solved on the
+                real Qiwa site. VEO never fakes a submit or a Confirmation
+                ID.
               </p>
             ) : null}
           </>
