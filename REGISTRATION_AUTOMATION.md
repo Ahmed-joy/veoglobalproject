@@ -691,7 +691,7 @@ inbox `veotest123xyz`, invented name, no real inbox touched):
 - No live site touched. No push made. No real registration created.
   No real inbox touched (test inbox name only).
 
-## 8. Make Registration "BGD" country failure — reported live 2026-12-09, fixed in staging (NOT pushed)
+## 8. Make Registration "BGD" country failure — reported live 2026-12-09, pushed live as commit 58f9e24d
 
 The user ran Make Registration live and it stopped at step 2 with
 `Could not find the country "BGD" in Qiwa's list — fix the country of
@@ -758,7 +758,7 @@ showed Education level EMPTY, and `mapEducationLevel("")` returned
   unchanged, bundle stays `main-92798wa6.js`).
 - No live site touched. No push made. No real registration created.
 
-## 9. "Already registered" check — reported live 2026-12-09, fixed in staging (NOT pushed)
+## 9. "Already registered" check — reported live 2026-12-09, pushed live as commit 58f9e24d
 
 The user reported: on t2hub.app, OCR'ing a passport that already
 has an account says "already registered" — in VEO that check did not
@@ -822,7 +822,120 @@ happen, so the user suspected SVPI's data was not coming through.
   unchanged, bundle stays `main-92798wa6.js`).
 - No live site touched. No push made. No real registration created.
 
-## 10. What remains
+## 10. Fake Success: email shown as the Confirmation ID — reported live 2026-12-09, fixed in staging (NOT pushed)
+
+### What the user saw
+
+A live run showed all seven steps Done and "SVP Registration Status:
+Success" with a "Confirmation ID" that was the candidate's EMAIL
+address — while no account was created on the real Qiwa site and no
+mail ever reached Yopmail. That Success was fake.
+
+### Root cause (verified in code + the live site's own JS)
+
+Two defects combined:
+
+1. **Two different identifiers shared one field.** The contact_info
+   validate response carries a `confirmation_id` that identifies the
+   contact being confirmed for the OTP step — on the live site it is
+   the contact itself (the email address). `makeRegistration` stored
+   it into `reg.confirmationId`, and `submitRegistrationOtp`
+   computed `findConfirmationId(create.data) ?? reg.confirmationId ?? ""`
+   — so when the final create response carried no registration
+   Confirmation ID, it fell back to the stored email and marked the
+   run `success` with the email displayed as the Confirmation ID.
+2. **A 2xx status was treated as success without reading the body.**
+   `runValidateStep`, the OTP verify, and the final create all marked
+   their step Done on any 2xx. Qiwa can answer 2xx with an error
+   payload — that is how the run showed every step Done (including
+   "OTP — Waiting for OTP email") while no OTP mail was ever sent
+   and no account was created.
+
+Bundle evidence (Register-DqNG6V9h.js, re-fetched 2026-12-09, same
+hash as before): `retrieveOtpData()` stores the validate response's
+`confirmation_id` into the request payload and sends it back with the
+later steps — it is an OTP-session identifier, never a registration
+ID. And `successRegistration()` reads NOTHING from the create
+response — it shows a thank-you message and routes to login. The
+live site never displays a Confirmation ID after registration; the
+registration Confirmation ID comes only from the create response
+body when Qiwa returns one, and is UUID-shaped (the shape t2hub
+shows after a finished registration).
+
+### Fix (staging only)
+
+**`server/src/actions.ts`:**
+- New `otp_confirmation_id` column (migration 0010) holds the
+  OTP-step identifier; `buildRegFormData` sends it back as
+  `confirmation_id` on the OTP verify and final create calls, exactly
+  like the live site's payload. It is never stored in
+  `confirmationId` and never displayed as the registration ID.
+- New `isUuid()` + `findRegistrationConfirmationId()`: the
+  registration Confirmation ID comes ONLY from the final create
+  response and ONLY when UUID-shaped. The `?? reg.confirmationId`
+  fallback is gone. No valid UUID in the create response → the run
+  ends `blocked` with the honest message that already existed
+  ("Qiwa accepted the registration but returned no Confirmation
+  ID..."), never `success`.
+- 2xx body checks: `runValidateStep`, the OTP verify, and the final
+  create now check the body for errors (recaptcha → blocked,
+  duplicate passport → plain already-registered detail, anything
+  else → Qiwa's real text) even on 2xx. A 2xx with an error payload
+  is a failure, not Done.
+- `recordRegistrationConfirmation` and the admin "mark completed"
+  (`updateRegistrationStatus`) now refuse any non-UUID value with a
+  plain message — an email address is not a Confirmation ID.
+- `createTakamolEntryForRegistration` refuses a Success row whose
+  stored ID is not UUID-shaped (defense in depth — a fake success
+  must never spawn a Takamol entry).
+
+**`client/src/App.tsx`:**
+- The success box renders the Confirmation ID only when it is
+  UUID-shaped. A Success row with a non-UUID stored ID shows "This
+  Success is not verified" instead of the value — an email is never
+  displayed as a Confirmation ID again, even for the already-wrong
+  live row. The View Info Confirmation ID row is guarded the same way.
+- The record form placeholder now says UUID.
+
+**Correction path for the already-wrong live row:** `resetRegistrationRun`
+now lets an **admin** reset a Success row whose stored Confirmation ID
+is not UUID-shaped (proof it was never created on Qiwa, so nothing on
+Qiwa is affected). It clears the fake ID, the OTP identifier, and the
+Takamol-entry flag, returns the row to idle with a plain explanation,
+and tells the admin to remove the Takamol entry created from the fake
+Success. A Success row with a real UUID stays locked, and agents
+cannot use this reset. (The admin Reset button appears in the
+"not verified" warning box.)
+
+### Verification (local, fake data only)
+
+Mock tests — **34/34 pass** (`/tmp/reg-confid-test.ts`, throwaway
+SQLite DB, mock PACC server, fake data only):
+- Happy path: makeRegistration → `awaiting_otp`, OTP identifier
+  stored as `otp_confirmation_id` (the email), `confirmation_id`
+  stays empty; OTP verify sends the stored identifier back; create
+  returning a UUID → `success` with that UUID.
+- Create returning an email as `confirmation_id`, or no
+  `confirmation_id` at all → `blocked` with the honest no-ID
+  message; the email is never stored or displayed.
+- Create 2xx with an error body → `failed` with Qiwa's real text;
+  with a duplicate body → plain already-registered detail.
+- OTP validate 2xx with an error body → `failed` with Qiwa's real
+  text, and the create call is never made.
+- Contact-info validate 2xx with an error body (the no-mail case) →
+  run `failed` with Qiwa's real text, never `awaiting_otp`.
+- Step validate 2xx with a recaptcha body → `blocked`.
+- Manual record with an email → refused; with a UUID → accepted.
+- Admin mark-completed with an email → refused; with a UUID → ok.
+- Fake-success correction: Takamol entry from a fake-success row →
+  refused; agent reset → refused; admin reset → row back to idle
+  with the fake ID cleared and the explanation stored; admin cannot
+  reset a real UUID success row.
+- `bun run typecheck` — clean. `bun run build` — clean, bundle
+  `main-h2nmm2ke.js`.
+- No live site touched. No push made. No real registration created.
+
+## 11. What remains
 
 1. **User approval to push**, then live check on Railway (fresh
    accounts after the redeploy wipe; a Qiwa credential must be logged
@@ -831,11 +944,17 @@ happen, so the user suspected SVPI's data was not coming through.
    with Qiwa's recaptcha error — that is the honest, expected
    behaviour until the operator solves the captcha on the real Qiwa
    register page.
-2. Suggested commit message for the push (covers the BGD fix in §8
-   and the already-registered check in §9, both in staging):
-   `Fix Make Registration "BGD" country failure and add already-registered check: match Qiwa list entries by country_code/nationality_code as well as name, Bangladesh-ids fallback on lookup failure; empty education defaults to Primary; duplicate passport blocked at Verify & Create and surfaced plainly from Qiwa validate/create errors`
+2. **The already-wrong live row:** after this push deploys, an admin
+   must reset it from the Manage panel ("This Success is not
+   verified" → Reset this run) and remove the Takamol entry created
+   from the fake Success. Until then its Success box shows the
+   not-verified warning instead of the email.
+3. Suggested commit message for the push (covers the BGD fix in §8,
+   the already-registered check in §9, and the fake-Success fix in
+   §10, all in staging):
+   `Fix fake SVP Registration Success: separate the OTP confirmation identifier from the registration Confirmation ID (UUID-only from the create response, no fallback), fail 2xx responses carrying an error body, and add an admin reset for fake-success rows; also BGD country-code matching and already-registered check`
 
-## 11. Open threads carried from the list redesign
+## 12. Open threads carried from the list redesign
 
 - Exam Booking assigned-center flow (round-3 fix, commit 4a6c68eb)
   still needs a live end-to-end test once the user logs a Qiwa

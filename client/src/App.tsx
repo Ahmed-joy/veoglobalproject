@@ -110,6 +110,12 @@ const QIWA_LOGIN_URL =
   "https://svp-international.qiwa.sa/auth/login?role=labor";
 const YOPMAIL_URL = "https://yopmail.com/en/";
 
+// A real Qiwa registration Confirmation ID is UUID-shaped. The success
+// box must never display anything else as a Confirmation ID — an email
+// address was once shown there as a fake Success.
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 // Manual-OTP fallback: the SVP panel API only knows SVP-panel accounts,
 // so a real Qiwa labor account gets a 401 from /svp-login even though the
 // same email + password work on the real Qiwa site. In that case the
@@ -4554,6 +4560,7 @@ function ManageRegistrationModal({
         ) : null}
 
         {runState === "success" && row.confirmationId ? (
+          UUID_RE.test(row.confirmationId) ? (
           <div className="mt-3 rounded-xl border border-green-200 bg-green-50 px-4 py-3">
             <p className="text-sm font-black text-green-800">
               SVP Registration Status: Success
@@ -4583,6 +4590,29 @@ function ManageRegistrationModal({
               </button>
             )}
           </div>
+          ) : (
+            <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3">
+              <p className="text-sm font-black text-amber-800">
+                This Success is not verified
+              </p>
+              <p className="mt-1 text-sm font-bold text-amber-800">
+                The stored Confirmation ID does not look like one Qiwa
+                issued (it should be a UUID) — no account was created
+                on the main Qiwa site from this run. Ask an admin to
+                reset the run and register for real.
+              </p>
+              {user.role === "admin" ? (
+                <button
+                  type="button"
+                  onClick={() => resetRun.mutate()}
+                  disabled={resetRun.isPending}
+                  className="mt-2 rounded-lg bg-amber-600 px-3 py-2 text-sm font-extrabold text-white hover:bg-amber-700 disabled:opacity-50"
+                >
+                  {resetRun.isPending ? "Resetting..." : "Reset this run"}
+                </button>
+              ) : null}
+            </div>
+          )
         ) : (
           <>
             <div className="mt-3 flex flex-wrap gap-2">
@@ -4647,7 +4677,7 @@ function ManageRegistrationModal({
                   <input
                     value={confirmationId}
                     onChange={(e) => setConfirmationId(e.target.value)}
-                    placeholder="Paste the Confirmation ID Qiwa gave you"
+                    placeholder="Paste the UUID Confirmation ID Qiwa gave you"
                     className="min-w-0 flex-1 rounded-xl border border-sky-200 bg-white px-3 py-2 text-sm font-semibold text-slate-800 outline-none focus:border-[#0ea5e9]"
                   />
                   <button
@@ -5361,7 +5391,11 @@ function RegistrationView({
                 Confirmation ID
               </dt>
               <dd className="text-right font-bold text-[var(--text)]">
-                {infoReg.confirmationId || "—"}
+                {infoReg.confirmationId
+                  ? UUID_RE.test(infoReg.confirmationId)
+                    ? infoReg.confirmationId
+                    : "Not verified — not a Qiwa-issued ID"
+                  : "—"}
               </dd>
             </div>
           </dl>

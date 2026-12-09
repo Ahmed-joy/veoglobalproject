@@ -2692,14 +2692,29 @@ function paccoReservationDetails(
   const QIWA_DUPLICATE_DETAIL =
     "This passport is already registered on the main Qiwa site — it already has an account there, so it cannot be registered again.";
 
-  // The confirmation_id Qiwa returns (contact_info validate, or the
-  // final create response) — the Qiwa-issued Confirmation ID. Never
-  // generated locally.
-  function findConfirmationId(data: unknown, depth = 0): string | null {
+  // A real Qiwa registration Confirmation ID is UUID-shaped (the
+  // shape t2hub shows after a finished registration). An email
+  // address, a short code, or anything else is never one.
+  const UUID_RE =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  function isUuid(value: string): boolean {
+    return UUID_RE.test(value.trim());
+  }
+
+  // The OTP-step confirmation identifier Qiwa returns from the
+  // contact_info validate — the contact being confirmed for the OTP
+  // step (on the live site it is the contact itself, e.g. the email
+  // address). Evidence from the live site's own JS
+  // (Register-DqNG6V9h.js, fetched 2026-12-09): `retrieveOtpData()`
+  // stores the validate response's `confirmation_id` into the request
+  // payload and sends it back with the later steps — it is an
+  // OTP-session identifier, never a registration ID. It lives in
+  // `otpConfirmationId`, never in `confirmationId`.
+  function findOtpConfirmationId(data: unknown, depth = 0): string | null {
     if (data === null || typeof data !== "object" || depth > 3) return null;
     if (Array.isArray(data)) {
       for (const v of data) {
-        const r = findConfirmationId(v, depth + 1);
+        const r = findOtpConfirmationId(v, depth + 1);
         if (r) return r;
       }
       return null;
@@ -2708,7 +2723,39 @@ function paccoReservationDetails(
     if (typeof obj.confirmation_id === "string" && obj.confirmation_id.trim())
       return obj.confirmation_id.trim();
     for (const v of Object.values(obj)) {
-      const r = findConfirmationId(v, depth + 1);
+      const r = findOtpConfirmationId(v, depth + 1);
+      if (r) return r;
+    }
+    return null;
+  }
+
+  // The registration Confirmation ID — read ONLY from the final
+  // create response, and ONLY when it is UUID-shaped. Evidence from
+  // the live site's own JS: `successRegistration()` reads NOTHING
+  // from the create response (it shows a thank-you message and routes
+  // to login), so VEO must not invent an ID from anything else either.
+  // An email address, an empty value, or any non-UUID string returns
+  // null here, and the run ends blocked, never success.
+  function findRegistrationConfirmationId(
+    data: unknown,
+    depth = 0,
+  ): string | null {
+    if (data === null || typeof data !== "object" || depth > 3) return null;
+    if (Array.isArray(data)) {
+      for (const v of data) {
+        const r = findRegistrationConfirmationId(v, depth + 1);
+        if (r) return r;
+      }
+      return null;
+    }
+    const obj = data as Record<string, unknown>;
+    if (
+      typeof obj.confirmation_id === "string" &&
+      isUuid(obj.confirmation_id)
+    )
+      return obj.confirmation_id.trim();
+    for (const v of Object.values(obj)) {
+      const r = findRegistrationConfirmationId(v, depth + 1);
       if (r) return r;
     }
     return null;
@@ -2930,7 +2977,13 @@ function paccoReservationDetails(
       const phone = normalizeRegPhone(reg.mobile || reg.phone);
       if (phone) form.set("phone_number", phone);
     }
-    if (reg.confirmationId) form.set("confirmation_id", reg.confirmationId);
+    // The OTP-step confirmation identifier (the contact being
+    // confirmed) is sent back with the later steps, exactly like the
+    // live site's payload does. This is NOT the registration
+    // Confirmation ID — that lives only in reg.confirmationId and is
+    // never sent as an input.
+    if (reg.otpConfirmationId)
+      form.set("confirmation_id", reg.otpConfirmationId);
     if (extra) for (const [k, v] of Object.entries(extra)) form.set(k, v);
     return form;
   }
@@ -4844,6 +4897,13 @@ export const Actions = {
           throw new Error(
             "Marking completed needs the Confirmation ID Qiwa issued — VEO never invents one.",
           );
+        // A Qiwa Confirmation ID is UUID-shaped — an email address
+        // (or any other value) is refused, because one was once shown
+        // as a fake Success while no account existed on Qiwa.
+        if (!isUuid(args.confirmationId.trim()))
+          throw new Error(
+            "That does not look like a Qiwa Confirmation ID — it should be a UUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx) exactly as Qiwa shows it. An email address is not a Confirmation ID.",
+          );
         confirmationId = args.confirmationId.trim();
       }
       await db
@@ -5304,7 +5364,7 @@ export const Actions = {
 
   makeRegistration: defineAction({
     description:
-      "Make Registration (Takamol model): submits the registration to the real Qiwa site step by step — validates Passport Info, Other Details and Contact Info against Qiwa's own API (POST individual_labor_space/registrations/validate, FormData). The Contact Info validate sends the 6-digit OTP to the candidate's Yopmail inbox and returns a Qiwa-issued confirmation_id; the run then waits at the OTP step (submitRegistrationOtp). If Qiwa answers any step with a reCAPTCHA error, the run stops honestly as blocked with the real register-page link — VEO cannot mint a captcha token. The OTP stays manual: the operator reads the code from Yopmail and enters it — never auto-handled, never faked.",
+      "Make Registration (Takamol model): submits the registration to the real Qiwa site step by step — validates Passport Info, Other Details and Contact Info against Qiwa's own API (POST individual_labor_space/registrations/validate, FormData). The Contact Info validate sends the 6-digit OTP to the candidate's Yopmail inbox and returns an OTP confirmation identifier (the contact being confirmed — often the email address); that identifier is kept separate and is NEVER the registration Confirmation ID. The run then waits at the OTP step (submitRegistrationOtp). If Qiwa answers any step with a reCAPTCHA error, the run stops honestly as blocked with the real register-page link — VEO cannot mint a captcha token. The OTP stays manual: the operator reads the code from Yopmail and enters it — never auto-handled, never faked.",
     request: z.object({ token: tokenArg, id: z.number().int().positive() }),
     response: z.object({
       ok: z.boolean(),
@@ -5461,6 +5521,30 @@ export const Actions = {
         }
         const r = await qiwaRegCallForm(QIWA_REG_VALIDATE, form, true);
         if (r.status >= 200 && r.status < 300) {
+          // A 2xx alone is NOT success: Qiwa can answer 2xx with an
+          // error payload (that is how a run once showed every step
+          // Done while no OTP mail was ever sent and no account was
+          // created). Check the body first — an error payload fails
+          // the step with Qiwa's real text.
+          if (qiwaFindRecaptcha(r.data)) {
+            return {
+              ok: false,
+              blocked: true,
+              detail:
+                "Qiwa asked for the reCAPTCHA check, which can only be solved on the real Qiwa site.",
+            };
+          }
+          if (qiwaDuplicatePassport(r.data)) {
+            return {
+              ok: false,
+              blocked: false,
+              detail: QIWA_DUPLICATE_DETAIL,
+            };
+          }
+          const bodyErr = regErrorText(r.data);
+          if (bodyErr) {
+            return { ok: false, blocked: false, detail: bodyErr };
+          }
           await db
             .update(schema.registrations)
             .set({ currentStep: boardStep })
@@ -5510,11 +5594,16 @@ export const Actions = {
       if (!s2.ok) return finishBad(s2, 2, 3);
       const s3 = await runValidateStep("contact_info", 4, "Contact Info");
       if (!s3.ok) return finishBad(s3, 3, 4);
-      const confId = findConfirmationId(s3.data);
-      if (confId) {
+      // The contact_info validate returns an OTP confirmation
+      // identifier (the contact being confirmed — often the email
+      // address). It is stored ONLY as the OTP identifier and sent
+      // back with the OTP verify and final create calls. It is NEVER
+      // the registration Confirmation ID and is never displayed as one.
+      const otpConfId = findOtpConfirmationId(s3.data);
+      if (otpConfId) {
         await db
           .update(schema.registrations)
-          .set({ confirmationId: confId })
+          .set({ otpConfirmationId: otpConfId })
           .where(eq(schema.registrations.id, args.id));
       }
       const detail =
@@ -5550,7 +5639,7 @@ export const Actions = {
 
   submitRegistrationOtp: defineAction({
     description:
-      "Submits the operator-entered 6-digit OTP for a registration run waiting at the OTP step: verifies the code against Qiwa for real (POST individual_labor_space/registrations/validate with step=contact_confirmation + otp_attempt), then creates the registration (POST individual_labor_space/registrations). Success only when Qiwa answers 2xx on the create AND a Qiwa-issued Confirmation ID is on file. The code is entered by the operator from the Yopmail inbox — never auto-read, never faked.",
+      "Submits the operator-entered 6-digit OTP for a registration run waiting at the OTP step: verifies the code against Qiwa for real (POST individual_labor_space/registrations/validate with step=contact_confirmation + otp_attempt), then creates the registration (POST individual_labor_space/registrations). Success only when Qiwa answers 2xx on the create with no error in the body AND the create response itself carries a UUID-shaped registration Confirmation ID — the OTP-step identifier (often the email address) is never used as one. The code is entered by the operator from the Yopmail inbox — never auto-read, never faked.",
     request: z.object({
       token: tokenArg,
       id: z.number().int().positive(),
@@ -5628,6 +5717,47 @@ export const Actions = {
           currentStep: 4,
         };
       }
+      // A 2xx alone is NOT a verified code: Qiwa can answer 2xx with
+      // an error payload. Check the body first — an error payload
+      // fails the OTP step with Qiwa's real text instead of marking
+      // Contact Confirmation Done.
+      if (qiwaFindRecaptcha(r.data)) {
+        const detail =
+          "Qiwa asked for the reCAPTCHA check, which can only be solved on the real Qiwa site. Solve the captcha on the real Qiwa register page, then run Make Registration again — or finish the registration there and record the Confirmation ID Qiwa gives you.";
+        await db
+          .update(schema.registrations)
+          .set({ runState: "blocked", runDetail: detail, currentStep: 4 })
+          .where(eq(schema.registrations.id, args.id));
+        await logRegEvent(db, reg.id, 6, "submit_blocked", detail);
+        ctx.invalidateQueries();
+        return {
+          ok: false as const,
+          runState: "blocked",
+          blocked: true,
+          detail,
+          confirmationId: "",
+          currentStep: 4,
+        };
+      }
+      const otpBodyErr =
+        (qiwaDuplicatePassport(r.data) ? QIWA_DUPLICATE_DETAIL : null) ??
+        regErrorText(r.data);
+      if (otpBodyErr) {
+        await db
+          .update(schema.registrations)
+          .set({ runState: "failed", runDetail: otpBodyErr, currentStep: 4 })
+          .where(eq(schema.registrations.id, args.id));
+        await logRegEvent(db, reg.id, 6, "otp_failed", otpBodyErr);
+        ctx.invalidateQueries();
+        return {
+          ok: false as const,
+          runState: "failed",
+          blocked: false,
+          detail: otpBodyErr,
+          confirmationId: "",
+          currentStep: 4,
+        };
+      }
       await db
         .update(schema.registrations)
         .set({ currentStep: 6 })
@@ -5665,8 +5795,52 @@ export const Actions = {
           currentStep: 6,
         };
       }
-      const confId =
-        findConfirmationId(create.data) ?? reg.confirmationId ?? "";
+      // A 2xx alone is NOT a created account: Qiwa can answer 2xx
+      // with an error payload. Check the body first — an error
+      // payload fails the final step with Qiwa's real text.
+      if (qiwaFindRecaptcha(create.data)) {
+        const detail =
+          "Qiwa asked for the reCAPTCHA check, which can only be solved on the real Qiwa site. Solve the captcha on the real Qiwa register page, then run Make Registration again — or finish the registration there and record the Confirmation ID Qiwa gives you.";
+        await db
+          .update(schema.registrations)
+          .set({ runState: "blocked", runDetail: detail, currentStep: 6 })
+          .where(eq(schema.registrations.id, args.id));
+        await logRegEvent(db, reg.id, 7, "submit_blocked", detail);
+        ctx.invalidateQueries();
+        return {
+          ok: false as const,
+          runState: "blocked",
+          blocked: true,
+          detail,
+          confirmationId: "",
+          currentStep: 6,
+        };
+      }
+      const createBodyErr =
+        (qiwaDuplicatePassport(create.data) ? QIWA_DUPLICATE_DETAIL : null) ??
+        regErrorText(create.data);
+      if (createBodyErr) {
+        await db
+          .update(schema.registrations)
+          .set({ runState: "failed", runDetail: createBodyErr, currentStep: 6 })
+          .where(eq(schema.registrations.id, args.id));
+        await logRegEvent(db, reg.id, 7, "registration_failed", createBodyErr);
+        ctx.invalidateQueries();
+        return {
+          ok: false as const,
+          runState: "failed",
+          blocked: false,
+          detail: createBodyErr,
+          confirmationId: "",
+          currentStep: 6,
+        };
+      }
+      // The registration Confirmation ID comes ONLY from the final
+      // create response, and ONLY when it is UUID-shaped. There is no
+      // fallback to the OTP-step identifier (which is often the email
+      // address) — falling back to it once showed a fake Success with
+      // the email as the Confirmation ID while no account was created.
+      const confId = findRegistrationConfirmationId(create.data) ?? "";
       if (!confId) {
         const detail =
           "Qiwa accepted the registration but returned no Confirmation ID. Open the real Qiwa site to find the Confirmation ID for this candidate, then record it below.";
@@ -5786,7 +5960,7 @@ export const Actions = {
 
   recordRegistrationConfirmation: defineAction({
     description:
-      "Records the Confirmation ID Qiwa itself issued after the operator submitted the registration on the real Qiwa site. Only a Qiwa-issued ID is ever stored — VEO never invents one. Sets the entry to Success (completed) with the run's final steps logged as done on the main site.",
+      "Records the Confirmation ID Qiwa itself issued after the operator submitted the registration on the real Qiwa site. Only a Qiwa-issued ID is ever stored — VEO never invents one. The ID must be UUID-shaped (the shape Qiwa shows); an email address or any other value is refused, because an email shown as a Confirmation ID once produced a fake Success. Sets the entry to Success (completed) with the run's final steps logged as done on the main site.",
     request: z.object({
       token: tokenArg,
       id: z.number().int().positive(),
@@ -5803,6 +5977,14 @@ export const Actions = {
       // run stopped (blocked at the captcha, or waiting at the OTP
       // step), or after a failed run.
       const confirmationId = args.confirmationId.trim();
+      // A Qiwa Confirmation ID is UUID-shaped. An email address (or
+      // any other value) is refused here — one was once recorded as a
+      // Confirmation ID and shown as a fake Success while no account
+      // existed on Qiwa.
+      if (!isUuid(confirmationId))
+        throw new Error(
+          "That does not look like a Qiwa Confirmation ID — it should be a UUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx) exactly as Qiwa shows it. An email address is not a Confirmation ID.",
+        );
       await logRegEvent(
         db,
         reg.id,
@@ -5864,6 +6046,13 @@ export const Actions = {
         throw new Error(
           "Create Takamol Entry comes after a successful registration — run Make Registration first",
         );
+      // Defense in depth: a Success row whose stored ID is not
+      // UUID-shaped is a fake success (an email was once stored here)
+      // and must never spawn a Takamol entry.
+      if (!isUuid(reg.confirmationId))
+        throw new Error(
+          "This registration has no valid Qiwa Confirmation ID — the stored ID does not look like one Qiwa issued. Ask an admin to reset the run and register for real first.",
+        );
       const inserted = await db
         .insert(schema.takamolEntries)
         .values({
@@ -5897,14 +6086,48 @@ export const Actions = {
 
   resetRegistrationRun: defineAction({
     description:
-      "Resets a failed or blocked registration run back to idle so the operator can fix the data and run Make Registration again. A completed registration cannot be reset.",
+      "Resets a failed or blocked registration run back to idle so the operator can fix the data and run Make Registration again. A completed registration cannot be reset — except the one fake-success case: an admin may reset a Success row whose stored Confirmation ID is not UUID-shaped (an email was once stored there while no account was created on Qiwa), clearing the fake ID so the run can be done for real. A Success row with a real UUID Confirmation ID can never be reset.",
     request: z.object({ token: tokenArg, id: z.number().int().positive() }),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const { reg } = await loadRegistrationFor(ctx, args.token, args.id);
-      if (reg.runState === "success")
-        throw new Error("A completed registration cannot be reset.");
+      const { user, reg } = await loadRegistrationFor(
+        ctx,
+        args.token,
+        args.id,
+      );
+      if (reg.runState === "success") {
+        // Correction path for the fake success: the stored ID is not
+        // UUID-shaped, so it cannot be one Qiwa issued — no account
+        // was created on Qiwa, and nothing on Qiwa is affected by
+        // resetting. Admin only; a real UUID success stays locked.
+        const fakeSuccess =
+          reg.confirmationId !== "" && !isUuid(reg.confirmationId);
+        if (!fakeSuccess || user.role !== "admin")
+          throw new Error("A completed registration cannot be reset.");
+        await db
+          .update(schema.registrations)
+          .set({
+            status: "processing",
+            confirmationId: "",
+            otpConfirmationId: "",
+            runState: "idle",
+            runDetail:
+              "The earlier Success was not real — its Confirmation ID was an email address, not one Qiwa issued, and no account was created on the main Qiwa site. Run Make Registration again to register for real. If a Takamol entry was created from the fake Success, remove it from the Takamol Entry list.",
+            currentStep: 0,
+            takamolEntryCreated: 0,
+          })
+          .where(eq(schema.registrations.id, args.id));
+        await logRegEvent(
+          db,
+          reg.id,
+          0,
+          "run_reset_fake_success",
+          "Admin reset a fake Success — the stored Confirmation ID was an email address, not a Qiwa-issued UUID. If a Takamol entry was created from the fake Success, remove it from the Takamol Entry list.",
+        );
+        ctx.invalidateQueries();
+        return { ok: true as const };
+      }
       await db
         .update(schema.registrations)
         .set({ runState: "idle", runDetail: "", currentStep: 0 })

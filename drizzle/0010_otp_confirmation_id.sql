@@ -1,0 +1,22 @@
+-- Separate the OTP-step confirmation identifier from the registration
+-- Confirmation ID.
+--
+-- Root cause (2026-12-09): the contact_info validate response carries
+-- a `confirmation_id` that identifies the contact being confirmed for
+-- the OTP step — on the live Qiwa site it is the contact itself (the
+-- email address). VEO stored that value in `confirmation_id` and, when
+-- the final create response carried no registration Confirmation ID,
+-- fell back to it — so a run showed "SVP Registration Status: Success"
+-- with the candidate's email as the Confirmation ID while no account
+-- was created on Qiwa at all.
+--
+-- From the live site's own JS (Register-DqNG6V9h.js, fetched
+-- 2026-12-09): `retrieveOtpData()` stores the validate response's
+-- `confirmation_id` into the request payload and sends it back with the
+-- later steps — it is an OTP-session identifier, never a registration
+-- ID. And `successRegistration()` reads NOTHING from the create
+-- response: it shows a thank-you message and routes to login. The
+-- registration Confirmation ID therefore comes only from the create
+-- response body when Qiwa returns one, and must be UUID-shaped (the
+-- shape t2hub shows); anything else is not a Confirmation ID.
+ALTER TABLE registrations ADD COLUMN otp_confirmation_id TEXT NOT NULL DEFAULT '';

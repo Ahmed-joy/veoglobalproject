@@ -76,6 +76,14 @@ export const registrations = sqliteTable("registrations", {
   email: text("email").notNull().default(""),
   status: text("status").notNull().default("processing"),
   confirmationId: text("confirmation_id").notNull().default(""),
+  // The OTP-step confirmation identifier Qiwa returns from the
+  // contact_info validate (the contact being confirmed for the OTP
+  // step — on the live site it is the contact itself, e.g. the email
+  // address). It is sent back with the OTP verify and final create
+  // calls, and must NEVER be shown as the registration Confirmation
+  // ID. The registration Confirmation ID lives only in
+  // confirmationId and is UUID-shaped (see findRegistrationConfirmationId).
+  otpConfirmationId: text("otp_confirmation_id").notNull().default(""),
   // SVP Registration list columns (Takamol-style list page): how the
   // entry was made, attached docs, and the OCR result.
   entrySource: text("entry_source").notNull().default("OCR"),
