@@ -7003,6 +7003,7 @@ function SubView({ token }: { token: string }) {
 
 const MENU_DEFS: { key: string; label: string; section: string }[] = [
   { key: "centers", label: "Takamol Center", section: "Main" },
+  { key: "centerFinder", label: "Find Exam Center", section: "Main" },
   { key: "prices", label: "Price List", section: "Main" },
   { key: "tutorial", label: "Tutorial", section: "Main" },
   { key: "entry", label: "Takamol Entry", section: "SVP Work" },
@@ -7324,6 +7325,7 @@ function ProfileView({ token, user }: { token: string; user: SessionUser }) {
 type ViewKey =
   | "dashboard"
   | "centers"
+  | "centerFinder"
   | "prices"
   | "tutorial"
   | "entry"
@@ -7341,6 +7343,7 @@ type ViewKey =
   // inside the Admin Panel — there is no switch into the Agent Panel)
   | "myEntry"
   | "myRegistration"
+  | "myCenterFinder"
   | "myPayments"
   | "myTransactions"
   // Admin Panel (separate from the Agent Dashboard)
@@ -7379,6 +7382,12 @@ const AGENT_NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
         label: "Takamol Center",
         icon: <Building2 size={19} />,
         menuKey: "centers",
+      },
+      {
+        key: "centerFinder",
+        label: "Find Exam Center",
+        icon: <Search size={19} />,
+        menuKey: "centerFinder",
       },
       {
         key: "prices",
@@ -7585,6 +7594,12 @@ const ADMIN_NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
         key: "myRegistration",
         label: "My SVP Registrations",
         icon: <FileText size={19} />,
+        adminOnly: true,
+      },
+      {
+        key: "myCenterFinder",
+        label: "Find Exam Center",
+        icon: <Search size={19} />,
         adminOnly: true,
       },
       {
@@ -9256,6 +9271,556 @@ function ExamBookingView({
   );
 }
 
+// ---------- find exam center (t2hub-style center finder) ----------
+//
+// Separate read-only page, modeled on t2hub.app's Takamol Center
+// "Find Exam Center": Occupation -> City -> Exam Date (a dropdown of
+// available dates, never a free calendar), then "Search Exam Centers"
+// shows one result card per search under "Exam Availability Results" —
+// Center Name / Exam Slot / Exam Time / Seats. Nothing here books,
+// reserves, selects or pays.
+//
+// DATA MODEL (t2hub-style, see CENTER_FINDER_PACC.md): search reads
+// the server-side resolved-session cache (centerFinderSessions — the
+// cache auto-runs a read-only Fix Search when the combo was never
+// searched or is older than 3h). A cached row is "resolved" only when
+// a read-only source proved its centre + time + seats: the dated list
+// itself, this account's own Qiwa reservations, or VEO's own bookings.
+// HONESTY: for a load-balancer country (Bangladesh) Qiwa's dated
+// sessions are ID-only placeholders with no center, time or seats —
+// Qiwa assigns them automatically after the date is picked — so an
+// unresolved row shows Slot "Auto-assigned" with dashes, never an
+// invented center, time or seats. The card also lists the centres
+// Qiwa publishes for the city (public list, names only) and a Fix
+// Search button that re-runs the read-only resolver (at most once per
+// 5 minutes per combo). A date with no sessions shows a
+// "Not Available" row of dashes, like t2hub's empty date.
+
+type CenterFinderRow = ApiResponse<
+  typeof api,
+  "centerFinderSessions"
+>["sessions"][number];
+type CenterFinderCenter = ApiResponse<
+  typeof api,
+  "centerFinderSessions"
+>["centers"][number];
+
+type CenterFinderResult = {
+  key: number;
+  occupationName: string;
+  city: string;
+  date: string;
+  loadBalancer: boolean;
+  sessions: CenterFinderRow[];
+  centers: CenterFinderCenter[];
+  resolvedCount: number;
+  unresolvedCount: number;
+  resolvedAt: number | null;
+  stale: boolean;
+  fixSearchRan: boolean;
+  fixSearchSkipped: boolean;
+  note: string | null;
+  credentialId: number;
+  categoryId: number;
+  occupationId: string;
+  countryId: number | null;
+};
+
+// "DD-MM-YYYY • weekday" for the date dropdown — parsed as a local
+// date so the weekday never shifts with the viewer's timezone.
+export function formatFinderDate(iso: string): string {
+  const [y, m, d] = iso.split("-").map(Number);
+  const dt = new Date(y ?? 1970, (m ?? 1) - 1, d ?? 1);
+  const dd = String(dt.getDate()).padStart(2, "0");
+  const mm = String(dt.getMonth() + 1).padStart(2, "0");
+  const weekday = dt.toLocaleDateString("en-GB", { weekday: "long" });
+  return `${dd}-${mm}-${dt.getFullYear()} • ${weekday}`;
+}
+
+function CenterFinderView({
+  token,
+  onGoToEntry,
+}: {
+  token: string;
+  onGoToEntry: () => void;
+}) {
+  const [credentialId, setCredentialId] = useState<number | null>(null);
+  const [occupation, setOccupation] = useState<BookingOccupation | null>(
+    null,
+  );
+  const [city, setCity] = useState("");
+  // The live site's cities carry their country_id, which the
+  // available_dates and sessions calls need — kept alongside the city
+  // name, exactly like Exam Booking does.
+  const [cityCountryId, setCityCountryId] = useState<number | null>(null);
+  const [date, setDate] = useState("");
+  // One card per search, newest first — a new search ADDS a card,
+  // it never replaces the earlier ones.
+  const [results, setResults] = useState<CenterFinderResult[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [fixSearchingKey, setFixSearchingKey] = useState<number | null>(null);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const resultKeyRef = useRef(0);
+
+  const creds = useQuery({
+    queryKey: ["pacco-credentials", token],
+    queryFn: () => api.paccoQiwaList({ token }),
+  });
+  const savedCreds = creds.data?.credentials ?? [];
+
+  // Default to the first Active saved credential.
+  useEffect(() => {
+    if (credentialId !== null) return;
+    if (savedCreds.length === 0) return;
+    const active =
+      savedCreds.find((c) => c.status === "Active") ?? savedCreds[0];
+    if (active) setCredentialId(active.id);
+  }, [creds.data, credentialId]);
+
+  const categoryId = occupation?.categoryId ?? null;
+  const occupations = useQuery({
+    queryKey: ["pacco-booking-occupations", token, credentialId],
+    queryFn: () =>
+      api.paccoBookingOccupations({
+        token,
+        credentialId: credentialId as number,
+      }),
+    enabled: credentialId !== null,
+    staleTime: 5 * 60 * 1000,
+  });
+  const cities = useQuery({
+    queryKey: ["pacco-booking-cities", token, credentialId, categoryId],
+    queryFn: () =>
+      api.paccoBookingCities({
+        token,
+        credentialId: credentialId as number,
+        categoryId: categoryId as number,
+      }),
+    enabled: credentialId !== null && categoryId !== null,
+  });
+  // Dates load after the city is picked — the dropdown lists the
+  // available dates Qiwa returns for this occupation + city.
+  const dates = useQuery({
+    queryKey: [
+      "pacco-booking-dates",
+      token,
+      credentialId,
+      categoryId,
+      city,
+      cityCountryId,
+    ],
+    queryFn: () =>
+      api.paccoBookingDates({
+        token,
+        credentialId: credentialId as number,
+        categoryId: categoryId as number,
+        city,
+        countryId: cityCountryId,
+      }),
+    enabled:
+      credentialId !== null && categoryId !== null && city !== "",
+  });
+
+  const canSearch =
+    credentialId !== null &&
+    occupation !== null &&
+    city !== "" &&
+    date !== "" &&
+    !searching;
+
+  const pickCredential = (id: number) => {
+    setCredentialId(id);
+    setOccupation(null);
+    setCity("");
+    setCityCountryId(null);
+    setDate("");
+    setSearchError(null);
+  };
+  const pickOccupation = (id: string) => {
+    const picked =
+      occupations.data?.occupations.find((o) => o.id === id) ?? null;
+    setOccupation(picked);
+    setCity("");
+    setCityCountryId(null);
+    setDate("");
+    setSearchError(null);
+  };
+  const pickCity = (name: string) => {
+    const picked =
+      cities.data?.cities.find((x) => x.city === name) ?? null;
+    setCity(name);
+    setCityCountryId(picked?.countryId ?? null);
+    setDate("");
+    setSearchError(null);
+  };
+
+  // Read-only lookup: one paccoBookingSessions call for the picked
+  // date. No language is sent (the Prometric path defaults to "en"
+  // server-side; the targeted path does not use it). The response
+  // carries the loadBalancer flag and, for non-load-balancer
+  // countries, each session's real center name, time and seats.
+  const search = async () => {
+    if (
+      !canSearch ||
+      credentialId === null ||
+      occupation === null ||
+      categoryId === null
+    )
+      return;
+    setSearching(true);
+    setSearchError(null);
+    try {
+      // Reads the server-side resolved-session cache; when the combo
+      // was never searched or is older than 3h the server auto-runs
+      // one read-only Fix Search first (no booking, no seat hold).
+      const res = await api.centerFinderSessions({
+        token,
+        credentialId,
+        categoryId,
+        occupationId: occupation.id,
+        city,
+        date,
+        countryId: cityCountryId,
+      });
+      resultKeyRef.current += 1;
+      const key = resultKeyRef.current;
+      setResults((prev) => [
+        {
+          key,
+          occupationName: occupation.name,
+          city,
+          date,
+          loadBalancer: res.loadBalancer,
+          sessions: res.sessions,
+          centers: res.centers,
+          resolvedCount: res.resolvedCount,
+          unresolvedCount: res.unresolvedCount,
+          resolvedAt: res.resolvedAt,
+          stale: res.stale,
+          fixSearchRan: res.fixSearchRan,
+          fixSearchSkipped: res.fixSearchSkipped,
+          note: res.note,
+          credentialId,
+          categoryId,
+          occupationId: occupation.id,
+          countryId: cityCountryId,
+        },
+        ...prev,
+      ]);
+    } catch (e) {
+      setSearchError(
+        e instanceof Error
+          ? e.message
+          : "Qiwa did not answer — try again.",
+      );
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  // Manual "Fix Search": re-runs the read-only resolver for one card's
+  // combo and replaces that card with the fresh cached result. It
+  // never books or holds a seat — it can only resolve sessions this
+  // Qiwa account already booked.
+  const runFixSearch = async (card: CenterFinderResult) => {
+    if (fixSearchingKey !== null) return;
+    setFixSearchingKey(card.key);
+    try {
+      const res = await api.centerFinderFixSearch({
+        token,
+        credentialId: card.credentialId,
+        categoryId: card.categoryId,
+        occupationId: card.occupationId,
+        city: card.city,
+        date: card.date,
+        countryId: card.countryId,
+      });
+      setResults((prev) =>
+        prev.map((r) =>
+          r.key === card.key
+            ? {
+                ...r,
+                loadBalancer: res.loadBalancer,
+                sessions: res.sessions,
+                centers: res.centers,
+                resolvedCount: res.resolvedCount,
+                unresolvedCount: res.unresolvedCount,
+                resolvedAt: res.resolvedAt,
+                stale: res.stale,
+                fixSearchRan: res.fixSearchRan,
+                fixSearchSkipped: res.fixSearchSkipped,
+                note: res.note,
+              }
+            : r,
+        ),
+      );
+    } catch (e) {
+      setSearchError(
+        e instanceof Error ? e.message : "Fix Search failed — try again.",
+      );
+    } finally {
+      setFixSearchingKey(null);
+    }
+  };
+
+  const clearAll = () => {
+    setOccupation(null);
+    setCity("");
+    setCityCountryId(null);
+    setDate("");
+    setResults([]);
+    setSearchError(null);
+  };
+
+  return (
+    <div>
+      <PageTitle sub="Check which test centers have seats for an occupation, city and date — live from Qiwa. Nothing here books, reserves or selects anything.">
+        Find Exam Center
+      </PageTitle>
+
+      <div className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
+        {savedCreds.length === 0 ? (
+          <div>
+            <EmptyState text="No Qiwa account saved yet — log in a Qiwa account on Takamol Entry first, then come back here to check centers." />
+            <div className="mt-3">
+              <PrimaryButton type="button" onClick={onGoToEntry}>
+                Go to Takamol Entry
+              </PrimaryButton>
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="grid gap-4 md:grid-cols-2">
+              <Field label="Qiwa account*">
+                <select
+                  className={inputCls}
+                  value={credentialId ?? ""}
+                  onChange={(e) => pickCredential(Number(e.target.value))}
+                >
+                  {savedCreds.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name ? `${c.name} — ` : ""}
+                      {c.email} ({c.status})
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <Field label="Occupation*">
+                <select
+                  className={inputCls}
+                  value={occupation?.id ?? ""}
+                  onChange={(e) => pickOccupation(e.target.value)}
+                  disabled={occupations.isPending}
+                >
+                  <option value="">
+                    {occupations.isPending
+                      ? "Loading occupations from Qiwa…"
+                      : "Select occupation"}
+                  </option>
+                  {occupations.data?.occupations.map((o) => (
+                    <option key={o.id} value={o.id}>
+                      {o.name}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <Field label="City*">
+                <select
+                  className={inputCls}
+                  value={city}
+                  onChange={(e) => pickCity(e.target.value)}
+                  disabled={!occupation || cities.isPending}
+                >
+                  <option value="">
+                    {!occupation
+                      ? "Select occupation first"
+                      : cities.isPending
+                        ? "Loading cities…"
+                        : "Select city"}
+                  </option>
+                  {cities.data?.cities.map((c) => (
+                    <option key={c.city} value={c.city}>
+                      {c.city}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <Field label="Exam Date*">
+                <select
+                  className={inputCls}
+                  value={date}
+                  onChange={(e) => setDate(e.target.value)}
+                  disabled={city === "" || dates.isPending}
+                >
+                  <option value="">
+                    {city === ""
+                      ? "Select city first"
+                      : dates.isPending
+                        ? "Loading dates…"
+                        : "Select exam date"}
+                  </option>
+                  {dates.data?.dates.map((d) => (
+                    <option key={d} value={d}>
+                      {formatFinderDate(d)}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            </div>
+            <div className="mt-4 flex flex-wrap gap-3">
+              <PrimaryButton
+                type="button"
+                onClick={() => void search()}
+                disabled={!canSearch}
+              >
+                {searching ? "Searching sessions…" : "Search Exam Centers"}
+              </PrimaryButton>
+              <button
+                type="button"
+                onClick={clearAll}
+                className="rounded-xl bg-red-600 px-4 py-2 text-[15px] font-extrabold text-white shadow-sm transition hover:brightness-110"
+              >
+                Clear
+              </button>
+            </div>
+            {searchError ? (
+              <div className="mt-4">
+                <FormError message={searchError} />
+              </div>
+            ) : null}
+          </>
+        )}
+      </div>
+
+      {results.length > 0 ? (
+        <div>
+          <h3 className="mb-3 text-[17px] font-black text-[var(--text)]">
+            Exam Availability Results
+          </h3>
+          <div className="space-y-4">
+            {results.map((r) => (
+              <div
+                key={r.key}
+                className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
+              >
+                <h4 className="text-[15px] font-black text-[var(--text)]">
+                  {r.city} • {r.occupationName} • {formatFinderDate(r.date)}
+                </h4>
+                {r.loadBalancer ? (
+                  <p className="mt-2 text-sm font-bold text-[var(--dim)]">
+                    For Bangladesh, Qiwa assigns the center and time
+                    automatically after the date is picked — no per-center
+                    availability is published.
+                  </p>
+                ) : null}
+                <div className="mt-3 overflow-x-auto">
+                  <table className="w-full text-left text-sm">
+                    <thead>
+                      <tr className="border-b border-[var(--border)] text-[13px] font-bold text-[var(--dim)]">
+                        <th className="py-2 pr-3">Center Name</th>
+                        <th className="py-2 pr-3">Exam Slot</th>
+                        <th className="py-2 pr-3">Exam Time</th>
+                        <th className="py-2">Seats</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {r.sessions.length === 0 ? (
+                        <tr className="border-b border-[var(--border)] last:border-0">
+                          <td className="py-2 pr-3 font-semibold">—</td>
+                          <td className="py-2 pr-3 font-semibold">
+                            Not Available
+                          </td>
+                          <td className="py-2 pr-3 font-semibold">—</td>
+                          <td className="py-2 font-semibold">—</td>
+                        </tr>
+                      ) : (
+                        r.sessions.map((s) => (
+                          <tr
+                            key={s.sessionId}
+                            className="border-b border-[var(--border)] last:border-0"
+                          >
+                            <td className="py-2 pr-3 font-semibold">
+                              {s.centerName ?? "—"}
+                            </td>
+                            <td className="py-2 pr-3 font-semibold">
+                              {s.resolved
+                                ? "Available"
+                                : r.loadBalancer
+                                  ? "Auto-assigned"
+                                  : "Not resolved"}
+                            </td>
+                            <td className="py-2 pr-3 font-semibold">
+                              {s.examTime ?? s.startAt ?? "—"}
+                            </td>
+                            <td className="py-2 font-semibold">
+                              {s.availableSeats === null
+                                ? "—"
+                                : s.availableSeats}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+                {r.loadBalancer && r.centers.length > 0 ? (
+                  <p className="mt-3 text-sm font-bold text-[var(--dim)]">
+                    Centres in {r.city} (Qiwa public list):{" "}
+                    {r.centers.map((c) => c.name).join(", ")} — Qiwa
+                    assigns one automatically after the date is picked.
+                  </p>
+                ) : null}
+                {r.note ? (
+                  <p className="mt-2 text-sm font-bold text-[var(--dim)]">
+                    {r.note}
+                  </p>
+                ) : null}
+                <div className="mt-3 flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => void runFixSearch(r)}
+                    disabled={fixSearchingKey !== null}
+                    className="rounded-xl bg-[#0b2a5b] px-4 py-2 text-[14px] font-extrabold text-white shadow-sm transition hover:brightness-110 disabled:opacity-50"
+                  >
+                    {fixSearchingKey === r.key
+                      ? "Fixing search…"
+                      : "Fix Search"}
+                  </button>
+                  <span className="text-[13px] font-bold text-[var(--dim)]">
+                    {r.resolvedCount > 0 || r.unresolvedCount > 0
+                      ? `${r.resolvedCount} resolved · ${r.unresolvedCount} not resolved · `
+                      : ""}
+                    {r.resolvedAt
+                      ? `Checked ${new Date(r.resolvedAt).toLocaleString(
+                          "en-GB",
+                          {
+                            day: "2-digit",
+                            month: "short",
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          },
+                        )}`
+                      : "Not checked yet"}
+                    {r.stale
+                      ? " — older than 3 hours, re-checked on next search."
+                      : ""}
+                  </span>
+                </div>
+                <p className="mt-2 text-[12px] font-bold text-[var(--dim)]">
+                  Fix Search only resolves sessions this Qiwa account
+                  already booked — it never books or holds a seat.
+                  Centres and times Qiwa assigns automatically stay
+                  “Auto-assigned”.
+                </p>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function AgentPanel({
   token,
   boot,
@@ -9291,6 +9856,11 @@ function AgentPanel({
         <DashboardHome stats={stats} />
       ) : view === "centers" ? (
         <CentersView token={token} manage={false} />
+      ) : view === "centerFinder" ? (
+        <CenterFinderView
+          token={token}
+          onGoToEntry={() => setView("entry")}
+        />
       ) : view === "prices" ? (
         <PricesView token={token} manage={false} />
       ) : view === "tutorial" ? (
@@ -9426,6 +9996,8 @@ function AdminPanel({
         <EntryView token={token} user={user} stats={stats} />
       ) : view === "myRegistration" ? (
         <RegistrationView token={token} user={user} />
+      ) : view === "myCenterFinder" ? (
+        <CenterFinderView token={token} onGoToEntry={() => setView("myEntry")} />
       ) : view === "myPayments" ? (
         <PaymentsView token={token} />
       ) : view === "myTransactions" ? (

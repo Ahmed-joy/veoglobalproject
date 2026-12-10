@@ -351,6 +351,39 @@ export const examSessions = sqliteTable("exam_sessions", {
   updatedAt: ts("updated_at"),
 });
 
+// Center Finder resolved-session cache (t2hub-style). One row per
+// dated placeholder session for one user + credential + category +
+// city + date. `resolved` is 1 only when a read-only source proved the
+// centre + time + seats (see CENTER_FINDER_PACC.md); otherwise the
+// row stays unresolved, keeping only what the dated list itself gave
+// (nothing for load-balancer placeholders). `source` is one of
+// "live_list" | "own_reservation" | "own_booking" | "unresolved".
+// `resolved_at` is the last CHECK time (epoch ms, t2hub's last_run),
+// not the time the data was resolved — rows older than 3h are stale.
+export const centerFinderSessions = sqliteTable("center_finder_sessions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  veoUserId: integer("veo_user_id").notNull(),
+  credentialId: integer("credential_id").notNull(),
+  categoryId: integer("category_id").notNull(),
+  occupationId: text("occupation_id"),
+  city: text("city").notNull(),
+  examDate: text("exam_date").notNull(),
+  sessionId: text("session_id").notNull(),
+  centerId: text("center_id"),
+  centerName: text("center_name"),
+  centerAddress: text("center_address"),
+  centerCity: text("center_city"),
+  examTime: text("exam_time"),
+  startAt: text("start_at"),
+  availableSeats: integer("available_seats"),
+  resolved: integer("resolved").notNull().default(0),
+  source: text("source").notNull().default("unresolved"),
+  reservationId: text("reservation_id"),
+  resolvedAt: integer("resolved_at"),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
 // Exam bookings. booking_id is the reservation id on the PACC side.
 // payment_status: pending | paid | failed | cancelled.
 export const examBookings = sqliteTable("exam_bookings", {

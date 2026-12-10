@@ -211,6 +211,7 @@ const tokenArg = z.string().min(10).max(200);
 // Menu keys an admin can show/hide for agents (Menu Manager / Roles page).
 export const AGENT_MENU_KEYS = [
   "centers",
+  "centerFinder",
   "prices",
   "tutorial",
   "entry",
@@ -3121,6 +3122,583 @@ function paccoReservationDetails(
       errors.push("Passport document is missing — attach the passport image.");
     return errors;
   }
+
+// ---------- center finder: t2hub-style resolved-session cache ----------
+//
+// HOW t2hub DOES IT (proven from their Find Exam Center page source,
+// 2026-12-10): categories from their PACC occupations API, cities/dates
+// from Qiwa available_dates, centres from PACC sites, and sessions with
+// seats/time from THEIR OWN DB CACHE via pacc-exam-sessions. The cache
+// is filled by "Fix Search", which runs the real session matching
+// server-side against PACC with a master token.
+//
+// WHAT VEO CAN PROVE READ-ONLY (Pacco source:
+// ExamAvailabilityController::getSessions, ExamBookingController::
+// resolveAndSaveTestCenter, ReservedExamBookingController): the ONLY
+// mechanism that resolves a Bangladesh dated session into centre name
+// + time + seats is creating a REAL reservation (POST
+// exam_reservations, then reading test_center / exam_session from the
+// response — the public checker does one POST per session, in chunks
+// of 5) or a temporary seat hold (POST temporary_seats -> assigned id
+// -> GET exam_sessions/{id}). A single GET
+// exam_sessions/{hash-placeholder-id} is unproven — the hash id is
+// only ever used as a POST input, never as a GET target. VEO's Fix
+// Search therefore NEVER posts a reservation or a temp hold; it
+// resolves only what read-only GETs can prove (see
+// CENTER_FINDER_PACC.md). Anything else stays unresolved — never
+// invented, never a hardcoded seat count (Pacco's own DB fallback
+// hardcodes available_seats 10; VEO does not copy that).
+//
+// Staleness follows t2hub: a combo is stale when its newest row is
+// older than 3h (fix-search-mode's threshold); a manual Fix Search is
+// allowed at most once per 5 minutes per combo (their button rule).
+
+const CENTER_FINDER_STALE_MS = 3 * 60 * 60 * 1000;
+const CENTER_FINDER_MIN_RERUN_MS = 5 * 60 * 1000;
+
+// In-memory Fix Search run guard (per user + credential + category +
+// city + date). A server restart simply clears it; the DB cache is the
+// durable record.
+const centerFinderLastRun = new Map<string, number>();
+const centerFinderRunning = new Set<string>();
+
+type CenterFinderArgs = {
+  credentialId: number;
+  categoryId: number;
+  occupationId: string;
+  city: string;
+  date: string;
+  countryId?: number | null;
+};
+
+function centerFinderKey(
+  userId: number,
+  args: CenterFinderArgs,
+): string {
+  return [userId, args.credentialId, args.categoryId, args.city, args.date].join("|");
+}
+
+type CenterFinderRow = {
+  sessionId: string;
+  resolved: boolean;
+  source: string;
+  centerId: string | null;
+  centerName: string | null;
+  centerAddress: string | null;
+  centerCity: string | null;
+  examTime: string | null;
+  startAt: string | null;
+  availableSeats: number | null;
+  reservationId: string | null;
+};
+
+type CenterFinderCenter = {
+  id: string | null;
+  name: string;
+  address: string;
+  city: string;
+};
+
+const centerFinderRowShape = z.object({
+  sessionId: z.string(),
+  resolved: z.boolean(),
+  source: z.string(),
+  centerId: z.string().nullable(),
+  centerName: z.string().nullable(),
+  centerAddress: z.string().nullable(),
+  centerCity: z.string().nullable(),
+  examTime: z.string().nullable(),
+  startAt: z.string().nullable(),
+  availableSeats: z.number().nullable(),
+  reservationId: z.string().nullable(),
+});
+
+const centerFinderCenterShape = z.object({
+  id: z.string().nullable(),
+  name: z.string(),
+  address: z.string(),
+  city: z.string(),
+});
+
+const centerFinderResultShape = z.object({
+  loadBalancer: z.boolean(),
+  sessions: z.array(centerFinderRowShape),
+  centers: z.array(centerFinderCenterShape),
+  resolvedCount: z.number(),
+  unresolvedCount: z.number(),
+  resolvedAt: z.number().nullable(),
+  stale: z.boolean(),
+  fixSearchRan: z.boolean(),
+  fixSearchSkipped: z.boolean(),
+  note: z.string().nullable(),
+});
+
+const centerFinderRequestShape = {
+  token: z.string(),
+  credentialId: z.number().int().positive(),
+  categoryId: z.number().int(),
+  occupationId: z.string().trim().min(1).max(50),
+  city: z.string().trim().min(1).max(100),
+  date: z
+    .string()
+    .trim()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
+  countryId: z.number().int().nullable().optional(),
+};
+
+type CenterFinderOwnReservation = {
+  reservationId: string;
+  city: string;
+  date: string | null;
+  categoryIds: number[];
+  centerId: string | null;
+  centerName: string | null;
+  centerAddress: string;
+  centerCity: string;
+  examTime: string | null;
+  startAt: string | null;
+  availableSeats: number | null;
+};
+
+// This account's own Qiwa reservations (read-only GET). Only
+// reservations that actually name a test centre can resolve anything;
+// withdrawn / cancelled / expired ones are skipped. A non-2xx answer
+// other than 401/403 is tolerated as "no reservations" — it must not
+// fail the whole search, the rows simply stay unresolved.
+async function centerFinderFetchOwnReservations(
+  token: string,
+): Promise<CenterFinderOwnReservation[]> {
+  const r = await paccoCallApi(
+    "GET",
+    "/individual_labor_space/exam_reservations?per_page=100",
+    null,
+    token,
+  );
+  if (r.status === 401 || r.status === 403) {
+    throw new Error(
+      "This Qiwa token is expired — reboot the credential for a fresh code.",
+    );
+  }
+  if (r.status < 200 || r.status >= 300) return [];
+  const out: CenterFinderOwnReservation[] = [];
+  for (const item of paccArr(paccObj(r.data)?.exam_reservations)) {
+    const res = paccObj(item);
+    if (!res) continue;
+    const status = (paccStr(res.reservation_status) ?? "").toLowerCase();
+    if (
+      status.includes("withdraw") ||
+      status.includes("cancel") ||
+      status.includes("expired")
+    )
+      continue;
+    const details = paccoReservationDetails(res, "");
+    if (!details.testCenterName) continue;
+    if (!details.testCenterCity) continue;
+    const sessionObj = details.sessionObj;
+    // Prefer the test-centre date (the placeholder list is dated in
+    // test-centre time); fall back to the browser-time date, then
+    // start_at, then a DD/MM/YYYY test_date. The *_time_zone values
+    // are ISO datetimes ("2026-12-10T10:00:00") and toIsoDate only
+    // understands bare dates, so slice the date part first.
+    const dateRaw =
+      paccStr(sessionObj.start_date_in_tc_time_zone) ??
+      paccStr(sessionObj.start_date_in_browser_time_zone) ??
+      paccStr(sessionObj.start_at)?.slice(0, 10) ??
+      paccStr(sessionObj.test_date) ??
+      null;
+    const datePart = dateRaw ? dateRaw.slice(0, 10) : null;
+    const date = datePart ? toIsoDate(datePart) || null : null;
+    const categoryIds: number[] = [];
+    for (const c of paccArr(sessionObj.categories)) {
+      const o = paccObj(c);
+      const id = o ? paccNum(o.id) : null;
+      if (id !== null) categoryIds.push(id);
+    }
+    const cat = paccObj(sessionObj.category);
+    if (cat) {
+      const id = paccNum(cat.id);
+      if (id !== null) categoryIds.push(id);
+    }
+    out.push({
+      reservationId:
+        paccIdStr(res.id) ?? paccIdStr(res.reservation_id) ?? "",
+      city: details.testCenterCity,
+      date,
+      categoryIds,
+      centerId: details.testCenterId,
+      centerName: details.testCenterName,
+      centerAddress: details.testCenterAddress,
+      centerCity: details.testCenterCity,
+      // The embedded session's seat count is a snapshot taken when the
+      // seat was booked (often 0 after the booking) — it is not
+      // current availability. Only a positive count is shown.
+      examTime: details.time ?? details.startAt,
+      startAt: details.startAt,
+      availableSeats:
+        details.availableSeats > 0 ? details.availableSeats : null,
+    });
+  }
+  return out;
+}
+
+// Centres for one city from Qiwa's PUBLIC test-centers list (no token).
+// Names/addresses only — no date-wise seats or times exist here. Each
+// centre is also upserted into the shared test_centers directory, so
+// the read path can serve the city list from cache. A failure here
+// must not fail the search; the centres list is simply empty.
+async function centerFinderFetchPublicCenters(
+  db: Db,
+  args: CenterFinderArgs,
+): Promise<CenterFinderCenter[]> {
+  const centers: CenterFinderCenter[] = [];
+  try {
+    let page = 1;
+    let total = Number.POSITIVE_INFINITY;
+    while (page <= 3 && centers.length < total) {
+      const qs = new URLSearchParams({
+        per_page: "100",
+        page: String(page),
+        city: args.city,
+      });
+      if (args.countryId != null)
+        qs.set("country_id", String(args.countryId));
+      const r = await paccoCallApi(
+        "GET",
+        `/visitor_space/test_centers?${qs.toString()}`,
+      );
+      if (r.status < 200 || r.status >= 300) break;
+      const data = paccObj(r.data) ?? {};
+      const items = paccArr(
+        data.test_centers ?? data.centers ?? data.data,
+      );
+      const pg = paccObj(data.pagination);
+      if (pg) {
+        const c = paccNum(pg.count);
+        if (c !== null) total = c;
+      }
+      for (const item of items) {
+        const tc = paccObj(item);
+        if (!tc) continue;
+        const name = paccStr(tc.name) ?? paccStr(tc.test_center_name);
+        if (!name) continue;
+        centers.push({
+          id: paccIdStr(tc.test_center_id) ?? paccIdStr(tc.id),
+          name,
+          address: paccoTestCenterAddress(tc) ?? "",
+          city:
+            paccStr(tc.city) ?? paccStr(tc.test_center_city) ?? args.city,
+        });
+        try {
+          await paccoUpsertTestCenter(db, tc);
+        } catch {
+          // Centre-directory failures must not fail the search.
+        }
+      }
+      if (items.length < 100) break;
+      page++;
+    }
+  } catch {
+    // Public list failing must not fail the search.
+  }
+  return centers;
+}
+
+// Centres for one city from the shared test_centers directory (the
+// read path — no live call).
+async function centerFinderReadCenters(
+  db: Db,
+  city: string,
+): Promise<CenterFinderCenter[]> {
+  const rows = await db.select().from(schema.testCenters);
+  return rows
+    .filter((c) => (c.city ?? "").toLowerCase() === city.toLowerCase())
+    .map((c) => ({
+      id: c.centerId,
+      name: c.name,
+      address: c.address ?? "",
+      city: c.city ?? city,
+    }));
+}
+
+async function centerFinderReadCache(
+  db: Db,
+  userId: number,
+  args: CenterFinderArgs,
+): Promise<(typeof schema.centerFinderSessions.$inferSelect)[]> {
+  return db
+    .select()
+    .from(schema.centerFinderSessions)
+    .where(
+      and(
+        eq(schema.centerFinderSessions.veoUserId, userId),
+        eq(schema.centerFinderSessions.credentialId, args.credentialId),
+        eq(schema.centerFinderSessions.categoryId, args.categoryId),
+        eq(schema.centerFinderSessions.city, args.city),
+        eq(schema.centerFinderSessions.examDate, args.date),
+      ),
+    );
+}
+
+async function centerFinderToResult(
+  db: Db,
+  cred: QiwaCredentialRow,
+  args: CenterFinderArgs,
+  rows: (typeof schema.centerFinderSessions.$inferSelect)[],
+  opts: {
+    stale: boolean;
+    fixSearchRan: boolean;
+    fixSearchSkipped: boolean;
+    note: string | null;
+  },
+): Promise<z.infer<typeof centerFinderResultShape>> {
+  const country =
+    args.countryId != null
+      ? await paccoFetchCountry(cred.token as string, args.countryId)
+      : null;
+  let loadBalancer = country?.loadBalancer === true;
+  const sessions: CenterFinderRow[] = rows.map((r) => ({
+    sessionId: r.sessionId,
+    resolved: r.resolved === 1,
+    source: r.source,
+    centerId: r.centerId,
+    centerName: r.centerName,
+    centerAddress: r.centerAddress,
+    centerCity: r.centerCity,
+    examTime: r.examTime,
+    startAt: r.startAt,
+    availableSeats: r.availableSeats,
+    reservationId: r.reservationId,
+  }));
+  // Fallback detection, like paccoBookingSessions: if every session
+  // came back a placeholder (no centre, no time), this IS a
+  // load-balancer country even when the country lookup failed.
+  if (
+    !loadBalancer &&
+    sessions.length > 0 &&
+    sessions.every(
+      (s) => !s.resolved && !s.centerName && !s.examTime && !s.startAt,
+    )
+  ) {
+    loadBalancer = true;
+  }
+  const centers = await centerFinderReadCenters(db, args.city);
+  const resolvedAt =
+    rows.reduce((m, r) => Math.max(m, r.resolvedAt ?? 0), 0) || null;
+  return {
+    loadBalancer,
+    sessions,
+    centers,
+    resolvedCount: sessions.filter((s) => s.resolved).length,
+    unresolvedCount: sessions.filter((s) => !s.resolved).length,
+    resolvedAt,
+    stale: opts.stale,
+    fixSearchRan: opts.fixSearchRan,
+    fixSearchSkipped: opts.fixSearchSkipped,
+    note: opts.note,
+  };
+}
+
+// The read-only Fix Search itself: three GETs and a cache rewrite.
+// NEVER posts a reservation or a temporary seat hold — see the header
+// comment. A placeholder is marked resolved only when the proof is
+// unambiguous:
+//   - the dated list session itself names a centre AND a time
+//     (non-load-balancer) -> "live_list";
+//   - exactly ONE placeholder for the combo AND exactly ONE own
+//     reservation for the same city+date (and category, when Qiwa
+//     provides it) -> "own_reservation";
+//   - same 1:1 rule against VEO's own exam_bookings rows (fallback
+//     when the live reservation list gives no match) -> "own_booking".
+// With several placeholders sharing a date+city there is no honest
+// way to say which reservation belongs to which placeholder, so they
+// all stay unresolved.
+async function centerFinderRunFixSearch(
+  db: Db,
+  userId: number,
+  cred: QiwaCredentialRow,
+  args: CenterFinderArgs,
+): Promise<z.infer<typeof centerFinderResultShape>> {
+  const key = centerFinderKey(userId, args);
+  if (centerFinderRunning.has(key)) {
+    const rows = await centerFinderReadCache(db, userId, args);
+    return centerFinderToResult(db, cred, args, rows, {
+      stale: false,
+      fixSearchRan: false,
+      fixSearchSkipped: true,
+      note: "Fix Search is already running — showing the cached result.",
+    });
+  }
+  centerFinderRunning.add(key);
+  try {
+    centerFinderLastRun.set(key, Date.now());
+    const token = cred.token as string;
+    const country =
+      args.countryId != null
+        ? await paccoFetchCountry(token, args.countryId)
+        : null;
+    let loadBalancer = country?.loadBalancer === true;
+
+    // 1. Dated sessions list (read-only GET, same params as
+    // paccoBookingSessions — no available_seats filter for
+    // load-balancer countries, or the placeholders are hidden).
+    const params: Record<string, string | number> = {
+      category_id: args.categoryId,
+      city: args.city,
+      exam_date: args.date,
+    };
+    if (!loadBalancer) params.available_seats = "greater_than::0";
+    const list = await paccoFetchSessions(token, params);
+    const mapped = list
+      .map((s) => paccoSessionToOut(s))
+      .filter((m): m is PaccoSessionOut => m !== null);
+    if (
+      !loadBalancer &&
+      mapped.length > 0 &&
+      mapped.every((m) => m.time === null && m.testCenterName === null)
+    ) {
+      loadBalancer = true;
+    }
+
+    // 2. Own Qiwa reservations (read-only GET).
+    let ownReservations: CenterFinderOwnReservation[] = [];
+    try {
+      ownReservations = await centerFinderFetchOwnReservations(token);
+    } catch {
+      ownReservations = [];
+    }
+    const resCandidates = ownReservations.filter(
+      (r) =>
+        r.city.toLowerCase() === args.city.toLowerCase() &&
+        r.date === args.date &&
+        (r.categoryIds.length === 0 ||
+          r.categoryIds.includes(args.categoryId)),
+    );
+
+    // 3. VEO's own bookings for this combo (local read, fallback).
+    const ownBookings = await db
+      .select()
+      .from(schema.examBookings)
+      .where(
+        and(
+          eq(schema.examBookings.veoUserId, userId),
+          eq(schema.examBookings.credentialId, cred.id),
+          eq(schema.examBookings.city, args.city),
+          eq(schema.examBookings.availableDate, args.date),
+        ),
+      );
+    const bookingCandidates = ownBookings.filter(
+      (b) =>
+        b.occupation === args.occupationId &&
+        b.testCenterName &&
+        b.testCenterName !== "No Name Found",
+    );
+
+    // 4. Public centres for the city (read-only GET, no token).
+    const centers = await centerFinderFetchPublicCenters(db, args);
+
+    // 5. Build rows.
+    const now = Date.now();
+    const rows: CenterFinderRow[] = [];
+    for (const m of mapped) {
+      const row: CenterFinderRow = {
+        sessionId: m.id,
+        resolved: false,
+        source: "unresolved",
+        centerId: m.testCenterId,
+        centerName: m.testCenterName,
+        centerAddress: m.testCenterAddress,
+        centerCity: m.testCenterCity,
+        examTime: m.time,
+        startAt: m.startAt,
+        availableSeats: m.availableSeats,
+        reservationId: null,
+      };
+      if (m.testCenterName && (m.time || m.startAt)) {
+        row.resolved = true;
+        row.source = "live_list";
+      } else if (mapped.length === 1 && resCandidates.length === 1) {
+        const c = resCandidates[0]!;
+        row.resolved = true;
+        row.source = "own_reservation";
+        row.centerId = c.centerId;
+        row.centerName = c.centerName;
+        row.centerAddress = c.centerAddress;
+        row.centerCity = c.centerCity;
+        row.examTime = c.examTime;
+        row.startAt = c.startAt;
+        row.availableSeats = c.availableSeats;
+        row.reservationId = c.reservationId;
+      } else if (mapped.length === 1 && bookingCandidates.length === 1) {
+        const b = bookingCandidates[0]!;
+        row.resolved = true;
+        row.source = "own_booking";
+        row.centerName = b.testCenterName;
+        row.centerAddress = b.testCenterAddress ?? "";
+        row.centerCity = b.testCenterCity ?? args.city;
+        // exam_bookings.exam_time stores the ISO start (details.startAt),
+        // so format it like a session time instead of showing raw ISO.
+        row.examTime =
+          b.examTime != null
+            ? paccoSessionTime({ start_at: b.examTime })
+            : null;
+        row.startAt = b.examTime;
+        row.availableSeats =
+          (b.availableSeats ?? 0) > 0 ? b.availableSeats : null;
+        row.reservationId = b.bookingId;
+      }
+      rows.push(row);
+    }
+
+    // 6. Replace the cache for this combo.
+    await db
+      .delete(schema.centerFinderSessions)
+      .where(
+        and(
+          eq(schema.centerFinderSessions.veoUserId, userId),
+          eq(schema.centerFinderSessions.credentialId, args.credentialId),
+          eq(schema.centerFinderSessions.categoryId, args.categoryId),
+          eq(schema.centerFinderSessions.city, args.city),
+          eq(schema.centerFinderSessions.examDate, args.date),
+        ),
+      );
+    for (const row of rows) {
+      await db.insert(schema.centerFinderSessions).values({
+        veoUserId: userId,
+        credentialId: args.credentialId,
+        categoryId: args.categoryId,
+        occupationId: args.occupationId,
+        city: args.city,
+        examDate: args.date,
+        sessionId: row.sessionId,
+        centerId: row.centerId,
+        centerName: row.centerName,
+        centerAddress: row.centerAddress,
+        centerCity: row.centerCity,
+        examTime: row.examTime,
+        startAt: row.startAt,
+        availableSeats: row.availableSeats,
+        resolved: row.resolved ? 1 : 0,
+        source: row.source,
+        reservationId: row.reservationId,
+        resolvedAt: now,
+      });
+    }
+    return {
+      loadBalancer,
+      sessions: rows,
+      centers,
+      resolvedCount: rows.filter((r) => r.resolved).length,
+      unresolvedCount: rows.filter((r) => !r.resolved).length,
+      resolvedAt: now,
+      stale: false,
+      fixSearchRan: true,
+      fixSearchSkipped: false,
+      note: null,
+    };
+  } finally {
+    centerFinderRunning.delete(key);
+  }
+}
 
 
 export const Actions = {
@@ -8166,6 +8744,78 @@ export const Actions = {
         loadBalancer,
         sessions: sortSessions(out),
       };
+    },
+  }),
+
+  centerFinderFixSearch: defineAction({
+    description:
+      "Read-only 'Fix Search' for Find Exam Center (t2hub model): resolves the dated sessions for one occupation + city + date into centre name + time + seats using ONLY read-only GETs, and writes the result into the center_finder_sessions cache. It NEVER posts a reservation or a temporary seat hold — the full t2hub resolution needs one (see CENTER_FINDER_PACC.md), so VEO resolves only what read-only sources can prove and leaves the rest honestly unresolved. At most one run per combo per 5 minutes.",
+    request: z.object({ ...centerFinderRequestShape }),
+    response: centerFinderResultShape,
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
+      const db = ctx.db<typeof schema>();
+      const key = centerFinderKey(user.id, args);
+      const lastRun = centerFinderLastRun.get(key) ?? 0;
+      if (Date.now() - lastRun < CENTER_FINDER_MIN_RERUN_MS) {
+        const rows = await centerFinderReadCache(db, user.id, args);
+        return centerFinderToResult(db, cred, args, rows, {
+          stale: false,
+          fixSearchRan: false,
+          fixSearchSkipped: true,
+          note: "Fix Search ran less than 5 minutes ago — showing the cached result.",
+        });
+      }
+      return centerFinderRunFixSearch(db, user.id, cred, args);
+    },
+  }),
+
+  centerFinderSessions: defineAction({
+    description:
+      "Read the cached resolved sessions for one occupation + city + date (t2hub's pacc-exam-sessions read). Returns the cache when it is fresh (< 3h old); when it is missing or stale it runs one read-only Fix Search automatically (at most once per 5 minutes per combo) and returns the fresh result. Never books, reserves or holds anything.",
+    request: z.object({ ...centerFinderRequestShape }),
+    response: centerFinderResultShape,
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
+      const db = ctx.db<typeof schema>();
+      const rows = await centerFinderReadCache(db, user.id, args);
+      const now = Date.now();
+      const newest = rows.reduce((m, r) => Math.max(m, r.resolvedAt ?? 0), 0);
+      const fresh = rows.length > 0 && now - newest < CENTER_FINDER_STALE_MS;
+      if (fresh) {
+        return centerFinderToResult(db, cred, args, rows, {
+          stale: false,
+          fixSearchRan: false,
+          fixSearchSkipped: false,
+          note: null,
+        });
+      }
+      const key = centerFinderKey(user.id, args);
+      const lastRun = centerFinderLastRun.get(key) ?? 0;
+      if (now - lastRun < CENTER_FINDER_MIN_RERUN_MS) {
+        return centerFinderToResult(db, cred, args, rows, {
+          stale: rows.length > 0,
+          fixSearchRan: false,
+          fixSearchSkipped: true,
+          note: "Fix Search ran less than 5 minutes ago — showing the cached result.",
+        });
+      }
+      try {
+        return await centerFinderRunFixSearch(db, user.id, cred, args);
+      } catch (e) {
+        // A failed auto-run must not blank the page: return whatever
+        // the cache holds (possibly nothing) with the real error as
+        // the note, so the operator sees what happened.
+        return centerFinderToResult(db, cred, args, rows, {
+          stale: rows.length > 0,
+          fixSearchRan: false,
+          fixSearchSkipped: false,
+          note:
+            e instanceof Error ? e.message : "Fix Search failed — try again.",
+        });
+      }
     },
   }),
 
