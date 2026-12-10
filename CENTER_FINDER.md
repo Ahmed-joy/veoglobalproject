@@ -1,20 +1,30 @@
 # Find Exam Center — VEO GLOBAL
 
-New separate page in the agent panel (and the admin's "My Agent Work"),
-modeled on t2hub.app's Takamol Center "Find Exam Center" page
-(verified live 2026-12-10, check-only). Read-only: it checks center
-availability, it never books, reserves, selects or pays anything.
+The finder lives INSIDE the Takamol Center page (two tabs), modeled
+on t2hub.app's Takamol Center "Find Exam Center" page (verified live
+2026-12-10, check-only). It checks center availability — it never
+books, selects or pays anything. Resolving a load-balancer session
+only places a temporary hold that expires on its own (~20 min).
 
-## Where it lives
+## Where it lives (restructured 2026-12-10)
 
-- Agent panel, **Main** section, right after the existing **Takamol
-  Center** item. The old Takamol Center page is a static list and is
-  NOT renamed or removed — this is a separate page.
-- Admin panel, **My Agent Work** section ("Find Exam Center"), same
-  page, no manage controls.
-- Menu key `centerFinder` (added to `MENU_DEFS` and to
-  `AGENT_MENU_KEYS` in `server/src/actions.ts`, so it is visible by
-  default and toggleable in Menu Manager like the other Main items).
+- **No separate menu page.** The old separate "Find Exam Center"
+  menu entry (`centerFinder` key) is gone from agent and admin
+  navigation, and from `AGENT_MENU_KEYS` and `MENU_DEFS`.
+- The **Takamol Center** page (`CentersView`) now has two tabs:
+  - **Find Exam Center** (default tab) — the finder section
+    (`CenterFinderView` rendered `embedded`, so it skips its own big
+    page title; the page title stays "Takamol Center").
+  - **Center List** — the existing static center list the admin
+    publishes. In the admin's Manage Centers view the Add/Edit form
+    lives inside this tab too.
+- Agent panel: Takamol Center in the **Main** section, as before.
+- Admin: the finder entry under "My Agent Work" (`myCenterFinder`)
+  is gone; the admin uses the same merged page from **Manage
+  Centers** (the admin's Takamol Center page), with "Go to Takamol
+  Entry" pointing at the admin's own entry (`myEntry`).
+- **Exam Booking stays a completely separate page** — nothing
+  booking-related was moved or merged into Takamol Center.
 
 ## What it does (t2hub model)
 
@@ -113,3 +123,54 @@ styling as the rest of the agent panel (`PageTitle`, `Field`,
 - Not verified live: the page has not been opened in a browser yet —
   that needs a live check after deploy (with a real saved Qiwa
   credential, read-only).
+
+## Restructure verification (2026-12-10, local, fake data only)
+
+- `bun run typecheck` — clean. `bun run build` — clean, client
+  bundle `main-mt0abcqf.js`.
+- Mock tests **45/45 pass** (`/tmp/center-finder-test.ts`, updated
+  for the merged page): all the earlier cascading-load / placeholder
+  / live-list / empty-date / date-format checks still pass, plus the
+  new merged-page contract — no `centerFinder` or `myCenterFinder`
+  entry anywhere (nav, ViewKey, menu defs, `AGENT_MENU_KEYS`),
+  Takamol Center has Find Exam Center / Center List tabs with the
+  finder default, `CentersView` renders the finder `embedded` with
+  `onGoToEntry` (agent → entry, admin Manage Centers → myEntry),
+  embedded finder skips its own PageTitle, and Exam Booking is still
+  a separate page.
+- Mock tests **48/48 pass** (`/tmp/center-finder-pacc-test.ts`):
+  all the earlier cache / staleness / fix-search / no-credential /
+  read-only checks still pass, plus the merged-page UI checks.
+- Not verified live: the merged Takamol Center page (tabs + finder)
+  has not been opened in a browser yet — that needs a live check
+  on Railway after a push the user approves, with a real saved
+  Qiwa credential for the search form (the form itself is gated
+  behind one).
+
+## Exam Booking assign read, hardened (2026-12-10, staging only)
+
+- Live failure that prompted it: Barishal / Load and Unload Worker /
+  13-12-2026, MD MOHIN UDDIN account — the temp hold POST succeeded
+  but `GET exam_sessions/{assignedId}` 404'd twice (1s sleep + 1
+  retry) and the Test Center step showed a bare 404. The assign flow
+  had never succeeded end-to-end live, so the 404 was treated as
+  possibly systematic, not just transient.
+- `paccoBookingAssignSession` now reads the assigned session in
+  order: (1) an `exam_session` object embedded on the temp response
+  itself, used directly when it carries a real centre or start time;
+  (2) `GET exam_sessions/{id}` with backoff — up to 4 attempts, 2s
+  apart (after Pacco's 1s sleep), retrying only on 404; (3) a
+  re-fetch of the day's list, accepting only a match for the assigned
+  id that carries a real centre or start time. A bare placeholder is
+  never accepted as the assignment at any step.
+- When every read fails, the error now names the assigned session id:
+  `Qiwa assigned session <id> but its details could not be read
+  (Qiwa answered 404) — try another date, or retry assigning.`
+  A failed assign is still never cached, so a retry can run.
+- Verified by mock test `/tmp/assign-404-fix-test.ts`: **39/39 pass**
+  (slow 404-then-200, never-readable with id in the message, embedded
+  full session with zero GETs, bare embedded echo ignored, list
+  fallback, list-placeholder-only failure, fast-path no-regression
+  with success cached, temp-hold 422 with no GET, no POST to
+  `exam_reservations`). Typecheck and build clean; client bundle
+  unchanged (`main-mt0abcqf.js`, server-only fix). Not pushed.

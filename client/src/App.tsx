@@ -780,11 +780,18 @@ type CenterRow = ApiResponse<typeof api, "listCenters">["centers"][number];
 function CentersView({
   token,
   manage,
+  onGoToEntry,
 }: {
   token: string;
   manage: boolean;
+  onGoToEntry: () => void;
 }) {
   const queryClient = useQueryClient();
+  // Two tabs: the finder (default — check centers for an occupation,
+  // city and date) and the static center list the admin publishes.
+  // The finder lives inside this Takamol Center page, not as a
+  // separate menu page.
+  const [tab, setTab] = useState<"finder" | "list">("finder");
   const [name, setName] = useState("");
   const [city, setCity] = useState("");
   const [address, setAddress] = useState("");
@@ -850,6 +857,38 @@ function CentersView({
       >
         {manage ? "Manage Centers" : "Takamol Center"}
       </PageTitle>
+      <div className="mb-5 flex gap-2">
+        <button
+          type="button"
+          onClick={() => setTab("finder")}
+          className={
+            tab === "finder"
+              ? "rounded-xl bg-[#0b2a5b] px-4 py-2 text-[14px] font-extrabold text-white shadow-sm"
+              : "rounded-xl border border-[var(--border)] bg-white px-4 py-2 text-[14px] font-extrabold text-[var(--text)]"
+          }
+        >
+          Find Exam Center
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab("list")}
+          className={
+            tab === "list"
+              ? "rounded-xl bg-[#0b2a5b] px-4 py-2 text-[14px] font-extrabold text-white shadow-sm"
+              : "rounded-xl border border-[var(--border)] bg-white px-4 py-2 text-[14px] font-extrabold text-[var(--text)]"
+          }
+        >
+          Center List
+        </button>
+      </div>
+      {tab === "finder" ? (
+        <CenterFinderView
+          token={token}
+          embedded
+          onGoToEntry={onGoToEntry}
+        />
+      ) : (
+        <>
       {manage ? (
         <form
           className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
@@ -973,6 +1012,8 @@ function CentersView({
             </article>
           ))}
         </div>
+      )}
+        </>
       )}
     </div>
   );
@@ -7003,7 +7044,6 @@ function SubView({ token }: { token: string }) {
 
 const MENU_DEFS: { key: string; label: string; section: string }[] = [
   { key: "centers", label: "Takamol Center", section: "Main" },
-  { key: "centerFinder", label: "Find Exam Center", section: "Main" },
   { key: "prices", label: "Price List", section: "Main" },
   { key: "tutorial", label: "Tutorial", section: "Main" },
   { key: "entry", label: "Takamol Entry", section: "SVP Work" },
@@ -7325,7 +7365,6 @@ function ProfileView({ token, user }: { token: string; user: SessionUser }) {
 type ViewKey =
   | "dashboard"
   | "centers"
-  | "centerFinder"
   | "prices"
   | "tutorial"
   | "entry"
@@ -7343,7 +7382,6 @@ type ViewKey =
   // inside the Admin Panel — there is no switch into the Agent Panel)
   | "myEntry"
   | "myRegistration"
-  | "myCenterFinder"
   | "myPayments"
   | "myTransactions"
   // Admin Panel (separate from the Agent Dashboard)
@@ -7382,12 +7420,6 @@ const AGENT_NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
         label: "Takamol Center",
         icon: <Building2 size={19} />,
         menuKey: "centers",
-      },
-      {
-        key: "centerFinder",
-        label: "Find Exam Center",
-        icon: <Search size={19} />,
-        menuKey: "centerFinder",
       },
       {
         key: "prices",
@@ -7594,12 +7626,6 @@ const ADMIN_NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
         key: "myRegistration",
         label: "My SVP Registrations",
         icon: <FileText size={19} />,
-        adminOnly: true,
-      },
-      {
-        key: "myCenterFinder",
-        label: "Find Exam Center",
-        icon: <Search size={19} />,
         adminOnly: true,
       },
       {
@@ -9273,26 +9299,28 @@ function ExamBookingView({
 
 // ---------- find exam center (t2hub-style center finder) ----------
 //
-// Separate read-only page, modeled on t2hub.app's Takamol Center
-// "Find Exam Center": Occupation -> City -> Exam Date (a dropdown of
-// available dates, never a free calendar), then "Search Exam Centers"
-// shows one result card per search under "Exam Availability Results" —
-// Center Name / Exam Slot / Exam Time / Seats. Nothing here books,
-// reserves, selects or pays.
-//
+// Finder section inside the Takamol Center page (two tabs there:
+// "Find Exam Center" / "Center List"), modeled on t2hub.app's
+// Takamol Center "Find Exam Center": Occupation -> City -> Exam Date
+// (a dropdown of available dates, never a free calendar), then
+// "Search Exam Centers" shows one result card per search under
+// "Exam Availability Results" — Center Name / Exam Slot / Exam Time
+// / Seats. Nothing here books, selects or pays — resolving a session
+// only places a temporary hold that expires on its own.
 // DATA MODEL (t2hub-style, see CENTER_FINDER_PACC.md): search reads
 // the server-side resolved-session cache (centerFinderSessions — the
-// cache auto-runs a read-only Fix Search when the combo was never
+// cache auto-runs a Fix Search when the combo was never
 // searched or is older than 3h). A cached row is "resolved" only when
-// a read-only source proved its centre + time + seats: the dated list
-// itself, this account's own Qiwa reservations, or VEO's own bookings.
+// a source proved its centre + time + seats: the dated list
+// itself, this account's own Qiwa reservations, VEO's own bookings,
+// or a temporary seat hold (load-balancer only, approved 2026-12-10).
 // HONESTY: for a load-balancer country (Bangladesh) Qiwa's dated
 // sessions are ID-only placeholders with no center, time or seats —
 // Qiwa assigns them automatically after the date is picked — so an
 // unresolved row shows Slot "Auto-assigned" with dashes, never an
 // invented center, time or seats. The card also lists the centres
 // Qiwa publishes for the city (public list, names only) and a Fix
-// Search button that re-runs the read-only resolver (at most once per
+// Search button that re-runs the resolver (at most once per
 // 5 minutes per combo). A date with no sessions shows a
 // "Not Available" row of dashes, like t2hub's empty date.
 
@@ -9340,9 +9368,13 @@ export function formatFinderDate(iso: string): string {
 function CenterFinderView({
   token,
   onGoToEntry,
+  embedded,
 }: {
   token: string;
   onGoToEntry: () => void;
+  // Inside the Takamol Center tabs the page title already says
+  // "Takamol Center", so the section skips its own big title.
+  embedded?: boolean;
 }) {
   const [credentialId, setCredentialId] = useState<number | null>(null);
   const [occupation, setOccupation] = useState<BookingOccupation | null>(
@@ -9472,7 +9504,8 @@ function CenterFinderView({
     try {
       // Reads the server-side resolved-session cache; when the combo
       // was never searched or is older than 3h the server auto-runs
-      // one read-only Fix Search first (no booking, no seat hold).
+      // one Fix Search first (no booking, no payment — resolving
+      // may place a temporary hold that expires on its own).
       const res = await api.centerFinderSessions({
         token,
         credentialId,
@@ -9518,10 +9551,10 @@ function CenterFinderView({
     }
   };
 
-  // Manual "Fix Search": re-runs the read-only resolver for one card's
+  // Manual "Fix Search": re-runs the resolver for one card's
   // combo and replaces that card with the fresh cached result. It
-  // never books or holds a seat — it can only resolve sessions this
-  // Qiwa account already booked.
+  // never books or pays — resolving a session only places a
+  // temporary hold that expires on its own in about 20 minutes.
   const runFixSearch = async (card: CenterFinderResult) => {
     if (fixSearchingKey !== null) return;
     setFixSearchingKey(card.key);
@@ -9574,9 +9607,11 @@ function CenterFinderView({
 
   return (
     <div>
-      <PageTitle sub="Check which test centers have seats for an occupation, city and date — live from Qiwa. Nothing here books, reserves or selects anything.">
-        Find Exam Center
-      </PageTitle>
+      {embedded ? null : (
+        <PageTitle sub="Check which test centers have seats for an occupation, city and date — live from Qiwa. Nothing here books or pays anything.">
+          Find Exam Center
+        </PageTitle>
+      )}
 
       <div className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
         {savedCreds.length === 0 ? (
@@ -9807,9 +9842,10 @@ function CenterFinderView({
                   </span>
                 </div>
                 <p className="mt-2 text-[12px] font-bold text-[var(--dim)]">
-                  Fix Search only resolves sessions this Qiwa account
-                  already booked — it never books or holds a seat.
-                  Centres and times Qiwa assigns automatically stay
+                  Fix Search creates temporary holds to resolve each
+                  session&apos;s centre, time and seats — it never books
+                  or pays, and holds expire on their own in about 20
+                  minutes. Sessions it could not resolve stay
                   “Auto-assigned”.
                 </p>
               </div>
@@ -9855,10 +9891,9 @@ function AgentPanel({
       {view === "dashboard" ? (
         <DashboardHome stats={stats} />
       ) : view === "centers" ? (
-        <CentersView token={token} manage={false} />
-      ) : view === "centerFinder" ? (
-        <CenterFinderView
+        <CentersView
           token={token}
+          manage={false}
           onGoToEntry={() => setView("entry")}
         />
       ) : view === "prices" ? (
@@ -9983,7 +10018,11 @@ function AdminPanel({
       ) : view === "adminTransactions" ? (
         <TransactionsView token={token} billsOnly={false} scope="all" />
       ) : view === "adminCenters" ? (
-        <CentersView token={token} manage />
+        <CentersView
+          token={token}
+          manage
+          onGoToEntry={() => setView("myEntry")}
+        />
       ) : view === "adminPrices" ? (
         <PricesView token={token} manage />
       ) : view === "adminTutorials" ? (
@@ -9996,8 +10035,6 @@ function AdminPanel({
         <EntryView token={token} user={user} stats={stats} />
       ) : view === "myRegistration" ? (
         <RegistrationView token={token} user={user} />
-      ) : view === "myCenterFinder" ? (
-        <CenterFinderView token={token} onGoToEntry={() => setView("myEntry")} />
       ) : view === "myPayments" ? (
         <PaymentsView token={token} />
       ) : view === "myTransactions" ? (
