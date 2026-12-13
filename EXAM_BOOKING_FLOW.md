@@ -167,3 +167,15 @@ Bangladesh data. Leftover probe reservation 6577569 is cleaned up
 with the cleanup button in the first live session; do not probe that
 account until cleared. Redeploy wipes saved Qiwa logins and the
 learned DB (no Railway Volume yet).
+
+## Reserve after reveal (2026-12-13, staging, not pushed)
+
+Reserve no longer POSTs a fresh reservation for a revealed
+session: resolution keeps probe reservations as draft bookings
+(checkout stored), Reserve adopts the chosen draft after a
+reservations-list liveness check, flips it to pending, and cancels
+the other drafts. This is Pacco's revealDateCenters +
+keepOneCancelRest semantics and avoids Qiwa's pending-transaction
+422 (live-proven blocker). A stale/gone draft falls through to the
+normal reservation POST; a pending-transaction answer there is
+surfaced with 8-10 minute wait guidance and "no booking created".

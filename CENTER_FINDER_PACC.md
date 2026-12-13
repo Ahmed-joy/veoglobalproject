@@ -234,3 +234,34 @@ seats, centre ids, or hard-coded session fixes.
   fact above. First live session must clean up **6577569** on Raju's
   account before probing it. Do not repeatedly probe if diagnostics
   show unknown creation or unconfirmed release — the block stops it.
+
+## Pending-transaction lock fix (2026-12-13, staging, not pushed)
+
+Live after 4091070b: centre resolved via payment detail, but the
+second sequential probe and Reserve both failed HTTP 422 "There is
+already a transaction with pending status." Zip findings: no
+payment-cancel/checkout-cancel endpoint exists anywhere in the
+upload. `fetchTestCenterViaPayment` never cleans up; the checkout
+stays pending and locks the category ~8-10 minutes (guide
+troubleshooting table). Pacco avoids the bite by phase order in
+`revealDateCenters`: reserve ALL sessions first (zero POST
+/payments), parallel payment reveals, and the revealed cards stay
+reserved as pending bookings with checkout ready — picking one
+reuses its checkout (`PaymentController` reuse + pending-recovery
+from GET /payments), the rest are cancelled
+(keepOneCancelRest/cancelDraft). Cancelling the reservation does
+not clear the pending payment lock (proven live).
+
+VEO now mirrors that: batch probe phases (reserve all -> parallel
+payment reveals -> learn), Exam Booking keeps probe reservations
+as `draft` bookings and Reserve adopts the chosen draft (no new
+reservation/payment POST), cancelling other drafts; Find Exam
+Center cancels probes and honestly notes the 8-10 minute category
+lock (DB learning makes repeat searches probe-free). A
+pending-transaction 422 is surfaced with the wait guidance.
+Mock: `/tmp/pending-fix-test.ts` 16/16 (stateful lock mock; assumes
+parallel payment creates in one batch succeed as Pacco's pool
+design intends — unproven live; if the second still 422s, that
+session stays Not resolved with diagnostics and its draft remains
+adoptable). Old 76/76 + 21/21 harnesses were lost in a runtime
+restart; behaviours they covered are unchanged except probe order.

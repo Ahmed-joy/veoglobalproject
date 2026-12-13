@@ -3151,6 +3151,10 @@ type ProbeReservationResult = {
   status: number;
   message: string;
   limitReached: boolean;
+  pendingTransaction: boolean;
+  paymentCreated: boolean;
+  checkoutId: string | null;
+  keptDraft: boolean;
   authExpired: boolean;
   unknownCreation: boolean;
   diagnostic: string;
@@ -3163,6 +3167,14 @@ function paccProbeLimitReached(status: number, message: string): boolean {
       message,
     )
   );
+}
+
+// Zip guide + live 2026-12-13: a POST /payments checkout stays in
+// pending status and locks the category for ~8-10 minutes; PACC then
+// answers reservation/payment creation with this 422. There is no
+// payment-cancel endpoint anywhere in the zip.
+function paccPendingTransaction(message: string): boolean {
+  return /already a transaction with pending status|pending transaction/i.test(message);
 }
 
 function paccYesNo(v: boolean): string {
@@ -3992,6 +4004,7 @@ async function paccoFetchCentreViaPayment(
   seats: number | null;
   coords: { lat: number; lng: number } | null;
   checkoutId: string | null;
+  paymentCreated: boolean;
   diagnostic: string;
 }> {
   const post = await paccoCallApi(
@@ -4020,6 +4033,7 @@ async function paccoFetchCentreViaPayment(
       seats: null,
       coords: null,
       checkoutId: null,
+      paymentCreated: post.status >= 200 && post.status < 300,
       diagnostic:
         `payment create HTTP ${post.status}, payment id parsed ${paccYesNo(Boolean(paymentId))}, ` +
         `payment keys ${paccShapeKeyNames(post.data)}, payment detail not checked`,
@@ -4070,6 +4084,7 @@ async function paccoFetchCentreViaPayment(
     seats: parsed?.availableSeats ?? null,
     coords: paccoCoordsFromReservationShape(reservation),
     checkoutId,
+    paymentCreated: true,
     diagnostic:
       `payment create HTTP ${post.status}, payment id parsed yes, ` +
       `payment detail HTTP ${detail.status}, detail keys ${paccShapeKeyNames(detail.data)}, ` +
@@ -4078,20 +4093,34 @@ async function paccoFetchCentreViaPayment(
   };
 }
 
-// One sequential probe, following revealDateCenters/bookSingleSession
-// order, then VEO's confirmed release. The placeholder remains the
-// bookable id; numeric session id is learned into the shared DB.
-async function paccoProbeReservationSession(args: {
-  db: Db;
-  token: string;
-  credentialId: number;
-  categoryId: number;
-  occupationId: string;
-  languageCode?: string | null;
-  placeholder: PaccoSessionOut;
-  city: string;
-  date: string;
-}): Promise<ProbeReservationResult> {
+// Probe phases, following revealDateCenters exactly: PHASE 1 reserves
+// every session first (zero POST /payments), PHASE 2 creates payment
+// checkouts in parallel, PHASE 3 learns + keeps/releases. Sequential
+// reserve->payment->reserve is what hit the live pending-transaction
+// 422 on the second probe (2026-12-13): the first checkout stays
+// pending ~8-10 min and locks the category.
+type ProbeState = {
+  args: {
+    db: Db; token: string; credentialId: number; categoryId: number;
+    occupationId: string; languageCode?: string | null;
+    placeholder: PaccoSessionOut; city: string; date: string;
+    userId: number;
+  };
+  postStatus: number; postData: unknown;
+  reservationId: string | null;
+  centre: PaccoCentreInfo | null;
+  centreSource: ProbeReservationResult["centreSource"];
+  numericSessionId: string | null;
+  time: string | null; startAt: string | null; seats: number | null;
+  coords: { lat: number; lng: number } | null;
+  durationMinutes: number | null; durationRaw: number | null;
+  createPresence: { centre: boolean; time: boolean; seats: boolean };
+  dbDiagnostic: string; exactDbDiagnostic: string;
+  paymentDiagnostic: string;
+  paymentCreated: boolean; checkoutId: string | null;
+};
+
+async function paccoProbeCreatePhase(args: ProbeState["args"]): Promise<ProbeState> {
   const post = await paccoCallApi(
     "POST",
     "/individual_labor_space/exam_reservations",
@@ -4168,31 +4197,76 @@ async function paccoProbeReservationSession(args: {
     numericSessionId = numericSessionId ?? dbMatch?.numericSessionId ?? null;
   }
 
-  // Priority 3: payment detail, only for a successful reservation.
-  let paymentDiagnostic =
-    "payment lookup not checked (centre already read or create did not succeed)";
-  if (
-    !centre &&
-    reservationId &&
-    post.status >= 200 &&
-    post.status < 300
-  ) {
-    const viaPayment = await paccoFetchCentreViaPayment(
-      args.token,
-      reservationId,
-    );
-    paymentDiagnostic = viaPayment.diagnostic;
-    if (viaPayment.centre) {
-      centre = viaPayment.centre;
-      centreSource = "probe_payment";
-    }
-    numericSessionId = numericSessionId ?? viaPayment.numericSessionId;
-    time = time ?? viaPayment.time;
-    startAt = startAt ?? viaPayment.startAt;
-    seats = seats ?? viaPayment.seats;
-    coords = coords ?? viaPayment.coords;
-  }
+  return {
+    args,
+    postStatus: post.status,
+    postData: post.data,
+    reservationId,
+    centre,
+    centreSource,
+    numericSessionId,
+    time,
+    startAt,
+    seats,
+    coords,
+    durationMinutes: parsedCreate?.durationMinutes ?? null,
+    durationRaw: parsedCreate?.durationRaw ?? null,
+    createPresence,
+    dbDiagnostic,
+    exactDbDiagnostic,
+    paymentDiagnostic:
+      "payment lookup not checked (centre already read or create did not succeed)",
+    paymentCreated: false,
+    checkoutId: null,
+  };
+}
 
+// PHASE 2 (parallel across probes, Pacco Http::pool): payment-detail
+// centre reveal. Creates the pending checkout; never a card/charge.
+async function paccoProbePaymentPhase(state: ProbeState): Promise<void> {
+  if (state.centre || !state.reservationId) return;
+  if (state.postStatus < 200 || state.postStatus >= 300) return;
+  const viaPayment = await paccoFetchCentreViaPayment(
+    state.args.token,
+    state.reservationId,
+  );
+  state.paymentDiagnostic = viaPayment.diagnostic;
+  state.paymentCreated = viaPayment.paymentCreated;
+  state.checkoutId = viaPayment.checkoutId;
+  if (viaPayment.centre) {
+    state.centre = viaPayment.centre;
+    state.centreSource = "probe_payment";
+  }
+  state.numericSessionId = state.numericSessionId ?? viaPayment.numericSessionId;
+  state.time = state.time ?? viaPayment.time;
+  state.startAt = state.startAt ?? viaPayment.startAt;
+  state.seats = state.seats ?? viaPayment.seats;
+  state.coords = state.coords ?? viaPayment.coords;
+}
+
+// PHASE 3: learn shared DB, then keep as an adoptable draft booking
+// (Exam Booking, Pacco revealDateCenters semantics: cards are already
+// reserved with checkout ready; Reserve keeps one and cancels the
+// rest, so no new reservation/payment POST hits the pending lock) or
+// confirmed-cancel release (Find Exam Center).
+async function paccoProbeFinishPhase(
+  state: ProbeState,
+  opts: { keepDraft: boolean },
+): Promise<ProbeReservationResult> {
+  const { args } = state;
+  const post = { status: state.postStatus, data: state.postData };
+  const reservationId = state.reservationId;
+  const centre = state.centre;
+  const centreSource = state.centreSource;
+  const numericSessionId = state.numericSessionId;
+  const time = state.time;
+  const startAt = state.startAt;
+  const seats = state.seats;
+  const coords = state.coords;
+  const createPresence = state.createPresence;
+  const dbDiagnostic = state.dbDiagnostic;
+  const exactDbDiagnostic = state.exactDbDiagnostic;
+  const paymentDiagnostic = state.paymentDiagnostic;
   // Learn every verified mapping/centre for all operators, including
   // a failed create that nevertheless carried test_center.
   if (centre || numericSessionId || time || seats !== null) {
@@ -4216,8 +4290,8 @@ async function paccoProbeReservationSession(args: {
     startAt,
     time,
     date: args.date,
-    durationMinutes: parsedCreate?.durationMinutes ?? null,
-    durationRaw: parsedCreate?.durationRaw ?? null,
+    durationMinutes: state.durationMinutes,
+    durationRaw: state.durationRaw,
     availableSeats: seats,
     testCenterId: centre?.id ?? null,
     testCenterName: centre?.name ?? null,
@@ -4232,8 +4306,51 @@ async function paccoProbeReservationSession(args: {
   let released: boolean | null = null;
   let releaseVia: ProbeReservationResult["releaseVia"] = null;
   let warning: string | null = null;
+  let keptDraft = false;
   let releaseDiagnostic = "cancel not attempted (no reservation id parsed)";
-  if (reservationId) {
+  if (reservationId && opts.keepDraft) {
+    // Keep the probe reservation as a draft booking (Pacco keeps
+    // every revealed card reserved). Reserve adopts it and cancels
+    // the other drafts; abandoning it leaves a visible draft row the
+    // operator can cancel, and the pre-probe guard blocks piling up.
+    try {
+      const existingDraft = await args.db
+        .select()
+        .from(schema.examBookings)
+        .where(eq(schema.examBookings.bookingId, reservationId))
+        .limit(1);
+      if (!existingDraft[0]) {
+        await args.db.insert(schema.examBookings).values({
+          veoUserId: args.userId,
+          credentialId: args.credentialId,
+          bookingId: reservationId,
+          checkoutId: state.checkoutId,
+          occupation: args.occupationId,
+          city: centre?.city ?? args.city,
+          availableDate: args.date,
+          examLanguage: args.languageCode ?? "en",
+          examSession: args.placeholder.id,
+          testCenterId: centre?.id ?? null,
+          testCenterName: centre?.name ?? "No Name Found",
+          testCenterAddress: centre?.address ?? "",
+          testCenterCity: centre?.city ?? args.city,
+          examTime: startAt,
+          availableSeats: seats ?? 0,
+          verificationCode: null,
+          cardId: null,
+          paymentStatus: "draft",
+          amount: null,
+        });
+      }
+      keptDraft = true;
+      releaseDiagnostic =
+        "kept as draft booking (Reserve adopts it and reuses its checkout; other drafts are cancelled then)";
+    } catch (e) {
+      warning = `Warning: VEO could not save probe reservation ${reservationId} as a draft booking (${e instanceof Error ? e.message : "unknown error"}). Probing is blocked for this account until it is cleaned up.`;
+      released = false;
+      releaseDiagnostic = "draft save failed; release not confirmed";
+    }
+  } else if (reservationId) {
     const rel = await paccoReleaseProbeReservation(
       args.token,
       reservationId,
@@ -4245,7 +4362,10 @@ async function paccoProbeReservationSession(args: {
       `cancel HTTP ${rel.cancelStatus}, ` +
       `delete ${rel.deleteStatus === null ? "not attempted" : `HTTP ${rel.deleteStatus}`}, ` +
       `release list ${rel.listStatus === null ? "not checked" : `HTTP ${rel.listStatus}, complete ${paccYesNo(rel.listComplete === true)}`}, ` +
-      `release confirmed ${paccYesNo(rel.released)}${rel.via ? ` via ${rel.via}` : ""}`;
+      `release confirmed ${paccYesNo(rel.released)}${rel.via ? ` via ${rel.via}` : ""}` +
+      (state.paymentCreated
+        ? "; payment checkout was created and stays pending on Qiwa for about 8-10 minutes (no payment-cancel endpoint exists), so new reservations in this category may answer pending-transaction until it expires — resolved sessions are learned in the shared database"
+        : "");
   } else if (post.status === 0) {
     released = false;
     warning =
@@ -4281,6 +4401,10 @@ async function paccoProbeReservationSession(args: {
     status: post.status,
     message,
     limitReached: paccProbeLimitReached(post.status, message),
+    pendingTransaction: paccPendingTransaction(message),
+    paymentCreated: state.paymentCreated,
+    checkoutId: state.checkoutId,
+    keptDraft,
     authExpired: post.status === 401 || post.status === 403,
     unknownCreation:
       !reservationId &&
@@ -4290,6 +4414,15 @@ async function paccoProbeReservationSession(args: {
 }
 
 // ---------- persistent probe block ----------
+//
+// One active block per VEO user + credential. While blocked, no
+// probes run for that credential (booking resolve + Fix Search);
+// read-only resolution (live list, own reservation/booking, fresh
+// cache) still works. The block clears only by: the operator's
+// "Cancel probe reservation" action confirming release, the
+// operator confirming they cancelled it on Qiwa, or a list check
+// showing the reservation gone/cancelled (auto-clear). An "unknown"
+// r// ---------- persistent probe block ----------
 //
 // One active block per VEO user + credential. While blocked, no
 // probes run for that credential (booking resolve + Fix Search);
@@ -4436,6 +4569,9 @@ type CenterFinderArgs = {
   date: string;
   countryId?: number | null;
   languageCode?: string | null;
+  // Exam Booking keeps probe reservations as adoptable drafts
+  // (Pacco reveal semantics); Find Exam Center releases them.
+  keepProbeDrafts?: boolean;
 };
 
 function centerFinderKey(userId: number, args: CenterFinderArgs): string {
@@ -4829,25 +4965,64 @@ async function centerFinderRunFixSearch(
       }
 
       if (!probeBlock) {
+        // Pacco revealDateCenters phases: reserve ALL first (zero
+        // POST /payments), payment reveals in parallel, then
+        // keep-as-draft (Exam Booking) or confirmed release
+        // (Find Exam Center). Sequential reserve->payment->reserve
+        // hit Qiwa's pending-transaction 422 live on 2026-12-13.
         const placeholderById = new Map(mapped.map((m) => [m.id, m]));
-        let probesUsed = 0;
-        let consecutiveUnresolved = 0;
-        for (const row of rows) {
-          if (row.resolved) continue;
-          if (probesUsed >= PROBE_RESERVATION_MAX_PER_RUN) break;
-          const placeholder = placeholderById.get(row.sessionId);
-          if (!placeholder) continue;
-          probesUsed++;
-          const probe = await paccoProbeReservationSession({
+        const targets = rows
+          .filter((r) => !r.resolved && placeholderById.has(r.sessionId))
+          .slice(0, PROBE_RESERVATION_MAX_PER_RUN);
+        const probesUsed = targets.length;
+        const states: { row: CenterFinderRow; state: ProbeState }[] = [];
+        let stopNote: string | null = null;
+        for (const row of targets) {
+          const state = await paccoProbeCreatePhase({
             db,
             token,
             credentialId: cred.id,
             categoryId: args.categoryId,
             occupationId: args.occupationId,
             languageCode: args.languageCode ?? "en",
-            placeholder,
+            placeholder: placeholderById.get(row.sessionId)!,
             city: args.city,
             date: args.date,
+            userId,
+          });
+          states.push({ row, state });
+          const msg = paccBookingMessage(state.postData);
+          if (paccPendingTransaction(msg)) {
+            stopNote =
+              `Qiwa answered HTTP ${state.postStatus}: ${msg} ` +
+              "A payment checkout from an earlier reveal is still pending on this Qiwa account and locks this category for about 8-10 minutes (there is no payment-cancel endpoint). Sessions already resolved are kept and learned in the shared database; wait for the lock to expire, then search again.";
+            break;
+          }
+          if (state.postStatus === 401 || state.postStatus === 403) {
+            stopNote = `Qiwa answered HTTP ${state.postStatus}: ${msg} Reboot this Qiwa credential for a fresh code, then run Fix Search again.`;
+            break;
+          }
+          if (paccProbeLimitReached(state.postStatus, msg)) {
+            stopNote = `Qiwa answered HTTP ${state.postStatus}: ${msg} Fix Search stopped; sessions already resolved are kept.`;
+            break;
+          }
+          if (
+            !state.reservationId &&
+            (state.postStatus === 0 ||
+              (state.postStatus >= 200 && state.postStatus < 300))
+          ) {
+            break; // unknown creation: finish/release what exists, block below
+          }
+        }
+        // PHASE 2: parallel payment reveals (Pacco Http::pool).
+        await Promise.all(
+          states.map(({ state }) => paccoProbePaymentPhase(state)),
+        );
+        // PHASE 3: learn + keep/release each, in order.
+        let paymentLockNoted = false;
+        for (const { row, state } of states) {
+          const probe = await paccoProbeFinishPhase(state, {
+            keepDraft: args.keepProbeDrafts === true,
           });
           if (probe.session) {
             if (
@@ -4873,12 +5048,10 @@ async function centerFinderRunFixSearch(
           row.resolved = Boolean(
             row.centerName && (row.examTime || row.startAt),
           );
-          consecutiveUnresolved = row.resolved
-            ? 0
-            : consecutiveUnresolved + 1;
           row.reservationId =
-            probe.released === false ? probe.reservationId : null;
-
+            probe.keptDraft || probe.released === false
+              ? probe.reservationId
+              : null;
           const diagnostic =
             `${probe.diagnostic} Run diagnostics: ${scannerDiagnostic}; ${safetyListDiagnostic}.`;
           if (probe.warning) {
@@ -4897,27 +5070,23 @@ async function centerFinderRunFixSearch(
               createdAt: Date.now(),
               reason: "release_failed",
             };
-            break;
           }
-          if (probe.authExpired) {
+          if (
+            probe.paymentCreated &&
+            !probe.keptDraft &&
+            !paymentLockNoted
+          ) {
+            paymentLockNoted = true;
             notes.push(
-              `Qiwa answered HTTP ${probe.status}: ${probe.message} Reboot this Qiwa credential for a fresh code, then run Fix Search again. ${diagnostic}`,
+              "Centre reveal created a Qiwa payment checkout, which stays pending for about 8-10 minutes and locks this category (no payment-cancel endpoint exists). Resolved sessions are learned in the shared database, so repeat searches resolve without probing; a brand-new reservation in this category may need to wait for the lock to expire.",
             );
-            break;
           }
-          if (probe.limitReached) {
-            notes.push(
-              `Qiwa answered HTTP ${probe.status}: ${probe.message} Fix Search stopped; sessions already resolved are kept. ${diagnostic}`,
-            );
-            break;
-          }
-          if (!row.resolved && consecutiveUnresolved >= 2) {
-            notes.push(
-              `Qiwa answered HTTP ${probe.status}: ${probe.message} Fix Search stopped after two unresolved probe answers; unresolved sessions stay Not resolved. ${diagnostic}`,
-            );
-            break;
-          }
-          if (!row.resolved && probe.status !== 0) {
+          if (
+            !row.resolved &&
+            !probe.warning &&
+            !probe.pendingTransaction &&
+            probe.status !== 0
+          ) {
             notes.push(
               row.centerName || row.examTime || row.startAt
                 ? `One session stayed Not resolved (real partial data is shown) — Qiwa answered HTTP ${probe.status}: ${probe.message} ${diagnostic}`
@@ -4925,9 +5094,11 @@ async function centerFinderRunFixSearch(
             );
           }
         }
+        if (stopNote) notes.push(stopNote);
         if (
           rows.some((r) => !r.resolved) &&
           probesUsed >= PROBE_RESERVATION_MAX_PER_RUN &&
+          targets.length < rows.filter((r) => !r.resolved).length &&
           !notes.some((n) => n.includes("probe limit"))
         ) {
           notes.push(
@@ -10043,7 +10214,7 @@ export const Actions = {
 
   centerFinderFixSearch: defineAction({
     description:
-      "Fix Search for Find Exam Center, using the rebuilt Pacco centre/session core: dated exam_sessions (category/city/date/country/methodology, max 200), undated fallback, verified DB fallback, shared exam_sessions/test_centers enrichment, scanner backfill (max 10 pages), then sequential capped probes (create -> numeric DB -> exact DB/coordinates/single-centre city -> payment-detail reveal -> learn shared DB -> confirmed cancel release). POST /payments creates a payment/checkout object only to read centre detail; no card is entered and nothing is charged. Unresolved rows stay Not resolved with sanitized diagnostics. At most one run per combo per 5 minutes.",
+      "Fix Search for Find Exam Center, using the rebuilt Pacco centre/session core: dated exam_sessions (category/city/date/country/methodology, max 200), undated fallback, verified DB fallback, shared exam_sessions/test_centers enrichment, scanner backfill (max 10 pages), then batch probes in Pacco revealDateCenters phases (reserve all first with zero POST /payments, parallel payment-detail reveals, learn shared DB, confirmed cancel release). POST /payments creates a payment/checkout object only to read centre detail; no card is entered and nothing is charged. The checkout stays pending ~8-10 minutes and locks the category (no payment-cancel endpoint in the zip); resolved sessions are learned so repeat searches need no probe. Unresolved rows stay Not resolved with sanitized diagnostics. At most one run per combo per 5 minutes.",
     request: z.object({ ...centerFinderRequestShape }),
     response: centerFinderResultShape,
     async handler(ctx, args) {
@@ -10067,7 +10238,7 @@ export const Actions = {
 
   centerFinderSessions: defineAction({
     description:
-      "Read the per-combo result cache for one occupation + city + date; missing/stale results run the same rebuilt Pacco resolver as Fix Search (shared DB, scanner backfill, sequential capped probes with payment-detail centre reveal and confirmed cancel release). POST /payments creates a checkout object only to read detail; no card charge. Unconfirmed release blocks probing until cleanup.",
+      "Read the per-combo result cache for one occupation + city + date; missing/stale results run the same rebuilt Pacco resolver as Fix Search (shared DB, scanner backfill, batch probes in Pacco reveal phases with payment-detail centre reveal and confirmed cancel release). POST /payments creates a checkout object only to read detail; no card charge. Unconfirmed release blocks probing until cleanup.",
     request: z.object({ ...centerFinderRequestShape }),
     response: centerFinderResultShape,
     async handler(ctx, args) {
@@ -10115,7 +10286,7 @@ export const Actions = {
 
   paccoBookingResolveSessions: defineAction({
     description:
-      "Resolve the picked date's sessions for Exam Booking through the same rebuilt Pacco centre/session core as Find Exam Center: shared DB, scanner backfill, sequential capped probes with payment-detail centre reveal, shared DB learning and confirmed cancel release. POST /payments creates a checkout object only to read detail; no card charge. This never books the chosen session; paccoBookingReserve remains the only booking step.",
+      "Resolve the picked date's sessions for Exam Booking through the same rebuilt Pacco centre/session core as Find Exam Center: shared DB, scanner backfill, batch probes in Pacco revealDateCenters phases (reserve all first, parallel payment-detail reveals, shared DB learning); probe reservations are kept as draft bookings with their checkout ready, and paccoBookingReserve adopts the chosen draft and cancels the rest, so the pending checkout lock never blocks Reserve. POST /payments creates a checkout object only to read detail; no card charge.",
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
@@ -10168,6 +10339,7 @@ export const Actions = {
         date: args.date,
         countryId: args.countryId ?? null,
         languageCode: args.languageCode ?? "en",
+        keepProbeDrafts: true,
       };
       const rows = await centerFinderReadCache(db, user.id, finderArgs);
       const newest = rows.reduce((m, r) => Math.max(m, r.resolvedAt ?? 0), 0);
@@ -10526,6 +10698,105 @@ export const Actions = {
         };
       }
 
+      // Draft adoption (Pacco revealDateCenters + keepOneCancelRest):
+      // resolution already reserved this session and created its
+      // payment checkout, which stays pending ~8-10 min and locks
+      // the category — a fresh reservation POST would answer 422
+      // pending-transaction (proven live 2026-12-13). Reserve keeps
+      // the draft, reuses its checkout, cancels the other drafts.
+      const draftRows = await db
+        .select()
+        .from(schema.examBookings)
+        .where(
+          and(
+            eq(schema.examBookings.veoUserId, user.id),
+            eq(schema.examBookings.credentialId, cred.id),
+            eq(schema.examBookings.examSession, args.sessionId),
+            eq(schema.examBookings.paymentStatus, "draft"),
+            eq(schema.examBookings.availableDate, args.date),
+          ),
+        )
+        .orderBy(desc(schema.examBookings.id))
+        .limit(1);
+      const draft = draftRows[0];
+      if (draft?.bookingId) {
+        const list = await paccoFetchReservationsList(token);
+        const item = list.items.find(
+          (i) => paccoReservationItemId(i) === draft.bookingId,
+        );
+        const stillLive =
+          list.status >= 200 &&
+          list.status < 300 &&
+          item !== undefined &&
+          !paccoReservationItemGone(item) &&
+          paccoReservationRoot(item).paid !== true;
+        if (stillLive) {
+          const others = await db
+            .select()
+            .from(schema.examBookings)
+            .where(
+              and(
+                eq(schema.examBookings.veoUserId, user.id),
+                eq(schema.examBookings.credentialId, cred.id),
+                eq(schema.examBookings.paymentStatus, "draft"),
+                eq(schema.examBookings.availableDate, args.date),
+                eq(schema.examBookings.occupation, args.occupationId),
+              ),
+            );
+          for (const other of others) {
+            if (other.id === draft.id || !other.bookingId) continue;
+            const rel = await paccoReleaseProbeReservation(
+              token,
+              other.bookingId,
+              { cancelReason: "Operator kept another revealed session" },
+            );
+            if (rel.released) {
+              await db
+                .update(schema.examBookings)
+                .set({ paymentStatus: "cancelled" })
+                .where(eq(schema.examBookings.id, other.id));
+            } else {
+              await probeBlockEngage(db, user.id, cred.id, other.bookingId);
+            }
+          }
+          const updated = await db
+            .update(schema.examBookings)
+            .set({
+              paymentStatus: "pending",
+              testCenterName:
+                draft.testCenterName &&
+                draft.testCenterName !== "No Name Found"
+                  ? draft.testCenterName
+                  : (args.testCenterName ?? draft.testCenterName),
+              testCenterAddress:
+                draft.testCenterAddress || args.testCenterAddress || "",
+              testCenterCity:
+                draft.testCenterCity ?? args.testCenterCity ?? args.city,
+              city: draft.city ?? args.city,
+            })
+            .where(eq(schema.examBookings.id, draft.id))
+            .returning();
+          const booking = updated[0] ?? draft;
+          await logActivity(
+            db,
+            user.id,
+            "exam-booking",
+            `Reserved ${booking.testCenterName ?? "exam"} on ${args.date} (Qiwa reservation ${draft.bookingId}, adopted from centre-reveal draft; checkout reused).`,
+          );
+          return {
+            ok: true as const,
+            alreadyBooked: false,
+            booking: await paccoBookingPublic(db, booking),
+          };
+        }
+        // Draft gone/expired on Qiwa: mark it cancelled locally and
+        // fall through to a fresh reservation POST.
+        await db
+          .update(schema.examBookings)
+          .set({ paymentStatus: "cancelled" })
+          .where(eq(schema.examBookings.id, draft.id));
+      }
+
       const flow = args.flow ?? "targeted";
       const countryId = args.countryId ?? null;
       const country =
@@ -10644,6 +10915,12 @@ export const Actions = {
       }
       if (post.status < 200 || post.status >= 300) {
         paccoLogApiFailure("paccoBookingReserve", post);
+        if (paccPendingTransaction(errMsg)) {
+          throw new Error(
+            `Booking failed. Qiwa answered HTTP ${post.status}: ${errMsg} ` +
+              "A payment checkout from centre reveal is still pending on this Qiwa account and locks this category for about 8-10 minutes; there is no payment-cancel endpoint. Pick a session that was revealed in this search (Reserve adopts its draft reservation), or wait for the lock to expire and try again. No booking was created.",
+          );
+        }
         // Surface Qiwa's REAL error text with its status — never the
         // bare generic line the user saw ("Qiwa gave no reason").
         throw new Error(

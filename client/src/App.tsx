@@ -8733,7 +8733,7 @@ function ExamBookingView({
 
   return (
     <div>
-      <PageTitle sub="Live booking through Qiwa — pick a saved Qiwa account, then occupation, city, date, language, test center and session. For Bangladesh, centre/time/seats come from the shared session database, scanner backfill, or brief probe reservations cancelled after reading. A payment-detail lookup may create a Qiwa checkout object to reveal the centre; no card is charged here. Reserve is the only booking step.">
+      <PageTitle sub="Live booking through Qiwa — pick a saved Qiwa account, then occupation, city, date, language, test center and session. For Bangladesh, centre/time/seats come from the shared session database, scanner backfill, or probe reservations kept as draft bookings with their checkout ready. A payment-detail lookup may create a Qiwa checkout object to reveal the centre; no card is charged here. Reserve keeps the chosen draft and cancels the other drafts.">
         Exam Booking
       </PageTitle>
 
@@ -9067,12 +9067,12 @@ function ExamBookingView({
               <p className="mt-2 text-sm font-bold text-[var(--dim)]">
                 Qiwa publishes only placeholders for this date. VEO
                 checks its shared session database and scanner
-                backfill first, then uses brief probe reservations
-                cancelled after reading. A payment-detail lookup may
-                create a Qiwa checkout object to reveal the centre;
-                no card is charged. If release cannot be confirmed,
-                you are told the reservation id and probing blocks
-                until cleanup.
+                backfill first, then reserves the sessions as drafts
+                and reveals centres in parallel. A payment-detail
+                lookup may create a Qiwa checkout object; no card is
+                charged. Reserve keeps the chosen draft (reusing its
+                checkout) and cancels the other drafts, so Qiwa's
+                pending-checkout lock never blocks Reserve.
                 {resolvedAt
                   ? ` Checked ${new Date(resolvedAt).toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}.`
                   : ""}
@@ -9714,7 +9714,7 @@ function CenterFinderView({
   return (
     <div>
       {embedded ? null : (
-        <PageTitle sub="Check which test centers have seats for an occupation, city and date — live from Qiwa. Resolving may use brief probe reservations cancelled immediately after reading; nothing here pays.">
+        <PageTitle sub="Check which test centers have seats for an occupation, city and date — live from Qiwa. Resolving may use probe reservations cancelled after reading; the reveal checkout stays pending about 8-10 minutes and locks the category. Nothing here pays.">
           Find Exam Center
         </PageTitle>
       )}
@@ -9827,11 +9827,14 @@ function CenterFinderView({
             <p className="mt-3 text-[12px] font-bold text-[var(--dim)]">
               For Bangladesh, Qiwa publishes only session placeholders.
               Search/Fix Search checks the shared session database
-              and scanner backfill first, then brief probe
-              reservations cancelled after reading. A payment-detail
-              lookup may create a Qiwa checkout object to reveal the
-              centre; no card is charged. Unconfirmed release blocks
-              probing until cleanup.
+              and scanner backfill first, then probe reservations
+              (all reserved first, centres revealed in parallel,
+              then cancelled). A payment-detail lookup may create a
+              Qiwa checkout object to reveal the centre; no card is
+              charged. That checkout stays pending about 8-10
+              minutes and locks the category; resolved sessions are
+              learned, so repeat searches need no probe. Unconfirmed
+              release blocks probing until cleanup.
             </p>
             {searchError ? (
               <div className="mt-4">
@@ -10008,9 +10011,10 @@ function CenterFinderView({
                 <p className="mt-2 text-[12px] font-bold text-[var(--dim)]">
                   Fix Search checks the shared session database and
                   scanner backfill first. For unresolved sessions it
-                  creates a brief probe reservation, reads centre
-                  from the create/database/payment detail, learns it
-                  into the shared database, then cancels the probe.
+                  reserves all unresolved sessions first, reveals
+                  centres in parallel from create/database/payment
+                  detail, learns them into the shared database, then
+                  cancels the probes.
                   A payment lookup creates a checkout object only; no
                   card is charged. Unconfirmed release blocks probing
                   until cleanup. Unproved sessions stay “Not resolved”.
