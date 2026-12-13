@@ -1237,3 +1237,6 @@ Scan All no longer re-probes the credit account first. Mock
 
 ## Credit centre same-credential (2026-12-14)
 Temporary-seat preview runs FIRST on same credit credential with live summary-hold payload {exam_session_id:[id], methodology, category_id, country_id:78} (missing category_id caused HTTP 400). Payment reveal only if centre still unknown; zero-credit reveal fallback. No credit spent on preview; hold expires.
+
+## Temporary-seat preview centre handling (2026-12-14)
+Live Dhaka 28 Dec credit account: temporary preview HTTP 200, assigned session parsed, but assigned session detail had no centre/time/seats/coords and was a different session — 0 resolved. Fix: parse the temporary_seats response itself (nested temporary_seat.exam_session.test_center, flat test_center_name, centre/center/site variants, location_link, lat/lng) via parseTemporarySeatPreview; a different-session assigned centre is never shown on the placeholder row but is learned (source temporary_preview_assigned, coords matched to test_centers directory) for the same occupation/category+city+date merge; when no centre fields exist, diagnostics name sanitized response keys (names only, no values).

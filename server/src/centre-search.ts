@@ -1315,3 +1315,195 @@ export function centreStatusLine(args: {
       };
   }
 }
+
+// ---- Temporary-seat preview response parsing ----
+// Live 2026-12-14 02:28 +06 (Dhaka 28 Dec, credit account):
+// temporary preview HTTP 200, assigned session parsed, but the
+// assigned session DETAIL carried no centre/time/seats/coords
+// and was a different session than the placeholder row, so the
+// row stayed 0 resolved. The temporary_seats RESPONSE itself
+// was never parsed for centre/coordinate fields — only the
+// detail GET was. Parse the response shape directly (known
+// wrappers only, no arbitrary walk that could mistake a
+// candidate/profile object for a session), and when no centre
+// fields exist anywhere, name the sanitized response keys so
+// the next live screenshot shows the real shape.
+export type TemporaryPreviewCentre = {
+  id: string | null;
+  name: string;
+  address: string | null;
+  city: string | null;
+  latitude: number | null;
+  longitude: number | null;
+};
+
+export type TemporaryPreviewParse = {
+  assignedId: string | null;
+  centre: TemporaryPreviewCentre | null;
+  coords: { lat: number; lng: number } | null;
+  // The exam_session object found in the response (for
+  // time/seats/date parsing by the caller), or null.
+  session: Record<string, unknown> | null;
+  // Sanitized key paths, names only, never values.
+  keys: string[];
+};
+
+function tpObj(v: unknown): Record<string, unknown> | null {
+  return v !== null && typeof v === "object" && !Array.isArray(v)
+    ? (v as Record<string, unknown>)
+    : null;
+}
+function tpStr(v: unknown): string | null {
+  return typeof v === "string" && v.trim() !== "" ? v.trim() : null;
+}
+function tpNum(v: unknown): number | null {
+  const n = typeof v === "number" ? v : typeof v === "string" ? Number(v) : NaN;
+  return Number.isFinite(n) ? n : null;
+}
+function tpId(v: unknown): string | null {
+  if (typeof v === "number" && Number.isFinite(v)) return String(v);
+  return tpStr(v);
+}
+
+const TP_SAFE_KEY = /^[A-Za-z0-9_]{1,48}$/;
+
+// Key paths up to depth 3, names only. Values never included,
+// so no token/code/personal data can leak into diagnostics.
+export function sanitizedResponseKeys(data: unknown, cap = 40): string[] {
+  const out: string[] = [];
+  const walk = (v: unknown, prefix: string, depth: number): void => {
+    const o = tpObj(v);
+    if (!o || depth > 3 || out.length >= cap) return;
+    for (const k of Object.keys(o)) {
+      if (out.length >= cap) return;
+      if (!TP_SAFE_KEY.test(k)) continue;
+      const path = prefix ? `${prefix}.${k}` : k;
+      out.push(path);
+      walk(o[k], path, depth + 1);
+    }
+  };
+  walk(data, "", 1);
+  return out;
+}
+
+function tpCentreFrom(
+  holder: Record<string, unknown> | null,
+): TemporaryPreviewCentre | null {
+  if (!holder) return null;
+  const tc =
+    tpObj(holder.test_center) ??
+    tpObj(holder.test_centre) ??
+    tpObj(holder.centre) ??
+    tpObj(holder.center) ??
+    tpObj(holder.site);
+  const name =
+    (tc
+      ? (tpStr(tc.name) ?? tpStr(tc.test_center_name) ?? tpStr(tc.centre_name))
+      : null) ??
+    tpStr(holder.test_center_name) ??
+    tpStr(holder.test_centre_name) ??
+    tpStr(holder.centre_name) ??
+    tpStr(holder.center_name) ??
+    tpStr(holder.site_name);
+  if (!name) return null;
+  const addressRaw = tc?.address;
+  const addressObj = tpObj(addressRaw);
+  return {
+    id:
+      (tc ? (tpId(tc.test_center_id) ?? tpId(tc.id)) : null) ??
+      tpId(holder.test_center_id) ??
+      tpId(holder.site_id),
+    name,
+    address:
+      tpStr(addressRaw) ??
+      (addressObj
+        ? (tpStr(addressObj.formatted_address) ??
+          tpStr(addressObj.formattedAddress) ??
+          tpStr(addressObj.address_line) ??
+          tpStr(addressObj.locality))
+        : null) ??
+      tpStr(holder.test_center_address) ??
+      tpStr(holder.site_address),
+    city:
+      (tc ? (tpStr(tc.city) ?? tpStr(tc.test_center_city)) : null) ??
+      tpStr(holder.test_center_city) ??
+      tpStr(holder.site_city),
+    latitude: tc
+      ? (tpNum(tc.latitude) ?? tpNum(tc.lat))
+      : (tpNum(holder.latitude) ?? tpNum(holder.lat)),
+    longitude: tc
+      ? (tpNum(tc.longitude) ?? tpNum(tc.lng) ?? tpNum(tc.long))
+      : (tpNum(holder.longitude) ?? tpNum(holder.lng) ?? tpNum(holder.long)),
+  };
+}
+
+function tpCoordsFrom(
+  holders: (Record<string, unknown> | null)[],
+  centre: TemporaryPreviewCentre | null,
+): { lat: number; lng: number } | null {
+  for (const h of holders) {
+    if (!h) continue;
+    const link =
+      tpStr(h.location_link) ?? tpStr(h.maps_link) ?? tpStr(h.map_link);
+    const m = link?.match(/q=([\d.\-]+),([\d.\-]+)/);
+    if (m) return { lat: Number(m[1]), lng: Number(m[2]) };
+    const lat = tpNum(h.latitude) ?? tpNum(h.lat);
+    const lng = tpNum(h.longitude) ?? tpNum(h.lng) ?? tpNum(h.long);
+    if (lat !== null && lng !== null) return { lat, lng };
+    const tc =
+      tpObj(h.test_center) ?? tpObj(h.test_centre) ?? tpObj(h.centre);
+    const tLat = tc ? (tpNum(tc.latitude) ?? tpNum(tc.lat)) : null;
+    const tLng = tc
+      ? (tpNum(tc.longitude) ?? tpNum(tc.lng) ?? tpNum(tc.long))
+      : null;
+    if (tLat !== null && tLng !== null) return { lat: tLat, lng: tLng };
+  }
+  if (centre && centre.latitude !== null && centre.longitude !== null) {
+    return { lat: centre.latitude, lng: centre.longitude };
+  }
+  return null;
+}
+
+export function parseTemporarySeatPreview(
+  data: unknown,
+): TemporaryPreviewParse {
+  const root = tpObj(data) ?? {};
+  const dataObj = tpObj(root.data);
+  const wrappers: (Record<string, unknown> | null)[] = [
+    root,
+    dataObj,
+    tpObj(root.temporary_seat),
+    dataObj ? tpObj(dataObj.temporary_seat) : null,
+    tpObj(root.reservation),
+    dataObj ? tpObj(dataObj.reservation) : null,
+  ];
+  let session: Record<string, unknown> | null = null;
+  for (const w of wrappers) {
+    const s = w ? tpObj(w.exam_session) : null;
+    if (s) {
+      session = s;
+      break;
+    }
+  }
+  let assignedId: string | null = null;
+  for (const w of wrappers) {
+    assignedId =
+      assignedId ??
+      (w ? tpId(w.exam_session_id) : null) ??
+      (w ? tpId(tpObj(w.exam_session)?.id) : null);
+  }
+  assignedId = assignedId ?? (session ? tpId(session.id) : null);
+  const holders = [session, ...wrappers];
+  let centre: TemporaryPreviewCentre | null = null;
+  for (const h of holders) {
+    centre = tpCentreFrom(h);
+    if (centre) break;
+  }
+  return {
+    assignedId,
+    centre,
+    coords: tpCoordsFrom(holders, centre),
+    session,
+    keys: sanitizedResponseKeys(data),
+  };
+}

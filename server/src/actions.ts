@@ -38,6 +38,7 @@ import {
   mergePublicCentres,
   mergeVerifiedCentresOntoSessions,
   orderRescheduleRevealCandidates,
+  parseTemporarySeatPreview,
   parsePublicTestCenters,
   lockedCandidateNames,
   lockedWaitMinutes,
@@ -4357,6 +4358,7 @@ async function paccoLearnCentreSession(
     time?: string | null;
     seats?: number | null;
     languageCode?: string | null;
+    source?: string | null;
   },
 ): Promise<void> {
   const sessionKey = args.numericSessionId ?? args.placeholderToken;
@@ -4406,6 +4408,7 @@ async function paccoLearnCentreSession(
     time: args.time ?? existing?.time ?? null,
     language: args.languageCode ?? existing?.language ?? null,
     availableSeats: args.seats ?? existing?.availableSeats ?? null,
+    source: args.source ?? existing?.source ?? null,
   };
   if (existing) {
     await db
@@ -5868,6 +5871,16 @@ async function paccoTemporaryPreviewCentre(
   seats: number | null;
   coords: { lat: number; lng: number } | null;
   exactMatch: boolean;
+  // Assigned-session centre even when Qiwa assigned a DIFFERENT
+  // session than the placeholder row (live 2026-12-14): never
+  // shown on this row, but learned so the date-city merge can
+  // use it, labelled temporary_preview_assigned.
+  assignedCentre: PaccoCentreInfo | null;
+  assignedCoords: { lat: number; lng: number } | null;
+  assignedNumericSessionId: string | null;
+  assignedTime: string | null;
+  assignedSeats: number | null;
+  assignedDate: string | null;
   diagnostic: string;
 }> {
   const post = await paccoCallApi(
@@ -5887,18 +5900,42 @@ async function paccoTemporaryPreviewCentre(
     { retries: 0, timeoutMs: 20_000 },
   );
   probeLog(`temporary preview HTTP ${post.status}`, post.data);
-  const root = paccObj(post.data) ?? {};
-  const nested = paccObj(root.data) ?? paccObj(root.temporary_seat) ?? {};
-  const assignedId =
-    paccIdStr(root.exam_session_id) ??
-    paccIdStr(nested.exam_session_id) ??
-    paccIdStr(paccObj(root.exam_session)?.id) ??
-    paccIdStr(paccObj(nested.exam_session)?.id);
+  // Parse the temporary_seats RESPONSE itself for centre /
+  // coordinate fields (nested temporary_seat.exam_session.
+  // test_center, flat test_center_name, location_link, lat/lng)
+  // — live, the assigned session detail carried none of these.
+  const parsedResponse = parseTemporarySeatPreview(post.data);
+  const assignedId = parsedResponse.assignedId;
+  const responseCentre =
+    parsedResponse.centre &&
+    paccoValidCentreName(parsedResponse.centre.name)
+      ? parsedResponse.centre
+      : null;
+  const responseSession = parsedResponse.session
+    ? paccoSessionToOut({
+        ...parsedResponse.session,
+        id: assignedId ?? args.placeholderId,
+      })
+    : null;
+  const keysDiag =
+    parsedResponse.keys.length > 0
+      ? `; temporary response keys [${parsedResponse.keys.join(", ")}]`
+      : "";
   const baseDiag =
-    `temporary preview HTTP ${post.status}, assigned session parsed ${paccYesNo(Boolean(assignedId))}` +
+    `temporary preview HTTP ${post.status}, assigned session parsed ${paccYesNo(Boolean(assignedId))}, ` +
+    `response centre ${paccYesNo(Boolean(responseCentre))}, ` +
+    `response coordinates ${paccYesNo(Boolean(parsedResponse.coords))}` +
     (post.status >= 200 && post.status < 300
       ? ""
       : `, error: ${paccBookingMessage(post.data)}`);
+  const emptyAssigned = {
+    assignedCentre: null,
+    assignedCoords: null,
+    assignedNumericSessionId: null,
+    assignedTime: null,
+    assignedSeats: null,
+    assignedDate: null,
+  };
   if (post.status < 200 || post.status >= 300 || !assignedId) {
     return {
       status: post.status,
@@ -5910,7 +5947,8 @@ async function paccoTemporaryPreviewCentre(
       seats: null,
       coords: null,
       exactMatch: false,
-      diagnostic: baseDiag,
+      ...emptyAssigned,
+      diagnostic: baseDiag + (responseCentre ? "" : keysDiag),
     };
   }
   const detail = await paccoFetchSessionDetailCentre(token, assignedId);
@@ -5920,21 +5958,36 @@ async function paccoTemporaryPreviewCentre(
       (assignedId === args.numericSessionId ||
         detail.numericSessionId === args.numericSessionId)) ||
     detail.placeholderToken === args.placeholderId;
+  const assignedCentre = responseCentre ?? detail.centre;
+  const assignedCoords = parsedResponse.coords ?? detail.coords;
+  const assignedTime = responseSession?.time ?? detail.time;
+  const assignedSeats = responseSession?.availableSeats ?? detail.seats;
+  const assignedDate = responseSession?.date ?? detail.date;
+  const assignedNumericSessionId =
+    detail.numericSessionId ??
+    (/^\d+$/.test(assignedId) ? assignedId : null);
   return {
     status: detail.status,
     message: detail.message,
-    centre: exactMatch ? detail.centre : null,
+    centre: exactMatch ? assignedCentre : null,
     numericSessionId: detail.numericSessionId,
-    time: exactMatch ? detail.time : null,
+    time: exactMatch ? assignedTime : null,
     startAt: exactMatch ? detail.startAt : null,
-    seats: exactMatch ? detail.seats : null,
-    coords: exactMatch ? detail.coords : null,
+    seats: exactMatch ? assignedSeats : null,
+    coords: exactMatch ? assignedCoords : null,
     exactMatch,
+    assignedCentre,
+    assignedCoords,
+    assignedNumericSessionId,
+    assignedTime,
+    assignedSeats,
+    assignedDate,
     diagnostic:
       `${baseDiag}; ${detail.diagnostic}; exact session match ${paccYesNo(exactMatch)}` +
       (exactMatch
         ? ""
-        : " (assigned a different session — centre not shown on this row)"),
+        : " (assigned a different session — centre not shown on this row)") +
+      (assignedCentre || assignedCoords ? "" : keysDiag),
   };
 }
 
@@ -6132,6 +6185,50 @@ async function paccoProbeTemporaryPhase(
     categoryId: state.args.categoryId,
   });
   state.temporaryDiagnostic = preview.diagnostic;
+  // Learn the ASSIGNED session centre even when Qiwa assigned a
+  // different session than this placeholder row: the row itself
+  // never claims it, but the learned row (source
+  // temporary_preview_assigned) feeds the same occupation/
+  // category+city+date merge, and Reserve preview still verifies
+  // Qiwa's booked centre before credit. Coordinates with no
+  // centre name are matched against the test_centers directory.
+  if (
+    !preview.exactMatch &&
+    preview.assignedNumericSessionId &&
+    (preview.assignedCentre || preview.assignedCoords)
+  ) {
+    let learnedCentre = preview.assignedCentre;
+    if (!learnedCentre && preview.assignedCoords) {
+      const dbMatch = await paccoCentreFromDatabase(state.args.db, {
+        sessionId: preview.assignedNumericSessionId,
+        coords: preview.assignedCoords,
+        city: state.args.city,
+      });
+      learnedCentre = dbMatch?.centre ?? null;
+      if (learnedCentre) {
+        state.temporaryDiagnostic +=
+          "; assigned coordinates matched a known centre in the test_centers directory";
+      }
+    }
+    if (learnedCentre) {
+      await paccoLearnCentreSession(state.args.db, {
+        numericSessionId: preview.assignedNumericSessionId,
+        placeholderToken: null,
+        centre: learnedCentre,
+        coords: preview.assignedCoords,
+        categoryId: state.args.categoryId,
+        occupationId: state.args.occupationId,
+        city: learnedCentre.city ?? state.args.city,
+        date: preview.assignedDate ?? state.args.date,
+        time: preview.assignedTime,
+        seats: preview.assignedSeats,
+        languageCode: state.args.languageCode ?? null,
+        source: "temporary_preview_assigned",
+      });
+      state.temporaryDiagnostic +=
+        "; assigned session centre learned for date-city merge (temporary-seat preview, different session)";
+    }
+  }
   if (preview.centre && preview.exactMatch) {
     state.centre = preview.centre;
     state.centreSource = "probe_temporary_preview";
