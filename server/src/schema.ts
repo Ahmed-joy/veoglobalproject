@@ -254,6 +254,10 @@ export const qiwaCredentials = sqliteTable("qiwa_credentials", {
   name: text("name").notNull().default(""),
   passportNo: text("passport_no").notNull().default(""),
   phone: text("phone").notNull().default(""),
+  // Image URLs from the same Qiwa profile response (passport_url /
+  // personal_photo_url, as Pacco's Credential::refreshProfile reads).
+  passportUrl: text("passport_url").notNull().default(""),
+  photoUrl: text("photo_url").notNull().default(""),
   tokenExpiresAt: integer("token_expires_at", { mode: "timestamp_ms" }),
   lastLoginAt: integer("last_login_at", { mode: "timestamp_ms" }),
   createdAt: ts("created_at"),

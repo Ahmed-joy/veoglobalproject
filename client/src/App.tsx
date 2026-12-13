@@ -1637,16 +1637,12 @@ function QiwaBookingFlow({
 
 function QiwaLoginPanel({
   token,
-  prefillEmail,
-  prefillKey,
   rebootTarget,
   onLoginSuccess,
   onCredentialsChanged,
   onStartBooking,
 }: {
   token: string;
-  prefillEmail?: string;
-  prefillKey?: number;
   // Set by the candidate list's Reboot button: the panel calls
   // paccoQiwaReboot for this saved credential and opens its OTP step.
   rebootTarget?: { credentialId: number; email: string; at: number } | null;
@@ -1710,15 +1706,6 @@ function QiwaLoginPanel({
       .replace(/[._-]+/g, " ")
       .trim()
       .toUpperCase() || "LABOR";
-
-  // A labor account picked from the candidate list fills its email here.
-  useEffect(() => {
-    if (!prefillEmail) return;
-    setEmail(prefillEmail);
-    setStep("login");
-    setPassword("");
-    setError(null);
-  }, [prefillEmail, prefillKey]);
 
   // Reboot from the candidate list: the server asks Qiwa for a fresh
   // code for the saved credential (decrypted password, POST
@@ -2579,17 +2566,85 @@ type SavedCredential = {
   name: string;
   passportNo: string;
   phone: string;
+  photoUrl: string;
+  passportUrl: string;
   status: "Active" | "Expired";
   lastLoginAt: string | null;
   createdAt: string;
 };
+
+// Candidate photo from the Qiwa profile (personal_photo_url, stored on
+// the saved credential at login). No photo / load failure -> clean
+// initials avatar. Never an invented image.
+function CandidateAvatar({
+  name,
+  photoUrl,
+  onView,
+}: {
+  name: string;
+  photoUrl: string;
+  onView?: () => void;
+}) {
+  const [failed, setFailed] = useState(false);
+  if (!photoUrl || failed) {
+    return (
+      <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#0b2a5b] text-xs font-black text-white">
+        {initial(name)}
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      onClick={onView}
+      title="View photo"
+      className="shrink-0 overflow-hidden rounded-full ring-1 ring-[var(--border)]"
+    >
+      <img
+        src={photoUrl}
+        alt=""
+        className="h-9 w-9 object-cover"
+        loading="lazy"
+        onError={() => setFailed(true)}
+      />
+    </button>
+  );
+}
+
+// Passport image thumbnail from the Qiwa profile (passport_url).
+// Renders nothing when Qiwa gave no passport image.
+function CandidatePassportThumb({
+  passportUrl,
+  onView,
+}: {
+  passportUrl: string;
+  onView: () => void;
+}) {
+  const [failed, setFailed] = useState(false);
+  if (!passportUrl || failed) return null;
+  return (
+    <button
+      type="button"
+      onClick={onView}
+      title="View passport image"
+      className="shrink-0 overflow-hidden rounded-md ring-1 ring-[var(--border)]"
+    >
+      <img
+        src={passportUrl}
+        alt=""
+        className="h-9 w-14 object-cover"
+        loading="lazy"
+        onError={() => setFailed(true)}
+      />
+    </button>
+  );
+}
 
 function LaborListing({
   credentials,
   manualAccounts,
   busyId,
   error,
-  onSelect,
   onBooking,
   onReboot,
   onDelete,
@@ -2602,7 +2657,6 @@ function LaborListing({
   manualAccounts: LaborAccount[];
   busyId: number | null;
   error: string | null;
-  onSelect: (email: string) => void;
   onBooking: (credential: SavedCredential) => void;
   onReboot: (id: number, email: string) => void;
   onDelete: (id: number) => void;
@@ -2613,8 +2667,12 @@ function LaborListing({
 }) {
   const isDakbox = (email: string) =>
     email.toLowerCase().endsWith("@dakbox.net");
-  // Delete is confirmed in-page before anything is removed — the
+  // Delete is confirmed in a popup modal before anything is removed — the
   // existing credential delete flow only runs after Confirm delete.
+  const [viewImage, setViewImage] = useState<{
+    title: string;
+    url: string;
+  } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<
     | { kind: "saved"; credential: SavedCredential }
     | { kind: "manual"; account: LaborAccount }
@@ -2625,17 +2683,26 @@ function LaborListing({
       <h3 className="text-[18px] font-black text-[var(--accent)]">
         Candidates
       </h3>
+      {viewImage ? (
+        <ListModal title={viewImage.title} onClose={() => setViewImage(null)}>
+          <img
+            src={viewImage.url}
+            alt=""
+            className="max-h-[70vh] w-full rounded-xl object-contain"
+          />
+        </ListModal>
+      ) : null}
       {confirmDelete ? (
-        <div className="mt-3 rounded-xl border border-red-200 bg-red-50 p-3">
-          <p className="text-sm font-black text-red-700">
-            Delete candidate{" "}
-            {confirmDelete.kind === "saved"
+        <ListModal
+          title={`Delete candidate ${
+            confirmDelete.kind === "saved"
               ? confirmDelete.credential.name ||
                 confirmDelete.credential.email
-              : confirmDelete.account.name || confirmDelete.account.email}
-            ?
-          </p>
-          <p className="mt-1 text-sm font-semibold text-red-700">
+              : confirmDelete.account.name || confirmDelete.account.email
+          }?`}
+          onClose={() => setConfirmDelete(null)}
+        >
+          <p className="text-sm font-semibold text-[var(--text)]">
             {confirmDelete.kind === "saved"
               ? "This removes the saved Qiwa login (token and encrypted password) from VEO. The Qiwa account itself and any bookings already made on Qiwa are not deleted. Log the candidate in again above to add them back."
               : "This removes the manual entry from this browser only. The Qiwa account itself is not deleted."}
@@ -2663,7 +2730,7 @@ function LaborListing({
               Keep candidate
             </GhostButton>
           </div>
-        </div>
+        </ListModal>
       ) : null}
       {credentials.length === 0 && manualAccounts.length === 0 ? (
         <div className="mt-3">
@@ -2673,7 +2740,7 @@ function LaborListing({
         <>
           {credentials.length > 0 ? (
             <div className="mt-3 overflow-x-auto rounded-xl border border-[var(--border)]">
-              <table className="w-full min-w-[820px] text-left text-sm">
+              <table className="w-full min-w-[1080px] text-left text-sm">
                 <thead>
                   <tr className="border-b border-[var(--border)] text-[var(--dim)]">
                     {["Name", "Email", "Passport", "Last login", "Status", ""].map(
@@ -2693,17 +2760,35 @@ function LaborListing({
                     >
                       <td className="px-3 py-2">
                         <span className="flex items-center gap-2 font-extrabold text-[var(--text)]">
-                          <span className="flex h-8 w-8 items-center justify-center rounded-full bg-[#0b2a5b] text-xs font-black text-white">
-                            {initial(c.name || c.email)}
-                          </span>
+                          <CandidateAvatar
+                            name={c.name || c.email}
+                            photoUrl={c.photoUrl}
+                            onView={() =>
+                              setViewImage({
+                                title: "Candidate photo",
+                                url: c.photoUrl,
+                              })
+                            }
+                          />
                           {c.name || "—"}
                         </span>
                       </td>
-                      <td className="px-3 py-2 font-semibold text-[var(--text)]">
+                      <td className="whitespace-nowrap px-3 py-2 font-semibold text-[var(--text)]">
                         {c.email}
                       </td>
-                      <td className="px-3 py-2 font-semibold text-[var(--dim)]">
-                        {c.passportNo || "—"}
+                      <td className="whitespace-nowrap px-3 py-2 font-semibold text-[var(--dim)]">
+                        <span className="flex items-center gap-2">
+                          <CandidatePassportThumb
+                            passportUrl={c.passportUrl}
+                            onView={() =>
+                              setViewImage({
+                                title: "Passport image",
+                                url: c.passportUrl,
+                              })
+                            }
+                          />
+                          {c.passportNo || "—"}
+                        </span>
                       </td>
                       <td className="px-3 py-2 font-semibold text-[var(--dim)]">
                         {c.lastLoginAt ? fmtDate(c.lastLoginAt) : "—"}
@@ -2725,7 +2810,7 @@ function LaborListing({
                         ) : null}
                       </td>
                       <td className="px-3 py-2 text-right">
-                        <div className="flex flex-wrap items-center justify-end gap-1.5">
+                        <div className="flex flex-nowrap items-center justify-end gap-1.5">
                           <PrimaryButton
                             type="button"
                             disabled={c.status !== "Active" || busyId === c.id}
@@ -2766,9 +2851,6 @@ function LaborListing({
                               </GhostButton>
                             </>
                           )}
-                          <GhostButton onClick={() => onSelect(c.email)}>
-                            Use this account
-                          </GhostButton>
                           <GhostButton
                             danger
                             disabled={busyId === c.id}
@@ -2788,7 +2870,7 @@ function LaborListing({
           ) : null}
           {manualAccounts.length > 0 ? (
             <div className="mt-3 overflow-x-auto rounded-xl border border-[var(--border)]">
-              <table className="w-full min-w-[720px] text-left text-sm">
+              <table className="w-full min-w-[880px] text-left text-sm">
                 <thead>
                   <tr className="border-b border-[var(--border)] text-[var(--dim)]">
                     {["Name", "Email", "Role", "Last login", "Status", ""].map(
@@ -2808,9 +2890,7 @@ function LaborListing({
                     >
                       <td className="px-3 py-2">
                         <span className="flex items-center gap-2 font-extrabold text-[var(--text)]">
-                          <span className="flex h-8 w-8 items-center justify-center rounded-full bg-[#0b2a5b] text-xs font-black text-white">
-                            {initial(a.name)}
-                          </span>
+<CandidateAvatar name={a.name} photoUrl="" />
                           {a.name}
                         </span>
                       </td>
@@ -2832,13 +2912,10 @@ function LaborListing({
                         </span>
                       </td>
                       <td className="px-3 py-2 text-right">
-                        <div className="flex flex-wrap items-center justify-end gap-1.5">
+                        <div className="flex flex-nowrap items-center justify-end gap-1.5">
                           <PrimaryButton type="button" disabled>
                             Booking
                           </PrimaryButton>
-                          <GhostButton onClick={() => onSelect(a.email)}>
-                            Use this account
-                          </GhostButton>
                           <GhostButton
                             danger
                             onClick={() =>
@@ -2889,9 +2966,6 @@ function QiwaCandidatesPanel({
   // Candidate list: saved Qiwa labor accounts for this operator,
   // added only after a successful Qiwa login in the panel above.
   // Manual (unsaved) logins are kept in this browser's local storage.
-  const [prefill, setPrefill] = useState<{ email: string; at: number } | null>(
-    null,
-  );
   // Reboot requested from the candidate list: the panel asks the server
   // for a fresh code for this saved credential and opens its OTP step.
   const [rebootTarget, setRebootTarget] = useState<{
@@ -3016,8 +3090,6 @@ function QiwaCandidatesPanel({
       <QiwaLoginPanel
         token={token}
         onStartBooking={onStartBooking}
-        prefillEmail={prefill?.email}
-        prefillKey={prefill?.at}
         rebootTarget={rebootTarget}
         onLoginSuccess={saveLaborAccount}
         onCredentialsChanged={refreshCreds}
@@ -3027,7 +3099,6 @@ function QiwaCandidatesPanel({
         manualAccounts={manualAccounts}
         busyId={credBusyId}
         error={credError}
-        onSelect={(email) => setPrefill({ email, at: Date.now() })}
         onBooking={onBooking}
         onReboot={(id, email) =>
           setRebootTarget({ credentialId: id, email, at: Date.now() })
@@ -8257,7 +8328,6 @@ function ExamBookingView({ token }: { token: string }) {
   const [resolveNote, setResolveNote] = useState<string | null>(null);
   const [resolveError, setResolveError] = useState<string | null>(null);
   const [resolvePending, setResolvePending] = useState(false);
-  const [resolvedAt, setResolvedAt] = useState<number | null>(null);
   const [probeBlock, setProbeBlock] = useState<ProbeBlock>(null);
   // Guards resolution so a re-render never probes twice for the same
   // combo. The server cache + 5-minute guard are the durable caps;
@@ -8476,7 +8546,6 @@ function ExamBookingView({ token }: { token: string }) {
     setResolvedSessions([]);
     setResolveNote(null);
     setResolveError(null);
-    setResolvedAt(null);
     setResolveRetry(0);
     resolveKeyRef.current = "";
   };
@@ -8572,7 +8641,6 @@ function ExamBookingView({ token }: { token: string }) {
       .then((r) => {
         setResolvedSessions(r.sessions);
         setResolveNote(r.note);
-        setResolvedAt(r.resolvedAt);
         setProbeBlock(r.probeBlock);
         setResolveError(null);
       })
@@ -8745,7 +8813,6 @@ function ExamBookingView({ token }: { token: string }) {
       setResolvedSessions([]);
       setResolveNote(null);
       setResolveError(null);
-      setResolvedAt(null);
       setResolveRetry(0);
       resolveKeyRef.current = "";
       refreshBookings();
@@ -9254,7 +9321,6 @@ function ExamBookingView({ token }: { token: string }) {
                   setResolvedSessions([]);
                   setResolveNote(null);
                   setResolveError(null);
-                  setResolvedAt(null);
                   setResolveRetry(0);
                   resolveKeyRef.current = "";
                 }}
@@ -9298,7 +9364,6 @@ function ExamBookingView({ token }: { token: string }) {
                   setResolvedSessions([]);
                   setResolveNote(null);
                   setResolveError(null);
-                  setResolvedAt(null);
                   setResolveRetry(0);
                   resolveKeyRef.current = "";
                 }}
@@ -9315,7 +9380,6 @@ function ExamBookingView({ token }: { token: string }) {
                   setResolvedSessions([]);
                   setResolveNote(null);
                   setResolveError(null);
-                  setResolvedAt(null);
                   resolveKeyRef.current = "";
                 }}
                 disabled={!occupation || languages.isPending}
@@ -9492,21 +9556,6 @@ function ExamBookingView({ token }: { token: string }) {
                 ? ` · ${resolvedSessions.filter((x) => x.resolved).length} resolved · ${resolvedSessions.filter((x) => !x.resolved).length} not resolved`
                 : ""}
             </h4>
-            {loadBalancer ? (
-              <p className="mt-2 text-sm font-bold text-[var(--dim)]">
-                Qiwa publishes only placeholders for this date. VEO
-                checks its shared session database and scanner
-                backfill first, then reserves the sessions as drafts
-                and reveals centres in parallel. A payment-detail
-                lookup may create a Qiwa checkout object; no card is
-                charged. Reserve keeps the chosen draft (reusing its
-                checkout) and cancels the other drafts, so Qiwa's
-                pending-checkout lock never blocks Reserve.
-                {resolvedAt
-                  ? ` Checked ${new Date(resolvedAt).toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}.`
-                  : ""}
-              </p>
-            ) : null}
             {resolvePending ? (
               <p className="mt-2 text-sm font-semibold text-[var(--dim)]">
                 Resolving centre, time and seats from Qiwa…
@@ -9786,9 +9835,7 @@ function ExamBookingView({ token }: { token: string }) {
                           setRebookChecked(false);
                         }}
                       >
-                        {rebookFor === b.id
-                          ? "Close cancel & rebook"
-                          : "Cancel & rebook (Reschedule)"}
+                        Cancel &amp; rebook (Reschedule)
                       </GhostButton>
                     ) : null}
                     {bookingActions(b.paymentStatus).includes(
@@ -9825,10 +9872,13 @@ function ExamBookingView({ token }: { token: string }) {
                 ) : null}
 
                 {rebookFor === b.id && b.bookingId ? (
-                  <div className="mt-2 rounded-xl bg-[var(--surface-soft)] p-3 ring-1 ring-[#0ea5e9]">
-                    <p className="text-sm font-black text-[#0b2a5b]">
-                      Cancel this slip and rebook through Exam Booking?
-                    </p>
+                  <ListModal
+                    title="Cancel this slip and rebook through Exam Booking?"
+                    onClose={() => {
+                      setRebookFor(null);
+                      setRebookChecked(false);
+                    }}
+                  >
                     <p className="mt-1 text-sm font-semibold text-[var(--text)]">
                       This cancels Qiwa reservation {b.bookingId} (
                       {b.occupationName ?? b.occupation ?? "Exam"} ·{" "}
@@ -9904,28 +9954,48 @@ function ExamBookingView({ token }: { token: string }) {
                         in VEO — cancel and rebook on the real Qiwa site.
                       </p>
                     ) : null}
-                  </div>
+                  </ListModal>
                 ) : null}
 
                 {cancelFor === b.id ? (
-                  <div className="mt-2 flex flex-wrap items-center gap-2">
-                    <input
-                      className={inputCls}
-                      style={{ maxWidth: 320 }}
-                      placeholder="Cancellation reason (required by Qiwa)"
-                      value={cancelReason}
-                      onChange={(e) => setCancelReason(e.target.value)}
-                    />
-                    <PrimaryButton
-                      type="button"
-                      disabled={cancel.isPending || cancelReason.trim() === ""}
-                      onClick={() =>
-                        cancel.mutate({ id: b.id, reason: cancelReason.trim() })
-                      }
-                    >
-                      {cancel.isPending ? "Cancelling…" : "Confirm cancel"}
-                    </PrimaryButton>
-                  </div>
+                  <ListModal
+                    title={b.paymentStatus === "draft" ? "Cancel this draft?" : "Cancel this booking?"}
+                    onClose={() => setCancelFor(null)}
+                  >
+                    <p className="text-sm font-semibold text-[var(--text)]">
+                      This cancels Qiwa reservation {b.bookingId ?? "—"} (
+                      {b.occupationName ?? b.occupation ?? "Exam"} ·{" "}
+                      {b.availableDate ?? "—"} ·{" "}
+                      {centreDisplayName(b.testCenterName)}) on Qiwa. This
+                      cannot be undone from here.
+                    </p>
+                    <div className="mt-3">
+                      <input
+                        className={inputCls}
+                        placeholder="Cancellation reason (required by Qiwa)"
+                        value={cancelReason}
+                        onChange={(e) => setCancelReason(e.target.value)}
+                      />
+                    </div>
+                    <div className="mt-3 flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={cancel.isPending || cancelReason.trim() === ""}
+                        onClick={() =>
+                          cancel.mutate({
+                            id: b.id,
+                            reason: cancelReason.trim(),
+                          })
+                        }
+                        className="rounded-lg bg-red-600 px-3 py-1.5 text-[13px] font-extrabold text-white transition hover:brightness-110 disabled:opacity-50"
+                      >
+                        {cancel.isPending ? "Cancelling…" : "Confirm cancel"}
+                      </button>
+                      <GhostButton onClick={() => setCancelFor(null)}>
+                        Keep booking
+                      </GhostButton>
+                    </div>
+                  </ListModal>
                 ) : null}
 
                 {rescheduleFor === b.id ? (

@@ -444,3 +444,53 @@ are wired from `client/src/App.tsx`. Mock/render harness
 20/20, restructure 24/24, reschedule 17/17. Typecheck/build clean,
 bundle `main-82sg1t58.js`. No migration, no new dependencies,
 blue-only/Nunito. Not pushed.
+
+## Candidate row cleanup, photos, confirmation popups (2026-12-13)
+
+User directions 18:02–18:03 +06. The Sessions explanation paragraph
+under the "Sessions — N on DATE · X resolved · Y not resolved"
+heading is removed (heading and diagnostics/error notes kept). The
+SVP dashboard clone (Qiwa Login — SVP profile header, Account
+Dashboard/Transactions History, Start Verification panel,
+Bookings/Requests table) stays inside Exam Booking, rendered by the
+login panel above the Candidates list. Candidate rows no longer have
+"Use this account" (and its email-prefill plumbing is removed);
+buttons are one serial row: Booking, Check token (Reboot/
+Auto-refresh when Expired), Log out, Delete.
+
+Candidate photo + passport image: the existing Qiwa profile read
+(`GET /individual_labor_space/profile`, already fetched at login)
+carries `personal_photo_url` and `passport_url` (same fields Pacco's
+`Credential::refreshProfile` reads). They are now parsed, stored as
+URLs on `qiwa_credentials` (migration
+`0015_qiwa_credentials_image_urls.sql`), returned by
+`paccoQiwaList`, and shown on the candidate line: round photo avatar
+beside the name and a passport thumbnail beside the passport number,
+each click-to-view larger in a popup. No photo / image load failure
+falls back to the navy initials avatar; no passport image renders no
+thumbnail. Manual (unsaved) rows show initials only. No new live
+fetch was added — URLs come from the profile response already read
+at login/reboot/refresh, so existing saved candidates gain images on
+their next login/reboot.
+
+Confirmation popups: candidate Delete opens a popup modal (same
+warning text, Confirm delete / Keep candidate) instead of the inline
+red panel. The same popup pattern now covers Cancel booking/draft
+(reason field, Confirm cancel / Keep booking) and Cancel & rebook
+(checkbox + Confirm cancel & rebook / Keep this slip), reusing the
+existing `ListModal`. Native Reschedule stays an inline form (date/
+session selects, not a confirmation). Destructive confirms stay red;
+the rest is navy/sky.
+
+Candidate tables widened (saved min-width 1080px, manual 880px,
+email/passport cells no-wrap, horizontal scroll on mobile) so
+photo + passport image + info + serial buttons fit comfortably.
+
+Mock harness `/tmp/veo-cleanup-test.ts` 27/27 (paragraph gone in
+source+bundle, dashboard inside Exam Booking, button order/serial
+row, photo/passport source + fallback, migration applies, popup
+open/keep/confirm). Typecheck/build clean, bundle
+`main-q8rszqfk.js`. Changed: `client/src/App.tsx`,
+`server/src/actions.ts`, `server/src/schema.ts`,
+`drizzle/0015_qiwa_credentials_image_urls.sql`, this doc. No new
+dependencies, blue-only/Nunito. Not pushed.

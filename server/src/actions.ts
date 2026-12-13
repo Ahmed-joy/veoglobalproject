@@ -1155,6 +1155,8 @@ function paccoCredentialPublic(r: QiwaCredentialRow) {
     name: r.name,
     passportNo: r.passportNo,
     phone: r.phone,
+    passportUrl: r.passportUrl,
+    photoUrl: r.photoUrl,
     status: paccoCredentialStatus(r),
     lastLoginAt: r.lastLoginAt ? r.lastLoginAt.toISOString() : null,
     createdAt: r.createdAt.toISOString(),
@@ -1188,7 +1190,13 @@ async function paccoSaveCredential(
   email: string,
   passwordEnc: string,
   token: string,
-  profile: { name: string; passportNo: string; phone: string } | null,
+  profile: {
+    name: string;
+    passportNo: string;
+    phone: string;
+    passportUrl: string;
+    photoUrl: string;
+  } | null,
 ): Promise<QiwaCredentialRow> {
   const db = ctx.db<typeof schema>();
   const existing = await db
@@ -1208,6 +1216,8 @@ async function paccoSaveCredential(
     name: profile?.name || existing[0]?.name || "",
     passportNo: profile?.passportNo || existing[0]?.passportNo || "",
     phone: profile?.phone || existing[0]?.phone || "",
+    passportUrl: profile?.passportUrl || existing[0]?.passportUrl || "",
+    photoUrl: profile?.photoUrl || existing[0]?.photoUrl || "",
     tokenExpiresAt:
       paccoTokenExp(token) !== null
         ? new Date(paccoTokenExp(token) as number)
@@ -1278,7 +1288,13 @@ async function paccoClearPending(ctx: Ctx, userId: number): Promise<void> {
 // fatal, exactly like Pacco's Credential::refreshProfile try/catch.
 async function paccoRefreshProfile(
   token: string,
-): Promise<{ name: string; passportNo: string; phone: string } | null> {
+): Promise<{
+  name: string;
+  passportNo: string;
+  phone: string;
+  passportUrl: string;
+  photoUrl: string;
+} | null> {
   try {
     const r = await paccoCallApi(
       "GET",
@@ -1293,6 +1309,13 @@ async function paccoRefreshProfile(
       passportNo:
         typeof d.passport_number === "string" ? d.passport_number : "",
       phone: typeof d.phone_number === "string" ? d.phone_number : "",
+      // Same profile response Pacco reads: passport_url +
+      // personal_photo_url. Stored as URLs only; never fetched here.
+      passportUrl: typeof d.passport_url === "string" ? d.passport_url : "",
+      photoUrl:
+        typeof d.personal_photo_url === "string"
+          ? d.personal_photo_url
+          : "",
     };
   } catch {
     return null;
@@ -6382,6 +6405,8 @@ export const Actions = {
           name: z.string(),
           passportNo: z.string(),
           phone: z.string(),
+          passportUrl: z.string(),
+          photoUrl: z.string(),
           status: z.enum(["Active", "Expired"]),
           lastLoginAt: z.string().nullable(),
           createdAt: z.string(),
