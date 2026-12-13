@@ -4474,6 +4474,16 @@ async function paccoReleaseProbeReservation(
 // Pacco fetchTestCenterViaPayment: POST /payments creates the payment
 // object, GET /payments/{id} reveals reservation.exam_session.
 // test_center. No card is entered and nothing is charged here.
+//
+// Live 2026-12-13 21:38 (reschedule rebook, credit given): POST
+// /payments answered HTTP 400 {errors} for both fresh probe
+// reservations while the same combo had resolved via payment detail
+// earlier that day. Pacco's PaymentController::initiate survives
+// exactly this failure with pending-recovery (GET /payments matched
+// by reservation, read the existing payment's detail/checkout), so
+// the reveal does the same, then falls back to the reservation
+// detail. The sanitized upstream error text is surfaced in
+// diagnostics — keys alone never named the cause.
 async function paccoFetchCentreViaPayment(
   token: string,
   reservationId: string,
@@ -4488,6 +4498,84 @@ async function paccoFetchCentreViaPayment(
   paymentCreated: boolean;
   diagnostic: string;
 }> {
+  type RevealOut = {
+    centre: PaccoCentreInfo | null;
+    numericSessionId: string | null;
+    time: string | null;
+    startAt: string | null;
+    seats: number | null;
+    coords: { lat: number; lng: number } | null;
+    checkoutId: string | null;
+    paymentCreated: boolean;
+    diagnostic: string;
+  };
+  const empty: RevealOut = {
+    centre: null,
+    numericSessionId: null,
+    time: null,
+    startAt: null,
+    seats: null,
+    coords: null,
+    checkoutId: null,
+    paymentCreated: false,
+    diagnostic: "",
+  };
+  // Parse centre/time/seats/checkout out of one reservation shape
+  // (payment detail, payments-list item, or reservation detail).
+  const fromReservation = (
+    reservation: unknown,
+    checkoutSources: unknown[],
+  ): Omit<RevealOut, "paymentCreated" | "diagnostic"> => {
+    const session = paccoExamSessionFromReservationShape(reservation);
+    const parsed = paccoSessionToOut({ ...session, id: "diagnostic" });
+    let checkoutId: string | null = null;
+    for (const src of checkoutSources) {
+      checkoutId = paccoCheckoutIdFromShape(src);
+      if (checkoutId) break;
+    }
+    return {
+      centre: paccoCentreFromReservationShape(reservation),
+      numericSessionId:
+        paccIdStr(session.id) ??
+        paccIdStr(paccObj(reservation)?.exam_session_id),
+      time: parsed?.time ?? null,
+      startAt: parsed?.startAt ?? null,
+      seats: parsed?.availableSeats ?? null,
+      coords: paccoCoordsFromReservationShape(reservation),
+      checkoutId,
+    };
+  };
+  const readPaymentDetail = async (
+    paymentId: string,
+    extraCheckoutSources: unknown[],
+  ): Promise<{
+    out: Omit<RevealOut, "paymentCreated" | "diagnostic">;
+    diag: string;
+  }> => {
+    const detail = await paccoCallApi(
+      "GET",
+      `/individual_labor_space/payments/${encodeURIComponent(paymentId)}`,
+      null,
+      token,
+      { retries: 0, timeoutMs: 25_000 },
+    );
+    probeLog(`payment detail HTTP ${detail.status}`, detail.data);
+    const ok = detail.status >= 200 && detail.status < 300;
+    const reservation = ok ? paccObj(detail.data)?.reservation : undefined;
+    const presence = ok
+      ? paccoProbeFieldPresence(reservation)
+      : { centre: false, time: false, seats: false };
+    return {
+      out: ok
+        ? fromReservation(reservation, [...extraCheckoutSources, detail.data])
+        : { ...empty },
+      diag:
+        `payment detail HTTP ${detail.status}, detail keys ${paccShapeKeyNames(detail.data)}, ` +
+        `detail centre ${paccYesNo(presence.centre)}, detail time ${paccYesNo(presence.time)}, ` +
+        `detail seats ${paccYesNo(presence.seats)}`,
+    };
+  };
+
   const post = await paccoCallApi(
     "POST",
     "/individual_labor_space/payments",
@@ -4505,72 +4593,79 @@ async function paccoFetchCentreViaPayment(
   );
   probeLog(`payment create HTTP ${post.status}`, post.data);
   const paymentId = paccIdStr(paccObj(post.data)?.id);
-  if (post.status < 200 || post.status >= 300 || !paymentId) {
+  if (post.status >= 200 && post.status < 300 && paymentId) {
+    const { out, diag } = await readPaymentDetail(paymentId, [post.data]);
     return {
-      centre: null,
-      numericSessionId: null,
-      time: null,
-      startAt: null,
-      seats: null,
-      coords: null,
-      checkoutId: null,
-      paymentCreated: post.status >= 200 && post.status < 300,
+      ...out,
+      paymentCreated: true,
       diagnostic:
-        `payment create HTTP ${post.status}, payment id parsed ${paccYesNo(Boolean(paymentId))}, ` +
-        `payment keys ${paccShapeKeyNames(post.data)}, payment detail not checked`,
+        `payment create HTTP ${post.status}, payment id parsed yes, ${diag}`,
     };
   }
-  const detail = await paccoCallApi(
+
+  // Payment create failed (or answered without an id). Surface the
+  // sanitized upstream reason, then pending-recovery like Pacco
+  // PaymentController::initiate fallback 2: an existing payment for
+  // this reservation (pending transaction from an earlier reveal, a
+  // duplicate create, credit-covered reservation) still reveals the
+  // centre through its detail. Never payable params (WAF 529).
+  const errText = paccBookingMessage(post.data);
+  let diag =
+    `payment create HTTP ${post.status}, payment id parsed ${paccYesNo(Boolean(paymentId))}, ` +
+    `payment keys ${paccShapeKeyNames(post.data)}, payment error: ${errText}`;
+  const list = await paccoCallApi(
     "GET",
-    `/individual_labor_space/payments/${encodeURIComponent(paymentId)}`,
+    "/individual_labor_space/payments?per_page=25&page=1",
     null,
     token,
-    { retries: 0, timeoutMs: 25_000 },
+    { retries: 0, timeoutMs: 15_000 },
   );
-  probeLog(`payment detail HTTP ${detail.status}`, detail.data);
-  const presence =
-    detail.status >= 200 && detail.status < 300
-      ? paccoProbeFieldPresence(paccObj(detail.data)?.reservation)
-      : { centre: false, time: false, seats: false };
-  const reservation = paccObj(detail.data)?.reservation;
-  const session = paccoExamSessionFromReservationShape(reservation);
-  const parsed = paccoSessionToOut({ ...session, id: "diagnostic" });
-  const postObj = paccObj(post.data) ?? {};
-  const detailObj = paccObj(detail.data) ?? {};
-  const rawCheckout =
-    paccStr(paccObj(postObj.response)?.id) ??
-    paccStr(postObj.checkout_id) ??
-    paccStr(paccObj(postObj.prepared_checkout)?.id) ??
-    paccStr(paccObj(detailObj.response)?.id) ??
-    paccStr(detailObj.checkout_id);
-  const checkoutId =
-    rawCheckout &&
-    rawCheckout.trim().length >= 20 &&
-    !/^\d+$/.test(rawCheckout.trim()) &&
-    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
-      rawCheckout.trim(),
-    )
-      ? rawCheckout.trim()
-      : null;
+  probeLog(`payment recovery list HTTP ${list.status}`, list.data);
+  let recovered: Omit<RevealOut, "paymentCreated" | "diagnostic"> | null =
+    null;
+  if (list.status >= 200 && list.status < 300) {
+    for (const p of paccArr(paccObj(list.data)?.payments)) {
+      const po = paccObj(p);
+      if (!po) continue;
+      const resId =
+        paccIdStr(paccObj(po.reservation)?.id) ?? paccIdStr(po.payable_id);
+      if (resId !== reservationId) continue;
+      const existingId = paccIdStr(po.id);
+      if (existingId) {
+        const { out, diag: detailDiag } = await readPaymentDetail(
+          existingId,
+          [po],
+        );
+        recovered = out;
+        diag += `; payment recovery: existing payment found, ${detailDiag}`;
+      } else {
+        recovered = fromReservation(po.reservation, [po]);
+        diag +=
+          "; payment recovery: existing payment found in list (no payment id, read list reservation)";
+      }
+      break;
+    }
+  }
+  if (!recovered) {
+    diag += `; payment recovery list HTTP ${list.status}, no existing payment for this reservation`;
+    // Last resort: the reservation detail itself (Pacco status
+    // fallback). It 404s for some pending reservations, which the
+    // diagnostic records honestly.
+    const detail = await paccoFetchReservation(token, reservationId);
+    if (detail) {
+      const root = paccoReservationRoot(detail);
+      recovered = fromReservation(root, []);
+      diag += `; reservation detail read, centre ${paccYesNo(Boolean(recovered.centre))}`;
+    } else {
+      diag += "; reservation detail not available";
+    }
+  }
   return {
-    centre:
-      detail.status >= 200 && detail.status < 300
-        ? paccoCentreFromReservationShape(reservation)
-        : null,
-    numericSessionId:
-      paccIdStr(session.id) ??
-      paccIdStr(paccObj(reservation)?.exam_session_id),
-    time: parsed?.time ?? null,
-    startAt: parsed?.startAt ?? null,
-    seats: parsed?.availableSeats ?? null,
-    coords: paccoCoordsFromReservationShape(reservation),
-    checkoutId,
-    paymentCreated: true,
-    diagnostic:
-      `payment create HTTP ${post.status}, payment id parsed yes, ` +
-      `payment detail HTTP ${detail.status}, detail keys ${paccShapeKeyNames(detail.data)}, ` +
-      `detail centre ${paccYesNo(presence.centre)}, detail time ${paccYesNo(presence.time)}, ` +
-      `detail seats ${paccYesNo(presence.seats)}`,
+    ...(recovered ?? empty),
+    // A recovered payment/checkout is a real pending checkout on
+    // Qiwa even though this call did not create it.
+    paymentCreated: Boolean(recovered?.checkoutId),
+    diagnostic: diag,
   };
 }
 

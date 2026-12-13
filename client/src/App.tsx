@@ -8674,6 +8674,10 @@ function ExamBookingView({ token }: { token: string }) {
         setResolveNote(r.note);
         setProbeBlock(r.probeBlock);
         setResolveError(null);
+        // Resolution keeps probe reservations as draft bookings;
+        // without this My Bookings kept showing Drafts (0) after a
+        // search that had just created drafts (live 2026-12-13).
+        refreshBookings();
       })
       .catch((e) =>
         setResolveError(

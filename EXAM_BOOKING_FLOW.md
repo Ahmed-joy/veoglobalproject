@@ -650,3 +650,39 @@ note, client stale-language correction). Changed:
 Not pushed.
 
 Typecheck/build clean, bundle `main-hv8704ze.js`.
+
+## 2026-12-13 (later) — payment-create 400 in centre reveal
+
+Live reschedule rebook (credit given, Load and Unload
+Worker/Dhaka/2026-12-28/Bengali): probe create HTTP 200 with keys
+[id] only, language code LOABB correct, but POST /payments
+answered HTTP 400 {errors} for both sessions, so no payment detail
+and both stayed Not resolved. The same combo had resolved via
+payment detail earlier that day, so the account state changed
+(pending transaction from an earlier reveal/payment, duplicate
+payment, or credit-covered reservation are the ranked causes; the
+old diagnostics showed only `payment keys [errors]`, never the
+reason).
+
+Fix, only this path: `paccoFetchCentreViaPayment` now surfaces the
+sanitized upstream error text in diagnostics, then runs Pacco
+PaymentController::initiate-style pending-recovery — GET /payments
+(per_page 25, never payable params) matched by reservation id,
+reads the existing payment's detail for centre/time/seats/checkout
+— then falls back to the reservation detail. A recovered checkout
+is kept on the draft so Reserve/credit flow reuses it. No centre
+is invented when recovery finds nothing; the note names the Qiwa
+error and the failed recovery. Also, the client now refreshes My
+Bookings after session resolution, so kept drafts appear under
+Drafts immediately (they previously showed 0 until another action
+invalidated the list; list scoping per VEO user was correct).
+
+Mock `/tmp/veo-payment400-test.ts` 6/6 (400 + existing payment ->
+both resolved with centre, drafts carry recovered checkout; 400 +
+no existing payment + reservation detail 404 -> honest Not
+resolved with sanitized error text; client refresh after resolve).
+Regression `/tmp/veo-reschedule-centre-test.ts` 7/7. Changed:
+`server/src/actions.ts`, `client/src/App.tsx`, this doc.
+Not pushed.
+
+Typecheck/build clean, bundle `main-g7qjegnx.js`.
