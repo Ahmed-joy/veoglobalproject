@@ -3522,6 +3522,8 @@ type ProbeReservationResult = {
     | "probe_payment"
     | "probe_reservation_list"
     | "probe_ticket"
+    | "session_detail"
+    | "probe_temporary_preview"
     | "credit_centre_unknown"
     | null;
   reservationId: string | null;
@@ -4312,6 +4314,9 @@ const paccoVerifiedCentreShape = z.object({
   time: z.string(),
   availableSeats: z.number().nullable(),
   language: z.string().nullable(),
+  // verified_import = operator-pasted verified-centers response;
+  // null/other = learned from a real Qiwa reveal in VEO.
+  source: z.string().nullable(),
 });
 
 // Zip getVerifiedCenters (ExamBookingController.php:1465): future
@@ -4373,6 +4378,7 @@ async function paccoVerifiedCentreRows(
           ? row.availableSeats
           : null,
       language: row.language,
+      source: row.source ?? null,
     });
     if (out.length >= 60) break;
   }
@@ -4428,7 +4434,7 @@ async function paccoSingleCenterCity(
 }
 
 // Multi-date Verified scan (user 2026-12-13 22:38 +06: not just
-// the seeded dates — whichever date has a session, its centre
+// two dates — whichever date has a session, its centre
 // shows for that date, like the booking system resolves per
 // date). Reads ALL available dates for occupation+city, then
 // resolves each date that has no verified card yet through the
@@ -4631,7 +4637,7 @@ async function paccoVerifiedMultiDateScan(
   }
   if (creditBlocked) {
     parts.push(
-      "This account holds reservation credit, so Qiwa refuses the payment lookup that reveals centres — no probe was attempted and no credit spent. Centres for the remaining dates populate from booking searches on accounts without credit, or paste a verified-centers response with Import below; seeded/imported centres still show per date above.",
+      "This account holds reservation credit, so Qiwa refuses the payment lookup that reveals centres — no probe was attempted and no credit spent. Centres for the remaining dates populate from booking searches on accounts without credit, or paste a verified-centers response with Import below; learned/imported centres still show per date above.",
     );
   } else if (stoppedReason) {
     parts.push(
@@ -5153,6 +5159,171 @@ async function paccoFetchCentreViaPayment(
   };
 }
 
+
+// Session-detail centre read (zip bookVerifiedSession GET
+// exam_sessions/{numericId}; ReservedExamBookingController
+// previewSession GET exam_sessions/{tempSessionId} then reads
+// test_center / location_link coordinates). Read-only: no
+// reservation, payment, hold, or credit. The dated list for
+// load-balancer Bangladesh is placeholders, but the detail shape
+// is a legitimate Qiwa read and is tried before probing, and
+// again with the numeric id a probe create returns.
+async function paccoFetchSessionDetailCentre(
+  token: string,
+  sessionId: string,
+): Promise<{
+  status: number;
+  message: string;
+  centre: PaccoCentreInfo | null;
+  numericSessionId: string | null;
+  placeholderToken: string | null;
+  time: string | null;
+  startAt: string | null;
+  seats: number | null;
+  coords: { lat: number; lng: number } | null;
+  date: string | null;
+  diagnostic: string;
+}> {
+  const r = await paccoCallApi(
+    "GET",
+    `/individual_labor_space/exam_sessions/${encodeURIComponent(sessionId)}`,
+    null,
+    token,
+    { retries: 0, timeoutMs: 20_000 },
+  );
+  probeLog(`session detail HTTP ${r.status}`, r.data);
+  const root = paccObj(r.data) ?? {};
+  const session =
+    paccObj(root.exam_session) ?? paccObj(root.data) ?? root;
+  const detailId =
+    paccIdStr(session.id) ?? paccIdStr(root.exam_session_id);
+  const parsed = paccoSessionToOut({
+    ...session,
+    id: detailId ?? sessionId,
+  });
+  const centre =
+    r.status >= 200 && r.status < 300
+      ? paccoCentreFromReservationShape(r.data)
+      : null;
+  const coords =
+    r.status >= 200 && r.status < 300
+      ? paccoCoordsFromReservationShape(r.data)
+      : null;
+  const tokenValue = paccStr(session.token);
+  return {
+    status: r.status,
+    message: paccBookingMessage(r.data),
+    centre,
+    numericSessionId:
+      detailId && /^\d+$/.test(detailId) ? detailId : null,
+    placeholderToken:
+      tokenValue && !/^\d+$/.test(tokenValue)
+        ? tokenValue
+        : detailId && !/^\d+$/.test(detailId)
+          ? detailId
+          : null,
+    time: parsed?.time ?? null,
+    startAt: parsed?.startAt ?? null,
+    seats: parsed?.availableSeats ?? null,
+    coords,
+    date: parsed?.date ?? paccoSessionDate(session),
+    diagnostic:
+      `session detail HTTP ${r.status}, centre ${paccYesNo(Boolean(centre))}, ` +
+      `time ${paccYesNo(Boolean(parsed?.time || parsed?.startAt))}, ` +
+      `seats ${paccYesNo(parsed?.availableSeats !== null && parsed?.availableSeats !== undefined)}, ` +
+      `coordinates ${paccYesNo(Boolean(coords))}` +
+      (r.status >= 200 && r.status < 300
+        ? ""
+        : `, error: ${paccBookingMessage(r.data)}`),
+  };
+}
+
+// Temporary-seat preview (zip ReservedExamBookingController::
+// previewSession, the native reschedule system): POST
+// temporary_seats {exam_session_id:[id], methodology:'in_person'}
+// then GET exam_sessions/{assignedId} and read test_center /
+// coordinates. Credit reschedule in the zip does NOT use this —
+// it is added here only as a bounded fallback after Qiwa refuses
+// the payment reveal under credit, because it spends no credit
+// and creates no payment. The centre is applied ONLY when the
+// assigned/detail session is exactly the session being resolved
+// (numeric id or placeholder token match); a load-balancer
+// assignment to a different session is never shown on this row.
+// The zip has no temporary-seat release call; the hold expires.
+async function paccoTemporaryPreviewCentre(
+  token: string,
+  args: { placeholderId: string; numericSessionId: string | null },
+): Promise<{
+  status: number;
+  message: string;
+  centre: PaccoCentreInfo | null;
+  numericSessionId: string | null;
+  time: string | null;
+  startAt: string | null;
+  seats: number | null;
+  coords: { lat: number; lng: number } | null;
+  exactMatch: boolean;
+  diagnostic: string;
+}> {
+  const post = await paccoCallApi(
+    "POST",
+    "/individual_labor_space/temporary_seats",
+    { exam_session_id: [args.placeholderId], methodology: "in_person" },
+    token,
+    { retries: 0, timeoutMs: 20_000 },
+  );
+  probeLog(`temporary preview HTTP ${post.status}`, post.data);
+  const root = paccObj(post.data) ?? {};
+  const nested = paccObj(root.data) ?? paccObj(root.temporary_seat) ?? {};
+  const assignedId =
+    paccIdStr(root.exam_session_id) ??
+    paccIdStr(nested.exam_session_id) ??
+    paccIdStr(paccObj(root.exam_session)?.id) ??
+    paccIdStr(paccObj(nested.exam_session)?.id);
+  const baseDiag =
+    `temporary preview HTTP ${post.status}, assigned session parsed ${paccYesNo(Boolean(assignedId))}` +
+    (post.status >= 200 && post.status < 300
+      ? ""
+      : `, error: ${paccBookingMessage(post.data)}`);
+  if (post.status < 200 || post.status >= 300 || !assignedId) {
+    return {
+      status: post.status,
+      message: paccBookingMessage(post.data),
+      centre: null,
+      numericSessionId: null,
+      time: null,
+      startAt: null,
+      seats: null,
+      coords: null,
+      exactMatch: false,
+      diagnostic: baseDiag,
+    };
+  }
+  const detail = await paccoFetchSessionDetailCentre(token, assignedId);
+  const exactMatch =
+    assignedId === args.placeholderId ||
+    (args.numericSessionId !== null &&
+      (assignedId === args.numericSessionId ||
+        detail.numericSessionId === args.numericSessionId)) ||
+    detail.placeholderToken === args.placeholderId;
+  return {
+    status: detail.status,
+    message: detail.message,
+    centre: exactMatch ? detail.centre : null,
+    numericSessionId: detail.numericSessionId,
+    time: exactMatch ? detail.time : null,
+    startAt: exactMatch ? detail.startAt : null,
+    seats: exactMatch ? detail.seats : null,
+    coords: exactMatch ? detail.coords : null,
+    exactMatch,
+    diagnostic:
+      `${baseDiag}; ${detail.diagnostic}; exact session match ${paccYesNo(exactMatch)}` +
+      (exactMatch
+        ? ""
+        : " (assigned a different session — centre not shown on this row)"),
+  };
+}
+
 // Probe phases, following revealDateCenters exactly: PHASE 1 reserves
 // every session first (zero POST /payments), PHASE 2 creates payment
 // checkouts in parallel, PHASE 3 learns + keeps/releases. Sequential
@@ -5181,6 +5352,8 @@ type ProbeState = {
   createPresence: { centre: boolean; time: boolean; seats: boolean };
   dbDiagnostic: string; exactDbDiagnostic: string;
   paymentDiagnostic: string;
+  detailDiagnostic: string;
+  temporaryDiagnostic: string;
   paymentCreated: boolean; checkoutId: string | null;
   creditBlocked: boolean;
 };
@@ -5281,17 +5454,105 @@ async function paccoProbeCreatePhase(args: ProbeState["args"]): Promise<ProbeSta
     exactDbDiagnostic,
     paymentDiagnostic:
       "payment lookup not checked (centre already read or create did not succeed)",
+    detailDiagnostic: "session detail not checked yet",
+    temporaryDiagnostic: "temporary preview not checked",
     paymentCreated: false,
     checkoutId: null,
     creditBlocked: false,
   };
 }
 
-// PHASE 2 (parallel across probes, Pacco Http::pool): payment-detail
-// centre reveal. Creates the pending checkout; never a card/charge.
+// Session-detail read with the numeric id the probe create
+// returned, before any payment object is created.
+async function paccoProbeDetailPhase(state: ProbeState): Promise<void> {
+  if (state.centre) {
+    state.detailDiagnostic =
+      "session detail not checked (centre already read)";
+    return;
+  }
+  if (!state.numericSessionId) {
+    state.detailDiagnostic =
+      "session detail not checked (no numeric session parsed)";
+    return;
+  }
+  const detail = await paccoFetchSessionDetailCentre(
+    state.args.token,
+    state.numericSessionId,
+  );
+  state.detailDiagnostic = detail.diagnostic;
+  if (detail.centre) {
+    state.centre = detail.centre;
+    state.centreSource = "session_detail";
+  } else if (detail.coords) {
+    const dbMatch = await paccoCentreFromDatabase(state.args.db, {
+      sessionId: state.args.placeholder.id,
+      coords: detail.coords,
+      city: state.args.city,
+    });
+    if (dbMatch?.centre) {
+      state.centre = dbMatch.centre;
+      state.centreSource = "probe_coordinates";
+      state.detailDiagnostic +=
+        "; coordinates matched a known centre in the shared database";
+    }
+  }
+  state.time = state.time ?? detail.time;
+  state.startAt = state.startAt ?? detail.startAt;
+  state.seats = state.seats ?? detail.seats;
+  state.coords = state.coords ?? detail.coords;
+}
+
+// Temporary-preview fallback after a credit-blocked payment
+// reveal. Returns true when probing must stop (auth/limit).
+async function paccoProbeTemporaryPhase(
+  state: ProbeState,
+): Promise<boolean> {
+  if (!state.creditBlocked || state.centre || !state.reservationId) {
+    state.temporaryDiagnostic =
+      "temporary preview not checked (centre read or payment reveal not credit-blocked)";
+    return false;
+  }
+  const preview = await paccoTemporaryPreviewCentre(state.args.token, {
+    placeholderId: state.args.placeholder.id,
+    numericSessionId: state.numericSessionId,
+  });
+  state.temporaryDiagnostic = preview.diagnostic;
+  if (preview.centre && preview.exactMatch) {
+    state.centre = preview.centre;
+    state.centreSource = "probe_temporary_preview";
+  } else if (preview.coords && preview.exactMatch) {
+    const dbMatch = await paccoCentreFromDatabase(state.args.db, {
+      sessionId: state.args.placeholder.id,
+      coords: preview.coords,
+      city: state.args.city,
+    });
+    if (dbMatch?.centre) {
+      state.centre = dbMatch.centre;
+      state.centreSource = "probe_coordinates";
+      state.temporaryDiagnostic +=
+        "; coordinates matched a known centre in the shared database";
+    }
+  }
+  state.numericSessionId =
+    state.numericSessionId ?? preview.numericSessionId;
+  state.time = state.time ?? preview.time;
+  state.startAt = state.startAt ?? preview.startAt;
+  state.seats = state.seats ?? preview.seats;
+  state.coords = state.coords ?? preview.coords;
+  return (
+    preview.status === 401 ||
+    preview.status === 403 ||
+    paccProbeLimitReached(preview.status, preview.message)
+  );
+}
+
+// PHASE 2 (parallel across probes, Pacco Http::pool): session
+// detail first, then payment-detail centre reveal. Creates the
+// pending checkout; never a card/charge.
 async function paccoProbePaymentPhase(state: ProbeState): Promise<void> {
   if ((state.centre && !state.args.keepDraft) || !state.reservationId) return;
   if (state.postStatus < 200 || state.postStatus >= 300) return;
+  await paccoProbeDetailPhase(state);
   const viaPayment = await paccoFetchCentreViaPayment(
     state.args.token,
     state.reservationId,
@@ -5463,7 +5724,7 @@ async function paccoProbeFinishPhase(
     `create time ${paccYesNo(createPresence.time)}, ` +
     `create seats ${paccYesNo(createPresence.seats)}, ` +
     `numeric session parsed ${paccYesNo(Boolean(numericSessionId))}; ` +
-    `${dbDiagnostic}; ${exactDbDiagnostic}; ${paymentDiagnostic}; ` +
+    `${dbDiagnostic}; ${exactDbDiagnostic}; ${state.detailDiagnostic}; ${paymentDiagnostic}; ${state.temporaryDiagnostic}; ` +
     `coordinates present ${paccYesNo(Boolean(coords))}; ` +
     `parsed centre ${paccYesNo(Boolean(centre))}, ` +
     `parsed time ${paccYesNo(Boolean(time || startAt))}, ` +
@@ -6024,6 +6285,92 @@ async function centerFinderRunFixSearch(
       );
     }
 
+    // 4b. Session-detail read for still-unresolved placeholders
+    // (zip exam_sessions/{id} detail): real Qiwa centre/time/seats
+    // with no reservation, payment, hold, or credit. Bounded to
+    // the probe cap, sequential, stop on auth/limit. Coordinates
+    // from the detail are matched against known centres only.
+    let detailDiagnostic: string | null = null;
+    if (loadBalancer && rows.some((r) => !r.resolved)) {
+      const detailDiags: string[] = [];
+      let checked = 0;
+      for (const row of rows) {
+        if (row.resolved || checked >= PROBE_RESERVATION_MAX_PER_RUN)
+          continue;
+        checked++;
+        const detail = await paccoFetchSessionDetailCentre(
+          token,
+          row.sessionId,
+        );
+        detailDiags.push(detail.diagnostic);
+        if (detail.centre) {
+          row.centerId = detail.centre.id;
+          row.centerName = detail.centre.name;
+          row.centerAddress = detail.centre.address;
+          row.centerCity = detail.centre.city ?? args.city;
+          row.source = "session_detail";
+        } else if (detail.coords) {
+          const dbMatch = await paccoCentreFromDatabase(db, {
+            sessionId: row.sessionId,
+            coords: detail.coords,
+            city: args.city,
+          });
+          if (dbMatch?.centre) {
+            row.centerId = dbMatch.centre.id;
+            row.centerName = dbMatch.centre.name;
+            row.centerAddress = dbMatch.centre.address;
+            row.centerCity = dbMatch.centre.city ?? args.city;
+            row.source = "database_coordinates";
+          }
+        }
+        row.examTime = row.examTime ?? detail.time;
+        row.startAt = row.startAt ?? detail.startAt;
+        row.availableSeats = row.availableSeats ?? detail.seats;
+        row.resolved = Boolean(
+          row.centerName && (row.examTime || row.startAt),
+        );
+        if (row.centerName || detail.numericSessionId) {
+          await paccoLearnCentreSession(db, {
+            numericSessionId: detail.numericSessionId,
+            placeholderToken: /^\d+$/.test(row.sessionId)
+              ? detail.placeholderToken
+              : row.sessionId,
+            centre: row.centerName
+              ? {
+                  id: row.centerId,
+                  name: row.centerName,
+                  address: row.centerAddress,
+                  city: row.centerCity ?? args.city,
+                  latitude: detail.coords?.lat ?? null,
+                  longitude: detail.coords?.lng ?? null,
+                }
+              : null,
+            coords: detail.coords,
+            categoryId: args.categoryId,
+            occupationId: args.occupationId,
+            city: row.centerCity ?? args.city,
+            date: args.date,
+            time: row.examTime,
+            seats: row.availableSeats,
+            languageCode: args.languageCode ?? null,
+          });
+        }
+        if (
+          detail.status === 401 ||
+          detail.status === 403 ||
+          paccProbeLimitReached(detail.status, detail.message)
+        ) {
+          detailDiags.push(
+            `session detail stopped: Qiwa answered HTTP ${detail.status}: ${detail.message}`,
+          );
+          break;
+        }
+      }
+      if (checked > 0 && rows.some((r) => !r.resolved)) {
+        detailDiagnostic = `Session detail diagnostics: ${detailDiags.join("; ")}.`;
+      }
+    }
+
     // 5. Sequential capped probes with integrated safety. Exam
     // Booking (keepProbeDrafts) also probes resolved rows that have
     // no kept draft yet — e.g. centre learned by an earlier Find
@@ -6033,6 +6380,7 @@ async function centerFinderRunFixSearch(
     // checkout lock (proven live 2026-12-13 16:07).
     const notes: string[] = [];
     if (datedDiagnostic) notes.push(datedDiagnostic);
+    if (detailDiagnostic) notes.push(detailDiagnostic);
     let probeBlock: ProbeBlockInfo | null = null;
     const ownDrafts = args.keepProbeDrafts
       ? await paccoDraftRowsForCombo(db, userId, cred.id, args.date)
@@ -6148,10 +6496,16 @@ async function centerFinderRunFixSearch(
             break; // unknown creation: finish/release what exists, block below
           }
         }
-        // PHASE 2: parallel payment reveals (Pacco Http::pool).
+        // PHASE 2: parallel session-detail + payment reveals
+        // (Pacco Http::pool).
         await Promise.all(
           states.map(({ state }) => paccoProbePaymentPhase(state)),
         );
+        // PHASE 2b: temporary-seat preview fallback, sequential,
+        // only where Qiwa refused the payment reveal under credit.
+        for (const { state } of states) {
+          if (await paccoProbeTemporaryPhase(state)) break;
+        }
         // PHASE 3: learn + keep/release each, in order.
         let paymentLockNoted = false;
         for (const { row, state } of states) {
@@ -13194,6 +13548,127 @@ export const Actions = {
           imported > 0
             ? `Imported ${imported} verified centre session(s)${rejected.length ? `, rejected ${rejected.length} row(s)` : ""}. ${centers.length} verified centre(s) now listed for ${args.city}.`
             : `Nothing imported${rejected.length ? ` — ${rejected.length} row(s) rejected` : ""}. ${centers.length} verified centre(s) listed for ${args.city}.`,
+      };
+    },
+  }),
+
+
+  // Other-candidate centre reveal (operator-confirmed only). Zip
+  // mechanism: ExamAvailabilityController::getSessions probes with
+  // a master/other credential and reads the centre off the
+  // reservation — but it never cancels and is not part of credit
+  // reschedule. VEO's safe version: the operator picks another
+  // saved candidate WITHOUT reservation credit, confirms in the
+  // UI, and that candidate's account runs the normal booking
+  // resolver for this one date (DB, scanner, session detail,
+  // bounded probe+payment reveal, probes RELEASED, never kept,
+  // no card, no credit spent on either account). Centres learned
+  // go to the shared DB, so the credit account's sessions and
+  // Verified cards show real Qiwa centres afterwards. The reveal
+  // candidate's payment checkout stays pending ~8-10 minutes and
+  // locks that category on their account — the UI says so.
+  paccoRescheduleRevealCentres: defineAction({
+    description:
+      "Operator-confirmed centre reveal for a credit-blocked reschedule using another saved candidate without reservation credit (zip ExamAvailability master-credential probe mechanism, made safe): runs the booking resolver for one date on the reveal candidate, probe reservations released, centres learned into the shared DB. No credit or card on either account. Reveal candidate must have zero reservation credit for the occupation.",
+    request: z.object({
+      token: z.string().min(1),
+      credentialId: z.number().int().positive(),
+      revealCredentialId: z.number().int().positive(),
+      occupationId: z.string().trim().min(1).max(50),
+      categoryId: z.number().int(),
+      city: z.string().trim().min(1).max(100),
+      date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/),
+      languageCode: z.string().trim().min(1).max(20).optional(),
+      countryId: z.number().int().nullable().optional(),
+      confirmed: z.literal(true),
+    }),
+    response: z.object({
+      sessions: z.array(centerFinderRowShape),
+      resolvedCount: z.number(),
+      note: z.string(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      if (args.revealCredentialId === args.credentialId) {
+        throw new Error(
+          "Pick a different candidate for the reveal — this account holds the credit that blocks Qiwa's centre lookup.",
+        );
+      }
+      await paccoBookingCredential(ctx, user.id, args.credentialId);
+      const revealCred = await paccoBookingCredential(
+        ctx,
+        user.id,
+        args.revealCredentialId,
+      );
+      const credits = await paccoReservationCredits(
+        revealCred.token as string,
+        args.occupationId,
+      );
+      if (credits.credits === null) {
+        throw new Error(
+          `Could not confirm the reveal candidate has no reservation credit (${credits.note ?? "Qiwa did not answer"}). Nothing was probed.`,
+        );
+      }
+      if (credits.credits > 0) {
+        throw new Error(
+          "That candidate also holds reservation credit, so Qiwa would refuse the centre reveal on their account too. Pick a candidate without credit. Nothing was probed.",
+        );
+      }
+      const db = ctx.db<typeof schema>();
+      const block = await probeBlockCheck(db, user.id, revealCred);
+      if (block) {
+        throw new Error(
+          `Probing is blocked for the reveal candidate (held reservation ${block.reservationId}). Clean it up first. Nothing was probed.`,
+        );
+      }
+      const finderArgs: CenterFinderArgs = {
+        credentialId: args.revealCredentialId,
+        categoryId: args.categoryId,
+        occupationId: args.occupationId,
+        city: args.city,
+        date: args.date,
+        countryId: args.countryId ?? null,
+        languageCode: args.languageCode ?? "en",
+        keepProbeDrafts: false,
+        probeBudget: { remaining: PROBE_RESERVATION_MAX_PER_RUN },
+      };
+      const key = centerFinderKey(user.id, finderArgs);
+      const lastRun = centerFinderLastRun.get(key) ?? 0;
+      if (Date.now() - lastRun < CENTER_FINDER_MIN_RERUN_MS) {
+        const rows = await centerFinderReadCache(db, user.id, finderArgs);
+        if (rows.length > 0) {
+          const cached = await centerFinderToResult(
+            db,
+            user.id,
+            revealCred,
+            finderArgs,
+            rows,
+            {
+              stale: false,
+              fixSearchRan: false,
+              fixSearchSkipped: true,
+              note: null,
+            },
+          );
+          return {
+            sessions: cached.sessions,
+            resolvedCount: cached.resolvedCount,
+            note: `Reveal for ${args.date} ran less than 5 minutes ago on that candidate — showing its learned result (${cached.resolvedCount} resolved). No new probe, no credit or card used.`,
+          };
+        }
+      }
+      const result = await centerFinderRunFixSearch(
+        db,
+        user.id,
+        revealCred,
+        finderArgs,
+      );
+      return {
+        sessions: result.sessions,
+        resolvedCount: result.resolvedCount,
+        note:
+          `Other-candidate reveal for ${args.date}: ${result.resolvedCount} of ${result.sessions.length} session(s) resolved with real Qiwa centres, learned into the shared database. Probe reservations on the reveal candidate were released; no credit or card was used on either account. A payment checkout from the reveal may lock that category on the reveal candidate for about 8-10 minutes.` +
+          (result.note ? ` ${result.note}` : ""),
       };
     },
   }),

@@ -73,6 +73,7 @@ import {
   draftAge,
   filterBookings,
   isCreditCentreUnknown,
+  mergeRevealedSessions,
   reserveCentreCheck,
   sessionSelectable,
   searchBookings,
@@ -8418,6 +8419,14 @@ function ExamBookingView({ token }: { token: string }) {
   // Operator import: paste a verified-centers response to resync
   // after a redeploy wipes the learned DB.
   const [importOpen, setImportOpen] = useState(false);
+  // Other-candidate centre reveal: operator picks a saved
+  // candidate without credit and confirms; centres are read on
+  // that account and learned for this one.
+  const [revealOpen, setRevealOpen] = useState(false);
+  const [revealCredentialId, setRevealCredentialId] = useState<
+    number | null
+  >(null);
+  const [revealChecked, setRevealChecked] = useState(false);
   const [importText, setImportText] = useState("");
   // My Bookings organizing (2026-12-13): Active default so drafts and
   // cancelled history don't bury the booking that needs action.
@@ -8437,7 +8446,6 @@ function ExamBookingView({ token }: { token: string }) {
   const [candidateNotice, setCandidateNotice] = useState<string | null>(
     null,
   );
-
   const creds = useQuery({
     queryKey: ["pacco-credentials", token],
     queryFn: () => api.paccoQiwaList({ token }),
@@ -8928,6 +8936,41 @@ function ExamBookingView({ token }: { token: string }) {
     },
   });
 
+  const revealCentres = useMutation({
+    mutationFn: async () =>
+      await api.paccoRescheduleRevealCentres({
+        token,
+        credentialId: credentialId as number,
+        revealCredentialId: revealCredentialId as number,
+        occupationId: occupation?.id as string,
+        categoryId: categoryId as number,
+        city,
+        date,
+        languageCode: language === "" ? undefined : language,
+        countryId: cityCountryId,
+        confirmed: true,
+      }),
+    onSuccess: (r) => {
+      setRevealOpen(false);
+      setRevealChecked(false);
+      const merged = mergeRevealedSessions(resolvedSessions, r.sessions);
+      if (merged.matched > 0) setResolvedSessions(merged.sessions);
+      setResolveNote(
+        merged.matched > 0
+          ? `${r.note} Centre shown on ${merged.matched} session(s) above from the other candidate's real Qiwa reveal.`
+          : `${r.note} Centres are learned in the shared database — search this date again (or check Verified Test Centers) to see them here.`,
+      );
+      setError(null);
+      refreshBookings();
+      void verifiedCenters.refetch();
+    },
+    onError: (e) => {
+      setError(
+        e instanceof Error ? e.message : "Centre reveal failed.",
+      );
+    },
+  });
+
   // 1-Click Direct Reschedule: operator-confirmed popup first, then
   // reserve that exact verified session (kept-draft adoption inside
   // paccoBookingReserve when a draft exists, else fresh POST for
@@ -9027,6 +9070,14 @@ function ExamBookingView({ token }: { token: string }) {
                     ? "reservations list (credit state)"
                     : source === "probe_ticket"
                       ? "ticket list (credit state)"
+                      : source === "session_detail"
+                        ? "Qiwa session detail"
+                        : source === "probe_temporary_preview"
+                          ? "temporary-seat preview (exact session)"
+                          : source === "other_credential_reveal"
+                            ? "real Qiwa reveal on another candidate (no credit)"
+                            : source === "verified_import"
+                              ? "imported verified-centers response"
                       : source === "credit_centre_unknown"
                         ? "kept draft — Qiwa blocks centre reveal while credit exists"
                         : source === "live_list"
@@ -9944,10 +9995,37 @@ function ExamBookingView({ token }: { token: string }) {
                 <p className="mt-2 text-sm font-semibold text-[var(--dim)]">
                   Qiwa is not showing the centre because this account
                   holds reservation credit. Turn on “Use credit” above
-                  (reschedule rebook) to select a session — the centre
-                  is verified right after Reserve applies the credit.
-                  No credit is used by searching.
+                  (reschedule rebook) to select a session, or reveal
+                  the centre with another candidate below. No credit
+                  is used by searching.
                 </p>
+              ) : null}
+              {creditContext &&
+              visibleBookingSessions.some((s) => !s.resolved) &&
+              savedCreds.some(
+                (c) => c.id !== credentialId && c.status === "Active",
+              ) ? (
+                <div className="mt-3">
+                  <GhostButton
+                    onClick={() => {
+                      const other = savedCreds.find(
+                        (c) =>
+                          c.id !== credentialId && c.status === "Active",
+                      );
+                      setRevealCredentialId(other?.id ?? null);
+                      setRevealChecked(false);
+                      setRevealOpen(true);
+                    }}
+                  >
+                    Reveal centre with another candidate
+                  </GhostButton>
+                  <p className="mt-1 text-xs font-semibold text-[var(--dim)]">
+                    Qiwa will not show the centre on this credit
+                    account. Another saved candidate without credit
+                    can reveal the real centre for {date} — you
+                    confirm first, no credit or card is used.
+                  </p>
+                </div>
               ) : null}
             </div>
           </div>
@@ -10057,6 +10135,83 @@ function ExamBookingView({ token }: { token: string }) {
         </div>
       </div>
 
+      {revealOpen ? (
+        <ListModal
+          title="Reveal centre with another candidate?"
+          onClose={() => {
+            setRevealOpen(false);
+            setRevealChecked(false);
+          }}
+        >
+          <p className="text-sm font-semibold text-[var(--text)]">
+            VEO will run the booking centre resolution for {city} on{" "}
+            {date} on the candidate below (database, scanner,
+            session detail, bounded probe + payment-detail reveal).
+            Probe reservations on that candidate are released after
+            the centre is read; no credit or card is used on either
+            account, and this account's credit is untouched. A
+            payment checkout from the reveal may lock that category
+            on the reveal candidate for about 8-10 minutes. The
+            reveal candidate must have no reservation credit for
+            this occupation — VEO checks first and probes nothing
+            if they do.
+          </p>
+          <Field label="Reveal candidate*">
+            <select
+              className={inputCls}
+              value={revealCredentialId ?? ""}
+              onChange={(e) =>
+                setRevealCredentialId(Number(e.target.value))
+              }
+            >
+              {savedCreds
+                .filter(
+                  (c) => c.id !== credentialId && c.status === "Active",
+                )
+                .map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name ? `${c.name} — ` : ""}
+                    {c.email} ({c.status})
+                  </option>
+                ))}
+            </select>
+          </Field>
+          <label className="mt-2 flex items-center gap-2 text-sm font-bold text-[var(--text)]">
+            <input
+              type="checkbox"
+              className="h-5 w-5 accent-[#0B2A5B]"
+              checked={revealChecked}
+              onChange={(e) => setRevealChecked(e.target.checked)}
+            />
+            I understand — reveal the real centre on that candidate
+            for {date} only
+          </label>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <PrimaryButton
+              type="button"
+              disabled={
+                !revealChecked ||
+                revealCredentialId === null ||
+                revealCentres.isPending
+              }
+              onClick={() => revealCentres.mutate()}
+            >
+              {revealCentres.isPending
+                ? "Revealing centre from Qiwa…"
+                : "Confirm reveal"}
+            </PrimaryButton>
+            <GhostButton
+              onClick={() => {
+                setRevealOpen(false);
+                setRevealChecked(false);
+              }}
+            >
+              Not now
+            </GhostButton>
+          </div>
+        </ListModal>
+      ) : null}
+
       {creditContext && occupation && city !== "" ? (
         <div className="mb-5 rounded-2xl border border-[#0ea5e9] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -10163,6 +10318,11 @@ function ExamBookingView({ token }: { token: string }) {
                       {card.centerCity ? `, ${card.centerCity}` : ""}
                     </p>
                   ) : null}
+                  <p className="mt-1 text-xs font-extrabold text-[var(--dim)]">
+                    {card.source === "verified_import"
+                      ? "Imported verified centre (operator-pasted response)"
+                      : "Learned from a real Qiwa centre reveal"}
+                  </p>
                   <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-extrabold text-[var(--dim)]">
                       #{card.sessionId}
@@ -10210,7 +10370,7 @@ function ExamBookingView({ token }: { token: string }) {
               <textarea
                 className="mt-2 w-full rounded-xl border border-[var(--border)] bg-white p-3 text-xs font-semibold text-[var(--text)]"
                 rows={8}
-                placeholder='{"success":true,"verified_sessions":[{"numeric_session_id":"2368997","test_center_name":"Bangladesh German TTC","address":"Mirpur -2, Dhaka 1216, Bangladesh","city":"Dhaka","date":"2026-12-22","time":"02:00 PM","category_id":159}]}'
+                placeholder="Paste the verified-centers response JSON here"
                 value={importText}
                 onChange={(e) => setImportText(e.target.value)}
               />

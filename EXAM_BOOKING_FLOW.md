@@ -916,3 +916,71 @@ credit-blocked scan leaves the set unchanged, so no loop), with a
 Mock: multi-date 30/30, seed/import regression 20/20,
 verified-centres 27/27, reschedule-system 17/17; typecheck/build
 clean, bundle main-bzpfdd1v.js. Not pushed.
+
+## Real centre in reschedule sessions, seed removed (2026-12-13 22:54-22:58 +06)
+
+User complaint: seeded verified cards were data VEO placed itself,
+not Qiwa data and not like the booking system; centre must show in
+the real Sessions area from real Qiwa data. Final direction
+22:58 +06: keep everything in ONE place (no separate
+booking/reschedule tab/mode, no UI restructure); only
+cancelled-slip bookings holding credit follow the reschedule
+rules inside Exam Booking.
+
+Zip separation traced to understand why it works on his other
+server: booking = `exam-bookings/create.blade.php` +
+`create/store/bookSingleSession/revealDateCenters/keepOneCancelRest`
+(routes web.php exam-bookings group + get-sessions-list /
+verified-centers / book-verified-session / reveal-date-centers /
+book-single-session); credit reschedule =
+`reschedule/create.blade.php` + `rescheduleCreate/checkCredit/
+rescheduleBookSingleSession/rescheduleBookAllSessions/
+rescheduleKeepOneCancelRest` (routes exam-bookings/reschedule/*);
+native reschedule = `ReservedExamBookingController` +
+`reserved_exam_booking.blade.php` (routes reserved-booking/*,
+`reschedule_pending` table, temporary_seats preview). Separate
+pages = separate JS state (booking currentBookingId vs reschedule
+creditAvailable/selectedCredentialId/selectedCategoryId/
+currentPreviewBookingId/batchLocalIds), credential chosen per
+page, credit checked before Load Sessions in reschedule only,
+verified-centers shared endpoint used by both blades
+(mode:'booking' vs mode:'reschedule'). Reveal order in credit
+reschedule: getSessionsList (live list + DB enrichment
+exact session/token → booking → coordinates → single-centre city)
+→ click session → reserve → DB by numeric id → payment-detail
+reveal → else "Test Center Unknown" preview → keep-one applies
+credit → official centre read after. No credit-preview endpoint,
+no payment credit flag (only card/Reservation), scanner names
+nothing on load-balancer placeholders, master/other-credential
+probing exists only in ExamAvailabilityController::getSessions
+(never cancels there). So on his server centre-before-slip in
+reschedule comes from the accumulated verified DB built by prior
+real bookings/reveals — not from a credit-state Qiwa read.
+
+VEO fix, one place: (1) server-start seed REMOVED entirely
+(no placed centre data anywhere; import kept, rows marked
+source='verified_import' and labelled "Imported verified centre
+(operator-pasted response)" vs "Learned from a real Qiwa centre
+reveal"). (2) Session-detail read added to the resolver order:
+live list → shared DB → scanner → GET exam_sessions/{id} detail
+(centre/time/seats/coordinates, bounded 5, stop auth/limit) →
+probe create → DB numeric/exact/coordinates → session detail by
+numeric id → payment-detail reveal → payments-list recovery →
+reservation detail → reservations list → ticket list (credit
+state) → temporary-seat preview fallback (zip native-reschedule
+previewSession shape, exact-session match only, sequential,
+stop auth/limit, hold expires, no credit). Diagnostics name
+each path. (3) Operator-confirmed other-candidate reveal
+(`paccoRescheduleRevealCentres` + popup in Sessions): another
+saved candidate WITHOUT credit (checked first, probes nothing
+otherwise) runs the booking resolver for this one date, probes
+released, centres learned shared DB and merged onto the credit
+account's session rows on exact session-id match only; no
+credit/card on either account; reveal candidate's checkout lock
+(~8-10 min) named in the confirmation. (4) Credit path stays
+zip rules in the same place: credit check, Load Sessions,
+verified centres from real learned/imported rows, keep-one
+credit apply once on the chosen draft, centre verified vs
+chosen city, slip. Internal state isolation without UI split:
+credit context derived from balance/rebook flags, resolve guard
+per combo, verified/reveal only in credit context.

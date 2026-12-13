@@ -257,6 +257,9 @@ export interface VerifiedCentreCard {
   time: string;
   availableSeats: number | null;
   language: string | null;
+  // verified_import = operator-pasted response; otherwise learned
+  // from a real Qiwa reveal. Labelled honestly on the card.
+  source?: string | null;
 }
 
 export function verifiedCentreCards(
@@ -306,7 +309,7 @@ export const VERIFIED_CENTRES_EMPTY =
   "No verified test centres yet for this occupation and city. Auto scan runs by itself across every available date and resolves each date like booking; while reservation credit is available Qiwa refuses the centre reveal, so centres then populate from booking searches on accounts without credit, or paste a verified-centers response with Import verified centres below. Nothing is invented — only centres VEO has actually verified are listed, per date.";
 
 // Auto scan (user direction 2026-12-13 22:35 +06: "auto scan hoye
-// show korbe center ta"; expanded 22:38 +06: not just the seeded
+// show korbe center ta"; expanded 22:38 +06: not just two
 // dates — whichever date has a session, its centre shows for that
 // date, like the booking system resolves per date): when the
 // Verified section loads with occupation + city chosen and the list
@@ -315,7 +318,7 @@ export const VERIFIED_CENTRES_EMPTY =
 // click. The scan resolves each missing date through the same
 // resolver as booking (DB → scanner → bounded probe+payment reveal
 // where Qiwa allows); on a credit-blocked account reveal is
-// refused, the scan stops honestly, and seeded/imported cards
+// refused, the scan stops honestly, and learned/imported cards
 // still show per date.
 export function verifiedMissingDates(
   cards: VerifiedCentreCard[],
@@ -359,4 +362,64 @@ export function filterVerifiedCardsByDate(
 ): VerifiedCentreCard[] {
   if (!selectedDate) return cards;
   return cards.filter((c) => c.date === selectedDate);
+}
+
+// Other-candidate centre reveal merge: centres read on a candidate
+// without credit are applied to the credit account's session rows
+// ONLY on an exact session-id match — never borrowed across
+// sessions by date/time. The credit account's kept draft
+// reservation id is preserved so Reserve still adopts it.
+export interface RevealSessionLike {
+  sessionId: string;
+  resolved: boolean;
+  centerId: string | null;
+  centerName: string | null;
+  centerAddress: string | null;
+  centerCity: string | null;
+  examTime: string | null;
+  startAt: string | null;
+  availableSeats: number | null;
+}
+
+export interface CurrentSessionLike {
+  id: string;
+  resolved: boolean;
+  source: string;
+  testCenterId: string | null;
+  testCenterName: string | null;
+  testCenterAddress: string | null;
+  testCenterCity: string | null;
+  time: string | null;
+  startAt: string | null;
+  availableSeats: number | null;
+  reservationId?: string | null;
+}
+
+export function mergeRevealedSessions<T extends CurrentSessionLike>(
+  current: T[],
+  revealed: RevealSessionLike[],
+): { sessions: T[]; matched: number } {
+  const byId = new Map(revealed.map((r) => [r.sessionId, r]));
+  let matched = 0;
+  const sessions = current.map((row) => {
+    const hit = byId.get(row.id);
+    if (!hit || !hit.centerName) return row;
+    matched++;
+    return {
+      ...row,
+      resolved: Boolean(
+        hit.centerName && (hit.examTime || hit.startAt || row.time || row.startAt),
+      ),
+      source: "other_credential_reveal",
+      testCenterId: hit.centerId ?? row.testCenterId,
+      testCenterName: hit.centerName,
+      testCenterAddress: hit.centerAddress ?? row.testCenterAddress,
+      testCenterCity: hit.centerCity ?? row.testCenterCity,
+      time: hit.examTime ?? row.time,
+      startAt: hit.startAt ?? row.startAt,
+      availableSeats: hit.availableSeats ?? row.availableSeats,
+      reservationId: row.reservationId,
+    };
+  });
+  return { sessions, matched };
 }

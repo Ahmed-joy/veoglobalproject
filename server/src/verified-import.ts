@@ -1,13 +1,11 @@
-// Verified Test Centers seed + operator import (2026-12-13).
+// Verified Test Centers operator import (2026-12-13).
 //
-// Live problem: Railway redeploy wipes the learned exam_sessions DB,
-// the scanner sees only load-balancer placeholders (0 named), and the
-// probe/payment reveal is refused while reservation credit exists —
-// so Verified Test Centers showed 0. The operator supplied his own
-// Pacco verified-centers response to seed from, and can paste a fresh
-// one any time the DB wipes. Rows are marked source='verified_import'
-// and expire naturally via the usual future-date filter. Nothing here
-// calls Qiwa, creates a reservation, or spends credit.
+// No seeded/placed centre data: user rejected server-start seeding
+// 2026-12-13 22:54 +06 — cards must come from real Qiwa reveals
+// learned into the DB, or from an operator-pasted verified-centers
+// response (real response data, marked source='verified_import'
+// and labelled imported in the UI). Nothing here calls Qiwa,
+// creates a reservation, or spends credit.
 
 import { eq } from "drizzle-orm";
 import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
@@ -28,36 +26,6 @@ export type VerifiedImportRow = {
 };
 
 export type VerifiedImportRejection = { index: number; reason: string };
-
-// Operator-supplied verified-centers response, 2026-12-13 22:27 +06
-// (Load and Unload Worker, category 159, Dhaka). Seeded on server
-// start if absent so cards show immediately after a deploy; the
-// 22/24 Dec dates expire naturally through the future-date filter.
-export const VERIFIED_SEED_SESSIONS: VerifiedImportRow[] = [
-  {
-    numericSessionId: "2368997",
-    centerName: "Bangladesh German TTC",
-    address: "Mirpur -2, Dhaka 1216, Bangladesh",
-    city: "Dhaka",
-    date: "2026-12-22",
-    time: "02:00 PM",
-    categoryId: 159,
-    occupationId: null,
-    seats: null,
-  },
-  {
-    numericSessionId: "2401915",
-    centerName: "Arkan Al-Taameer for professional classification - Dhaka",
-    address:
-      "Mohammad Ibrahim Bhuiya Tower, Kawla Bazar Road, Khilkhet, Dakhin Khan, Dhaka-1229",
-    city: "Dhaka",
-    date: "2026-12-24",
-    time: "03:00 PM",
-    categoryId: 159,
-    occupationId: null,
-    seats: null,
-  },
-];
 
 const INVALID_CENTRE_NAMES = [
   "no name found",
@@ -200,14 +168,12 @@ export function parseVerifiedCentersImport(
   return { rows, rejected };
 }
 
-// Learn verified rows into the shared DB (test_centers by name+city,
-// exam_sessions keyed by numeric session id, source verified_import).
-// Synchronous (bun:sqlite) so server start can seed before listening.
-// onlyIfAbsent (seed): never overwrite a fresher learned row.
+// Learn operator-imported verified rows into the shared DB
+// (test_centers by name+city, exam_sessions keyed by numeric
+// session id, source verified_import).
 export function learnVerifiedSessions(
   db: Db,
   rows: VerifiedImportRow[],
-  opts: { onlyIfAbsent?: boolean } = {},
 ): number {
   let learned = 0;
   for (const row of rows) {
@@ -216,7 +182,6 @@ export function learnVerifiedSessions(
       .from(schema.examSessions)
       .where(eq(schema.examSessions.session, row.numericSessionId))
       .all()[0];
-    if (existingSession && opts.onlyIfAbsent) continue;
 
     const centres = db
       .select()
@@ -276,9 +241,3 @@ export function learnVerifiedSessions(
   return learned;
 }
 
-// Seed on server start: idempotent, keyed by numeric session id.
-export function seedVerifiedSessions(db: Db): number {
-  return learnVerifiedSessions(db, VERIFIED_SEED_SESSIONS, {
-    onlyIfAbsent: true,
-  });
-}

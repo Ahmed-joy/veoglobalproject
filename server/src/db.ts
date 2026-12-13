@@ -12,7 +12,6 @@ import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as schema from "./schema";
-import { seedVerifiedSessions } from "./verified-import";
 
 export type AppDb = BunSQLiteDatabase<typeof schema>;
 
@@ -64,16 +63,6 @@ export function createDb(): AppDb {
       .prepare("INSERT INTO __migrations (name, applied_at) VALUES (?, ?)")
       .run(file, Date.now());
     console.log(`[db] applied migration ${file}`);
-  }
-  // Seed operator-verified centres (2026-12-13) so Verified Test
-  // Centers shows cards immediately after a deploy even though the
-  // redeploy wiped the learned DB. Idempotent, keyed by numeric
-  // session id; rows expire via the future-date filter.
-  try {
-    const seeded = seedVerifiedSessions(db);
-    if (seeded > 0) console.log(`[db] seeded ${seeded} verified centre session(s)`);
-  } catch (err) {
-    console.log(`[db] verified-centre seed skipped: ${err instanceof Error ? err.message : String(err)}`);
   }
   return db;
 }
