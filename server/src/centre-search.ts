@@ -549,5 +549,100 @@ export function probeLanguageNoneNote(
   requested: string | null | undefined,
 ): string {
   const req = (requested ?? "").trim();
-  return `Probing stopped before it started: no in-person exam-engine code could be read for this occupation category${req ? ` (requested '${req}')` : ""}, and Qiwa rejects bare ISO language codes with HTTP 422 'Exam engine code not found', so no probe was sent and no rate limit was burned. Sessions already resolved are kept; pick the occupation in Exam Booking once so its exam languages sync, then search again.`;
+  return `Probing stopped before it started: no in-person exam-engine code could be read for this occupation category${req ? ` (requested '${req}')` : ""}, and Qiwa rejects bare ISO language codes with HTTP 422 'Exam engine code not found', so no probe was sent and no rate limit was burned. Sessions already resolved are kept; the occupation detail, occupations list, and synced language table were all checked — search again later or pick another occupation.`;
+}
+
+// ---------- occupations list payload (exam-engine code source) ----------
+//
+// Zip truth (PaccCatalogService::fetchOccupationsAndSyncLanguages):
+// category.exam_engine_codes ride on the occupations LIST payload
+// (GET /individual_labor_space/occupations?per_page=100&page=N&
+// locale=en), synced into occupation_languages. The occupation
+// DETAIL endpoint does not reliably carry them — live 2026-12-14
+// 00:05 +06 (Dhaka Car Driver category 52) probe-language
+// resolution read detail + empty synced table, found no code, and
+// probing stopped before it started, so centre name never showed.
+// Centre search therefore fetches the list once (same source
+// booking syncs from) and matches the occupation/category.
+
+type Obj = Record<string, unknown>;
+
+function asObj(v: unknown): Obj | null {
+  return v !== null && typeof v === "object" && !Array.isArray(v)
+    ? (v as Obj)
+    : null;
+}
+
+function asNum(v: unknown): number | null {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string" && v.trim() !== "") {
+    const n = Number(v);
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+// Occupation rows out of a list response, every shape seen:
+// {occupations:[...]}, {data:{occupations:[...]}}, {data:[...]},
+// bare array.
+export function occupationListItems(data: unknown): Obj[] {
+  if (Array.isArray(data))
+    return data.map(asObj).filter((o): o is Obj => o !== null);
+  const root = asObj(data);
+  if (!root) return [];
+  const nested = asObj(root.data);
+  const list = root.occupations ?? nested?.occupations ?? root.data;
+  if (!Array.isArray(list)) return [];
+  return list.map(asObj).filter((o): o is Obj => o !== null);
+}
+
+export function occupationCategoryId(occ: Obj): number | null {
+  return asNum(asObj(occ.category)?.id) ?? asNum(occ.category_id);
+}
+
+// The category object carrying exam_engine_codes: nested
+// `category` normally; tolerate codes riding on the occupation
+// row itself.
+export function occupationCategory(occ: Obj): Obj | null {
+  const cat = asObj(occ.category);
+  if (cat) return cat;
+  if (Array.isArray(occ.exam_engine_codes) || Array.isArray(occ.prometric_codes))
+    return occ;
+  return null;
+}
+
+function categoryHasCodes(occ: Obj): boolean {
+  const cat = occupationCategory(occ);
+  return Boolean(
+    cat &&
+      ((Array.isArray(cat.exam_engine_codes) &&
+        cat.exam_engine_codes.length > 0) ||
+        (Array.isArray(cat.prometric_codes) &&
+          cat.prometric_codes.length > 0)),
+  );
+}
+
+// Match the searched occupation in the list payload: exact
+// occupation id first, then any occupation in the same category
+// (codes are per-category). Prefer a row whose category actually
+// carries codes.
+export function findOccupationForLanguage(
+  list: Obj[],
+  occupationId: string,
+  categoryId: number,
+): Obj | null {
+  const wantedId = occupationId.trim();
+  const byId = list.filter(
+    (o) => String(asNum(o.id) ?? o.id ?? "").trim() === wantedId,
+  );
+  const byCategory = list.filter(
+    (o) => occupationCategoryId(o) === categoryId,
+  );
+  return (
+    byId.find(categoryHasCodes) ??
+    byCategory.find(categoryHasCodes) ??
+    byId[0] ??
+    byCategory[0] ??
+    null
+  );
 }

@@ -295,3 +295,25 @@ the code sent. Helpers `pickProbeLanguageCode` /
 `probeLanguageNoneNote` in `server/src/centre-search.ts`;
 mock `/tmp/veo-centre-search-language-test.ts` 28/28 +
 regressions 25/25 + 28/28 + 21/21. Not pushed; no live calls.
+
+## Probe language code source fix (2026-12-14 00:05 +06 live)
+
+Centre search still showed no centre (Dhaka Car Driver 28-12-2026):
+"Probing stopped before it started: no in-person exam-engine code
+could be read for this occupation category". Root cause:
+`paccoResolveProbeLanguage` read only the occupation DETAIL
+endpoint + synced `occupation_languages` table, but
+`category.exam_engine_codes` ride on the occupations LIST payload
+(zip `PaccCatalogService::fetchOccupationsAndSyncLanguages`,
+`locale=en`) — the source booking syncs from. On a fresh DB the
+table is empty and detail carries no codes, so no code was read.
+
+Fix: resolution order is now detail → occupations list (count
+first, one fetch, paged fallback; reveal/auto-picked credential
+token; match occupation id, else category; prefer row carrying
+codes) → synced table. Languages read from the list payload sync
+into `occupation_languages`. Methodology values normalized
+(`in-person`/`In Person` → `in_person`). Mock
+`/tmp/veo-centre-search-listcode-test.ts` 25/25; typecheck/build
+clean; bundle `main-18xaxy7j.js` (client unchanged, server-only).
+Not pushed.

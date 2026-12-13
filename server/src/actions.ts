@@ -24,6 +24,9 @@ import {
 import {
   autoRevealNoneNote,
   centreSearchNote,
+  findOccupationForLanguage,
+  occupationCategory,
+  occupationListItems,
   mergeCityOptions,
   mergeOccupationOptions,
   mergePublicCentres,
@@ -3663,7 +3666,12 @@ function paccExtractInPersonLanguages(
   for (const c of paccArr(engineCodes)) {
     const o = paccObj(c);
     if (!o) continue;
-    if (paccStr(o.methodology)?.toLowerCase() !== "in_person") continue;
+    if (
+      paccStr(o.methodology)
+        ?.toLowerCase()
+        .replace(/[\s-]+/g, "_") !== "in_person"
+    )
+      continue;
     const code = paccStr(o.code);
     const languageCode = paccStr(o.language_code)?.toLowerCase();
     if (!code || !languageCode) continue;
@@ -3706,14 +3714,13 @@ function paccExtractInPersonLanguages(
 // sending either to reservation create answers HTTP 422 "Exam
 // engine code not found" and the centre name never shows (live
 // 2026-12-13 23:57 +06, Dhaka Car Driver category 52: probe sent
-// "en", 422, probing stopped, 0 resolved). So before probing,
-// read the category's in-person exam-engine codes from the
-// occupation detail payload (category.exam_engine_codes through
-// paccExtractInPersonLanguages, Bengali first — Car Driver's
-// Bengali code resolves from exactly this shape), then the
-// detail's prometric_codes, then the synced occupation_languages
-// table. Returns null when no exam-engine code exists anywhere:
-// the caller stops honestly instead of probing with bare ISO.
+// "en", 422, probing stopped, 0 resolved). Sources, in order:
+// occupation detail nested category, the occupations LIST payload
+// (the source booking/zip sync exam_engine_codes from — detail
+// alone read no code live 2026-12-14 00:05 +06), then the synced
+// occupation_languages table. Returns null when no exam-engine
+// code exists anywhere: the caller stops honestly instead of
+// probing with bare ISO.
 async function paccoResolveProbeLanguage(
   db: Db,
   token: string,
@@ -3728,7 +3735,67 @@ async function paccoResolveProbeLanguage(
   // list) — keep it, no extra Qiwa call.
   const direct = pickProbeLanguageCode([], requested);
   if (direct) return direct;
+
+  // Languages from one category object: exam_engine_codes first
+  // (Pacco extractInPersonLanguages, Bengali first), then the
+  // live-site prometric_codes fallback (in-person entries, one
+  // per language, Bengali first).
+  const langsFromCategory = (cat: PaccObj | null): PaccExamLanguage[] => {
+    if (!cat) return [];
+    const engine = paccExtractInPersonLanguages(
+      cat.exam_engine_codes,
+      paccStr(cat.exam_engine),
+    );
+    if (engine.length > 0) return engine;
+    const byLang = new Map<string, PaccExamLanguage>();
+    for (const c of paccArr(cat.prometric_codes)) {
+      const o = paccObj(c);
+      if (!o) continue;
+      const methodology = paccStr(o.methodology)
+        ?.toLowerCase()
+        .replace(/[\s-]+/g, "_");
+      if (methodology && methodology !== "in_person") continue;
+      const code = paccStr(o.code);
+      const languageCode = paccStr(o.language_code)?.toLowerCase();
+      if (!code || !languageCode || byLang.has(languageCode)) continue;
+      byLang.set(languageCode, {
+        code,
+        languageCode,
+        name:
+          paccStr(o.english_name) ??
+          paccStr(o.arabic_name) ??
+          languageCode.toUpperCase(),
+      });
+    }
+    return paccSortExamLanguages([...byLang.values()]);
+  };
+
+  // Keep the synced table fresh for later searches, like the
+  // occupations sync does (best effort only).
+  const syncLangs = async (langs: PaccExamLanguage[]) => {
+    if (langs.length === 0) return;
+    try {
+      await db
+        .delete(schema.occupationLanguages)
+        .where(eq(schema.occupationLanguages.categoryId, args.categoryId));
+      await db.insert(schema.occupationLanguages).values(
+        langs.map((l) => ({
+          categoryId: args.categoryId,
+          prometricCode: l.code,
+          languageName: l.name,
+          languageCode: l.languageCode,
+          isActive: 1,
+          updatedAt: new Date(),
+        })),
+      );
+    } catch {
+      // Language sync must never block centre resolution.
+    }
+  };
+
   let langs: PaccExamLanguage[] = [];
+
+  // 1) Occupation detail (nested category when it carries codes).
   try {
     const r = await paccoCallApi(
       "GET",
@@ -3740,62 +3807,97 @@ async function paccoResolveProbeLanguage(
     if (r.status >= 200 && r.status < 300) {
       const data = paccObj(r.data) ?? {};
       const occ = paccObj(data.occupation) ?? paccObj(data.data) ?? data;
-      const cat = paccObj(occ?.category);
-      langs = paccExtractInPersonLanguages(
-        cat?.exam_engine_codes,
-        paccStr(cat?.exam_engine),
+      langs = langsFromCategory(
+        occ ? (occupationCategory(occ) as PaccObj | null) : null,
       );
-      if (langs.length === 0) {
-        // Live-site prometric_codes fallback (same order as
-        // paccoBookingLanguages): in-person entries, one per
-        // language, Bengali first.
-        const byLang = new Map<string, PaccExamLanguage>();
-        for (const c of paccArr(cat?.prometric_codes)) {
-          const o = paccObj(c);
-          if (!o) continue;
-          const methodology = paccStr(o.methodology)?.toLowerCase();
-          if (methodology && methodology !== "in_person") continue;
-          const code = paccStr(o.code);
-          const languageCode = paccStr(o.language_code)?.toLowerCase();
-          if (!code || !languageCode || byLang.has(languageCode)) continue;
-          byLang.set(languageCode, {
-            code,
-            languageCode,
-            name:
-              paccStr(o.english_name) ??
-              paccStr(o.arabic_name) ??
-              languageCode.toUpperCase(),
-          });
-        }
-        langs = paccSortExamLanguages([...byLang.values()]);
-      }
-      // Keep the synced table fresh for later searches, like the
-      // occupations sync does (best effort only).
-      if (langs.length > 0) {
-        try {
-          await db
-            .delete(schema.occupationLanguages)
-            .where(
-              eq(schema.occupationLanguages.categoryId, args.categoryId),
-            );
-          await db.insert(schema.occupationLanguages).values(
-            langs.map((l) => ({
-              categoryId: args.categoryId,
-              prometricCode: l.code,
-              languageName: l.name,
-              languageCode: l.languageCode,
-              isActive: 1,
-              updatedAt: new Date(),
-            })),
-          );
-        } catch {
-          // Language sync must never block centre resolution.
-        }
-      }
     }
   } catch {
-    // Fall through to the synced table below.
+    // Fall through to the list payload below.
   }
+
+  // 2) Occupations LIST payload — the source booking actually
+  // syncs exam_engine_codes from (zip PaccCatalogService::
+  // fetchOccupationsAndSyncLanguages, locale=en). The detail
+  // endpoint does not reliably carry the codes: live 2026-12-14
+  // 00:05 +06 (Dhaka Car Driver category 52) detail + empty
+  // synced table read no code and probing stopped before it
+  // started. Fetch the list once with the reveal/auto-picked
+  // credential's token (count first, one fetch — booking's own
+  // pattern), match occupation id / category, sync languages.
+  if (langs.length === 0) {
+    try {
+      let raw: PaccObj[] = [];
+      const countRes = await paccoCallApi(
+        "GET",
+        "/individual_labor_space/occupations?per_page=1&page=1&locale=en",
+        null,
+        token,
+        { retries: 0, timeoutMs: 20_000 },
+      );
+      const count = paccNum(
+        paccObj(paccObj(countRes.data)?.pagination)?.count,
+      );
+      if (
+        countRes.status >= 200 &&
+        countRes.status < 300 &&
+        count !== null &&
+        count > 0 &&
+        count <= 2000
+      ) {
+        const one = await paccoCallApi(
+          "GET",
+          `/individual_labor_space/occupations?per_page=${count}&page=1&locale=en`,
+          null,
+          token,
+          { retries: 0, timeoutMs: 30_000 },
+        );
+        if (one.status >= 200 && one.status < 300) {
+          raw = occupationListItems(one.data) as PaccObj[];
+        }
+      }
+      if (raw.length === 0) {
+        // Paged fallback (zip shape), stop once the match with
+        // codes is in hand.
+        for (let page = 1; page <= 25; page++) {
+          const r = await paccoCallApi(
+            "GET",
+            `/individual_labor_space/occupations?per_page=100&page=${page}&locale=en`,
+            null,
+            token,
+            { retries: 0, timeoutMs: 20_000 },
+          );
+          if (r.status < 200 || r.status >= 300) break;
+          const items = occupationListItems(r.data) as PaccObj[];
+          if (items.length === 0) break;
+          raw.push(...items);
+          const hit = findOccupationForLanguage(
+            raw,
+            args.occupationId,
+            args.categoryId,
+          );
+          if (hit && langsFromCategory(occupationCategory(hit) as PaccObj | null).length > 0)
+            break;
+          if (items.length < 100) break;
+        }
+      }
+      const hit = findOccupationForLanguage(
+        raw,
+        args.occupationId,
+        args.categoryId,
+      );
+      if (hit) {
+        langs = langsFromCategory(
+          occupationCategory(hit) as PaccObj | null,
+        );
+      }
+    } catch {
+      // Fall through to the synced table below.
+    }
+  }
+
+  if (langs.length > 0) await syncLangs(langs);
+
+  // 3) Synced occupation_languages table (booking list sync).
   if (langs.length === 0) {
     const rows = await db
       .select()
