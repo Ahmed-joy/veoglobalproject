@@ -22,6 +22,7 @@ import {
   parseVerifiedCentersImport,
 } from "./verified-import";
 import {
+  alignedRevealFinderArgs,
   autoRevealNoneNote,
   centreStatusLine,
   classifyCentreBlocker,
@@ -38,7 +39,10 @@ import {
   mergeVerifiedCentresOntoSessions,
   orderRescheduleRevealCandidates,
   parsePublicTestCenters,
-  pickAutoRevealCandidate,
+  lockedCandidateNames,
+  lockedWaitMinutes,
+  pickAutoRevealCandidateRotating,
+  shouldProbeScanDate,
   pickProbeLanguageCode,
   probeLanguageNoneNote,
   probeLanguageNote,
@@ -1974,7 +1978,7 @@ async function paccoCreateTemporaryReservation(
 }> {
   const r = await paccoCallApi(
     "POST",
-    "/individual_labor_space/temporary_seats",
+    "/individual_labor_space/temporary_seats?locale=en",
     {
       exam_session_id: args.examSessionId,
       country_id: args.countryId,
@@ -4798,10 +4802,14 @@ async function paccoRevealCandidateId(db: Db, userId: number): Promise<number | 
 async function paccoAutoPickRevealCandidate(
   db: Db,
   userId: number,
-  args: { occupationId: string; excludeCredentialId: number | null },
+  args: {
+    occupationId: string;
+    excludeCredentialId: number | null;
+    categoryId?: number | null;
+  },
 ): Promise<{
   configuredId: number | null;
-  pick: Awaited<ReturnType<typeof pickAutoRevealCandidate>>;
+  pick: Awaited<ReturnType<typeof pickAutoRevealCandidateRotating>>;
   cred: QiwaCredentialRow | null;
 }> {
   const configuredId = await paccoRevealCandidateId(db, userId);
@@ -4820,7 +4828,22 @@ async function paccoAutoPickRevealCandidate(
     args.excludeCredentialId,
   );
   const byId = new Map(saved.map((r) => [r.id, r]));
-  const pick = await pickAutoRevealCandidate(ordered, async (c) => {
+  // Rotation (2026-12-14 01:52): Qiwa's pending-checkout lock is
+  // server-side per candidate+category and cannot be removed, so
+  // a lock-tracked candidate is skipped and the next saved
+  // zero-credit candidate is tried (bounded). Lock expiry is
+  // pruned here; wait is reported only when all are locked.
+  const pick = await pickAutoRevealCandidateRotating(ordered, async (c) => {
+    if (args.categoryId !== null && args.categoryId !== undefined) {
+      const key = revealLockKey(userId, c.id, args.categoryId);
+      const wait = revealWaitMinutes(
+        revealCheckoutLockUntil.get(key),
+        Date.now(),
+      );
+      if (wait > 0)
+        return { credits: 0, blocked: false, lockedWaitMinutes: wait };
+      revealCheckoutLockUntil.delete(key);
+    }
     const cred = byId.get(c.id)!;
     const rc = await paccoReservationCredits(
       cred.token as string,
@@ -5011,6 +5034,10 @@ async function paccoVerifiedMultiDateScan(
     languageCode?: string | null;
     date?: string;
     force?: boolean;
+    // Merge-first: session rows on the selected date still
+    // unresolved after learned centres merged. Covered dates
+    // are not probed (no new checkout) unless this is > 0.
+    selectedUnresolvedCount?: number;
   },
 ): Promise<{
   availableDates: string[];
@@ -5065,13 +5092,40 @@ async function paccoVerifiedMultiDateScan(
           : "Reveal candidate is probe-blocked, so no reveal probe ran — clean up its held reservation first.";
     }
   }
+  // Lock-tracked probe candidate: probing inside Qiwa's pending-
+  // checkout lock only burns 429s. Callers rotate to an unlocked
+  // candidate first; this is the last-resort guard.
+  const probeLockWait = revealWaitMinutes(
+    revealCheckoutLockUntil.get(revealLockKey(userId, probeCred.id, args.categoryId)),
+    Date.now(),
+  );
+  if (probeLockWait > 0 && !(creditBlocked && probeCred.id === cred.id)) {
+    revealNote = `Reveal candidate (${probeCred.name}) er category te pending checkout lock ache — aro ~${probeLockWait} minute wait, ba credit chara arekta candidate login korle reveal rotate kore oitay cholbe. Probing ekhon korle Qiwa 429 dibe, tai probe kori nai.`;
+  }
   const probeBudget = {
-    remaining: creditBlocked && probeCred.id === cred.id ? 0 : PROBE_RESERVATION_MAX_PER_RUN,
+    remaining:
+      (creditBlocked && probeCred.id === cred.id) || probeLockWait > 0
+        ? 0
+        : PROBE_RESERVATION_MAX_PER_RUN,
   };
   const scannedDates: string[] = [];
   const skipped: string[] = [];
   let stoppedReason: string | null = null;
   for (const date of ordered.slice(0, VERIFIED_SCAN_MAX_DATES)) {
+    // Merge-first: centre already learned for this date — do not
+    // create a reveal checkout for it. Selected date probes only
+    // while its session rows are still unresolved after merge.
+    if (
+      !shouldProbeScanDate({
+        date,
+        selectedDate: args.date,
+        coveredDates: coveredBefore,
+        selectedUnresolvedCount: args.selectedUnresolvedCount,
+      })
+    ) {
+      skipped.push(date);
+      continue;
+    }
     // Shared probe budget spent: probing more dates would run the
     // resolver with zero probes, set their rerun guards, and count
     // them as scanned — centre would stay unknown behind a guard.
@@ -5509,7 +5563,7 @@ async function paccoFetchCentreViaPayment(
   }> => {
     const detail = await paccoCallApi(
       "GET",
-      `/individual_labor_space/payments/${encodeURIComponent(paymentId)}`,
+      `/individual_labor_space/payments/${encodeURIComponent(paymentId)}?locale=en`,
       null,
       token,
       { retries: 0, timeoutMs: 25_000 },
@@ -5533,7 +5587,7 @@ async function paccoFetchCentreViaPayment(
 
   const post = await paccoCallApi(
     "POST",
-    "/individual_labor_space/payments",
+    "/individual_labor_space/payments?locale=en",
     {
       payment: {
         payment_method: "card",
@@ -5803,7 +5857,7 @@ async function paccoFetchSessionDetailCentre(
 // The zip has no temporary-seat release call; the hold expires.
 async function paccoTemporaryPreviewCentre(
   token: string,
-  args: { placeholderId: string; numericSessionId: string | null },
+  args: { placeholderId: string; numericSessionId: string | null; categoryId: number; countryId?: number | null },
 ): Promise<{
   status: number;
   message: string;
@@ -5818,8 +5872,17 @@ async function paccoTemporaryPreviewCentre(
 }> {
   const post = await paccoCallApi(
     "POST",
-    "/individual_labor_space/temporary_seats",
-    { exam_session_id: [args.placeholderId], methodology: "in_person" },
+    "/individual_labor_space/temporary_seats?locale=en",
+    // Live Qiwa summary hold payload (19:59 countdown) + zip
+    // previewSession: category_id/country_id required — without
+    // them Qiwa answered HTTP 400 category_id missing (live
+    // 2026-12-14). Same credit credential, no credit spent.
+    {
+      exam_session_id: [args.placeholderId],
+      methodology: "in_person",
+      category_id: args.categoryId,
+      country_id: args.countryId ?? 78,
+    },
     token,
     { retries: 0, timeoutMs: 20_000 },
   );
@@ -6058,14 +6121,15 @@ async function paccoProbeDetailPhase(state: ProbeState): Promise<void> {
 async function paccoProbeTemporaryPhase(
   state: ProbeState,
 ): Promise<boolean> {
-  if (!state.creditBlocked || state.centre || !state.reservationId) {
+  if (state.centre || !state.reservationId) {
     state.temporaryDiagnostic =
-      "temporary preview not checked (centre read or payment reveal not credit-blocked)";
+      "temporary preview not checked (centre already read)";
     return false;
   }
   const preview = await paccoTemporaryPreviewCentre(state.args.token, {
     placeholderId: state.args.placeholder.id,
     numericSessionId: state.numericSessionId,
+    categoryId: state.args.categoryId,
   });
   state.temporaryDiagnostic = preview.diagnostic;
   if (preview.centre && preview.exactMatch) {
@@ -7077,16 +7141,17 @@ async function centerFinderRunFixSearch(
         }
         if (args.probeBudget && states.length < targets.length)
           args.probeBudget.remaining += targets.length - states.length;
-        // PHASE 2: parallel session-detail + payment reveals
-        // (Pacco Http::pool).
+        // PHASE 2a: temporary-seat preview FIRST, same credential
+        // (credit thakleo centre show — Qiwa summary hold, no
+        // credit/payment). Sequential, bounded by probe targets.
+        for (const { state } of states) {
+          await paccoProbeDetailPhase(state);
+          if (await paccoProbeTemporaryPhase(state)) break;
+        }
+        // PHASE 2b: payment reveal only where centre still unknown.
         await Promise.all(
           states.map(({ state }) => paccoProbePaymentPhase(state)),
         );
-        // PHASE 2b: temporary-seat preview fallback, sequential,
-        // only where Qiwa refused the payment reveal under credit.
-        for (const { state } of states) {
-          if (await paccoProbeTemporaryPhase(state)) break;
-        }
         // PHASE 3: learn + keep/release each, in order.
         let paymentLockNoted = false;
         for (const { row, state } of states) {
@@ -12630,28 +12695,13 @@ export const Actions = {
               await paccoAutoPickRevealCandidate(db, user.id, {
                 occupationId: args.occupationId,
                 excludeCredentialId: null,
+                categoryId: args.categoryId,
               });
             if (pick.kind !== "picked" || !pickedCred) {
               scanNote = autoRevealNoneNote(
                 pick.kind === "picked" ? "unconfirmed" : pick.kind,
+                pick.locked,
               );
-            } else if (
-              revealWaitMinutes(
-                revealCheckoutLockUntil.get(
-                  revealLockKey(user.id, pickedCred.id, args.categoryId),
-                ),
-                Date.now(),
-              ) > 0
-            ) {
-              // Probing inside the pending-checkout lock only
-              // burns Qiwa 429s; say the wait instead.
-              const wait = revealWaitMinutes(
-                revealCheckoutLockUntil.get(
-                  revealLockKey(user.id, pickedCred.id, args.categoryId),
-                ),
-                Date.now(),
-              );
-              scanNote = `Centre reveal candidate${pick.candidate.name ? ` (${pick.candidate.name})` : ""} er category te pending checkout lock ache — aro ~${wait} minute wait kore search dao. Probing ekhon korle Qiwa 429 dibe, tai probe kori nai.`;
             } else {
               const revealCred = pickedCred;
               autoScanRan = true;
@@ -12677,7 +12727,7 @@ export const Actions = {
               const who = pick.candidate.name
                 ? ` (${pick.candidate.name})`
                 : "";
-              scanNote = `${autoRevealUsed ? "Auto reveal ran automatically" : "Auto scan ran"} on a saved candidate without credit${who} — probes released, no credit or card. ${scan.note}`;
+              scanNote = `${autoRevealUsed ? "Auto reveal ran automatically" : "Auto scan ran"} on a saved candidate without credit${who}${pick.locked.length > 0 ? ` (locked candidate ${lockedCandidateNames(pick.locked)} skip kore rotate kora hoiche)` : ""} — probes released, no credit or card. ${scan.note}`;
               rows = await readRows();
               ({ exact, nearby } = splitVerifiedByDate(rows, args.date));
             }
@@ -12794,7 +12844,7 @@ export const Actions = {
 
   paccoBookingResolveSessions: defineAction({
     description:
-      "Resolve the picked date's sessions for Exam Booking through the same rebuilt Pacco centre/session core as Find Exam Center: shared DB, scanner backfill, batch probes in Pacco revealDateCenters phases (reserve all first, parallel payment-detail reveals, shared DB learning); probe reservations are kept as draft bookings with their checkout ready, and paccoBookingReserve adopts the chosen draft and cancels the rest, so the pending checkout lock never blocks Reserve. POST /payments creates a checkout object only to read detail; no card charge. Unresolved/credit-centre-unknown rows re-check the verified DB before serving (exact session/token merge); in credit context a bounded multi-date auto reveal scan (selected date first, 5-minute guard) runs on an auto-picked saved zero-credit candidate (configured preferred, credit credential excluded, probes released, no credit/card), then merges again — honest note when no zero-credit candidate is saved.",
+      "Resolve the picked date's sessions for Exam Booking through the same rebuilt Pacco centre/session core as Find Exam Center: shared DB, scanner backfill, batch probes in Pacco revealDateCenters phases (reserve all first, parallel payment-detail reveals, shared DB learning); probe reservations are kept as draft bookings with their checkout ready, and paccoBookingReserve adopts the chosen draft and cancels the rest, so the pending checkout lock never blocks Reserve. POST /payments creates a checkout object only to read detail; no card charge. Unresolved/credit-centre-unknown rows re-check the verified DB before serving (exact session/token merge); in credit context the exact Exam Booking resolver runs directly on the selected date on an auto-picked saved zero-credit candidate (5-minute guard) (configured preferred, credit credential excluded, probes released, no credit/card), then merges again — honest note when no zero-credit candidate is saved.",
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
@@ -12960,8 +13010,8 @@ export const Actions = {
       // resolver, error cache), unresolved / credit_centre_unknown
       // rows first re-check the verified DB; learned centres merge
       // onto the session rows (exact match, then date+city order). If still unresolved in credit
-      // context, run ONE bounded multi-date auto reveal scan
-      // (selected date first) on an auto-picked saved zero-credit
+      // context, run the exact Exam Booking resolver directly
+      // on the selected date on an auto-picked saved zero-credit
       // candidate (configured preferred, this credential excluded;
       // probes released, shared caps/block unchanged, no credit or
       // card), then merge again. Guarded to once per combo per 5
@@ -13021,69 +13071,73 @@ export const Actions = {
                 await paccoAutoPickRevealCandidate(db, user.id, {
                   occupationId: args.occupationId,
                   excludeCredentialId: cred.id,
+                  categoryId: args.categoryId,
                 });
               if (pick.kind !== "picked" || !pickedCred) {
-                centreBlocker = classifyCentreBlocker({ pickKind: pick.kind });
+                if (pick.kind === "all_locked") {
+                  centreBlocker = "checkout_lock";
+                  centreWait = lockedWaitMinutes(pick.locked);
+                  revealName = lockedCandidateNames(pick.locked) || null;
+                } else {
+                  centreBlocker = classifyCentreBlocker({ pickKind: pick.kind });
+                }
                 extraNotes.push(
                   rescheduleAutoRevealNoneNote(
                     pick.kind === "picked" ? "unconfirmed" : pick.kind,
+                    pick.locked,
                   ),
-                );
-              } else if (
-                revealWaitMinutes(
-                  revealCheckoutLockUntil.get(revealLockKey(user.id, pickedCred.id, args.categoryId)),
-                  Date.now(),
-                ) > 0
-              ) {
-                centreBlocker = "checkout_lock";
-                revealName = pick.candidate.name ?? null;
-                centreWait = revealWaitMinutes(
-                  revealCheckoutLockUntil.get(revealLockKey(user.id, pickedCred.id, args.categoryId)),
-                  Date.now(),
-                );
-                extraNotes.push(
-                  `Centre reveal candidate${revealName ? ` (${revealName})` : ""} er category te pending checkout lock ache — aro ~${centreWait} minute wait kore Scan All Sessions dao. Probing ekhon korle Qiwa 429 dibe, tai probe kori nai. No credit was used.`,
                 );
               } else {
                 revealName = pick.candidate.name ?? null;
-                const scan = await paccoVerifiedMultiDateScan(
+                // Aligned with Exam Booking (2026-12-14 02:16):
+                // run the exact Exam Booking resolver directly on
+                // the selected occupation/city/date/language, on
+                // the zero-credit candidate (credit credential
+                // excluded). No multi-date scan branches between
+                // the click and the reveal.
+                const revealResult = await centerFinderRunFixSearch(
                   db,
                   user.id,
-                  cred,
                   pickedCred,
-                  {
-                    credentialId: cred.id,
-                    occupationId: args.occupationId,
+                  alignedRevealFinderArgs({
+                    revealCredentialId: pickedCred.id,
                     categoryId: args.categoryId,
+                    occupationId: args.occupationId,
                     city: args.city,
+                    date: args.date,
                     countryId: args.countryId ?? null,
                     languageCode: args.languageCode ?? null,
-                    date: args.date,
-                    force: args.forceScanAll === true,
-                  },
+                  }),
                 );
-                // Guard only when the scan actually probed; a scan
-                // that skipped every date must not block the retry.
-                if (scan.scannedDates.length > 0)
-                  rescheduleRevealScanLastRun.set(guardKey, Date.now());
-                centreBlocker = classifyCentreBlocker({
-                  note: scan.stoppedReason ?? scan.note,
-                  lockWaitMinutes: revealWaitMinutes(
-                    revealCheckoutLockUntil.get(revealLockKey(user.id, pickedCred.id, args.categoryId)),
-                    Date.now(),
-                  ),
-                });
+                rescheduleRevealScanLastRun.set(guardKey, Date.now());
+                const revealNote = revealResult.note ?? "";
+                if (
+                  revealNote.includes(
+                    "Centre reveal created a Qiwa payment checkout",
+                  ) ||
+                  /HTTP 429\b/.test(revealNote) ||
+                  (revealNote.includes("pending") &&
+                    (revealNote.includes("checkout") ||
+                      revealNote.includes("locks this category")))
+                ) {
+                  revealCheckoutLockUntil.set(
+                    revealLockKey(user.id, pickedCred.id, args.categoryId),
+                    Date.now() + 10 * 60 * 1000,
+                  );
+                }
                 centreWait = revealWaitMinutes(
                   revealCheckoutLockUntil.get(revealLockKey(user.id, pickedCred.id, args.categoryId)),
                   Date.now(),
                 );
-                if (scan.scannedDates.length === 0 && scan.skippedDates.includes(args.date))
-                  centreBlocker = "draft_holds_date";
+                centreBlocker = classifyCentreBlocker({
+                  note: revealNote,
+                  lockWaitMinutes: centreWait,
+                });
                 const who = pick.candidate.name
                   ? ` (${pick.candidate.name})`
                   : "";
                 extraNotes.push(
-                  `${args.forceScanAll ? "Scan All Sessions reveal ran" : "Auto centre reveal ran"} on a saved candidate without credit${who} — probe reservations released, centres learned into the verified database, no credit or card used on either account. ${scan.note}`,
+                  `${args.forceScanAll ? "Scan All Sessions reveal ran" : "Auto centre reveal ran"} with the Exam Booking centre resolver on a saved candidate without credit${who}${pick.locked.length > 0 ? ` (locked candidate ${lockedCandidateNames(pick.locked)} skip kore rotate kora hoiche)` : ""} — probe reservations released, centres learned into the verified database, no credit or card used on either account. ${revealNote}`,
                 );
                 mergeInfo = await paccoMergeVerifiedIntoResult(
                   db,
@@ -13147,6 +13201,8 @@ export const Actions = {
           blocker: centreBlocker,
           waitMinutes: centreWait,
           revealCandidateName: revealName,
+          lockedCandidateNames:
+            centreBlocker === "checkout_lock" ? revealName : null,
         }),
         probeBlock: result.probeBlock,
       };
@@ -14624,12 +14680,16 @@ export const Actions = {
           await paccoAutoPickRevealCandidate(db, user.id, {
             occupationId: args.occupationId,
             excludeCredentialId: cred.id,
+            categoryId: args.categoryId,
           });
         if (pick.kind === "picked" && pickedCred) {
           revealCred = pickedCred;
+          if (pick.locked.length > 0)
+            autoPickNote = `Locked reveal candidate ${lockedCandidateNames(pick.locked)} skip kore rotate kore ${pickedCred.name} diye reveal cholche.`;
         } else {
           autoPickNote = rescheduleAutoRevealNoneNote(
             pick.kind === "picked" ? "unconfirmed" : pick.kind,
+            pick.locked,
           );
         }
       } else {
@@ -14648,10 +14708,9 @@ export const Actions = {
         // None-note only when the scan actually hit the credit
         // block — an unconfirmed own balance that turned out
         // zero-credit reveals on itself and needs no blocker note.
-        note:
-          autoPickNote && scan.creditBlocked
-            ? `${scan.note} ${autoPickNote}`
-            : scan.note,
+        note: autoPickNote
+          ? `${scan.note} ${autoPickNote}`
+          : scan.note,
       };
     },
   }),
@@ -14831,6 +14890,15 @@ export const Actions = {
         revealCred,
         finderArgs,
       );
+      if (
+        (result.note ?? "").includes("payment checkout") ||
+        /HTTP 429\b/.test(result.note ?? "")
+      ) {
+        revealCheckoutLockUntil.set(
+          revealLockKey(user.id, revealCred.id, args.categoryId),
+          Date.now() + 10 * 60 * 1000,
+        );
+      }
       return {
         sessions: result.sessions,
         resolvedCount: result.resolvedCount,

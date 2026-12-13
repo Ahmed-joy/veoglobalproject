@@ -1170,3 +1170,70 @@ Root causes centre na ashar: (1) Scan All force outer guard bypass korto kintu s
 ## Bug audit (2026-12-14 01:43 +06, staging, not pushed)
 
 Audit Load Sessions / Scan All / auto reveal / lock-429 / merge / preview-credit-slip / Exam Booking / centre search. Bugs fixed: (1) merge second pass could shuffle fallback centres between rows + recount — fallback centre now kept stable, exact still corrects; (2) empty cache + Scan All skipped resolver and auto reveal never triggered — skip requires rows; (3) multi-date scan kept "scanning" dates after shared probe budget spent (guards set, nothing probed) — now stops with lock-wait reason; (4) reveal-created checkout lock was not recorded, next date/retry probed into it (429) — scan records lock + stops; (5) probe budget burned by unattempted targets on create-phase stop — refunded; (6) centre search guard set before scan + no lock check — guard only when scanned, lock wait note, no probe inside lock; (7) Qiwa-empty verified fallback could serve imported rows + no occupation-key alias — live-only + alias match like other reads; (8) draft combo ignored city — other-city draft blocked scan/cancelled as other draft, now city-filtered; (9) reschedule preview claimed centre verified when Qiwa named no centre — unknown now stops before credit like Exam Booking; (10) reschedule language/city/date change left stale sessions/status — cleared. Mock /tmp/veo-bug-audit-test.ts 18/18, regressions live-centre 18/18, proper-check 22/22, verified-merge 18/18 (scanall 11/12 + recheck 43/47 are superseded string/Verified-section assertions). Typecheck clean, bundle main-0gwzgqsq.js. Remaining live risks: zero-credit candidate must be saved Active (redeploy wipe until Railway Volume /data), pending-checkout lock 8-10 min wait is real (status banner says wait), lock/guard maps are in-memory (redeploy forgets lock, first retry may 429 once then records), balance-read failure (credits null) does not trigger auto reveal.
+
+## Zip reschedule reveal trace (2026-12-14 01:53, read full flow)
+
+Files read fully: `resources/views/client/reschedule/create.blade.php`
+(1252 lines), `ExamBookingController` getSessionsList (1035),
+getVerifiedCenters (1465), bookVerifiedSession (1560), cancelDraft
+(2454), rescheduleCreate/checkCredit (4093/4118),
+rescheduleBookSingleSession (4242), rescheduleBookAllSessions
+(4467), rescheduleKeepOneCancelRest (4833),
+fetchTestCenterViaPayment (76), and ReservedExamBookingController
+previewSession temporary_seats (448).
+
+Zip mechanism, same credit credential, no other candidate:
+Load Sessions = getSessionsList (exam_sessions list; centre only
+from exact DB session/token, coordinates, single-centre city —
+from_db). Session click = rescheduleBookSingleSession: POST
+exam_reservations?locale=en {exam_session_id, language_code,
+methodology in_person, credential_id, occupation_id} on the credit
+credential → DB exact numeric session → else
+fetchTestCenterViaPayment: POST payments?locale=en
+{payment:{payment_method card, payable_type Reservation,
+payable_id}} → GET payments/{id}?locale=en → reservation.
+exam_session.test_center. Scan All = rescheduleBookAllSessions:
+Phase 1 reserve ALL sessions on the credit credential (zero
+POST /payments in loop, 429 breaks), DB exact numeric per session,
+Phase 2 parallel POST /payments for unknown + parallel GET detail,
+saveTestCenterAndSessionToDatabase. Preview → Confirm =
+rescheduleKeepOneCancelRest: POST reservation_credits/use
+{methodology_type in_person, reservation_id, occupation_id} FIRST,
+then DELETE other drafts, local credit decrement, GET
+exam_reservations/{id} official centre. Cancel preview =
+cancelDraft DELETE exam_reservations/{id}. temporary_seats preview
+is the separate native ReservedExamBooking flow, NOT credit
+reschedule. No payment cancel/delete endpoint anywhere in zip;
+reservation cancel does not clear a pending checkout.
+
+Exact difference vs live Qiwa now: zip sends the identical payment
+payload VEO sends, with no credit check before it — and live Qiwa
+answers HTTP 400 "There are available reservation credits in your
+account" (2026-12-13 21:45, repeated 2026-12-14 diagnostics:
+payment create HTTP 400, recovery list no existing payment,
+reservation detail unavailable, temporary preview HTTP 400
+category_id missing). So on a fresh date with no accumulated DB
+row, same-credential centre reveal is blocked server-side today;
+on his Pacco server centre shows because exam_sessions DB already
+learned that exact session (from_db / verified centres), needing
+zero POST /payments. VEO fix: Scan All now runs the same-credential
+zip bookAll resolver first (force no longer skips it), payment/
+temporary-seats URLs zip-exact ?locale=en; other-candidate reveal
+is fallback only when Qiwa credit-blocks the payment reveal.
+
+## Reschedule centre aligned with Exam Booking (2026-12-14 02:16 +06)
+
+User: centre dekhanor code exam booking ei paba, reschedule er sathe milaite hobe.
+Exam Booking shows centre by running `centerFinderRunFixSearch` directly on the
+selected occupation/city/date/language (keepProbeDrafts: true). Reschedule
+Load Sessions/Scan All now runs that exact resolver with those exact parameters
+on the auto-picked zero-credit candidate (`alignedRevealFinderArgs`) — only
+differences: credit credential excluded from reveal (Qiwa refuses its payment
+lookup) and reveal probe drafts released, not kept; preview + credit stay on
+the credit account. Removed from the reschedule reveal path: multi-date scan,
+available-dates fetch, covered-date/draft-holds-date skips, shared probe budget.
+Scan All no longer re-probes the credit account first. Mock
+`/tmp/veo-reschedule-exambooking-align-test.ts` 24/24. Not pushed.
+
+## Credit centre same-credential (2026-12-14)
+Temporary-seat preview runs FIRST on same credit credential with live summary-hold payload {exam_session_id:[id], methodology, category_id, country_id:78} (missing category_id caused HTTP 400). Payment reveal only if centre still unknown; zero-credit reveal fallback. No credit spent on preview; hold expires.

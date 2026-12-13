@@ -375,8 +375,115 @@ export async function pickAutoRevealCandidate(
   };
 }
 
+// ---------- reveal candidate rotation (2026-12-14 01:52) ----------
+//
+// Qiwa's pending-checkout lock is server-side per account+category
+// (~8-10 min, no payment-cancel endpoint) — VEO cannot remove it.
+// What VEO CAN do: rotate. If the auto-picked zero-credit candidate
+// is lock-tracked for this category, try the next saved zero-credit
+// candidate (bounded by the same balance-check cap) instead of
+// making the operator wait. The wait banner is only for when every
+// usable zero-credit candidate is locked.
+export type RevealLockInfo = {
+  candidate: AutoRevealCandidate;
+  waitMinutes: number;
+};
+
+export type AutoRevealRotationPick =
+  | {
+      kind: "picked";
+      candidate: AutoRevealCandidate;
+      checked: number;
+      locked: RevealLockInfo[];
+    }
+  | {
+      kind: "none_saved" | "all_credit" | "unconfirmed" | "blocked" | "all_locked";
+      checked: number;
+      locked: RevealLockInfo[];
+    };
+
+// check.lockedWaitMinutes > 0 = this candidate+category is inside
+// the tracked pending-checkout lock; skip it (no balance call
+// needed, no probe into the lock) and rotate to the next candidate.
+export async function pickAutoRevealCandidateRotating(
+  ordered: AutoRevealCandidate[],
+  check: (
+    c: AutoRevealCandidate,
+  ) => Promise<{
+    credits: number | null;
+    blocked: boolean;
+    lockedWaitMinutes?: number;
+  }>,
+): Promise<AutoRevealRotationPick> {
+  if (ordered.length === 0)
+    return { kind: "none_saved", checked: 0, locked: [] };
+  const locked: RevealLockInfo[] = [];
+  let sawCredit = false;
+  let sawUnconfirmed = false;
+  let sawBlocked = false;
+  let checked = 0;
+  for (const candidate of ordered) {
+    checked++;
+    const r = await check(candidate);
+    if (r.lockedWaitMinutes && r.lockedWaitMinutes > 0) {
+      locked.push({ candidate, waitMinutes: r.lockedWaitMinutes });
+      continue;
+    }
+    if (r.credits === 0 && !r.blocked)
+      return { kind: "picked", candidate, checked, locked };
+    if (r.credits === 0 && r.blocked) sawBlocked = true;
+    else if (r.credits !== null && r.credits > 0) sawCredit = true;
+    else sawUnconfirmed = true;
+  }
+  if (locked.length > 0 && !sawBlocked)
+    return { kind: "all_locked", checked, locked };
+  return {
+    kind: sawCredit
+      ? "all_credit"
+      : sawBlocked
+        ? "blocked"
+        : sawUnconfirmed
+          ? "unconfirmed"
+          : "unconfirmed",
+    checked,
+    locked,
+  };
+}
+
+export function lockedCandidateNames(locked: RevealLockInfo[]): string {
+  return locked.map((l) => l.candidate.name).filter(Boolean).join(", ");
+}
+
+export function lockedWaitMinutes(locked: RevealLockInfo[]): number {
+  if (locked.length === 0) return 0;
+  return Math.min(...locked.map((l) => l.waitMinutes));
+}
+
+// Merge-first: never create a reveal checkout for a date whose
+// centre is already learned. The selected date is probed only
+// while session rows on it are still unresolved after the merge;
+// covered non-selected dates are skipped outright.
+export function shouldProbeScanDate(args: {
+  date: string;
+  selectedDate?: string | null;
+  coveredDates: Set<string>;
+  selectedUnresolvedCount?: number;
+}): boolean {
+  if (!args.coveredDates.has(args.date)) return true;
+  return (
+    args.date === args.selectedDate &&
+    (args.selectedUnresolvedCount ?? 0) > 0
+  );
+}
+
 export function autoRevealNoneNote(
-  kind: "none_saved" | "all_credit" | "unconfirmed" | "blocked",
+  kind:
+    | "none_saved"
+    | "all_credit"
+    | "unconfirmed"
+    | "blocked"
+    | "all_locked",
+  locked: RevealLockInfo[] = [],
 ): string {
   switch (kind) {
     case "none_saved":
@@ -387,6 +494,11 @@ export function autoRevealNoneNote(
       return "Saved candidate(s) without credit are probe-blocked — clean up the held reservation in Exam Booking first, then search here again. The public centre list below still shows.";
     case "unconfirmed":
       return "Saved candidate(s) could not be confirmed credit-free (token may be expired — reboot in Exam Booking), so no auto scan ran. The public centre list below still shows.";
+    case "all_locked": {
+      const names = lockedCandidateNames(locked);
+      const wait = lockedWaitMinutes(locked) || 10;
+      return `Every saved candidate without credit${names ? ` (${names})` : ""} is inside Qiwa's pending-checkout lock for this category — aro ~${wait} minute wait kore search dao, ba credit chara arekta candidate login koro, reveal rotate kore oitay cholbe. The public centre list below still shows.`;
+    }
   }
 }
 
@@ -428,7 +540,13 @@ export function orderRescheduleRevealCandidates(
 // candidate is saved, so the operator must login a zero-credit
 // candidate once in Exam Booking.
 export function rescheduleAutoRevealNoneNote(
-  kind: "none_saved" | "all_credit" | "unconfirmed" | "blocked",
+  kind:
+    | "none_saved"
+    | "all_credit"
+    | "unconfirmed"
+    | "blocked"
+    | "all_locked",
+  locked: RevealLockInfo[] = [],
 ): string {
   switch (kind) {
     case "none_saved":
@@ -439,6 +557,11 @@ export function rescheduleAutoRevealNoneNote(
       return "Centre reveal could not run automatically: saved candidate(s) without credit are probe-blocked — clean up the held reservation in Exam Booking first, then Load Sessions again. Centres already learned still show in the session rows; no credit was used.";
     case "unconfirmed":
       return "Centre reveal could not run automatically: saved candidate(s) could not be confirmed credit-free (token may be expired — reboot in Exam Booking), so no reveal probe ran. Centres already learned still show in the session rows; no credit was used.";
+    case "all_locked": {
+      const names = lockedCandidateNames(locked);
+      const wait = lockedWaitMinutes(locked) || 10;
+      return `Centre reveal could not run automatically: every saved candidate without credit${names ? ` (${names})` : ""} is inside Qiwa's pending-checkout lock for this category. Aro ~${wait} minute wait kore Scan All Sessions dao, ba credit chara arekta candidate login koro — reveal rotate kore oitay cholbe. Centres already learned still show in the session rows; no credit was used.`;
+    }
   }
 }
 
@@ -1000,11 +1123,62 @@ export function shouldSkipCreditResolver(args: {
   // Empty cache must still run the resolver: skipping with no
   // rows served zero sessions and the auto reveal never triggered
   // (it keys off unresolved rows), so Scan All did nothing.
+  // Aligned with Exam Booking (2026-12-14 02:16): centre reveal
+  // is the Exam Booking resolver run on a zero-credit candidate;
+  // the credit credential is excluded from reveal because Qiwa
+  // refuses its payment lookup. Re-probing the credit account on
+  // Scan All only burns 429s before the reveal. Skip it when a
+  // kept draft already exists (preview path ready) or on forced
+  // Scan All (reveal is the point of the click). Plain Load
+  // Sessions with no draft still runs it once to create the
+  // adoptable draft.
   return (
     args.rows.length > 0 &&
     creditUnknown &&
     (args.hasDraft || args.forceScanAll)
   );
+}
+
+// Reschedule centre reveal = Exam Booking centre code, aligned
+// (2026-12-14 02:16, user: centre dekhanor code exam booking ei
+// paba, reschedule er sathe milaite hobe). Exam Booking shows
+// centre by running the resolver directly on the selected
+// occupation/city/date/language. Reschedule must run that exact
+// resolver with those exact parameters — the ONLY differences:
+// the reveal credential is a saved zero-credit candidate (credit
+// credential excluded, Qiwa refuses its payment reveal) and its
+// probe drafts are released, not kept (not the operator's
+// booking; preview + credit happen on the credit account after).
+// No available-dates fetch, no multi-date loop, no covered-date
+// or draft-holds-date skip between the click and the reveal.
+export function alignedRevealFinderArgs(args: {
+  revealCredentialId: number;
+  categoryId: number;
+  occupationId: string;
+  city: string;
+  date: string;
+  countryId?: number | null;
+  languageCode?: string | null;
+}): {
+  credentialId: number;
+  categoryId: number;
+  occupationId: string;
+  city: string;
+  date: string;
+  countryId: number | null;
+  languageCode: string | null;
+  keepProbeDrafts: false;
+} {
+  return {
+    credentialId: args.revealCredentialId,
+    categoryId: args.categoryId,
+    occupationId: args.occupationId,
+    city: args.city,
+    date: args.date,
+    countryId: args.countryId ?? null,
+    languageCode: args.languageCode ?? null,
+    keepProbeDrafts: false,
+  };
 }
 
 export function classifyCentreBlocker(args: {
@@ -1042,12 +1216,13 @@ export function centreStatusLine(args: {
   blocker: CentreBlocker;
   waitMinutes?: number;
   revealCandidateName?: string | null;
+  lockedCandidateNames?: string | null;
 }): { state: string; message: string; nextStep: string; waitMinutes: number } {
   const wait = Math.max(0, args.waitMinutes ?? 0);
   if (args.totalCount > 0 && args.resolvedCount >= args.totalCount) {
     return {
       state: "centre_shown",
-      message: `Centre shown for all ${args.totalCount} session(s) — live Qiwa data.`,
+      message: `Centre shown for all ${args.totalCount} session(s) — live Qiwa data${args.revealCandidateName ? ` (reveal candidate: ${args.revealCandidateName})` : ""}.`,
       nextStep: "Centre dekhe session select kore Reserve — preview centre dao.",
       waitMinutes: 0,
     };
@@ -1055,7 +1230,7 @@ export function centreStatusLine(args: {
   if (args.resolvedCount > 0) {
     return {
       state: "centre_partial",
-      message: `Centre shown for ${args.resolvedCount} of ${args.totalCount} session(s).`,
+      message: `Centre shown for ${args.resolvedCount} of ${args.totalCount} session(s)${args.revealCandidateName ? ` (reveal candidate: ${args.revealCandidateName})` : ""}.`,
       nextStep:
         "Centre wala session select kore Reserve — preview centre dao; baki gula Scan All diye pore ashbe.",
       waitMinutes: wait,
@@ -1102,8 +1277,8 @@ export function centreStatusLine(args: {
     case "checkout_lock":
       return {
         state: args.blocker,
-        message: `Centre ashe nai: reveal candidate${who} er category te pending checkout lock ache.`,
-        nextStep: `Aro ~${wait || 10} minute wait kore Scan All Sessions dao — lock sesh hole centre ashbe.`,
+        message: `Centre ashe nai: sob reveal candidate${args.lockedCandidateNames ? ` (${args.lockedCandidateNames})` : who} er category te pending checkout lock ache.`,
+        nextStep: `Aro ~${wait || 10} minute wait kore Scan All Sessions dao — lock sesh hole centre ashbe. Credit chara arekta candidate login thakle reveal rotate kore oitay cholto.`,
         waitMinutes: wait || 10,
       };
     case "rate_limited":
