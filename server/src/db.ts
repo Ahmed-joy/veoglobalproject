@@ -25,7 +25,6 @@ import {
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as schema from "./schema";
-import { importCentreDatabase } from "./centre-database";
 
 export type AppDb = BunSQLiteDatabase<typeof schema>;
 
@@ -103,19 +102,17 @@ export function createDb(): AppDb {
       .run(file, Date.now());
     console.log(`[db] applied migration ${file}`);
   }
-  // Imported centre database: idempotent upsert of learned centre
-  // rows from the operator's other server, so centres show without
-  // any ID login and survive redeploys (source imported_database).
+  // Live data only (user 2026-12-14 01:38 +06): the imported
+  // centre database was removed — purge any rows it inserted on
+  // earlier starts so only centres learned from live Qiwa reveals
+  // in this DB can show. Test-centre directory rows stay (names/
+  // addresses only, no session centre claims).
   try {
-    const imported = importCentreDatabase(sqlite as never);
-    if (imported.centres || imported.sessions)
-      console.log(
-        `[db] imported centre database centres=${imported.centres} sessions=${imported.sessions}`,
-      );
-  } catch (e) {
-    console.log(
-      `[db] centre database import skipped: ${e instanceof Error ? e.message : "unknown"}`,
+    sqlite.exec(
+      "DELETE FROM exam_sessions WHERE source IN ('imported_database','verified_import')",
     );
+  } catch {
+    // exam_sessions may not exist yet on a brand-new DB shape.
   }
   const count = (table: string): number => {
     try {

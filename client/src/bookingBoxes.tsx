@@ -296,8 +296,8 @@ export function BookingSessionBoxes({
           session.availableSeats === null
             ? "Seats: —"
             : `${session.availableSeats} seat${
-                session.availableSeats === 1 ? "" : "s"
-              } available`;
+                  session.availableSeats === 1 ? "" : "s"
+                } available`;
 
         return (
           <button

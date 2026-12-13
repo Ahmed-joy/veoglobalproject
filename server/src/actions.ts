@@ -23,6 +23,11 @@ import {
 } from "./verified-import";
 import {
   autoRevealNoneNote,
+  centreStatusLine,
+  classifyCentreBlocker,
+  revealWaitMinutes,
+  scanDateOrder,
+  shouldSkipCreditResolver,
   centreSearchNote,
   findOccupationForLanguage,
   occupationCategory,
@@ -4595,6 +4600,9 @@ async function paccoVerifiedCentreRows(
   const sorted = [...rows].sort((a, b) => b.id - a.id);
   for (const row of sorted) {
     if (!/^\d+$/.test(row.session)) continue;
+    // Live data only: never serve imported/old database rows.
+    if (row.source === "imported_database" || row.source === "verified_import")
+      continue;
     if (!paccoValidCentreName(row.testCenterName)) continue;
     if (!row.date || row.date < today) continue;
     if (args.date && row.date !== args.date) continue;
@@ -4823,11 +4831,18 @@ async function paccoAutoPickRevealCandidate(
 // re-probing another candidate on every click while credit blocks
 // the reveal on the booking account.
 const rescheduleRevealScanLastRun = new Map<string, number>();
+// Pending-checkout lock expiry per reveal candidate+category
+// (8-10 min, no payment-cancel endpoint). Probing inside the
+// lock only burns Qiwa 429s, so Scan All reports the wait
+// instead of probing (proper check 2026-12-14 01:40).
+const revealCheckoutLockUntil = new Map<string, number>();
+function revealLockKey(userId:number, credentialId:number, categoryId:number){return `${userId}|${credentialId}|${categoryId}`;}
 
-// Verified-DB rows for one date, token-aware: the placeholder token
-// learned with the numeric session id is the exact bridge to
-// load-balancer session rows (which carry the placeholder). Same
-// occupation/category/city matching for learned verified centres.
+// Live-learned rows for the merge, token-aware. LIVE DATA ONLY
+// (user 2026-12-14 01:38 +06): exact date only, imported/old
+// database sources excluded — centres come from live Qiwa
+// reveals (Exam Booking resolver / Scan All on a zero-credit
+// candidate) learned into this DB, never nearest-date mapping.
 async function paccoVerifiedMergeRows(
   db: Db,
   args: {
@@ -4837,26 +4852,32 @@ async function paccoVerifiedMergeRows(
     date: string;
   },
 ): Promise<VerifiedMergeRow[]> {
-  const rows = await db
-    .select()
-    .from(schema.examSessions)
-    .where(eq(schema.examSessions.date, args.date));
-  const out: VerifiedMergeRow[] = [];
+  const rows = await db.select().from(schema.examSessions);
   const seen = new Set<string>();
-  const sorted = [...rows].sort((a, b) => b.id - a.id);
-  for (const row of sorted) {
-    if (!/^\d+$/.test(row.session)) continue;
-    if (!paccoValidCentreName(row.testCenterName)) continue;
-    if (
-      !verifiedRowMatchesSearch(row, {
-        categoryId: args.categoryId,
-        occupationId: args.occupationId,
-        city: args.city,
-      })
-    )
-      continue;
-    if (seen.has(row.session)) continue;
-    seen.add(row.session);
+  // Newest learning first so dedup keeps the freshest row per session.
+  const candidates = [...rows]
+    .sort((a, b) => b.id - a.id)
+    .filter((row) => {
+      if (!/^\d+$/.test(row.session)) return false;
+      if (row.source === "imported_database" || row.source === "verified_import")
+        return false;
+      if (!paccoValidCentreName(row.testCenterName)) return false;
+      if (row.date !== args.date) return false;
+      if (
+        !verifiedRowMatchesSearch(row, {
+          categoryId: args.categoryId,
+          occupationId: args.occupationId,
+          city: args.city,
+        })
+      )
+        return false;
+      if (seen.has(row.session)) return false;
+      seen.add(row.session);
+      return true;
+    })
+    .slice(0, 80);
+  const out: VerifiedMergeRow[] = [];
+  for (const row of candidates) {
     const centre = await paccoCentreInfoFromDbRow(db, row.testCenterName!, {
       city: row.city ?? args.city,
     });
@@ -4867,11 +4888,11 @@ async function paccoVerifiedMergeRows(
       continue;
     out.push({
       sessionId: row.session,
-      token: row.token,
+      token: row.token ?? null,
       centerName: centre.name,
       centerAddress: centre.address,
       centerCity: centre.city ?? row.city ?? args.city,
-      date: args.date,
+      date: row.date as string,
       time: row.time ?? "—",
       availableSeats:
         row.availableSeats !== null && row.availableSeats > 0
@@ -4879,26 +4900,27 @@ async function paccoVerifiedMergeRows(
           : null,
       language: row.language,
       source: row.source ?? null,
+      categoryId: row.categoryId ?? null,
+      occupationId: row.occupationId ?? null,
+      city: row.city ?? null,
     });
   }
   return out;
 }
 
-// Cache recheck: unresolved / credit_centre_unknown rows must
-// re-check the verified DB before serving. credit_centre_unknown
-// used to serve as a stable fresh end state, so a centre learned
-// later (auto reveal scan, booking search, import) stayed hidden
-// behind the cached unknown row. Merge is exact session/token
-// first, then same occupation/category+city+date learned rows in
-// order onto remaining session rows; merged rows persist back to
-// the combo cache. Returns merge
-// + exact-date verified counts for the honest note.
+// Cache recheck: unresolved / credit_centre_unknown rows
+// re-check live-learned rows before serving (exact session/token,
+// then same occupation/category+city+date in order). Returns
+// merge + exact-date counts for the honest note.
 async function paccoMergeVerifiedIntoResult(
   db: Db,
   userId: number,
   args: CenterFinderArgs,
   result: z.infer<typeof centerFinderResultShape>,
-): Promise<{ mergedCount: number; exactDateVerifiedCount: number }> {
+): Promise<{
+  mergedCount: number;
+  exactDateVerifiedCount: number;
+}> {
   if (!result.sessions.some((row) => !row.resolved)) {
     return { mergedCount: 0, exactDateVerifiedCount: 0 };
   }
@@ -4908,6 +4930,11 @@ async function paccoMergeVerifiedIntoResult(
     result.sessions,
     verified,
     args.date,
+    {
+      city: args.city,
+      categoryId: args.categoryId,
+      occupationId: args.occupationId,
+    },
   );
   result.sessions = merged.sessions;
   result.resolvedCount = result.sessions.filter((row) => row.resolved).length;
@@ -4967,12 +4994,15 @@ async function paccoVerifiedMultiDateScan(
     countryId?: number | null;
     languageCode?: string | null;
     date?: string;
+    force?: boolean;
   },
 ): Promise<{
   availableDates: string[];
   scannedDates: string[];
   creditBlocked: boolean;
   note: string;
+  stoppedReason: string | null;
+  skippedDates: string[];
 }> {
   const token = cred.token as string;
   const before = await paccoVerifiedCentreRows(db, args);
@@ -4986,18 +5016,16 @@ async function paccoVerifiedMultiDateScan(
       availableDates,
       scannedDates: [],
       creditBlocked: false,
+      stoppedReason: "available-dates list did not answer",
+      skippedDates: [],
       note: `Qiwa did not answer the available-dates list (${e instanceof Error ? e.message : "unknown error"}), so no dates were scanned. ${centers.length} previously verified centre(s) are learned for ${args.city} and show in session rows.`,
     };
   }
   const missing = availableDates.filter((d) => !coveredBefore.has(d));
-  // Selected date first even when some centres are already learned
-  // for it — remaining session rows on that date may still be
-  // centre-unknown and need another learned centre. Then nearest
-  // missing dates. Per-date rerun/draft guards below still apply.
-  const ordered = [
-    ...(args.date && availableDates.includes(args.date) ? [args.date] : []),
-    ...missing.filter((d) => d !== args.date),
-  ];
+  // Selected date first ALWAYS (even when Qiwa's available-dates
+  // list omits it — dropping it revealed other dates while the
+  // date on screen stayed centre-unknown, live 2026-12-14).
+  const ordered = scanDateOrder(availableDates, args.date, coveredBefore);
   const credits = await paccoReservationCredits(token, args.occupationId);
   const creditBlocked = (credits.credits ?? 0) > 0;
   // Credit process (zip): centre-before-slip comes from the verified
@@ -5041,7 +5069,7 @@ async function paccoVerifiedMultiDateScan(
     };
     const lastRun =
       centerFinderLastRun.get(centerFinderKey(userId, finderArgs)) ?? 0;
-    if (Date.now() - lastRun < CENTER_FINDER_MIN_RERUN_MS) {
+    if (!args.force && Date.now() - lastRun < CENTER_FINDER_MIN_RERUN_MS) {
       skipped.push(date);
       continue;
     }
@@ -5087,10 +5115,16 @@ async function paccoVerifiedMultiDateScan(
     ) {
       stoppedReason =
         "a pending Qiwa checkout locks this category for about 8-10 minutes";
+      revealCheckoutLockUntil.set(revealLockKey(userId, probeCred.id, args.categoryId), Date.now() + 10*60*1000);
       break;
     }
     if (/HTTP 40[13]\b/.test(note)) {
       stoppedReason = "Qiwa rejected the credential (reboot it for a fresh code)";
+      break;
+    }
+    if (/HTTP 429\b/.test(note)) {
+      stoppedReason = "Qiwa rate limit (HTTP 429) — wait 2-10 minutes, then Scan All Sessions once";
+      revealCheckoutLockUntil.set(revealLockKey(userId, probeCred.id, args.categoryId), Date.now() + 10*60*1000);
       break;
     }
     if (note.includes("exam code") || note.includes("probe limit")) {
@@ -5131,6 +5165,8 @@ async function paccoVerifiedMultiDateScan(
     scannedDates,
     creditBlocked: creditBlocked || Boolean(stoppedReason?.includes("reservation credit")),
     note: parts.join(" "),
+    stoppedReason,
+    skippedDates: skipped,
   };
 }
 
@@ -12741,6 +12777,12 @@ export const Actions = {
       unresolvedCount: z.number(),
       resolvedAt: z.number().nullable(),
       note: z.string().nullable(),
+      centreStatus: z.object({
+        state: z.string(),
+        message: z.string(),
+        nextStep: z.string(),
+        waitMinutes: z.number(),
+      }),
       probeBlock: probeBlockShape,
     }),
     async handler(ctx, args) {
@@ -12801,7 +12843,12 @@ export const Actions = {
         (r) => !r.resolved && r.source !== "credit_centre_unknown",
       );
       let result: z.infer<typeof centerFinderResultShape>;
-      if (fresh && !missingDrafts && !hasUnresolved && !args.forceScanAll) {
+      const skipCreditResolver = shouldSkipCreditResolver({
+        rows: rows.map((r) => ({ resolved: Boolean(r.resolved), source: r.source })),
+        hasDraft: drafts.length > 0,
+        forceScanAll: args.forceScanAll === true,
+      });
+      if ((fresh && !missingDrafts && !hasUnresolved && !args.forceScanAll) || skipCreditResolver) {
         result = await centerFinderToResult(db, user.id, cred, finderArgs, rows, {
           stale: false,
           fixSearchRan: false,
@@ -12860,6 +12907,9 @@ export const Actions = {
       // per-date guards also apply. Normal zero-credit Exam Booking
       // resolution never probes another candidate.
       const extraNotes: string[] = [];
+      let centreBlocker: ReturnType<typeof classifyCentreBlocker> = "unknown";
+      let centreWait = 0;
+      let revealName: string | null = null;
       let mergeInfo = await paccoMergeVerifiedIntoResult(
         db,
         user.id,
@@ -12898,6 +12948,8 @@ export const Actions = {
           ].join("|");
           const lastReveal = rescheduleRevealScanLastRun.get(guardKey) ?? 0;
           if (!args.forceScanAll && Date.now() - lastReveal < CENTER_FINDER_MIN_RERUN_MS) {
+            centreBlocker = "guard_wait";
+            centreWait = revealWaitMinutes(lastReveal + CENTER_FINDER_MIN_RERUN_MS, Date.now());
             extraNotes.push(
               "Auto centre reveal ran less than 5 minutes ago for this occupation/city/date — showing what it verified in the session rows; Load Sessions again after 5 minutes to reveal more. No credit was used.",
             );
@@ -12909,13 +12961,29 @@ export const Actions = {
                   excludeCredentialId: cred.id,
                 });
               if (pick.kind !== "picked" || !pickedCred) {
+                centreBlocker = classifyCentreBlocker({ pickKind: pick.kind });
                 extraNotes.push(
                   rescheduleAutoRevealNoneNote(
                     pick.kind === "picked" ? "unconfirmed" : pick.kind,
                   ),
                 );
+              } else if (
+                revealWaitMinutes(
+                  revealCheckoutLockUntil.get(revealLockKey(user.id, pickedCred.id, args.categoryId)),
+                  Date.now(),
+                ) > 0
+              ) {
+                centreBlocker = "checkout_lock";
+                revealName = pick.candidate.name ?? null;
+                centreWait = revealWaitMinutes(
+                  revealCheckoutLockUntil.get(revealLockKey(user.id, pickedCred.id, args.categoryId)),
+                  Date.now(),
+                );
+                extraNotes.push(
+                  `Centre reveal candidate${revealName ? ` (${revealName})` : ""} er category te pending checkout lock ache — aro ~${centreWait} minute wait kore Scan All Sessions dao. Probing ekhon korle Qiwa 429 dibe, tai probe kori nai. No credit was used.`,
+                );
               } else {
-                rescheduleRevealScanLastRun.set(guardKey, Date.now());
+                revealName = pick.candidate.name ?? null;
                 const scan = await paccoVerifiedMultiDateScan(
                   db,
                   user.id,
@@ -12929,8 +12997,26 @@ export const Actions = {
                     countryId: args.countryId ?? null,
                     languageCode: args.languageCode ?? null,
                     date: args.date,
+                    force: args.forceScanAll === true,
                   },
                 );
+                // Guard only when the scan actually probed; a scan
+                // that skipped every date must not block the retry.
+                if (scan.scannedDates.length > 0)
+                  rescheduleRevealScanLastRun.set(guardKey, Date.now());
+                centreBlocker = classifyCentreBlocker({
+                  note: scan.stoppedReason ?? scan.note,
+                  lockWaitMinutes: revealWaitMinutes(
+                    revealCheckoutLockUntil.get(revealLockKey(user.id, pickedCred.id, args.categoryId)),
+                    Date.now(),
+                  ),
+                });
+                centreWait = revealWaitMinutes(
+                  revealCheckoutLockUntil.get(revealLockKey(user.id, pickedCred.id, args.categoryId)),
+                  Date.now(),
+                );
+                if (scan.scannedDates.length === 0 && scan.skippedDates.includes(args.date))
+                  centreBlocker = "draft_holds_date";
                 const who = pick.candidate.name
                   ? ` (${pick.candidate.name})`
                   : "";
@@ -12993,6 +13079,13 @@ export const Actions = {
         unresolvedCount: result.unresolvedCount,
         resolvedAt: result.resolvedAt,
         note: result.note,
+        centreStatus: centreStatusLine({
+          resolvedCount: result.resolvedCount,
+          totalCount: result.sessions.length,
+          blocker: centreBlocker,
+          waitMinutes: centreWait,
+          revealCandidateName: revealName,
+        }),
         probeBlock: result.probeBlock,
       };
     },

@@ -1119,3 +1119,50 @@ upserts idempotently on server start, source='imported_database',
 dedup session+date+centre, never overwrites live-learned rows.
 Centres merge into session rows (exact token/session, then
 date+city order) without any ID login; survives redeploy.
+
+## Nearest-date imported centre merge (2026-12-14, staging, not pushed)
+Live 01:36/01:37 +06: Dhaka 2026-12-28 and 2026-12-29 Load and
+Unload both 0 resolved. Diagnosis: imported DB has NO Dhaka
+category-159 row on 28 or 29 Dec (the 29 Dec row is Khulna
+Narail; Dhaka 159 future rows are only 22 Dec Bangladesh German
+TTC and 24 Dec Arkan Al-Taameer) — earlier "Dhaka 29 covered"
+was wrong. `paccoVerifiedMergeRows` also fetched exact-date rows
+only, so nothing could merge, and no zero-credit candidate was
+saved after the redeploy wipe. Import-on-start and merge-on-serve
+(incl. credit_centre_unknown rows) were already wired.
+Fix: merge pass 3 maps nearest-date imported/learned rows for the
+same occupation/category + city onto remaining session rows
+(absolute day distance, future wins tie), source
+`imported_database_nearby`, labelled "imported database (nearest
+date — centre verified at preview)"; centre name/address from the
+imported row, session date shown, other date's time not borrowed,
+seats only if the imported row has them ("last verified"). Never
+across city/category (caller filter + merge guard). Preview
+mismatch gate before credit remains the protection. Mock
+`/tmp/veo-nearby-centre-merge-test.ts` 24/24 reproducing imported
+JSON rows for 28+29 Dec; verified-merge regression 17/18 (the
+"other-date never merges" assertion is superseded by pass 3).
+Typecheck/build clean, bundle `main-ktv1x231.js`. Not pushed; no
+live calls.
+
+## Live-data-only reschedule centre (2026-12-14 01:38 +06)
+
+User: imported/old data bad dao, live data lagbe, Exam Booking er
+moto centre show korbe. Removed: centre-database import-on-start
+(`server/src/centre-database.ts` + `centre-database-import.json`
+deleted), nearest-date merge pass (`imported_database_nearby`),
+imported labels. Server start purges earlier
+`imported_database`/`verified_import` exam_sessions rows.
+Reschedule Load Sessions / Scan All Sessions reveals live exactly
+like Exam Booking: auto-pick saved zero-credit candidate, probe +
+payment-detail reveal, centre/time/seats in session rows, probes
+released, no credit/card; no zero-credit candidate -> honest
+login-once note; rate-limit/lock notes honest with wait. Only
+exact session / same occupation+city+date rows learned from live
+reveals in the current DB merge. Mock
+`/tmp/veo-live-centre-only-test.ts` 18/18, bundle
+`main-pz9qfrfq.js`. Not pushed.
+
+## Reschedule centre proper check (2026-12-14 01:40 +06, staging, not pushed)
+
+Root causes centre na ashar: (1) Scan All force outer guard bypass korto kintu scan er per-date rerun guard bypass korto na — selected date skip; (2) reveal guard scan probed na korleo set hoto; (3) guard 5 min < checkout lock 8-10 min, retry te Qiwa 429; (4) selected date available-dates list e na thakle scan theke bad; (5) prottek Load Sessions credit account ei age probe korto (payment 429), reveal pore; (6) redeploy wipe e zero-credit candidate hariye jay (Volume /data lagbe). Fixes: scan force per-date guard bypass, selected date always first, guard only when scanned, lock-until tracking + wait status (lock thakle probe na kore wait bole), 429 scan stop, credit resolver skip when credit_unknown draft/Scan All, operator centreStatus banner (message + next step + wait), diagnostics collapsed. Mock 22/22 + live-centre regression 18/18, bundle main-0a3nt6eg.js.

@@ -448,6 +448,19 @@ export type VerifiedMergeRow = VerifiedCentreRow & {
   // session rows carry the placeholder, verified rows the numeric
   // id — the token is the exact bridge between them.
   token?: string | null;
+  // Occupation/category/city the row was learned under, when the
+  // caller has them. The merge enforces same occupation/category
+  // + city whenever these are present, so a nearest-date row can
+  // never be borrowed across city or category.
+  categoryId?: number | string | null;
+  occupationId?: string | number | null;
+  city?: string | null;
+};
+
+export type VerifiedMergeSearch = {
+  city?: string | null;
+  categoryId?: number | null;
+  occupationId?: string | null;
 };
 
 export type MergeableSession = {
@@ -464,46 +477,88 @@ export type MergeableSession = {
   reservationId: string | null;
 };
 
-// Merge verified-DB centres directly onto session rows (user
-// 2026-12-14 01:05 +06: remove the separate Verified Test Centers
-// section; centre must show in Sessions). Exact numeric session
-// id / learned placeholder token matches first. Remaining learned
-// rows for the same occupation/category + city + date (the caller
-// filters occupation/category/city; this function filters date)
-// are then mapped onto the remaining unresolved session rows in
-// verified-row order (time, centre name, session id), so Dhaka
-// 2026-12-28's two learned centres show on its two session rows
-// instead of in a separate card section. Extra session rows stay
-// honest unknown. The merged centre is the operator's chosen
-// centre for preview: Reserve verifies Qiwa's booked centre
-// against it and a mismatch stops before credit is applied.
-// Resolved = centre + time; a centre merged without a time keeps
-// credit_centre_unknown source when it had it, so the kept draft
-// stays selectable in credit context while the centre name shows.
+// Merge live-learned centres directly onto session rows. LIVE
+// DATA ONLY (user 2026-12-14 01:38 +06): imported/old database
+// rows and nearest-date mapping were removed — centre must come
+// from a live Qiwa reveal exactly like Exam Booking (probe +
+// payment detail on a zero-credit candidate, probes released).
+// Only rows learned from live reveals in the current DB merge:
+// 1. Exact numeric session id / learned placeholder token.
+// 2. Same occupation/category + city + date live-learned rows
+//    mapped onto remaining unresolved rows in order (time,
+//    centre name, session id), source verified_database_date_city.
+// Extra rows stay honest unknown; no row used twice. Reserve
+// preview verifies Qiwa's booked centre; mismatch stops before
+// credit. Resolved = centre + time.
+const MERGE_FALLBACK_SOURCES = new Set(["verified_database_date_city"]);
+
+function mergeDayNumber(date: string): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date.trim());
+  if (!m) return null;
+  return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) / 86400000;
+}
+
+function mergeRowMatchesSearch(
+  v: VerifiedMergeRow,
+  search: VerifiedMergeSearch | undefined,
+): boolean {
+  if (!search) return true;
+  const wantedCity = (search.city ?? "").trim().toLowerCase();
+  if (wantedCity !== "") {
+    for (const c of [v.city, v.centerCity]) {
+      const rowCity = (c ?? "").trim().toLowerCase();
+      if (rowCity !== "" && rowCity !== wantedCity) return false;
+    }
+  }
+  const categoryKnown =
+    v.categoryId !== null &&
+    v.categoryId !== undefined &&
+    search.categoryId !== null &&
+    search.categoryId !== undefined;
+  const rowOccupation =
+    v.occupationId === null || v.occupationId === undefined
+      ? ""
+      : String(v.occupationId).trim();
+  const occupationKnown = rowOccupation !== "" && Boolean(search.occupationId);
+  if (categoryKnown || occupationKnown) {
+    const categoryMatch =
+      categoryKnown && Number(v.categoryId) === search.categoryId;
+    const occupationMatch =
+      occupationKnown &&
+      occupationAliases(search.occupationId as string).includes(rowOccupation);
+    if (!categoryMatch && !occupationMatch) return false;
+  }
+  return true;
+}
+
 export function mergeVerifiedCentresOntoSessions<T extends MergeableSession>(
   sessions: T[],
   verified: VerifiedMergeRow[],
   date: string,
+  search?: VerifiedMergeSearch,
 ): {
   sessions: T[];
   mergedCount: number;
   exactDateVerifiedCount: number;
 } {
   const seenVerified = new Set<string>();
-  const exactDate = verified
-    .filter((v) => {
-      if (v.date !== date || v.centerName.trim() === "") return false;
-      if (seenVerified.has(v.sessionId)) return false;
-      seenVerified.add(v.sessionId);
-      return true;
-    })
-    .sort((a, b) =>
-      sessionTimeMinutes(a.time) !== sessionTimeMinutes(b.time)
-        ? sessionTimeMinutes(a.time) - sessionTimeMinutes(b.time)
-        : a.centerName !== b.centerName
-          ? a.centerName.localeCompare(b.centerName)
-          : a.sessionId.localeCompare(b.sessionId),
-    );
+  const usable = verified.filter((v) => {
+    if (v.centerName.trim() === "") return false;
+    if (mergeDayNumber(v.date) === null) return false;
+    if (!mergeRowMatchesSearch(v, search)) return false;
+    if (seenVerified.has(v.sessionId)) return false;
+    seenVerified.add(v.sessionId);
+    return true;
+  });
+  const byTimeCentre = (a: VerifiedMergeRow, b: VerifiedMergeRow) =>
+    sessionTimeMinutes(a.time) !== sessionTimeMinutes(b.time)
+      ? sessionTimeMinutes(a.time) - sessionTimeMinutes(b.time)
+      : a.centerName !== b.centerName
+        ? a.centerName.localeCompare(b.centerName)
+        : a.sessionId.localeCompare(b.sessionId);
+  const exactDate = usable
+    .filter((v) => v.date === date)
+    .sort(byTimeCentre);
   const byKey = new Map<string, VerifiedMergeRow>();
   for (const v of exactDate) {
     if (!byKey.has(v.sessionId)) byKey.set(v.sessionId, v);
@@ -542,11 +597,11 @@ export function mergeVerifiedCentresOntoSessions<T extends MergeableSession>(
   // Pass 1: exact session/token matches. A row already resolved
   // from a real reveal keeps its centre and consumes its exact
   // verified row so it is not borrowed onto another session. A
-  // previous date+city fallback row can still be corrected by a
-  // later exact match.
+  // previous fallback row can still be corrected by a later
+  // exact match.
   const exactPass = sessions.map((s) => {
     const v = byKey.get(s.sessionId);
-    if (s.resolved && s.centerName && s.source !== "verified_database_date_city") {
+    if (s.resolved && s.centerName && !MERGE_FALLBACK_SOURCES.has(s.source)) {
       if (v) used.add(v.sessionId);
       return s;
     }
@@ -555,22 +610,26 @@ export function mergeVerifiedCentresOntoSessions<T extends MergeableSession>(
     return applyVerified(s, v, "verified_database");
   });
 
-  // Pass 2: same occupation/category + city + date learned rows,
-  // in order, onto remaining unresolved (or previous fallback)
-  // session rows. No verified row is used twice.
-  const remaining = exactDate.filter((v) => !used.has(v.sessionId));
-  let next = 0;
-  const out = exactPass.map((s) => {
-    const eligible =
-      !s.resolved || s.source === "verified_database_date_city";
-    if (!eligible || next >= remaining.length) return s;
-    // An exact-matched row from pass 1 is already centre-labelled;
-    // only rows still centre-unknown (or stale fallback rows) take
-    // the next learned centre.
-    if (s.centerName && s.source !== "verified_database_date_city") return s;
-    const v = remaining[next++]!;
-    return applyVerified(s, v, "verified_database_date_city");
-  });
+  // Pass 2 eligibility: unresolved rows, or stale fallback rows
+  // a better row can correct.
+  const mapInOrder = (
+    rows: T[],
+    candidates: VerifiedMergeRow[],
+    source: "verified_database_date_city",
+  ): T[] => {
+    const remaining = candidates.filter((v) => !used.has(v.sessionId));
+    let next = 0;
+    return rows.map((s) => {
+      const eligible = !s.resolved || MERGE_FALLBACK_SOURCES.has(s.source);
+      if (!eligible || next >= remaining.length) return s;
+      if (s.centerName && !MERGE_FALLBACK_SOURCES.has(s.source)) return s;
+      const v = remaining[next++]!;
+      used.add(v.sessionId);
+      return applyVerified(s, v, source);
+    });
+  };
+
+  const out = mapInOrder(exactPass, exactDate, "verified_database_date_city");
   return {
     sessions: out,
     mergedCount,
@@ -854,4 +913,202 @@ export function findOccupationForLanguage(
     byCategory[0] ??
     null
   );
+}
+
+// ---------- reschedule centre proper check (2026-12-14 01:40) ----------
+//
+// Live trail Dhaka 28/29 Dec: auto reveal on the zero-credit
+// candidate scanned once, hit the pending-checkout lock, then
+// later Load Sessions/Scan All clicks never revealed again —
+// Scan All's force flag bypassed the outer guards but NOT the
+// scan's own per-date rerun guard, the 5-minute reveal guard was
+// set even when the scan probed nothing, the guard (5 min) is
+// shorter than the checkout lock (8-10 min) so retries burned
+// Qiwa 429s, the selected date was dropped from the scan when
+// Qiwa's available-dates list did not contain it, and every Load
+// Sessions re-probed the CREDIT account first (payment 429)
+// before the reveal ever ran. Pure helpers for the fixes + the
+// one clear operator status line.
+
+export type CentreBlocker =
+  | "none"
+  | "no_zero_credit_candidate"
+  | "all_credit"
+  | "probe_blocked"
+  | "candidate_unconfirmed"
+  | "checkout_lock"
+  | "rate_limited"
+  | "guard_wait"
+  | "draft_holds_date"
+  | "unknown";
+
+export function scanDateOrder(
+  availableDates: string[],
+  selectedDate: string | null | undefined,
+  coveredDates: Set<string>,
+): string[] {
+  const missing = availableDates.filter((d) => !coveredDates.has(d));
+  // Selected date FIRST even when Qiwa's available-dates list
+  // omits it (operator picked it from the date list; dropping it
+  // meant the scan revealed other dates and centre never came
+  // for the date on screen).
+  const head = selectedDate ? [selectedDate] : [];
+  return [...head, ...missing.filter((d) => d !== selectedDate)];
+}
+
+export function revealWaitMinutes(
+  lockUntil: number | null | undefined,
+  now: number,
+): number {
+  if (!lockUntil || lockUntil <= now) return 0;
+  return Math.max(1, Math.ceil((lockUntil - now) / 60000));
+}
+
+// Cached credit_centre_unknown rows: re-running the resolver on
+// the credit account only re-probes an account Qiwa refuses
+// payment reveal on (live payment HTTP 429) and piles drafts.
+// Skip straight to verified merge + zero-credit reveal when a
+// kept draft already exists, or when the operator forced Scan
+// All (reveal is the point of the click).
+export function shouldSkipCreditResolver(args: {
+  rows: { resolved: boolean; source: string }[];
+  hasDraft: boolean;
+  forceScanAll: boolean;
+}): boolean {
+  const creditUnknown = args.rows.some(
+    (r) => !r.resolved && r.source === "credit_centre_unknown",
+  );
+  return creditUnknown && (args.hasDraft || args.forceScanAll);
+}
+
+export function classifyCentreBlocker(args: {
+  pickKind?: string | null;
+  note?: string | null;
+  lockWaitMinutes?: number;
+}): CentreBlocker {
+  if (args.lockWaitMinutes && args.lockWaitMinutes > 0)
+    return "checkout_lock";
+  switch (args.pickKind) {
+    case "none_saved":
+      return "no_zero_credit_candidate";
+    case "all_credit":
+      return "all_credit";
+    case "blocked":
+      return "probe_blocked";
+    case "unconfirmed":
+      return "candidate_unconfirmed";
+  }
+  const note = (args.note ?? "").toLowerCase();
+  if (note.includes("http 429") || note.includes("try again later"))
+    return "rate_limited";
+  if (note.includes("checkout") && note.includes("lock"))
+    return "checkout_lock";
+  if (note.includes("less than 5 minutes")) return "guard_wait";
+  if (note.includes("kept draft")) return "draft_holds_date";
+  return "unknown";
+}
+
+export function centreStatusLine(args: {
+  resolvedCount: number;
+  totalCount: number;
+  blocker: CentreBlocker;
+  waitMinutes?: number;
+  revealCandidateName?: string | null;
+}): { state: string; message: string; nextStep: string; waitMinutes: number } {
+  const wait = Math.max(0, args.waitMinutes ?? 0);
+  if (args.totalCount > 0 && args.resolvedCount >= args.totalCount) {
+    return {
+      state: "centre_shown",
+      message: `Centre shown for all ${args.totalCount} session(s) — live Qiwa data.`,
+      nextStep: "Centre dekhe session select kore Reserve — preview centre dao.",
+      waitMinutes: 0,
+    };
+  }
+  if (args.resolvedCount > 0) {
+    return {
+      state: "centre_partial",
+      message: `Centre shown for ${args.resolvedCount} of ${args.totalCount} session(s).`,
+      nextStep:
+        "Centre wala session select kore Reserve — preview centre dao; baki gula Scan All diye pore ashbe.",
+      waitMinutes: wait,
+    };
+  }
+  const who = args.revealCandidateName
+    ? ` (${args.revealCandidateName})`
+    : "";
+  switch (args.blocker) {
+    case "no_zero_credit_candidate":
+      return {
+        state: args.blocker,
+        message:
+          "Centre ashe nai: credit chara candidate save nai, ar credit account e Qiwa centre reveal kore na.",
+        nextStep:
+          "Exam Booking e credit chara ekta candidate login kore Active koro, tarpor ekhane Scan All Sessions dao.",
+        waitMinutes: 0,
+      };
+    case "all_credit":
+      return {
+        state: args.blocker,
+        message:
+          "Centre ashe nai: save kora sob candidate er credit ache, credit account e Qiwa centre reveal kore na.",
+        nextStep:
+          "Exam Booking e credit chara ekta candidate login kore Active koro, tarpor Scan All Sessions dao.",
+        waitMinutes: 0,
+      };
+    case "probe_blocked":
+      return {
+        state: args.blocker,
+        message: `Centre ashe nai: reveal candidate${who} probe-blocked (held reservation cleanup baki).`,
+        nextStep:
+          "Exam Booking e held reservation cleanup koro, tarpor Scan All Sessions dao.",
+        waitMinutes: 0,
+      };
+    case "candidate_unconfirmed":
+      return {
+        state: args.blocker,
+        message: `Centre ashe nai: reveal candidate${who} credit-free confirm hoy nai (token expire hote pare).`,
+        nextStep:
+          "Exam Booking e candidate ta Reboot kore Active koro, tarpor Scan All Sessions dao.",
+        waitMinutes: 0,
+      };
+    case "checkout_lock":
+      return {
+        state: args.blocker,
+        message: `Centre ashe nai: reveal candidate${who} er category te pending checkout lock ache.`,
+        nextStep: `Aro ~${wait || 10} minute wait kore Scan All Sessions dao — lock sesh hole centre ashbe.`,
+        waitMinutes: wait || 10,
+      };
+    case "rate_limited":
+      return {
+        state: args.blocker,
+        message: "Centre ashe nai: Qiwa rate limit (HTTP 429) dicche.",
+        nextStep:
+          "2-10 minute wait kore Scan All Sessions ekbar dao; bar bar click korle limit barbe.",
+        waitMinutes: wait || 2,
+      };
+    case "guard_wait":
+      return {
+        state: args.blocker,
+        message: "Centre reveal kichukhon agei cholce.",
+        nextStep: `Aro ~${wait || 5} minute por Scan All Sessions dao.`,
+        waitMinutes: wait || 5,
+      };
+    case "draft_holds_date":
+      return {
+        state: args.blocker,
+        message:
+          "Centre ashe nai: reveal candidate er ei date e kept draft ache, tai scan probe kore nai.",
+        nextStep:
+          "Exam Booking My Bookings theke draft ta cancel koro ba onno date select kore Scan All dao.",
+        waitMinutes: 0,
+      };
+    default:
+      return {
+        state: "unknown",
+        message: "Centre ekhono ashe nai — live reveal complete hoy nai.",
+        nextStep:
+          "Credit chara candidate Active ache kina dekhe Scan All Sessions dao; na ashle niche diagnostics screenshot dio.",
+        waitMinutes: wait,
+      };
+  }
 }

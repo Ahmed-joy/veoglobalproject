@@ -10604,6 +10604,7 @@ function RescheduleBookingView({ token }: { token: string }) {
   const [sessions, setSessions] = useState<ResolvedBookingSession[]>([]);
   const [sessionId, setSessionId] = useState("");
   const [loadNote, setLoadNote] = useState<string | null>(null);
+  const [centreStatus, setCentreStatus] = useState<{state:string;message:string;nextStep:string;waitMinutes:number}|null>(null);
   const [probeBlock, setProbeBlock] = useState<ProbeBlock>(null);
   const [error, setError] = useState<string | null>(null);
   const [ok, setOk] = useState<string | null>(null);
@@ -10693,7 +10694,7 @@ function RescheduleBookingView({ token }: { token: string }) {
 
   const resetDownstream = () => {
     setCity(""); setCityCountryId(null); setDate(""); setLanguage("");
-    setSessions([]); setSessionId(""); setLoadNote(null); setProbeBlock(null);
+    setSessions([]); setSessionId(""); setLoadNote(null); setCentreStatus(null); setProbeBlock(null);
   };
   const availableDates = dates.data?.dates ?? [];
   const loadSessions = useMutation({
@@ -10709,6 +10710,7 @@ function RescheduleBookingView({ token }: { token: string }) {
     onSuccess: (r) => {
       setSessions(r.sessions);
       setLoadNote(r.note);
+      setCentreStatus(r.centreStatus ?? null);
       setProbeBlock(r.probeBlock);
       setSessionId("");
       setError(null);
@@ -10916,7 +10918,13 @@ function RescheduleBookingView({ token }: { token: string }) {
                   onCleared={(m) => { setProbeBlock(null); setOk(m); }} />
               </div>
             ) : null}
-            {loadNote ? <p className="mt-3 text-sm font-semibold text-[var(--dim)]">{loadNote}</p> : null}
+            {centreStatus ? (
+              <div className={`mt-3 rounded-xl border px-4 py-3 ${centreStatus.state === "centre_shown" ? "border-green-300 bg-green-50" : "border-amber-300 bg-amber-50"}`}>
+                <p className="text-[15px] font-black text-[#0b2a5b]">{centreStatus.message}</p>
+                <p className="text-sm font-bold text-[#0b2a5b]">Next: {centreStatus.nextStep}</p>
+              </div>
+            ) : null}
+            {loadNote ? <details className="mt-2"><summary className="cursor-pointer text-xs font-bold text-[var(--dim)]">Diagnostics</summary><p className="mt-1 text-xs font-semibold text-[var(--dim)]">{loadNote}</p></details> : null}
             {sessions.length > 0 ? (
               <div className="mt-4">
                 <h3 className="mb-2 text-[15px] font-black text-[#0b2a5b]">
@@ -10931,7 +10939,7 @@ function RescheduleBookingView({ token }: { token: string }) {
                   selectedId={sessionId}
                   city={city}
                   date={date}
-                  sourceLabel={(src) => src === "verified_database" || src === "verified_database_date_city" ? "verified database" : src}
+                  sourceLabel={(src) => src === "verified_database" || src === "verified_database_date_city" ? "live reveal (verified database)" : src}
                   onSelect={setSessionId}
                 />
                 {selectedSession ? (
