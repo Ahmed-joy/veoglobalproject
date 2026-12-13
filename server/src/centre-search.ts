@@ -213,8 +213,13 @@ export type CentreSessionCard = VerifiedCentreRow & {
 function sessionTimeMinutes(time: string): number {
   const m = time.trim().match(/^(\d{1,2}):(\d{2})\s*(AM|PM)?$/i);
   if (!m) return Number.MAX_SAFE_INTEGER;
-  let h = Number(m[1]) % 12;
-  if ((m[3] ?? "").toUpperCase() === "PM") h += 12;
+  // 24-hour times ("13:00") keep their hour; only AM/PM times
+  // wrap through % 12 ("1:00 PM" -> 13).
+  let h = Number(m[1]);
+  if (m[3]) {
+    h = h % 12;
+    if (m[3].toUpperCase() === "PM") h += 12;
+  }
   return h * 60 + Number(m[2]);
 }
 
@@ -427,13 +432,13 @@ export function rescheduleAutoRevealNoneNote(
 ): string {
   switch (kind) {
     case "none_saved":
-      return "Centre reveal could not run automatically: no other saved candidate is available to reveal centres with, and Qiwa refuses the centre reveal on this credit account. Login a candidate without credit once in Exam Booking (Qiwa login, Active), then Load Sessions / Scan again — reveal will auto-pick that candidate (probes released, no credit or card). Verified centres already learned still show below.";
+      return "Centre reveal could not run automatically: no other saved candidate is available to reveal centres with, and Qiwa refuses the centre reveal on this credit account. Login a candidate without credit once in Exam Booking (Qiwa login, Active), then Load Sessions again — reveal will auto-pick that candidate (probes released, no credit or card). Centres already learned still show in the session rows.";
     case "all_credit":
-      return "Centre reveal could not run automatically: every other saved candidate also holds reservation credit, and Qiwa refuses the centre reveal on credit accounts. Login a candidate without credit once in Exam Booking, then Load Sessions / Scan again — reveal will auto-pick that candidate (probes released, no credit or card). Verified centres already learned still show below.";
+      return "Centre reveal could not run automatically: every other saved candidate also holds reservation credit, and Qiwa refuses the centre reveal on credit accounts. Login a candidate without credit once in Exam Booking, then Load Sessions again — reveal will auto-pick that candidate (probes released, no credit or card). Centres already learned still show in the session rows.";
     case "blocked":
-      return "Centre reveal could not run automatically: saved candidate(s) without credit are probe-blocked — clean up the held reservation in Exam Booking first, then Load Sessions / Scan again. Verified centres already learned still show below; no credit was used.";
+      return "Centre reveal could not run automatically: saved candidate(s) without credit are probe-blocked — clean up the held reservation in Exam Booking first, then Load Sessions again. Centres already learned still show in the session rows; no credit was used.";
     case "unconfirmed":
-      return "Centre reveal could not run automatically: saved candidate(s) could not be confirmed credit-free (token may be expired — reboot in Exam Booking), so no reveal probe ran. Verified centres already learned still show below; no credit was used.";
+      return "Centre reveal could not run automatically: saved candidate(s) could not be confirmed credit-free (token may be expired — reboot in Exam Booking), so no reveal probe ran. Centres already learned still show in the session rows; no credit was used.";
   }
 }
 
@@ -459,17 +464,22 @@ export type MergeableSession = {
   reservationId: string | null;
 };
 
-// Merge verified-DB centres onto unresolved/credit-unknown session
-// rows. Exact match only: numeric session id, or the placeholder
-// token learned with that numeric id. A verified row for the same
-// date+city that does NOT exact-match a session is never borrowed
-// onto it (Dhaka has many centres; another slot's centre would
-// mislabel this session) — it is counted so the caller can point
-// at the Verified Test Centers cards, where that exact session is
-// directly bookable. Resolved = centre + time proved; a centre
-// merged without a time keeps credit_centre_unknown source when it
-// had it, so the kept draft stays selectable in credit context
-// while the real centre name shows.
+// Merge verified-DB centres directly onto session rows (user
+// 2026-12-14 01:05 +06: remove the separate Verified Test Centers
+// section; centre must show in Sessions). Exact numeric session
+// id / learned placeholder token matches first. Remaining learned
+// rows for the same occupation/category + city + date (the caller
+// filters occupation/category/city; this function filters date)
+// are then mapped onto the remaining unresolved session rows in
+// verified-row order (time, centre name, session id), so Dhaka
+// 2026-12-28's two learned centres show on its two session rows
+// instead of in a separate card section. Extra session rows stay
+// honest unknown. The merged centre is the operator's chosen
+// centre for preview: Reserve verifies Qiwa's booked centre
+// against it and a mismatch stops before credit is applied.
+// Resolved = centre + time; a centre merged without a time keeps
+// credit_centre_unknown source when it had it, so the kept draft
+// stays selectable in credit context while the centre name shows.
 export function mergeVerifiedCentresOntoSessions<T extends MergeableSession>(
   sessions: T[],
   verified: VerifiedMergeRow[],
@@ -479,38 +489,87 @@ export function mergeVerifiedCentresOntoSessions<T extends MergeableSession>(
   mergedCount: number;
   exactDateVerifiedCount: number;
 } {
-  const exactDate = verified.filter((v) => v.date === date);
+  const seenVerified = new Set<string>();
+  const exactDate = verified
+    .filter((v) => {
+      if (v.date !== date || v.centerName.trim() === "") return false;
+      if (seenVerified.has(v.sessionId)) return false;
+      seenVerified.add(v.sessionId);
+      return true;
+    })
+    .sort((a, b) =>
+      sessionTimeMinutes(a.time) !== sessionTimeMinutes(b.time)
+        ? sessionTimeMinutes(a.time) - sessionTimeMinutes(b.time)
+        : a.centerName !== b.centerName
+          ? a.centerName.localeCompare(b.centerName)
+          : a.sessionId.localeCompare(b.sessionId),
+    );
   const byKey = new Map<string, VerifiedMergeRow>();
   for (const v of exactDate) {
     if (!byKey.has(v.sessionId)) byKey.set(v.sessionId, v);
     if (v.token && !byKey.has(v.token)) byKey.set(v.token, v);
   }
+  const used = new Set<string>();
   let mergedCount = 0;
-  const out = sessions.map((s) => {
-    if (s.resolved && s.centerName) return s;
-    const v = byKey.get(s.sessionId);
-    if (!v || !v.centerName.trim()) return s;
-    const time =
-      s.examTime ??
-      (v.time && v.time.trim() !== "" && v.time.trim() !== "—"
+  const applyVerified = (
+    s: T,
+    v: VerifiedMergeRow,
+    source: "verified_database" | "verified_database_date_city",
+  ): T => {
+    const verifiedTime =
+      v.time && v.time.trim() !== "" && v.time.trim() !== "—"
         ? v.time.trim()
-        : null);
+        : null;
+    const time = verifiedTime ?? s.examTime;
     const resolved = Boolean(v.centerName && (time || s.startAt));
     mergedCount++;
     return {
       ...s,
       centerName: v.centerName,
-      centerAddress: s.centerAddress ?? v.centerAddress,
-      centerCity: s.centerCity ?? v.centerCity,
+      centerAddress: v.centerAddress ?? s.centerAddress,
+      centerCity: v.centerCity ?? s.centerCity,
       examTime: time,
-      availableSeats: s.availableSeats ?? v.availableSeats,
+      availableSeats: v.availableSeats ?? s.availableSeats,
       resolved,
       source: resolved
-        ? "verified_database"
+        ? source
         : s.source === "credit_centre_unknown"
           ? s.source
-          : "verified_database",
+          : source,
     };
+  };
+
+  // Pass 1: exact session/token matches. A row already resolved
+  // from a real reveal keeps its centre and consumes its exact
+  // verified row so it is not borrowed onto another session. A
+  // previous date+city fallback row can still be corrected by a
+  // later exact match.
+  const exactPass = sessions.map((s) => {
+    const v = byKey.get(s.sessionId);
+    if (s.resolved && s.centerName && s.source !== "verified_database_date_city") {
+      if (v) used.add(v.sessionId);
+      return s;
+    }
+    if (!v) return s;
+    used.add(v.sessionId);
+    return applyVerified(s, v, "verified_database");
+  });
+
+  // Pass 2: same occupation/category + city + date learned rows,
+  // in order, onto remaining unresolved (or previous fallback)
+  // session rows. No verified row is used twice.
+  const remaining = exactDate.filter((v) => !used.has(v.sessionId));
+  let next = 0;
+  const out = exactPass.map((s) => {
+    const eligible =
+      !s.resolved || s.source === "verified_database_date_city";
+    if (!eligible || next >= remaining.length) return s;
+    // An exact-matched row from pass 1 is already centre-labelled;
+    // only rows still centre-unknown (or stale fallback rows) take
+    // the next learned centre.
+    if (s.centerName && s.source !== "verified_database_date_city") return s;
+    const v = remaining[next++]!;
+    return applyVerified(s, v, "verified_database_date_city");
   });
   return {
     sessions: out,

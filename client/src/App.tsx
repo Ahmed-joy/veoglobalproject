@@ -78,14 +78,7 @@ import {
   sessionSelectable,
   searchBookings,
   sortBookings,
-  verifiedCentreCards,
-  verifiedAutoScanNeeded,
-  verifiedDateChips,
-  verifiedMissingDates,
-  filterVerifiedCardsByDate,
-  VERIFIED_CENTRES_EMPTY,
   type BookingFilter,
-  type VerifiedCentreCard,
 } from "./bookingList";
 import {
   BookingCentreBoxes,
@@ -8470,38 +8463,13 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
   // flow: centre is verified only after Reserve + credit.
   const [creditUnknownConfirmed, setCreditUnknownConfirmed] =
     useState(false);
-  // Verified Test Centers — 1-Click Direct Reschedule (user's live
-  // Pacco screenshot 2026-12-13 22:24 +06): centre visible BEFORE
-  // the slip, from previously verified/learned sessions.
-  const [directFor, setDirectFor] = useState<VerifiedCentreCard | null>(
-    null,
-  );
-  const [directChecked, setDirectChecked] = useState(false);
-  // Zip preview step: Reschedule Direct reserves the exact session
-  // first, shows the booked centre/date/seats, and only the preview
-  // Confirm applies the credit (cancel releases the draft).
-  const [directPreview, setDirectPreview] = useState<{
-    bookingId: number;
-    reservationId: string | null;
-    card: VerifiedCentreCard;
-    centreName: string;
-    date: string | null;
-    seats: number | null;
-  } | null>(null);
-  const [scanConfirm, setScanConfirm] = useState(false);
-  const [verifiedNote, setVerifiedNote] = useState<string | null>(null);
-  // Auto scan runs once per occupation/city/credential combo when
-  // the verified list loads empty/stale (no button click needed).
-  const autoScannedRef = useRef<Set<string>>(new Set());
-  const [autoScanning, setAutoScanning] = useState(false);
-  // Date-chip filter for Verified cards: null = all upcoming dates
-  // (nearest first, zip order); a date shows only that date's cards.
-  const [verifiedDateFilter, setVerifiedDateFilter] = useState<
-    string | null
-  >(null);
-  // Operator import: paste a verified-centers response to resync
-  // after a redeploy wipes the learned DB.
-  const [importOpen, setImportOpen] = useState(false);
+  // Centre shows directly in Sessions rows (user 2026-12-14
+  // 01:05 +06 removed the separate Verified Test Centers section).
+  // In credit context, selecting a session opens this preview
+  // first; Confirm reserves it, verifies Qiwa's booked centre
+  // against the session-row centre, and only then applies credit.
+  const [sessionPreview, setSessionPreview] = useState<ResolvedBookingSession | null>(null);
+  const [sessionPreviewChecked, setSessionPreviewChecked] = useState(false);
   // Other-candidate centre reveal: operator picks a saved
   // candidate without credit and confirms; centres are read on
   // that account and learned for this one.
@@ -8510,7 +8478,6 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
     number | null
   >(null);
   const [revealChecked, setRevealChecked] = useState(false);
-  const [importText, setImportText] = useState("");
   // My Bookings organizing (2026-12-13): Active default so drafts and
   // cancelled history don't bury the booking that needs action.
   const [bookingFilter, setBookingFilter] =
@@ -8850,27 +8817,6 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
     creditsAvailable,
     sessions: bookingSessions,
   });
-  // Reveal candidate setting (credit process): saved candidate
-  // without credit, confirmed once, auto-used for centre reveal.
-  const revealSetting = useQuery({
-    queryKey: ["pacco-reveal-candidate", token],
-    queryFn: () => api.paccoRevealCandidate({ token }),
-    enabled: creditContext,
-  });
-  const [revealSettingChecked, setRevealSettingChecked] = useState(false);
-  const saveRevealSetting = useMutation({
-    mutationFn: async (id: number | null) =>
-      await api.paccoRevealCandidate({ token, revealCredentialId: id, confirmed: true }),
-    onSuccess: (r) => {
-      setRevealSettingChecked(false);
-      if (r.revealCredentialId !== null) setRevealCredentialId(r.revealCredentialId);
-      setVerifiedNote(r.note);
-      setError(null);
-      void revealSetting.refetch();
-      autoScannedRef.current.clear();
-    },
-    onError: (e) => setError(e instanceof Error ? e.message : "Could not save reveal candidate."),
-  });
   const selectedCreditUnknown = selectedSession
     ? isCreditCentreUnknown(selectedSession)
     : false;
@@ -8880,166 +8826,6 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
       sessionSelectable(selectedSession, creditContext))
       ? selectedSession
       : null;
-  // Verified Test Centers (read-only list; viewing spends no
-  // credit and creates no reservation).
-  const verifiedCenters = useQuery({
-    queryKey: [
-      "pacco-verified-centers",
-      token,
-      credentialId,
-      occupation?.id,
-      categoryId,
-      city,
-    ],
-    queryFn: () =>
-      api.paccoVerifiedCenters({
-        token,
-        credentialId: credentialId as number,
-        occupationId: occupation?.id as string,
-        categoryId: categoryId as number,
-        city,
-      }),
-    enabled:
-      creditContext &&
-      credentialId !== null &&
-      occupation !== null &&
-      categoryId !== null &&
-      city !== "",
-  });
-  const dhakaToday = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Dhaka",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(new Date());
-  const verifiedCards = verifiedCentreCards(
-    verifiedCenters.data?.centers ?? [],
-    { today: dhakaToday, city },
-  );
-  const verifiedChips = verifiedDateChips(verifiedCards);
-  const verifiedShownCards = filterVerifiedCardsByDate(
-    verifiedCards,
-    verifiedDateFilter,
-  );
-  const availableSessionDates = dates.data?.dates ?? [];
-  const verifiedMissing = verifiedMissingDates(
-    verifiedCards,
-    availableSessionDates,
-    dhakaToday,
-  );
-  // Preselect the booking date's chip when it has verified cards,
-  // so centre-for-this-date shows first; All dates otherwise.
-  const verifiedCardDatesKey = verifiedChips.map((c) => c.date).join(",");
-  useEffect(() => {
-    setVerifiedDateFilter(
-      date !== "" && verifiedCardDatesKey.split(",").includes(date)
-        ? date
-        : null,
-    );
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [date, verifiedCardDatesKey]);
-
-  const scanVerified = useMutation({
-    mutationFn: async () =>
-      await api.paccoVerifiedCentersScan({
-        token,
-        credentialId: credentialId as number,
-        occupationId: occupation?.id as string,
-        categoryId: categoryId as number,
-        city,
-        languageCode: language === "" ? undefined : language,
-        countryId: cityCountryId,
-        date: date === "" ? undefined : date,
-      }),
-    onSuccess: (r) => {
-      setScanConfirm(false);
-      setAutoScanning(false);
-      setVerifiedNote(r.note);
-      setError(null);
-      void verifiedCenters.refetch();
-    },
-    onError: (e) => {
-      setScanConfirm(false);
-      setAutoScanning(false);
-      setError(
-        e instanceof Error ? e.message : "Scan failed — try again.",
-      );
-    },
-  });
-
-  // Auto scan: section loaded with occupation + city and the list
-  // is empty/stale OR some available session date has no verified
-  // card yet -> run the multi-date scan by itself, once per
-  // combo + missing-date set (a credit-blocked scan leaves the
-  // missing set unchanged, so it never loops). The scan resolves
-  // each missing date like booking (DB, scanner, bounded probe
-  // reveal where Qiwa allows); it never spends credit.
-  useEffect(() => {
-    if (!creditContext) return;
-    if (credentialId === null || !occupation || categoryId === null)
-      return;
-    if (city === "") return;
-    if (!verifiedCenters.isSuccess || scanVerified.isPending) return;
-    if (
-      !verifiedAutoScanNeeded(
-        verifiedCards,
-        dhakaToday,
-        availableSessionDates,
-      )
-    )
-      return;
-    const key = `${credentialId}|${occupation.id}|${categoryId}|${city}|${verifiedMissing.join(",")}`;
-    if (autoScannedRef.current.has(key)) return;
-    autoScannedRef.current.add(key);
-    setAutoScanning(true);
-    setVerifiedNote(
-      verifiedMissing.length > 0
-        ? `Auto scan cholche — scanning dates ${verifiedMissing.slice(0, 12).join(", ")} for verified centres… (no credit used)`
-        : "Auto scan cholche — verified centre khujtesi… (no credit used)",
-    );
-    scanVerified.mutate();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    creditContext,
-    credentialId,
-    occupation?.id,
-    categoryId,
-    city,
-    verifiedCenters.isSuccess,
-    verifiedCards.length,
-    availableSessionDates.join(","),
-  ]);
-
-  const importVerified = useMutation({
-    mutationFn: async () =>
-      await api.paccoVerifiedCentersImport({
-        token,
-        credentialId: credentialId as number,
-        occupationId: occupation?.id as string,
-        categoryId: categoryId as number,
-        city,
-        jsonText: importText,
-      }),
-    onSuccess: (r) => {
-      setImportOpen(false);
-      setImportText("");
-      setVerifiedNote(
-        r.rejected.length
-          ? `${r.note} Rejected: ${r.rejected
-              .map((x) => `#${x.index + 1} ${x.reason}`)
-              .join("; ")}`
-          : r.note,
-      );
-      setError(null);
-      void verifiedCenters.refetch();
-    },
-    onError: (e) => {
-      setError(
-        e instanceof Error ? e.message : "Import failed — try again.",
-      );
-    },
-  });
-
   const revealCentres = useMutation({
     mutationFn: async () =>
       await api.paccoRescheduleRevealCentres({
@@ -9062,94 +8848,14 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
       setResolveNote(
         merged.matched > 0
           ? `${r.note} Centre shown on ${merged.matched} session(s) above from the other candidate's real Qiwa reveal.`
-          : `${r.note} Centres are learned in the shared database — search this date again (or check Verified Test Centers) to see them here.`,
+          : `${r.note} Centres are learned in the shared database — search this date again to see them in the session rows.`,
       );
       setError(null);
       refreshBookings();
-      void verifiedCenters.refetch();
     },
     onError: (e) => {
       setError(
         e instanceof Error ? e.message : "Centre reveal failed.",
-      );
-    },
-  });
-
-  // 1-Click Direct Reschedule: operator-confirmed popup first, then
-  // reserve that exact verified session (kept-draft adoption inside
-  // paccoBookingReserve when a draft exists, else fresh POST for
-  // that session), verify the booked centre against the card, and
-  // only then apply the credit once. Credit is never spent on
-  // viewing, scanning, or a failed/gone session.
-  const directReschedule = useMutation({
-    mutationFn: async (card: VerifiedCentreCard) => {
-      const languageCode = card.language ?? language;
-      if (!languageCode)
-        throw new Error(
-          "Select an exam language above first, then Reschedule Direct.",
-        );
-      const r = await api.paccoBookingReserve({
-        token,
-        credentialId: credentialId as number,
-        occupationId: occupation?.id as string,
-        categoryId: categoryId as number,
-        city: card.centerCity ?? city,
-        date: card.date,
-        sessionId: card.sessionId,
-        languageCode,
-        testCenterName: card.centerName,
-        testCenterAddress: card.centerAddress,
-        testCenterCity: card.centerCity ?? city,
-        availableSeats: card.availableSeats,
-        loadBalancer: true,
-      });
-      return { r, card };
-    },
-    onSuccess: ({ r, card }) => {
-      setDirectFor(null);
-      setDirectChecked(false);
-      refreshBookings();
-      void verifiedCenters.refetch();
-      const check = reserveCentreCheck(
-        { centreName: card.centerName, date: card.date },
-        r.booking,
-      );
-      if (r.booking.paymentStatus === "pending" && check !== "match") {
-        setOk(null);
-        setError(
-          check === "mismatch"
-            ? `Reserved on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa assigned ${centreDisplayName(r.booking.testCenterName)} on ${r.booking.availableDate ?? "—"} — not the verified ${card.centerName} on ${card.date}. No credit was used. Check My Bookings: cancel this booking and pick another verified centre, or apply credit manually if this centre is acceptable.`
-            : `Reserved on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa did not name the centre, so VEO cannot confirm it is ${card.centerName}. No credit was used. Check My Bookings before applying credit.`,
-        );
-        return;
-      }
-      if (r.booking.paymentStatus === "pending") {
-        // Zip stepPreview: centre verified against the card; credit
-        // applies only when the operator confirms the preview.
-        setOk(null);
-        setError(null);
-        setDirectPreview({
-          bookingId: r.booking.id,
-          reservationId: r.booking.bookingId ?? null,
-          card,
-          centreName: centreDisplayName(r.booking.testCenterName),
-          date: r.booking.availableDate ?? card.date,
-          seats: r.booking.availableSeats ?? null,
-        });
-      } else if (r.booking.paymentStatus === "paid") {
-        setOk(
-          `Already booked and paid at ${centreDisplayName(r.booking.testCenterName)} (Qiwa reservation ${r.booking.bookingId ?? "—"}) — no credit was used. Download the exam slip from My Bookings below.`,
-        );
-        setError(null);
-      }
-    },
-    onError: (e) => {
-      setDirectFor(null);
-      setDirectChecked(false);
-      refreshBookings();
-      void verifiedCenters.refetch();
-      setError(
-        `${e instanceof Error ? e.message : "Direct reschedule failed."} This verified session may be full or gone — seats can change after a centre is verified. No credit was used. Pick another verified centre, Scan verified centres, or choose a date above and Load Sessions.`,
       );
     },
   });
@@ -9164,8 +8870,9 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
           ? "probe reservation response"
           : source === "probe_database" || source === "database"
             ? "shared session database"
-            : source === "verified_database"
-              ? "verified session database"
+            : source === "verified_database" ||
+                source === "verified_database_date_city"
+              ? "verified database"
               : source === "single_city_center"
                 ? "single-centre city database"
                 : source === "probe_reservation"
@@ -9299,6 +9006,8 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
       return { r, chosen };
     },
     onSuccess: ({ r, chosen }) => {
+      setSessionPreview(null);
+      setSessionPreviewChecked(false);
       setOk(
         r.alreadyBooked
           ? `This session was already booked (Qiwa reservation ${r.booking.bookingId ?? "—"}).`
@@ -10229,12 +9938,19 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
                     !sessionSelectable(displaySession, creditContext))) ||
                 (selectedCreditUnknown && !creditUnknownConfirmed)
               }
-              onClick={() => reserve.mutate()}
+              onClick={() => {
+                if (creditContext) {
+                  setSessionPreview(displaySession);
+                  setSessionPreviewChecked(false);
+                } else {
+                  reserve.mutate();
+                }
+              }}
             >
               {reserve.isPending
                 ? "Reserving on Qiwa…"
-                : selectedCreditUnknown
-                  ? "Reserve + apply credit"
+                : creditContext
+                  ? "Preview centre + credit"
                   : "Reserve / Book"}
             </PrimaryButton>
           </BookingReviewBox>
@@ -10323,354 +10039,65 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
         </ListModal>
       ) : null}
 
-      {creditContext && occupation && city !== "" ? (
-        <div className="mb-5 rounded-2xl border border-[#0ea5e9] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-[17px] font-black text-[#0b2a5b]">
-              Verified Test Centers — 1-Click Direct Reschedule
-            </h3>
-            <span className="rounded-full bg-[#0b2a5b] px-3 py-1 text-xs font-extrabold text-white">
-              {verifiedCards.length} Verified
-            </span>
-          </div>
-          <p className="mt-1 text-sm font-semibold text-[var(--text)]">
-            Centre dekhe slip tulun — verified centres for{" "}
-            {occupation.name} in {city}, per date: whichever date has
-            a session, its centre shows for that date (auto scan
-            resolves every available date like booking), so the
-            centre is visible before the slip even while reservation
-            credit is available. First click opens exactly that
-            centre. Seats can change after verification; if a
-            session is full or gone, no credit is used.
+      {sessionPreview ? (
+        <ListModal
+          title="Preview — confirm credit"
+          onClose={() => {
+            setSessionPreview(null);
+            setSessionPreviewChecked(false);
+          }}
+        >
+          <p className="text-sm font-semibold text-[var(--text)]">
+            {isCreditCentreUnknown(sessionPreview)
+              ? CREDIT_CENTRE_UNKNOWN_LABEL
+              : centreDisplayName(sessionPreview.testCenterName)}
+            {" · "}
+            {date} · {sessionPreview.time ?? sessionPreview.startAt ?? "time after Reserve"}
+            {sessionPreview.availableSeats !== null
+              ? ` · ${sessionPreview.availableSeats} seats`
+              : ""}
+            {sessionPreview.testCenterAddress
+              ? ` · ${sessionPreview.testCenterAddress}`
+              : ""}
+            {` · ${sessionPreview.testCenterCity ?? city}`}
+            {` · Source: ${sourceLabel(sessionPreview.source)}`}.
           </p>
-          {verifiedCenters.data?.singleCenterCity?.isSingle ? (
-            <p className="mt-2 rounded-xl bg-[#0b2a5b] px-3 py-2 text-sm font-bold text-white">
-              {city} has a single test centre:{" "}
-              {verifiedCenters.data.singleCenterCity.name}
-              {verifiedCenters.data.singleCenterCity.address
-                ? ` · ${verifiedCenters.data.singleCenterCity.address}`
-                : ""}
-            </p>
-          ) : null}
-          {verifiedNote ? (
-            <p className="mt-2 text-xs font-bold text-[var(--dim)]">
-              {verifiedNote}
-            </p>
-          ) : null}
-          {verifiedCenters.isPending ? (
-            <p className="mt-3 text-sm font-semibold text-[var(--dim)]">
-              Loading verified test centres…
-            </p>
-          ) : verifiedCenters.isError ? (
-            <p className="mt-3 text-sm font-bold text-red-600">
-              {(verifiedCenters.error as Error | null)?.message ??
-                "Could not load verified test centres."}
-            </p>
-          ) : verifiedCards.length === 0 ? (
-            <p className="mt-3 text-sm font-semibold text-[var(--dim)]">
-              {VERIFIED_CENTRES_EMPTY}
-            </p>
-          ) : (
-            <>
-              <div className="mt-3 flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => setVerifiedDateFilter(null)}
-                  className={
-                    verifiedDateFilter === null
-                      ? "rounded-full bg-[#0b2a5b] px-3 py-1 text-xs font-extrabold text-white"
-                      : "rounded-full bg-[var(--surface-soft)] px-3 py-1 text-xs font-extrabold text-[var(--dim)] ring-1 ring-[var(--border)]"
-                  }
-                >
-                  All dates ({verifiedCards.length})
-                </button>
-                {verifiedChips.map((chip) => (
-                  <button
-                    key={chip.date}
-                    type="button"
-                    onClick={() => setVerifiedDateFilter(chip.date)}
-                    className={
-                      verifiedDateFilter === chip.date
-                        ? "rounded-full bg-[#0b2a5b] px-3 py-1 text-xs font-extrabold text-white"
-                        : "rounded-full bg-[var(--surface-soft)] px-3 py-1 text-xs font-extrabold text-[var(--dim)] ring-1 ring-[var(--border)]"
-                    }
-                  >
-                    {chip.date} ({chip.count})
-                  </button>
-                ))}
-              </div>
-              {verifiedShownCards.length === 0 ? (
-                <p className="mt-3 text-sm font-semibold text-[var(--dim)]">
-                  No verified centre for {verifiedDateFilter} yet —
-                  auto scan / Scan verified centres resolves each
-                  available date; centres also populate from booking
-                  searches on accounts without credit, or Import
-                  below.
-                </p>
-              ) : null}
-              <div className="mt-3 grid gap-3 md:grid-cols-2">
-                {verifiedShownCards.map((card) => (
-                <div
-                  key={card.sessionId}
-                  className="rounded-2xl border border-[var(--border)] bg-[var(--surface-soft)] p-4"
-                >
-                  <p className="text-[15px] font-black text-[#0b2a5b]">
-                    {card.centerName}
-                  </p>
-                  <p className="mt-1 text-sm font-bold text-[var(--text)]">
-                    {card.date} · {card.time}
-                    {card.availableSeats !== null
-                      ? ` · ${card.availableSeats} seats (last verified)`
-                      : ""}
-                  </p>
-                  {card.centerAddress ? (
-                    <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
-                      {card.centerAddress}
-                      {card.centerCity ? `, ${card.centerCity}` : ""}
-                    </p>
-                  ) : null}
-                  <p className="mt-1 text-xs font-extrabold text-[var(--dim)]">
-                    {card.source === "verified_import"
-                      ? "Imported verified centre (operator-pasted response)"
-                      : "Learned from a real Qiwa centre reveal"}
-                  </p>
-                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-extrabold text-[var(--dim)]">
-                      #{card.sessionId}
-                    </span>
-                    <PrimaryButton
-                      type="button"
-                      disabled={directReschedule.isPending}
-                      onClick={() => {
-                        setDirectFor(card);
-                        setDirectChecked(false);
-                      }}
-                    >
-                      Reschedule Direct →
-                    </PrimaryButton>
-                  </div>
-                </div>
-                ))}
-              </div>
-            </>
-          )}
+          <p className="mt-2 text-sm font-semibold text-[var(--text)]">
+            Confirm reserves this session, verifies Qiwa booked this
+            centre, then applies 1 reservation credit and downloads
+            the slip. If Qiwa assigned a different centre, VEO stops
+            before credit is used and the booking stays pending in
+            My Bookings for you to cancel or check.
+          </p>
+          <label className="mt-2 flex items-center gap-2 text-sm font-bold text-[var(--text)]">
+            <input
+              type="checkbox"
+              className="h-5 w-5 accent-[#0B2A5B]"
+              checked={sessionPreviewChecked}
+              onChange={(e) => setSessionPreviewChecked(e.target.checked)}
+            />
+            I understand — reserve this session and apply 1 credit
+          </label>
           <div className="mt-3 flex flex-wrap gap-2">
-            <GhostButton
-              onClick={() => setScanConfirm(true)}
-              disabled={scanVerified.isPending}
+            <PrimaryButton
+              type="button"
+              disabled={!sessionPreviewChecked || reserve.isPending}
+              onClick={() => reserve.mutate()}
             >
-              {scanVerified.isPending
-                ? autoScanning
-                  ? "Auto scanning verified centres…"
-                  : "Scanning verified centres…"
-                : "Scan verified centres"}
-            </GhostButton>
-            <GhostButton onClick={() => setImportOpen((v) => !v)}>
-              Import verified centres
-            </GhostButton>
-          </div>
-          <div className="mt-3 rounded-2xl border border-[var(--border)] bg-[var(--surface-soft)] p-4">
-            <p className="text-sm font-bold text-[var(--text)]">
-              Reveal candidate (credit process centre reveal)
-            </p>
-            <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
-              {revealSetting.data?.revealCredentialId
-                ? `Configured: ${savedCreds.find((c) => c.id === revealSetting.data?.revealCredentialId)?.name ?? savedCreds.find((c) => c.id === revealSetting.data?.revealCredentialId)?.email ?? "saved candidate"} — centre reveal prefers that candidate automatically when this account holds credit. Probes are released; no credit or card on either account.`
-                : "Qiwa refuses centre reveal on a credit account. Centre reveal auto-picks any saved candidate WITHOUT credit (probes released, no credit or card) so centres show here before the slip — login one once in Exam Booking if none is saved. Setting a reveal candidate below only makes it the preferred pick."}
-            </p>
-            <div className="mt-2 flex flex-wrap items-center gap-2">
-              <select
-                className={inputCls}
-                value={revealCredentialId ?? revealSetting.data?.revealCredentialId ?? ""}
-                onChange={(e) => setRevealCredentialId(Number(e.target.value))}
-              >
-                <option value="">Select candidate without credit</option>
-                {savedCreds.filter((c) => c.id !== credentialId && c.status === "Active").map((c) => (
-                  <option key={c.id} value={c.id}>{c.name ? `${c.name} — ` : ""}{c.email} ({c.status})</option>
-                ))}
-              </select>
-              <label className="flex items-center gap-2 text-sm font-bold text-[var(--text)]">
-                <input type="checkbox" className="h-5 w-5 accent-[#0B2A5B]" checked={revealSettingChecked} onChange={(e) => setRevealSettingChecked(e.target.checked)} />
-                I understand — auto reveal on this candidate
-              </label>
-              <PrimaryButton type="button" disabled={!revealSettingChecked || !(revealCredentialId ?? revealSetting.data?.revealCredentialId) || saveRevealSetting.isPending} onClick={() => saveRevealSetting.mutate((revealCredentialId ?? revealSetting.data?.revealCredentialId) as number)}>
-                {saveRevealSetting.isPending ? "Saving…" : "Save reveal candidate"}
-              </PrimaryButton>
-              {revealSetting.data?.revealCredentialId ? (
-                <GhostButton onClick={() => saveRevealSetting.mutate(null)}>Clear</GhostButton>
-              ) : null}
-            </div>
-          </div>
-          {importOpen ? (
-            <div className="mt-3 rounded-2xl border border-[var(--border)] bg-[var(--surface-soft)] p-4">
-              <p className="text-sm font-semibold text-[var(--text)]">
-                Paste the verified-centers response JSON (the
-                verified_sessions list from your Pacco) — valid rows
-                are learned here so centre cards show again after a
-                redeploy. No Qiwa call, no reservation, no credit
-                used. Junk rows are rejected with the reason.
-              </p>
-              <textarea
-                className="mt-2 w-full rounded-xl border border-[var(--border)] bg-white p-3 text-xs font-semibold text-[var(--text)]"
-                rows={8}
-                placeholder="Paste the verified-centers response JSON here"
-                value={importText}
-                onChange={(e) => setImportText(e.target.value)}
-              />
-              <div className="mt-2 flex flex-wrap gap-2">
-                <PrimaryButton
-                  type="button"
-                  disabled={
-                    importVerified.isPending || importText.trim() === ""
-                  }
-                  onClick={() => importVerified.mutate()}
-                >
-                  {importVerified.isPending
-                    ? "Importing…"
-                    : "Import verified centres"}
-                </PrimaryButton>
-                <GhostButton onClick={() => setImportOpen(false)}>
-                  Cancel
-                </GhostButton>
-              </div>
-            </div>
-          ) : null}
-
-          {directFor ? (
-            <ListModal
-              title="Reschedule Direct to this centre?"
-              onClose={() => {
-                setDirectFor(null);
-                setDirectChecked(false);
+              {reserve.isPending
+                ? "Reserving on Qiwa…"
+                : "Confirm — reserve + apply credit"}
+            </PrimaryButton>
+            <GhostButton
+              onClick={() => {
+                setSessionPreview(null);
+                setSessionPreviewChecked(false);
               }}
             >
-              <p className="text-sm font-semibold text-[var(--text)]">
-                {directFor.centerName} · {directFor.date} ·{" "}
-                {directFor.time}
-                {directFor.centerAddress
-                  ? ` · ${directFor.centerAddress}`
-                  : ""}{" "}
-                (#{directFor.sessionId}). VEO reserves exactly this
-                verified session, checks Qiwa booked this centre, then
-                applies 1 reservation credit and the slip downloads
-                here. Seats may have changed since this centre was
-                verified — if the session is full or gone, nothing is
-                booked and no credit is used.
-              </p>
-              <label className="mt-2 flex items-center gap-2 text-sm font-bold text-[var(--text)]">
-                <input
-                  type="checkbox"
-                  className="h-5 w-5 accent-[#0B2A5B]"
-                  checked={directChecked}
-                  onChange={(e) => setDirectChecked(e.target.checked)}
-                />
-                I understand — use 1 reservation credit for{" "}
-                {directFor.centerName} on {directFor.date}
-              </label>
-              <div className="mt-3 flex flex-wrap gap-2">
-                <PrimaryButton
-                  type="button"
-                  disabled={!directChecked || directReschedule.isPending}
-                  onClick={() => directReschedule.mutate(directFor)}
-                >
-                  {directReschedule.isPending
-                    ? "Rescheduling on Qiwa…"
-                    : "Confirm Reschedule Direct"}
-                </PrimaryButton>
-                <GhostButton
-                  onClick={() => {
-                    setDirectFor(null);
-                    setDirectChecked(false);
-                  }}
-                >
-                  Not now
-                </GhostButton>
-              </div>
-            </ListModal>
-          ) : null}
-
-          {directPreview ? (
-            <ListModal
-              title="Confirm reschedule to this centre?"
-              onClose={() => setDirectPreview(null)}
-            >
-              <p className="text-sm font-semibold text-[var(--text)]">
-                Reserved on Qiwa (reservation{" "}
-                {directPreview.reservationId ?? "—"}):{" "}
-                {directPreview.centreName} · {directPreview.date} ·{" "}
-                {directPreview.card.time}
-                {directPreview.seats !== null
-                  ? ` · ${directPreview.seats} seats`
-                  : ""}
-                . This matches the verified centre you picked. Confirm
-                to use 1 reservation credit and download the slip, or
-                cancel to release this draft with no credit used.
-              </p>
-              <div className="mt-3 flex flex-wrap gap-2">
-                <PrimaryButton
-                  type="button"
-                  disabled={creditBusy !== null}
-                  onClick={() => {
-                    const preview = directPreview;
-                    setDirectPreview(null);
-                    void applyCredit(
-                      preview.bookingId,
-                      rebookMode?.occupationId ??
-                        (occupation?.id as string),
-                    );
-                  }}
-                >
-                  {creditBusy !== null
-                    ? "Applying credit…"
-                    : "Confirm — use 1 credit"}
-                </PrimaryButton>
-                <GhostButton
-                  onClick={() => {
-                    const preview = directPreview;
-                    setDirectPreview(null);
-                    cancel.mutate({
-                      id: preview.bookingId,
-                      reason:
-                        "Reschedule Direct preview cancelled by operator",
-                    });
-                  }}
-                >
-                  Cancel draft — no credit
-                </GhostButton>
-              </div>
-            </ListModal>
-          ) : null}
-
-          {scanConfirm ? (
-            <ListModal
-              title="Scan verified centres?"
-              onClose={() => setScanConfirm(false)}
-            >
-              <p className="text-sm font-semibold text-[var(--text)]">
-                This scans every available date for {occupation.name}{" "}
-                in {city} and resolves each date with no verified
-                centre yet, like booking (database, scanner, bounded
-                probe reveal where Qiwa allows — one shared probe
-                limit for the whole scan, probe reservations
-                released). It spends no credit; while reservation
-                credit is available Qiwa refuses the centre reveal,
-                so no probe is attempted on this account.
-              </p>
-              <div className="mt-3 flex flex-wrap gap-2">
-                <PrimaryButton
-                  type="button"
-                  disabled={scanVerified.isPending}
-                  onClick={() => scanVerified.mutate()}
-                >
-                  {scanVerified.isPending ? "Scanning…" : "Start scan"}
-                </PrimaryButton>
-                <GhostButton onClick={() => setScanConfirm(false)}>
-                  Cancel
-                </GhostButton>
-              </div>
-            </ListModal>
-          ) : null}
-        </div>
+              Not now — no credit
+            </GhostButton>
+          </div>
+        </ListModal>
       ) : null}
 
       <div className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
@@ -11158,13 +10585,13 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
 // gets its OWN option/page exactly like the zip (reschedule/create
 // is a separate page from booking create there), because sharing one
 // place kept breaking centre display. This view owns all its state
-// (credential, occupation, city, date, language, sessions, verified
-// centres, preview) — nothing here reads or writes Exam Booking
-// stepper state. Server actions are reused: credit check
-// (check-credit), occupations/cities/dates/languages, session
-// resolver, verified centres + scan + import, reveal candidate,
-// reserve exact session, keep-one credit apply, slip. Credit is
-// spent only on the preview Confirm, never on viewing/scanning.
+// (credential, occupation, city, date, language, sessions,
+// preview) — nothing here reads or writes Exam Booking stepper
+// state. Centre shows directly in Sessions rows (user 2026-12-14
+// 01:05 +06 removed the separate Verified Test Centers section);
+// learned verified centres merge server-side into session rows and
+// auto reveal stays internal. Credit is spent only on the preview
+// Confirm, never on viewing/loading sessions.
 
 function RescheduleBookingView({ token }: { token: string }) {
   const queryClient = useQueryClient();
@@ -11180,8 +10607,6 @@ function RescheduleBookingView({ token }: { token: string }) {
   const [probeBlock, setProbeBlock] = useState<ProbeBlock>(null);
   const [error, setError] = useState<string | null>(null);
   const [ok, setOk] = useState<string | null>(null);
-  const [directFor, setDirectFor] = useState<VerifiedCentreCard | null>(null);
-  const [directChecked, setDirectChecked] = useState(false);
   const [preview, setPreview] = useState<{
     bookingId: number;
     reservationId: string | null;
@@ -11192,14 +10617,6 @@ function RescheduleBookingView({ token }: { token: string }) {
   } | null>(null);
   const [previewChecked, setPreviewChecked] = useState(false);
   const [creditBusy, setCreditBusy] = useState(false);
-  const [verifiedNote, setVerifiedNote] = useState<string | null>(null);
-  const [verifiedDateFilter, setVerifiedDateFilter] = useState<string | null>(null);
-  const [importOpen, setImportOpen] = useState(false);
-  const [importText, setImportText] = useState("");
-  const [revealSettingChecked, setRevealSettingChecked] = useState(false);
-  const [revealPick, setRevealPick] = useState<number | null>(null);
-  const autoScannedRef = useRef<Set<string>>(new Set());
-  const [autoScanning, setAutoScanning] = useState(false);
 
   const creds = useQuery({
     queryKey: ["pacco-credentials", token],
@@ -11274,115 +10691,20 @@ function RescheduleBookingView({ token }: { token: string }) {
       setLanguage(langs[0]?.code ?? "");
   }, [languages.data, language]);
 
-  const verifiedCenters = useQuery({
-    queryKey: ["pacco-verified-centers", token, credentialId, occupation?.id, categoryId, city],
-    queryFn: () =>
-      api.paccoVerifiedCenters({
-        token,
-        credentialId: credentialId as number,
-        occupationId: occupation?.id as string,
-        categoryId: categoryId as number,
-        city,
-      }),
-    enabled: credentialId !== null && occupation !== null && categoryId !== null && city !== "",
-  });
-  const dhakaToday = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Dhaka", year: "numeric", month: "2-digit", day: "2-digit",
-  }).format(new Date());
-  const verifiedCards = verifiedCentreCards(verifiedCenters.data?.centers ?? [], {
-    today: dhakaToday, city,
-  });
-  const verifiedChips = verifiedDateChips(verifiedCards);
-  const verifiedShown = filterVerifiedCardsByDate(verifiedCards, verifiedDateFilter);
-  const availableDates = dates.data?.dates ?? [];
-  const verifiedMissing = verifiedMissingDates(verifiedCards, availableDates, dhakaToday);
-
-  const scanVerified = useMutation({
-    mutationFn: async () =>
-      await api.paccoVerifiedCentersScan({
-        token,
-        credentialId: credentialId as number,
-        occupationId: occupation?.id as string,
-        categoryId: categoryId as number,
-        city,
-        languageCode: language === "" ? undefined : language,
-        countryId: cityCountryId,
-        date: date === "" ? undefined : date,
-      }),
-    onSuccess: (r) => {
-      setAutoScanning(false);
-      setVerifiedNote(r.note);
-      setError(null);
-      void verifiedCenters.refetch();
-    },
-    onError: (e) => {
-      setAutoScanning(false);
-      setError(e instanceof Error ? e.message : "Scan failed — try again.");
-    },
-  });
-  // Auto scan once per combo when cards empty/stale or dates missing.
-  useEffect(() => {
-    if (credentialId === null || !occupation || categoryId === null || city === "") return;
-    if (!verifiedCenters.isSuccess || scanVerified.isPending) return;
-    if (!verifiedAutoScanNeeded(verifiedCards, dhakaToday, availableDates)) return;
-    const key = `${credentialId}|${occupation.id}|${categoryId}|${city}|${verifiedMissing.join(",")}`;
-    if (autoScannedRef.current.has(key)) return;
-    autoScannedRef.current.add(key);
-    setAutoScanning(true);
-    setVerifiedNote("Auto scan cholche — verified centre khujtesi… (no credit used)");
-    scanVerified.mutate();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [credentialId, occupation?.id, categoryId, city, verifiedCenters.isSuccess, verifiedCards.length, availableDates.join(",")]);
-
-  const revealSetting = useQuery({
-    queryKey: ["pacco-reveal-candidate", token],
-    queryFn: () => api.paccoRevealCandidate({ token }),
-  });
-  const saveRevealSetting = useMutation({
-    mutationFn: async (id: number | null) =>
-      await api.paccoRevealCandidate({ token, revealCredentialId: id, confirmed: true }),
-    onSuccess: (r) => {
-      setRevealSettingChecked(false);
-      setVerifiedNote(r.note);
-      setError(null);
-      void revealSetting.refetch();
-      autoScannedRef.current.clear();
-    },
-    onError: (e) => setError(e instanceof Error ? e.message : "Could not save reveal candidate."),
-  });
-  const importVerified = useMutation({
-    mutationFn: async () =>
-      await api.paccoVerifiedCentersImport({
-        token,
-        credentialId: credentialId as number,
-        occupationId: occupation?.id as string,
-        categoryId: categoryId as number,
-        city,
-        jsonText: importText,
-      }),
-    onSuccess: (r) => {
-      setImportOpen(false);
-      setImportText("");
-      setVerifiedNote(r.rejected.length
-        ? `${r.note} Rejected: ${r.rejected.map((x) => `#${x.index + 1} ${x.reason}`).join("; ")}`
-        : r.note);
-      void verifiedCenters.refetch();
-    },
-    onError: (e) => setError(e instanceof Error ? e.message : "Import failed — try again."),
-  });
-
   const resetDownstream = () => {
     setCity(""); setCityCountryId(null); setDate(""); setLanguage("");
     setSessions([]); setSessionId(""); setLoadNote(null); setProbeBlock(null);
   };
+  const availableDates = dates.data?.dates ?? [];
   const loadSessions = useMutation({
-    mutationFn: async () =>
+    mutationFn: async (forceScanAll?: boolean) =>
       await api.paccoBookingResolveSessions({
         token,
         credentialId: credentialId as number,
         categoryId: categoryId as number,
         occupationId: occupation?.id as string,
         city, date, languageCode: language, countryId: cityCountryId,
+        forceScanAll: forceScanAll === true,
       }),
     onSuccess: (r) => {
       setSessions(r.sessions);
@@ -11390,19 +10712,7 @@ function RescheduleBookingView({ token }: { token: string }) {
       setProbeBlock(r.probeBlock);
       setSessionId("");
       setError(null);
-      // Surface the reveal blocker in the Verified section too —
-      // that is where the operator looks for centres, and the
-      // verified refetch below shows any centres the auto reveal
-      // just learned.
-      if (r.note && /login a candidate without credit/i.test(r.note)) {
-        const blocker = r.note
-          .split(/(?<=[.!?])\s+/)
-          .filter((part) => /login a candidate without credit/i.test(part))
-          .join(" ");
-        if (blocker) setVerifiedNote(blocker);
-      }
       void queryClient.invalidateQueries({ queryKey: ["pacco-bookings"] });
-      void verifiedCenters.refetch();
     },
     onError: (e) => setError(e instanceof Error ? e.message : "Could not load sessions."),
   });
@@ -11445,9 +10755,7 @@ function RescheduleBookingView({ token }: { token: string }) {
       return { r, args };
     },
     onSuccess: ({ r, args }) => {
-      setDirectFor(null); setDirectChecked(false);
       void queryClient.invalidateQueries({ queryKey: ["pacco-bookings"] });
-      void verifiedCenters.refetch();
       if (r.booking.paymentStatus === "paid") {
         setOk(`Already booked and paid at ${centreDisplayName(r.booking.testCenterName)} (Qiwa reservation ${r.booking.bookingId ?? "—"}) — no credit was used.`);
         setError(null);
@@ -11472,7 +10780,6 @@ function RescheduleBookingView({ token }: { token: string }) {
       setError(null); setOk(null);
     },
     onError: (e) => {
-      setDirectFor(null); setDirectChecked(false);
       setError(`${e instanceof Error ? e.message : "Reserve failed."} This session may be full or gone — seats can change after verification. No credit was used.`);
     },
   });
@@ -11551,7 +10858,7 @@ function RescheduleBookingView({ token }: { token: string }) {
                 <div className="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3">
                   <p className="text-[15px] font-black text-red-700">No reservation credit</p>
                   <p className="text-sm font-semibold text-red-600">
-                    This candidate has no credit for {occupation.name} — reschedule booking needs a cancelled paid booking's credit. Use Exam Booking for a new booking. You can still load sessions and verified centres below; no credit will be used.
+                    This candidate has no credit for {occupation.name} — reschedule booking needs a cancelled paid booking's credit. Use Exam Booking for a new booking. You can still load sessions to see centres in the session rows; no credit will be used.
                   </p>
                 </div>
               )
@@ -11592,9 +10899,15 @@ function RescheduleBookingView({ token }: { token: string }) {
             <div className="mt-4 flex flex-wrap gap-2">
               <PrimaryButton type="button"
                 disabled={!occupation || !city || !date || !language || loadSessions.isPending}
-                onClick={() => loadSessions.mutate()}>
+                onClick={() => loadSessions.mutate(false)}>
                 {loadSessions.isPending ? "Loading sessions…" : "Load Sessions"}
               </PrimaryButton>
+              {sessions.length > 0 ? (
+                <GhostButton disabled={loadSessions.isPending}
+                  onClick={() => loadSessions.mutate(true)}>
+                  {loadSessions.isPending ? "Scanning…" : "Scan All Sessions (Reveal All Centers)"}
+                </GhostButton>
+              ) : null}
               <GhostButton onClick={resetDownstream}>Cancel</GhostButton>
             </div>
             {probeBlock && credentialId !== null ? (
@@ -11618,7 +10931,7 @@ function RescheduleBookingView({ token }: { token: string }) {
                   selectedId={sessionId}
                   city={city}
                   date={date}
-                  sourceLabel={(src) => src}
+                  sourceLabel={(src) => src === "verified_database" || src === "verified_database_date_city" ? "verified database" : src}
                   onSelect={setSessionId}
                 />
                 {selectedSession ? (
@@ -11648,131 +10961,6 @@ function RescheduleBookingView({ token }: { token: string }) {
           <FormOk message={ok} />
         </div>
       </div>
-
-      {occupation && city !== "" ? (
-        <div className="mb-5 rounded-2xl border border-[#0ea5e9] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-[17px] font-black text-[#0b2a5b]">Verified Test Centers — 1-Click Direct Reschedule</h3>
-            <span className="rounded-full bg-[#0b2a5b] px-3 py-1 text-xs font-extrabold text-white">{verifiedCards.length} Verified</span>
-          </div>
-          <p className="mt-1 text-sm font-semibold text-[var(--text)]">
-            Centre dekhe slip tulun — verified centres for {occupation.name} in {city}. First click opens exactly that centre preview; credit applies only on preview Confirm. Seats can change; if a session is full or gone, no credit is used.
-          </p>
-          {verifiedCenters.data?.singleCenterCity?.isSingle ? (
-            <p className="mt-2 rounded-xl bg-[#0b2a5b] px-3 py-2 text-sm font-bold text-white">
-              {city} has a single test centre: {verifiedCenters.data.singleCenterCity.name}
-              {verifiedCenters.data.singleCenterCity.address ? ` — ${verifiedCenters.data.singleCenterCity.address}` : ""}
-            </p>
-          ) : null}
-          {autoScanning ? <p className="mt-2 text-sm font-semibold text-[var(--dim)]">Auto scan cholche…</p> : null}
-          {verifiedNote ? <p className="mt-2 text-sm font-semibold text-[var(--dim)]">{verifiedNote}</p> : null}
-          {verifiedChips.length > 0 ? (
-            <div className="mt-3 flex flex-wrap gap-2">
-              <GhostButton onClick={() => setVerifiedDateFilter(null)}>All dates ({verifiedCards.length})</GhostButton>
-              {verifiedChips.map((chip) => (
-                <GhostButton key={chip.date} onClick={() => setVerifiedDateFilter(chip.date)}>
-                  {chip.date} ({chip.count})
-                </GhostButton>
-              ))}
-            </div>
-          ) : null}
-          {verifiedShown.length === 0 ? (
-            <p className="mt-3 text-sm font-semibold text-[var(--dim)]">{VERIFIED_CENTRES_EMPTY}</p>
-          ) : (
-            <div className="mt-3 grid gap-3 md:grid-cols-2">
-              {verifiedShown.map((card) => (
-                <div key={card.sessionId} className="rounded-2xl border border-[var(--border)] bg-white p-4">
-                  <p className="text-[15px] font-black text-[#0b2a5b]">{card.centerName}</p>
-                  <p className="text-sm font-bold">{card.date} · {card.time}{card.availableSeats ? ` · ${card.availableSeats} seats` : ""}</p>
-                  <p className="text-sm font-semibold text-[var(--dim)]">{card.centerAddress ?? card.centerCity ?? city}</p>
-                  <p className="mt-1 text-xs font-semibold text-[var(--dim)]">
-                    #{card.sessionId} · {card.source === "verified_import" ? "Imported verified centre (operator-pasted response)" : "Learned from a real Qiwa centre reveal"}
-                  </p>
-                  <div className="mt-3">
-                    <PrimaryButton type="button" disabled={!hasCredit || reserveForPreview.isPending}
-                      onClick={() => { setDirectFor(card); setDirectChecked(false); }}>
-                      Reschedule Direct →
-                    </PrimaryButton>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-          <div className="mt-4 flex flex-wrap gap-2">
-            <GhostButton onClick={() => scanVerified.mutate()}>Scan verified centres</GhostButton>
-            <GhostButton onClick={() => setImportOpen((v) => !v)}>Import verified centres</GhostButton>
-          </div>
-          {importOpen ? (
-            <div className="mt-3">
-              <textarea className={inputCls} rows={5} value={importText}
-                placeholder="Paste the verified-centers response JSON here"
-                onChange={(e) => setImportText(e.target.value)} />
-              <div className="mt-2 flex gap-2">
-                <PrimaryButton type="button" disabled={!importText.trim() || importVerified.isPending}
-                  onClick={() => importVerified.mutate()}>Import verified centres</PrimaryButton>
-                <GhostButton onClick={() => setImportOpen(false)}>Cancel</GhostButton>
-              </div>
-            </div>
-          ) : null}
-          <div className="mt-4 rounded-xl border border-[var(--border)] p-3">
-            <p className="text-sm font-black text-[#0b2a5b]">Reveal candidate (credit process centre reveal)</p>
-            <p className="text-xs font-semibold text-[var(--dim)]">
-              {revealSetting.data?.revealCredentialId
-                ? `Configured: ${savedCreds.find((c) => c.id === revealSetting.data?.revealCredentialId)?.email ?? revealSetting.data.revealCredentialId}. Load Sessions / auto scan prefer it to reveal centres; no credit/card on either account.`
-                : "Load Sessions / auto scan auto-pick any saved candidate without credit to reveal real centres — login one once in Exam Booking if none is saved. Setting a reveal candidate here only makes it the preferred pick."}
-            </p>
-            <div className="mt-2 flex flex-wrap items-center gap-2">
-              <select className={inputCls} style={{ maxWidth: 360 }} value={revealPick ?? ""}
-                onChange={(e) => setRevealPick(Number(e.target.value))}>
-                <option value="">Select reveal candidate</option>
-                {savedCreds.filter((c) => c.id !== credentialId && c.status === "Active").map((c) => (
-                  <option key={c.id} value={c.id}>{c.name ? `${c.name} — ` : ""}{c.email}</option>
-                ))}
-              </select>
-              <label className="flex items-center gap-2 text-sm font-bold">
-                <input type="checkbox" className="h-5 w-5 accent-[#0B2A5B]"
-                  checked={revealSettingChecked}
-                  onChange={(e) => setRevealSettingChecked(e.target.checked)} />
-                Confirm reveal use
-              </label>
-              <PrimaryButton type="button"
-                disabled={!revealSettingChecked || revealPick === null || saveRevealSetting.isPending}
-                onClick={() => saveRevealSetting.mutate(revealPick)}>Save reveal candidate</PrimaryButton>
-              {revealSetting.data?.revealCredentialId ? (
-                <GhostButton onClick={() => saveRevealSetting.mutate(null)}>Clear</GhostButton>
-              ) : null}
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      {directFor ? (
-        <ListModal title="Reschedule Direct — confirm centre" onClose={() => setDirectFor(null)}>
-          <p className="text-sm font-semibold">
-            {directFor.centerName} · {directFor.date} · {directFor.time}
-            {directFor.centerAddress ? ` · ${directFor.centerAddress}` : ""} (#{directFor.sessionId}).
-            VEO reserves this exact session and shows a preview — 1 credit applies only when you confirm the preview. Seats can change; if full/gone, no credit is used.
-          </p>
-          <label className="mt-2 flex items-center gap-2 text-sm font-bold">
-            <input type="checkbox" className="h-5 w-5 accent-[#0B2A5B]"
-              checked={directChecked} onChange={(e) => setDirectChecked(e.target.checked)} />
-            I understand — reserve this centre for preview
-          </label>
-          <div className="mt-3 flex gap-2">
-            <PrimaryButton type="button" disabled={!directChecked || reserveForPreview.isPending}
-              onClick={() => reserveForPreview.mutate({
-                sessionId: directFor.sessionId, date: directFor.date,
-                city: directFor.centerCity ?? city,
-                centreName: directFor.centerName,
-                centreAddress: directFor.centerAddress,
-                seats: directFor.availableSeats, creditUnknown: false,
-              })}>
-              {reserveForPreview.isPending ? "Reserving…" : "Reserve — preview centre"}
-            </PrimaryButton>
-            <GhostButton onClick={() => setDirectFor(null)}>Not now</GhostButton>
-          </div>
-        </ListModal>
-      ) : null}
 
       {preview ? (
         <ListModal title="Preview — confirm credit" onClose={() => {}}>

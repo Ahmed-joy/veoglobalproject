@@ -1052,3 +1052,60 @@ Center cached serves re-check the verified DB the same way.
 Mock `/tmp/veo-reschedule-centre-recheck-test.ts` 47/47, regression
 `/tmp/veo-svp-reg-revert-test.ts` 13/13; typecheck/build clean,
 bundle `main-034nqejm.js`. Not pushed; no live calls made.
+
+## Verified section removed — centre in Sessions rows (2026-12-14 01:05 +06)
+
+User: the Verified Test Centers section was assistant-added; remove
+it, centre must show directly in Sessions. Removed from Exam Booking
+and Reschedule Booking: verified cards, date chips, Scan/Import
+buttons and reveal-candidate setting UI, Reschedule Direct card
+modal. Server verified-DB learning, internal multi-date auto reveal
+scan, import/reveal-candidate actions stay (no UI section).
+
+`mergeVerifiedCentresOntoSessions` now merges learned centres onto
+session rows in two passes: (1) exact numeric session id / learned
+placeholder token; (2) remaining same occupation/category + city +
+date learned rows mapped onto remaining unresolved session rows in
+order (time, centre name, session id), source
+`verified_database_date_city`, labelled "verified database" in the
+UI. Centre name/address/time/seats come from the learned row; extra
+session rows stay honest `credit_centre_unknown`. No learned row is
+used twice; already-resolved real-reveal rows keep their centre and
+consume their exact row. Load Sessions auto reveal now scans the
+selected date even when some centres are already learned for it, so
+remaining rows can learn centres. Note: pass-2 order mapping is a
+display mapping, not proof that placeholder row = that exact centre
+(zip `getSessionsList` itself only exact-matches and warns against
+date+city guessing); the safety gate is unchanged — selecting a
+session previews the centre, Reserve verifies Qiwa's booked centre
+against the session-row centre, mismatch stops before credit.
+Exam Booking credit flow now opens the same preview modal
+("Preview centre + credit" → Confirm reserves + applies credit);
+Reschedule keeps Reserve — preview centre → Confirm credit + slip.
+Rate-limit (429/422) notes unchanged and honest.
+
+Zip truth (why centre shows on the other server): zip reschedule
+sessions (`getSessionsList`) show a centre title only when
+`from_db` — i.e. the accumulated `exam_sessions` + `test_centers`
+DB on that server already learned that session (booking searches,
+single-session click reserve, Scan All / book-all-sessions save via
+`saveTestCenterAndSessionToDatabase`); otherwise the card says
+"Session N" and clicking reserves to reveal. `getVerifiedCenters`
+is a pure DB read (category/occupation + city, future, limit 60) —
+no Qiwa call. VEO lacks that accumulated DB (redeploys wipe SQLite
+until the Railway `/data` Volume is attached) and, on a credit
+account, Qiwa refuses payment-detail reveal, so centre can only
+come from learned rows or a zero-credit candidate reveal; Feni
+2026-12-17 had no learned row and auto reveal hit the 429 limit.
+Unblock data the operator can supply: verified-centers JSON for the
+occupation/city (Feni) from the other server, or its
+`exam_sessions` rows for that occupation/city/date; alternatively a
+saved Active zero-credit candidate in VEO + waiting out the rate
+limit. Mock `/tmp/veo-verified-merge-test.ts` 18/18 (exact, token,
+date+city order, extra unknown, no reuse, wrong date, mismatch
+gate, section gone, previews present); typecheck/build clean,
+bundle `main-6zj059zk.js`. Not pushed; no live calls made.
+
+
+## Reschedule Scan All (2026-12-14, staging, not pushed)
+Zip `reschedule/create.blade.php` shows **Scan All Sessions (Reveal All Centers)** after Load Sessions (`rescheduleBookAllSessions`: reserve all sessions first, parallel payment-detail centre reveal, learn DB, keep-one credit). VEO Reschedule Booking now has the same button after sessions load: `forceScanAll` bypasses only the 5-minute rerun/reveal guards; reveal runs on an auto-picked saved zero-credit candidate (credit account reveal is refused by Qiwa), probes released, caps/probe-block/rate-limit stops unchanged, centres merge into session rows (centre name/address/time/seats), preview mismatch gate before credit. No credit/card spent on scan.

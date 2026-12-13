@@ -4541,16 +4541,13 @@ async function paccoVerifiedDbSessions(
   return out;
 }
 
-// Verified Test Centers — 1-Click Direct Reschedule (user's live
-// Pacco screenshot 2026-12-13 22:24 +06): future learned sessions
-// (shared exam_sessions DB) with a proved centre + time for this
-// occupation/category + city, shown BEFORE the slip is taken. This
-// is the centre-before-slip path in credit state: Qiwa refuses the
-// payment-detail reveal while credit exists, but centres verified
-// earlier (booking search resolution, scanner, real booking, credit
-// outcome) are already learned here. Read-only; viewing spends no
-// credit and creates no reservation. Seats are as last learned and
-// may have changed — the UI confirmation says so.
+// Learned verified centres (shared exam_sessions DB) with a proved
+// centre + time for this occupation/category + city. User
+// 2026-12-14 01:05 +06 removed the separate Verified Test Centers
+// UI section: these rows now merge directly onto Sessions rows
+// (exact match first, then same date+city in order) so the centre
+// shows before Reserve/slip. Server learning/auto reveal stays.
+// Seats are as last learned and may have changed.
 function paccoDhakaToday(): string {
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Dhaka",
@@ -4830,7 +4827,7 @@ const rescheduleRevealScanLastRun = new Map<string, number>();
 // Verified-DB rows for one date, token-aware: the placeholder token
 // learned with the numeric session id is the exact bridge to
 // load-balancer session rows (which carry the placeholder). Same
-// occupation/category/city matching as Verified Test Centers.
+// occupation/category/city matching for learned verified centres.
 async function paccoVerifiedMergeRows(
   db: Db,
   args: {
@@ -4891,8 +4888,10 @@ async function paccoVerifiedMergeRows(
 // re-check the verified DB before serving. credit_centre_unknown
 // used to serve as a stable fresh end state, so a centre learned
 // later (auto reveal scan, booking search, import) stayed hidden
-// behind the cached unknown row. Exact session/token merge only;
-// merged rows are persisted back to the combo cache. Returns merge
+// behind the cached unknown row. Merge is exact session/token
+// first, then same occupation/category+city+date learned rows in
+// order onto remaining session rows; merged rows persist back to
+// the combo cache. Returns merge
 // + exact-date verified counts for the honest note.
 async function paccoMergeVerifiedIntoResult(
   db: Db,
@@ -4987,13 +4986,16 @@ async function paccoVerifiedMultiDateScan(
       availableDates,
       scannedDates: [],
       creditBlocked: false,
-      note: `Qiwa did not answer the available-dates list (${e instanceof Error ? e.message : "unknown error"}), so no dates were scanned. ${centers.length} previously verified centre(s) are listed for ${args.city}.`,
+      note: `Qiwa did not answer the available-dates list (${e instanceof Error ? e.message : "unknown error"}), so no dates were scanned. ${centers.length} previously verified centre(s) are learned for ${args.city} and show in session rows.`,
     };
   }
   const missing = availableDates.filter((d) => !coveredBefore.has(d));
-  // Selected booking date first, then nearest dates.
+  // Selected date first even when some centres are already learned
+  // for it — remaining session rows on that date may still be
+  // centre-unknown and need another learned centre. Then nearest
+  // missing dates. Per-date rerun/draft guards below still apply.
   const ordered = [
-    ...(args.date && missing.includes(args.date) ? [args.date] : []),
+    ...(args.date && availableDates.includes(args.date) ? [args.date] : []),
     ...missing.filter((d) => d !== args.date),
   ];
   const credits = await paccoReservationCredits(token, args.occupationId);
@@ -5100,7 +5102,7 @@ async function paccoVerifiedMultiDateScan(
   const coveredNow = new Set(centers.map((c) => c.date));
   const found = Math.max(0, centers.length - before.length);
   const parts: string[] = [
-    `Auto scan: ${availableDates.length} date(s) with sessions in ${args.city}, scanned ${scannedDates.length} date(s)${scannedDates.length ? ` (${scannedDates.join(", ")})` : ""}, found ${found} new verified centre(s), ${centers.length} verified centre(s) listed across ${coveredNow.size} date(s). No credit was used.`,
+    `Auto scan: ${availableDates.length} date(s) with sessions in ${args.city}, scanned ${scannedDates.length} date(s)${scannedDates.length ? ` (${scannedDates.join(", ")})` : ""}, found ${found} new verified centre(s), ${centers.length} verified centre(s) learned across ${coveredNow.size} date(s) for session rows. No credit was used.`,
   ];
   if (skipped.length > 0) {
     parts.push(
@@ -5115,11 +5117,11 @@ async function paccoVerifiedMultiDateScan(
   if (revealNote) parts.push(revealNote);
   if (creditBlocked && probeCred.id === cred.id) {
     parts.push(
-      "This account holds reservation credit, so Qiwa refuses the payment lookup that reveals centres — no probe was attempted on it and no credit spent. Login a candidate without credit once in Exam Booking and centre reveal will auto-pick that candidate on the next Load Sessions / Scan (a configured reveal candidate is preferred when set), or paste a verified-centers response with Import; learned/imported centres still show per date above.",
+      "This account holds reservation credit, so Qiwa refuses the payment lookup that reveals centres — no probe was attempted on it and no credit spent. Login a candidate without credit once in Exam Booking and centre reveal will auto-pick that candidate on the next Load Sessions (a configured reveal candidate is preferred when set); learned centres still show in session rows.",
     );
   } else if (stoppedReason) {
     parts.push(
-      `Scan stopped: ${stoppedReason}. Centres already learned are listed; the remaining dates populate on a later scan or booking search.`,
+      `Scan stopped: ${stoppedReason}. Centres already learned show in session rows; the remaining dates populate on a later scan or booking search.`,
     );
   } else if (missing.length === 0 && availableDates.length > 0) {
     parts.push("Every available date already has a verified centre.");
@@ -12708,6 +12710,11 @@ export const Actions = {
         .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
       languageCode: z.string().trim().min(1).max(20).optional(),
       countryId: z.number().int().nullable().optional(),
+      // Zip reschedule "Scan All Sessions (Reveal All Centers)":
+      // operator-forced reveal of every session centre for the date.
+      // Bypasses only the 5-minute rerun/reveal guards; probe caps,
+      // probe block, rate-limit stops and credit rules unchanged.
+      forceScanAll: z.boolean().optional(),
     }),
     response: z.object({
       loadBalancer: z.boolean(),
@@ -12794,7 +12801,7 @@ export const Actions = {
         (r) => !r.resolved && r.source !== "credit_centre_unknown",
       );
       let result: z.infer<typeof centerFinderResultShape>;
-      if (fresh && !missingDrafts && !hasUnresolved) {
+      if (fresh && !missingDrafts && !hasUnresolved && !args.forceScanAll) {
         result = await centerFinderToResult(db, user.id, cred, finderArgs, rows, {
           stale: false,
           fixSearchRan: false,
@@ -12805,6 +12812,7 @@ export const Actions = {
         const key = centerFinderKey(user.id, finderArgs);
         const lastRun = centerFinderLastRun.get(key) ?? 0;
         if (
+          !args.forceScanAll &&
           !missingDrafts &&
           rows.length > 0 &&
           Date.now() - lastRun < CENTER_FINDER_MIN_RERUN_MS
@@ -12841,8 +12849,8 @@ export const Actions = {
       // Cache recheck + credit auto reveal (2026-12-14). Whatever
       // path produced `result` (fresh cache, 5-minute guard cache,
       // resolver, error cache), unresolved / credit_centre_unknown
-      // rows first re-check the verified DB and exact-match centres
-      // merge onto the sessions. If still unresolved in credit
+      // rows first re-check the verified DB; learned centres merge
+      // onto the session rows (exact match, then date+city order). If still unresolved in credit
       // context, run ONE bounded multi-date auto reveal scan
       // (selected date first) on an auto-picked saved zero-credit
       // candidate (configured preferred, this credential excluded;
@@ -12889,9 +12897,9 @@ export const Actions = {
             args.date,
           ].join("|");
           const lastReveal = rescheduleRevealScanLastRun.get(guardKey) ?? 0;
-          if (Date.now() - lastReveal < CENTER_FINDER_MIN_RERUN_MS) {
+          if (!args.forceScanAll && Date.now() - lastReveal < CENTER_FINDER_MIN_RERUN_MS) {
             extraNotes.push(
-              "Auto centre reveal ran less than 5 minutes ago for this occupation/city/date — showing what it verified in the sessions and Verified Test Centers below; Load Sessions again after 5 minutes to reveal more. No credit was used.",
+              "Auto centre reveal ran less than 5 minutes ago for this occupation/city/date — showing what it verified in the session rows; Load Sessions again after 5 minutes to reveal more. No credit was used.",
             );
           } else {
             try {
@@ -12927,7 +12935,7 @@ export const Actions = {
                   ? ` (${pick.candidate.name})`
                   : "";
                 extraNotes.push(
-                  `Auto centre reveal ran on a saved candidate without credit${who} — probe reservations released, centres learned into the verified database, no credit or card used on either account. ${scan.note}`,
+                  `${args.forceScanAll ? "Scan All Sessions reveal ran" : "Auto centre reveal ran"} on a saved candidate without credit${who} — probe reservations released, centres learned into the verified database, no credit or card used on either account. ${scan.note}`,
                 );
                 mergeInfo = await paccoMergeVerifiedIntoResult(
                   db,
@@ -12954,7 +12962,7 @@ export const Actions = {
         mergeInfo.exactDateVerifiedCount > 0
       ) {
         extraNotes.push(
-          `${mergeInfo.exactDateVerifiedCount} verified centre(s) for ${args.date} in ${args.city} are in Verified Test Centers below — that exact session can be booked with Reschedule Direct even while this session row stays centre-unknown.`,
+          `${mergeInfo.exactDateVerifiedCount} verified centre(s) for ${args.date} in ${args.city} were merged into the session rows above in order; any remaining session row stays centre-unknown until another centre is learned. Select a session with a centre to preview it before credit is applied.`,
         );
       }
       if (extraNotes.length > 0) {
@@ -14373,7 +14381,7 @@ export const Actions = {
 
   paccoVerifiedCenters: defineAction({
     description:
-      "Verified Test Centers for 1-Click Direct Reschedule: future learned sessions (shared exam_sessions DB) with proved centre + time for this occupation/category + city, nearest date first. Read-only — viewing creates no reservation and spends no credit. Empty when nothing has resolved yet for this occupation/city; centres are never invented. Seats are as last learned and may have changed.",
+      "Internal learned verified centres: future sessions (shared exam_sessions DB) with proved centre + time for this occupation/category + city, nearest date first. The UI merges these directly into Sessions rows (no separate Verified Test Centers section). Read-only; centres are never invented. Seats are as last learned and may have changed.",
     request: z.object({
       token: z.string().min(1),
       credentialId: z.number().int().positive(),
@@ -14381,8 +14389,7 @@ export const Actions = {
       // Mirrors the user's live contract (network screenshot
       // 2026-12-13 22:26 +06): verified-centers?category_id=159&…
       // — category_id is the key; city narrows when given; date
-      // filters only when given (zip blade passes '' so cards show
-      // all future dates, predating the selected date).
+      // filters only when given.
       categoryId: z.number().int(),
       city: z.string().trim().min(1).max(100).optional(),
       date: z
@@ -14408,7 +14415,7 @@ export const Actions = {
 
   paccoVerifiedCentersScan: defineAction({
     description:
-      "Multi-date Verified Test Centers scan (auto + manual): reads ALL available dates for this occupation/category + city, then resolves each date with no verified card yet through the same resolver as booking (shared DB, scanner backfill, bounded probe+payment-detail reveal where Qiwa allows), learning every resolved centre into the shared verified DB so cards show per date. Sequential dates, ONE shared probe budget for the whole run, stop on credit-block/pending lock/auth/limit/probe block; probe reservations are released, never kept; no credit is ever spent. A credit-holding account is detected up front — Qiwa refuses the payment reveal while credit exists, so the scan auto-picks a saved Active zero-credit candidate (configured reveal candidate preferred, credit credential excluded) to run the reveal probes; if none is saved the note says to login a candidate without credit once in Exam Booking.",
+      "Internal multi-date verified-centre scan: reads ALL available dates for this occupation/category + city, then resolves the selected date and each date with no learned centre yet through the same resolver as booking (shared DB, scanner backfill, bounded probe+payment-detail reveal where Qiwa allows), learning every resolved centre into the shared verified DB so centres merge into session rows. Sequential dates, ONE shared probe budget for the whole run, stop on credit-block/pending lock/auth/limit/probe block; probe reservations are released, never kept; no credit is ever spent. A credit-holding account is detected up front — Qiwa refuses the payment reveal while credit exists, so the scan auto-picks a saved Active zero-credit candidate (configured reveal candidate preferred, credit credential excluded) to run the reveal probes; if none is saved the note says to login a candidate without credit once in Exam Booking.",
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
@@ -14417,8 +14424,8 @@ export const Actions = {
       city: z.string().trim().min(1).max(100),
       languageCode: z.string().trim().min(1).max(20).optional(),
       countryId: z.number().int().nullable().optional(),
-      // Selected booking date: scanned first when it has no
-      // verified card yet.
+      // Selected booking date: scanned first so remaining session
+      // rows on that date can learn centres.
       date: z
         .string()
         .trim()
@@ -14516,7 +14523,7 @@ export const Actions = {
 
   paccoVerifiedCentersImport: defineAction({
     description:
-      "Operator import of a verified-centers response (same shape as Pacco GET /verified-centers: {verified_sessions:[{numeric_session_id,test_center_name,address,city,date,time,category_id}]}) into the shared learned exam_sessions DB, marked source verified_import. Lets the operator resync Verified Test Centers after a redeploy wipes the DB, when the scanner sees only load-balancer placeholders and probe reveal is refused while credit exists. Each row validated (numeric id, real centre name, future date, category, city); junk rejected with reasons. No Qiwa call, no reservation, no credit spent.",
+      "Internal operator import of a verified-centers response (same shape as Pacco GET /verified-centers: {verified_sessions:[{numeric_session_id,test_center_name,address,city,date,time,category_id}]}) into the shared learned exam_sessions DB, marked source verified_import, for merging into session rows after a redeploy wipes the DB. Each row validated (numeric id, real centre name, future date, category, city); junk rejected with reasons. No Qiwa call, no reservation, no credit spent.",
     request: z.object({
       token: z.string().min(1),
       credentialId: z.number().int().positive(),
@@ -14551,8 +14558,8 @@ export const Actions = {
         rejected,
         note:
           imported > 0
-            ? `Imported ${imported} verified centre session(s)${rejected.length ? `, rejected ${rejected.length} row(s)` : ""}. ${centers.length} verified centre(s) now listed for ${args.city}.`
-            : `Nothing imported${rejected.length ? ` — ${rejected.length} row(s) rejected` : ""}. ${centers.length} verified centre(s) listed for ${args.city}.`,
+            ? `Imported ${imported} verified centre session(s)${rejected.length ? `, rejected ${rejected.length} row(s)` : ""}. ${centers.length} verified centre(s) now learned for ${args.city} session rows.`
+            : `Nothing imported${rejected.length ? ` — ${rejected.length} row(s) rejected` : ""}. ${centers.length} verified centre(s) learned for ${args.city} session rows.`,
       };
     },
   }),
@@ -14568,8 +14575,8 @@ export const Actions = {
   // resolver for this one date (DB, scanner, session detail,
   // bounded probe+payment reveal, probes RELEASED, never kept,
   // no card, no credit spent on either account). Centres learned
-  // go to the shared DB, so the credit account's sessions and
-  // Verified cards show real Qiwa centres afterwards. The reveal
+  // go to the shared DB, so the credit account's session rows show
+  // real Qiwa centres afterwards. The reveal
   // candidate's payment checkout stays pending ~8-10 minutes and
   // locks that category on their account — the UI says so.
   paccoRescheduleRevealCentres: defineAction({
@@ -14902,7 +14909,7 @@ export const Actions = {
           // Fall back to the booking's own numeric session id: the
           // detail shape does not always carry sessionObj.id, and
           // without a numeric id the learned row can never appear
-          // as a Verified Test Centers card.
+          // for merging into session rows.
           numericSessionId:
             paccIdStr(sessionObj.id) ??
             (booking.examSession && /^\d+$/.test(booking.examSession)
