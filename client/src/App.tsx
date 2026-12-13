@@ -2740,12 +2740,20 @@ function LaborListing({
         <>
           {credentials.length > 0 ? (
             <div className="mt-3 overflow-x-auto rounded-xl border border-[var(--border)]">
-              <table className="w-full min-w-[1080px] text-left text-sm">
+              <table className="w-full min-w-[940px] text-left text-sm">
+                <colgroup>
+                  <col className="w-[16%]" />
+                  <col className="w-[19%]" />
+                  <col className="w-[16%]" />
+                  <col className="w-[10%]" />
+                  <col className="w-[8%]" />
+                  <col className="w-[31%]" />
+                </colgroup>
                 <thead>
                   <tr className="border-b border-[var(--border)] text-[var(--dim)]">
                     {["Name", "Email", "Passport", "Last login", "Status", ""].map(
                       (h) => (
-                        <th key={h} className="px-3 py-2 font-extrabold">
+                        <th key={h} className="px-2.5 py-2 font-extrabold">
                           {h}
                         </th>
                       ),
@@ -2758,7 +2766,7 @@ function LaborListing({
                       key={c.id}
                       className="border-b border-[var(--border)] last:border-0"
                     >
-                      <td className="px-3 py-2">
+                      <td className="px-2.5 py-2">
                         <span className="flex items-center gap-2 font-extrabold text-[var(--text)]">
                           <CandidateAvatar
                             name={c.name || c.email}
@@ -2773,10 +2781,10 @@ function LaborListing({
                           {c.name || "—"}
                         </span>
                       </td>
-                      <td className="whitespace-nowrap px-3 py-2 font-semibold text-[var(--text)]">
+                      <td className="break-all px-2.5 py-2 font-semibold text-[var(--text)]">
                         {c.email}
                       </td>
-                      <td className="whitespace-nowrap px-3 py-2 font-semibold text-[var(--dim)]">
+                      <td className="whitespace-nowrap px-2.5 py-2 font-semibold text-[var(--dim)]">
                         <span className="flex items-center gap-2">
                           <CandidatePassportThumb
                             passportUrl={c.passportUrl}
@@ -2790,10 +2798,10 @@ function LaborListing({
                           {c.passportNo || "—"}
                         </span>
                       </td>
-                      <td className="px-3 py-2 font-semibold text-[var(--dim)]">
+                      <td className="px-2.5 py-2 font-semibold text-[var(--dim)]">
                         {c.lastLoginAt ? fmtDate(c.lastLoginAt) : "—"}
                       </td>
-                      <td className="px-3 py-2">
+                      <td className="px-2.5 py-2">
                         <span
                           className={
                             c.status === "Active"
@@ -2809,8 +2817,8 @@ function LaborListing({
                           </span>
                         ) : null}
                       </td>
-                      <td className="px-3 py-2 text-right">
-                        <div className="flex flex-nowrap items-center justify-end gap-1.5">
+                      <td className="px-2.5 py-2 text-right">
+                        <div className="flex flex-nowrap items-center justify-end gap-1 [&>button]:whitespace-nowrap [&>button]:px-2.5 [&>button]:text-[13px]">
                           <PrimaryButton
                             type="button"
                             disabled={c.status !== "Active" || busyId === c.id}
@@ -2870,7 +2878,7 @@ function LaborListing({
           ) : null}
           {manualAccounts.length > 0 ? (
             <div className="mt-3 overflow-x-auto rounded-xl border border-[var(--border)]">
-              <table className="w-full min-w-[880px] text-left text-sm">
+              <table className="w-full min-w-[820px] text-left text-sm">
                 <thead>
                   <tr className="border-b border-[var(--border)] text-[var(--dim)]">
                     {["Name", "Email", "Role", "Last login", "Status", ""].map(
@@ -8022,9 +8030,11 @@ function PanelShell({
         </header>
 
         <main
-          className={`mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 lg:px-8 ${
-            notices.length > 0 ? "pb-20" : "pb-10"
-          }`}
+          className={`mx-auto w-full px-4 py-6 sm:px-6 ${
+            view === "examBooking" || view === "myExamBooking"
+              ? "max-w-[1440px] lg:px-6"
+              : "max-w-6xl lg:px-8"
+          } ${notices.length > 0 ? "pb-20" : "pb-10"}`}
         >
           {children}
         </main>
@@ -9529,6 +9539,7 @@ function ExamBookingView({ token }: { token: string }) {
             step instead. */}
         {date !== "" &&
         !loadBalancer &&
+        !sessions.isError &&
         !centers.isPending &&
         (centers.isError ||
           (centers.isSuccess && centers.data.centers.length === 0)) ? (
@@ -9556,6 +9567,11 @@ function ExamBookingView({ token }: { token: string }) {
                 ? ` · ${resolvedSessions.filter((x) => x.resolved).length} resolved · ${resolvedSessions.filter((x) => !x.resolved).length} not resolved`
                 : ""}
             </h4>
+            {sessions.data?.diagnostic ? (
+              <p className="mt-2 text-xs font-semibold text-[var(--dim)]">
+                {sessions.data.diagnostic}
+              </p>
+            ) : null}
             {resolvePending ? (
               <p className="mt-2 text-sm font-semibold text-[var(--dim)]">
                 Resolving centre, time and seats from Qiwa…

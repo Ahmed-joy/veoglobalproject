@@ -494,3 +494,73 @@ open/keep/confirm). Typecheck/build clean, bundle
 `server/src/actions.ts`, `server/src/schema.ts`,
 `drizzle/0015_qiwa_credentials_image_urls.sql`, this doc. No new
 dependencies, blue-only/Nunito. Not pushed.
+
+## 2026-12-13 (later) — Water Tanks Cleaner / Feni "Invalid input" fix
+
+Live bug: Water Tanks Cleaner, Feni, 2026-12-15, Bengali showed
+"No test centers from Qiwa for this date", "Qiwa answered 62 items
+... but none named a test center", "Qiwa listed no test centers for
+Feni on 2026-12-15" and "Qiwa did not answer the sessions for this
+date ... Invalid input". Other occupations resolved fine.
+
+Root cause: the dated `exam_sessions` call in the full Pacco shape
+(`category_id+city+exam_date+methodology=in_person+country_id`)
+answered "Invalid input" for this category, while the bare shape
+(`category_id+city+exam_date`, the centres call's first attempt)
+answered placeholder sessions. `paccoBookingSessions` threw, so the
+client never learned `loadBalancer=true`, the probe resolver never
+ran, and both the centres and sessions red boxes showed. The "62
+items" detail also double-counted the same sessions across attempts
+and counted every `available_dates` item for every date.
+
+Fix (staging, mock only, not pushed):
+- `paccoFetchSessionsResilient`: full shape, then drop `methodology`,
+  then drop `country_id`, then bare; auth failures rethrow at once.
+  Used by `paccoBookingSessions` (new `diagnostic` field, shown in
+  the UI) and the resolver's dated call (diagnostic in the note).
+  Placeholders from the reduced shape flag load-balancer and probe
+  as before (cap/block/Not-resolved honesty unchanged).
+- Centres detail counts UNIQUE session ids + this date/city's
+  `available_dates` items only.
+- Client: centres red box suppressed when the sessions error already
+  shows; reduced-filters diagnostic displayed under Sessions.
+- Occupation/language audit (no static table exists — occupations
+  are live from Qiwa; zip has no occupation seed): nested
+  `category.id` now wins over flat `category_id` (Pacco catalog
+  order); languages read `exam_engine_codes` as well as
+  `prometric_codes`, preferring in-person entries; occupations fetch
+  syncs `occupation_languages` per category from the list payload
+  (Pacco `PaccCatalogService`); table fallback returns the Prometric
+  code first, never ISO `bn` when a code exists.
+
+Mock harness `/tmp/veo-watertank-test.ts` 18/18 (62-placeholder Feni
+fixture: full shape 422 Invalid input, bare shape resolves via probe
+cap 5 + payment detail, 57 stay Not resolved, diagnostic carried,
+auth rethrows, occupation/language audit assertions).
+Typecheck/build clean, bundle `main-7ggpx2pn.js`. Changed:
+`server/src/actions.ts`, `client/src/App.tsx`, this doc.
+
+Still to confirm live (user can open the list): Water Tanks
+Cleaner's occupation id, `category.id` vs flat `category_id`,
+`occupation_key`, and its category's `exam_engine_codes` /
+`prometric_codes` Bengali entry (code, methodology, non_targeted) —
+the authoritative list only exists on Qiwa
+(`GET /individual_labor_space/occupations` + `.../occupations/{id}`).
+
+## Exam Booking width (2026-12-13, staging)
+
+User: widen the Exam Booking box so candidate data needs no
+horizontal scroll. PanelShell main container is now
+`max-w-[1440px] lg:px-6` for the `examBooking` / `myExamBooking`
+views only (other views keep `max-w-6xl lg:px-8`); the SVP
+dashboard panel, stepper and My Bookings are fluid inside it.
+Saved-candidate table min-width 1080px -> 940px with a colgroup
+(Name 16 / Email 19 / Passport 16 / Last login 10 / Status 8 /
+Actions 31%), email wraps (`break-all`), serial buttons compact
+(px-2.5, 13px, nowrap); manual table 880px -> 820px.
+`overflow-x-auto` retained for truly narrow/mobile widths.
+Fit math (sidebar 280 + main padding 48 + section padding 40):
+table area 996px @1366 viewport, 1070px @1440 — both >= 940px,
+no scroll. Mock `/tmp/veo-width-test.ts` 18/18; typecheck/build
+clean, bundle `main-0z17xpyg.js`. Changed: `client/src/App.tsx`,
+this doc. Not pushed.

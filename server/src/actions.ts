@@ -1553,6 +1553,71 @@ async function paccoFetchSessions(
   return all.slice(0, maxSessions);
 }
 
+// Dated exam_sessions with filter-shape fallback. Live 2026-12-13
+// (Water Tanks Cleaner / Feni): the full Pacco shape
+// (category_id+city+exam_date+methodology+country_id) answered
+// "Invalid input", while the bare shape (category_id+city+exam_date,
+// the centres call's first attempt) answered placeholder sessions.
+// The sessions action threw, the client never learned this was a
+// load-balancer country, the probe resolver never ran, and the step
+// showed two red errors with no centres. One rejected filter must
+// not blank the flow when a reduced shape answers: try full, then
+// drop methodology, then drop country_id, then bare. Auth failures
+// rethrow immediately (a reduced shape cannot fix a dead token).
+// The diagnostic names the rejected shape and Qiwa's real message.
+async function paccoFetchSessionsResilient(
+  token: string,
+  params: Record<string, string | number>,
+  opts?: { maxPages?: number; maxSessions?: number; retryEmpty?: boolean },
+): Promise<{ sessions: PaccObj[]; diagnostic: string | null }> {
+  const shapes: { label: string; params: Record<string, string | number> }[] =
+    [{ label: "full filters", params }];
+  if ("methodology" in params) {
+    const p = { ...params };
+    delete p.methodology;
+    shapes.push({ label: "no methodology", params: p });
+  }
+  if ("country_id" in params) {
+    const p = { ...params };
+    delete p.country_id;
+    shapes.push({ label: "no country_id", params: p });
+  }
+  if ("methodology" in params && "country_id" in params) {
+    const p = { ...params };
+    delete p.methodology;
+    delete p.country_id;
+    shapes.push({ label: "bare category/city/date", params: p });
+  }
+  let firstError: string | null = null;
+  for (let i = 0; i < shapes.length; i++) {
+    const shape = shapes[i]!;
+    try {
+      const sessions = await paccoFetchSessions(token, shape.params, opts);
+      if (
+        sessions.length === 0 &&
+        opts?.retryEmpty &&
+        i < shapes.length - 1
+      ) {
+        if (!firstError)
+          firstError = "the full session filters returned no sessions";
+        continue;
+      }
+      return {
+        sessions,
+        diagnostic:
+          i === 0
+            ? null
+            : `Qiwa rejected ${firstError ?? "the full session filters"}; sessions loaded with reduced filters (${shape.label}). Centre/time/seats still come from the session data or probe resolution, never from the filters.`,
+      };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "Qiwa did not answer.";
+      if (/token is expired/i.test(msg) || i === shapes.length - 1) throw e;
+      if (!firstError) firstError = msg;
+    }
+  }
+  return { sessions: [], diagnostic: null };
+}
+
 // ---------- Prometric (non-targeted) booking flow, from the live site ----------
 // The live site branches on the country's `targeted` flag
 // (BookingAppointment: selectedCountry = country lookup by country_id).
@@ -5151,10 +5216,18 @@ async function centerFinderRunFixSearch(
       methodology: "in_person",
     };
     if (args.countryId != null) datedParams.country_id = args.countryId;
-    let list = await paccoFetchSessions(token, datedParams, {
+    // Filter-shape fallback: one occupation's category can reject
+    // methodology/country_id ("Invalid input", Water Tanks Cleaner /
+    // Feni live 2026-12-13) while the bare shape answers placeholders
+    // that probing then resolves. Without this the resolver threw
+    // before ever probing.
+    const dated = await paccoFetchSessionsResilient(token, datedParams, {
       maxPages: 2,
       maxSessions: 200,
+      retryEmpty: true,
     });
+    let list = dated.sessions;
+    const datedDiagnostic = dated.diagnostic;
 
     // 2. Pacco undated fallback, filtered by date in code.
     if (list.length === 0) {
@@ -5264,6 +5337,7 @@ async function centerFinderRunFixSearch(
     // one it falls through to a fresh POST and hits the pending
     // checkout lock (proven live 2026-12-13 16:07).
     const notes: string[] = [];
+    if (datedDiagnostic) notes.push(datedDiagnostic);
     let probeBlock: ProbeBlockInfo | null = null;
     const ownDrafts = args.keepProbeDrafts
       ? await paccoDraftRowsForCombo(db, userId, cred.id, args.date)
@@ -9877,6 +9951,7 @@ export const Actions = {
       );
       const now = new Date();
       const seen = new Set<string>();
+      const langSyncedCategories = new Set<number>();
       const out: { id: string; name: string; categoryId: number | null }[] =
         [];
       for (const occ of raw) {
@@ -9896,9 +9971,12 @@ export const Actions = {
         // with no usable flat category_id, which left every downstream
         // list (cities, languages, dates) disabled and empty — read
         // both shapes so one missing field cannot blank the flow.
+        // Nested category.id first (Pacco catalog sync order: the
+        // nested category is the same object that carries the exam
+        // engine codes; a stale flat category_id must not win).
         const categoryId =
-          paccNum(occ.category_id) ??
           paccNum(paccObj(occ.category)?.id) ??
+          paccNum(occ.category_id) ??
           null;
         const row = byPacc.get(key);
         if (row) {
@@ -9912,6 +9990,70 @@ export const Actions = {
             .values({ paccId: key, name, categoryId, updatedAt: now });
         }
         out.push({ id: key, name, categoryId });
+        // Sync this category's languages from the list payload
+        // (Pacco PaccCatalogService::fetchOccupationsAndSyncLanguages:
+        // category.exam_engine_codes, in_person + targeted, stored
+        // with prometric_code as the language id). Without this the
+        // occupation_languages table stayed empty and categories
+        // whose detail shape differs fell back to ISO defaults
+        // (bn/en) that probe/reserve cannot use. Best effort.
+        if (
+          categoryId !== null &&
+          !langSyncedCategories.has(categoryId)
+        ) {
+          const cat = paccObj(occ.category);
+          const rawCodes = [
+            ...paccArr(cat?.exam_engine_codes),
+            ...paccArr(cat?.prometric_codes),
+          ];
+          const langRows: {
+            categoryId: number;
+            prometricCode: string;
+            languageName: string;
+            languageCode: string;
+            isActive: number;
+            updatedAt: Date;
+          }[] = [];
+          const seenLang = new Set<string>();
+          for (const c of rawCodes) {
+            const o = paccObj(c);
+            if (!o) continue;
+            const methodology =
+              paccStr(o.methodology)?.toLowerCase() ?? null;
+            if (methodology !== null && methodology !== "in_person")
+              continue;
+            if (o.non_targeted === true) continue;
+            const code = paccStr(o.code);
+            const languageCode = paccStr(o.language_code)?.toLowerCase();
+            if (!code || !languageCode || seenLang.has(languageCode))
+              continue;
+            seenLang.add(languageCode);
+            langRows.push({
+              categoryId,
+              prometricCode: code,
+              languageName:
+                paccStr(o.english_name) ??
+                paccStr(o.arabic_name) ??
+                languageCode.toUpperCase(),
+              languageCode,
+              isActive: 1,
+              updatedAt: now,
+            });
+          }
+          if (langRows.length > 0) {
+            langSyncedCategories.add(categoryId);
+            try {
+              await db
+                .delete(schema.occupationLanguages)
+                .where(
+                  eq(schema.occupationLanguages.categoryId, categoryId),
+                );
+              await db.insert(schema.occupationLanguages).values(langRows);
+            } catch {
+              // Language sync must never blank the occupation list.
+            }
+          }
+        }
       }
       out.sort((a, b) =>
         a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
@@ -10037,8 +10179,20 @@ export const Actions = {
         string,
         { id: string | null; name: string; address: string | null; city: string | null }
       >();
-      let sessionsSeen = 0;
+      // Honest item count for the empty-result detail: UNIQUE
+      // session ids across the attempts below, plus available_dates
+      // items for THIS date/city only. The old sum double-counted
+      // the same sessions across shapes and counted every
+      // available_dates item for every date (live "62 items" for a
+      // date with far fewer placeholders, 2026-12-13).
+      const seenSessionIds = new Set<string>();
       let datesItemsSeen = 0;
+      const countSessions = (list: PaccObj[]): void => {
+        for (const s of list) {
+          const id = paccIdStr(s.id);
+          if (id) seenSessionIds.add(id);
+        }
+      };
       let lastError: string | null = null;
       const absorb = async (list: PaccObj[]): Promise<number> => {
         let added = 0;
@@ -10119,7 +10273,6 @@ export const Actions = {
             cred.token as string,
             params,
           );
-          datesItemsSeen = items.length;
           const forDate = items.filter((it) => {
             const tc = paccoTestCenterOf(it);
             const itemCity = tc
@@ -10128,6 +10281,7 @@ export const Actions = {
             if (itemCity !== null && itemCity !== args.city) return false;
             return paccoSessionDate(it) === args.date;
           });
+          datesItemsSeen = forDate.length;
           await absorb(forDate);
         } catch (e) {
           lastError = failText(e);
@@ -10140,7 +10294,7 @@ export const Actions = {
             city: args.city,
             exam_date: args.date,
           });
-          sessionsSeen += sessions.length;
+          countSessions(sessions);
           await absorb(sessions);
         } catch (e) {
           lastError = failText(e);
@@ -10152,7 +10306,7 @@ export const Actions = {
         // Dec 10 is the only live evidence of a center-bearing
         // response; the live site's shape returns placeholders for
         // Bangladesh, so this is the second attempt, never the first.
-        if (byKey.size === 0 && sessionsSeen > 0) {
+        if (byKey.size === 0 && seenSessionIds.size > 0) {
           try {
             const params: Record<string, string | number> = {
               category_id: args.categoryId,
@@ -10167,7 +10321,7 @@ export const Actions = {
               cred.token as string,
               params,
             );
-            sessionsSeen += sessions.length;
+            countSessions(sessions);
             await absorb(sessions);
           } catch (e) {
             lastError = failText(e);
@@ -10181,7 +10335,7 @@ export const Actions = {
             category_id: args.categoryId,
             city: args.city,
           });
-          sessionsSeen += sessions.length;
+          countSessions(sessions);
           await absorb(sessions);
         } catch (e) {
           return {
@@ -10202,7 +10356,7 @@ export const Actions = {
         // step, which is what the client shows next).
         if (
           lastError !== null &&
-          sessionsSeen === 0 &&
+          seenSessionIds.size === 0 &&
           datesItemsSeen === 0
         ) {
           return { centers: [], error: lastError, detail: null };
@@ -10210,9 +10364,10 @@ export const Actions = {
         const where = args.date
           ? `for ${args.date} in ${args.city}`
           : `for ${args.city}`;
+        const itemsSeen = seenSessionIds.size + datesItemsSeen;
         const detail =
-          sessionsSeen > 0 || datesItemsSeen > 0
-            ? `Qiwa answered ${sessionsSeen + datesItemsSeen} item${sessionsSeen + datesItemsSeen === 1 ? "" : "s"} ${where} but none named a test center.`
+          itemsSeen > 0
+            ? `Qiwa answered ${itemsSeen} item${itemsSeen === 1 ? "" : "s"} ${where} but none named a test center.`
             : `Qiwa listed no sessions ${where}, so no test center could be read from them.`;
         return { centers: [], error: null, detail };
       }
@@ -10343,6 +10498,9 @@ export const Actions = {
       // resolves them through paccoBookingResolveSessions before
       // showing selectable centre/session cards.
       loadBalancer: z.boolean(),
+      // Set when Qiwa rejected the full session filters and a
+      // reduced shape answered instead (sanitized, names the shape).
+      diagnostic: z.string().nullable(),
       sessions: z.array(
         z.object({
           id: z.string(),
@@ -10501,6 +10659,7 @@ export const Actions = {
                 flow: "prometric" as const,
                 examId,
                 loadBalancer: false,
+                diagnostic: null,
                 sessions: sortSessions(out),
               };
             }
@@ -10524,10 +10683,21 @@ export const Actions = {
       if (args.countryId != null) {
         sessionsParams.country_id = args.countryId;
       }
-      const sessions = await paccoFetchSessions(token, sessionsParams, {
-        maxPages: 2,
-        maxSessions: 200,
-      });
+      // Filter-shape fallback (Water Tanks Cleaner / Feni live
+      // 2026-12-13): the full shape can answer "Invalid input" for
+      // one category while the bare shape answers placeholders.
+      // Throwing here hid the load-balancer flag from the client, so
+      // the probe resolver never ran and no centre ever showed.
+      const fetched = await paccoFetchSessionsResilient(
+        token,
+        sessionsParams,
+        {
+          maxPages: 2,
+          maxSessions: 200,
+          retryEmpty: loadBalancer || targeted === true,
+        },
+      );
+      const sessions = fetched.sessions;
       const out: PaccoSessionOut[] = [];
       for (const s of sessions) {
         const id = paccIdStr(s.id);
@@ -10559,6 +10729,7 @@ export const Actions = {
         flow: "targeted" as const,
         examId: null,
         loadBalancer,
+        diagnostic: fetched.diagnostic,
         sessions: sortSessions(out),
       };
     },
@@ -10911,9 +11082,21 @@ export const Actions = {
               languageCode: string;
               name: string;
               nonTargeted: boolean;
+              methodology: string | null;
             };
             const codes: LangCode[] = [];
-            for (const c of paccArr(cat?.prometric_codes)) {
+            // Both code lists: the live site reads prometric_codes,
+            // Pacco's catalog sync reads exam_engine_codes (filtered
+            // to methodology in_person + targeted). A category that
+            // carries only exam_engine_codes left VEO with the ISO
+            // defaults (bn/en/...) — and "bn" is never a valid
+            // language_code for probe/reserve. Read both, prefer
+            // in-person entries.
+            const seenCode = new Set<string>();
+            for (const c of [
+              ...paccArr(cat?.prometric_codes),
+              ...paccArr(cat?.exam_engine_codes),
+            ]) {
               const o = paccObj(c);
               if (!o) continue;
               const code = paccStr(o.code);
@@ -10922,15 +11105,21 @@ export const Actions = {
                 paccStr(o.english_name) ??
                 paccStr(o.arabic_name) ??
                 languageCode;
-              if (!code || !name) continue;
+              if (!code || !name || seenCode.has(code)) continue;
+              seenCode.add(code);
               codes.push({
                 code,
                 languageCode: languageCode ?? code,
                 name,
                 nonTargeted: o.non_targeted === true,
+                methodology: paccStr(o.methodology)?.toLowerCase() ?? null,
               });
             }
-            if (codes.length > 0) {
+            const inPerson = codes.filter(
+              (c) => c.methodology === null || c.methodology === "in_person",
+            );
+            const pool0 = inPerson.length > 0 ? inPerson : codes;
+            if (pool0.length > 0) {
               let targeted: boolean | null = null;
               if (
                 args.countryId !== null &&
@@ -10942,12 +11131,12 @@ export const Actions = {
                 );
                 targeted = country?.targeted ?? null;
               }
-              let picked = codes;
+              let picked = pool0;
               if (targeted === true)
-                picked = codes.filter((c) => !c.nonTargeted);
+                picked = pool0.filter((c) => !c.nonTargeted);
               else if (targeted === false)
-                picked = codes.filter((c) => c.nonTargeted);
-              if (picked.length === 0) picked = codes;
+                picked = pool0.filter((c) => c.nonTargeted);
+              if (picked.length === 0) picked = pool0;
               // One option per language; when the targeted flag is
               // unknown, prefer the targeted variant first.
               const byLang = new Map<string, { code: string; name: string }>();
@@ -10985,7 +11174,7 @@ export const Actions = {
         return {
           languages: rows
             .map((r) => ({
-              code: r.languageCode ?? r.prometricCode ?? "",
+              code: r.prometricCode ?? r.languageCode ?? "",
               name: r.languageName ?? "",
             }))
             .filter((l) => l.code && l.name),
