@@ -219,6 +219,7 @@ export const AGENT_MENU_KEYS = [
   "tutorial",
   "registration",
   "examBooking",
+  "rescheduleBooking",
   "logs",
   "works",
   "bills",
@@ -242,10 +243,15 @@ async function getAgentMenus(db: Db): Promise<string[]> {
     if (Array.isArray(parsed)) {
       // Drop keys for menus that no longer exist (e.g. the old
       // Takamol Entry menu, moved inside Exam Booking 2026-12-13).
-      return parsed.filter(
+      const keys = parsed.filter(
         (k): k is string =>
           typeof k === "string" && AGENT_MENU_KEYS.includes(k),
       );
+      // Reschedule Booking (separate page, 2026-12-13) follows Exam
+      // Booking visibility for menus saved before it existed.
+      if (keys.includes("examBooking") && !keys.includes("rescheduleBooking"))
+        keys.push("rescheduleBooking");
+      return keys;
     }
   } catch {
     /* fall through to default */

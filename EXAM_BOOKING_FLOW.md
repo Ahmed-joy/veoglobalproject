@@ -988,3 +988,27 @@ per combo, verified/reveal only in credit context.
 ## Credit-reschedule process (zip-traced 2026-12-13 23:13 +06)
 
 Two processes: (1) booking without credit; (2) cancelled booking → reservation credit → second slip via credit reschedule. Zip centre-with-credit truth: `rescheduleBookSingleSession/BookAllSessions` reveal order is verified `exam_sessions` DB by numeric session id FIRST, else `fetchTestCenterViaPayment` (POST /payments {payment:{payment_method:card, payable_type:Reservation, payable_id}} → GET payment detail) on the SAME credit credential, else "Test Center Unknown" preview → keep-one `reservation_credits/use`. No master/reveal credential in reschedule (master refresh cron only); scanner names nothing on load-balancer placeholders and has no cron. On his other server centre shows because the verified DB is accumulated from prior real bookings/reveals — the DB is the bridge between the two processes. Live Qiwa now refuses payment creation while credit exists, so VEO adds an operator-configured reveal candidate: saved candidate without credit, confirmed once (`paccoRevealCandidate`, settings key `reveal_candidate:{userId}`, id only), auto-used by the multi-date auto-scan in credit context (zero-credit checked, probe-block checked, probes released, centres learned to shared verified DB, no credit/card on either account). State machine in one Exam Booking place: credit check → Load Sessions all dates → centre cards (verified DB + zip reveal order) → preview → keep-one credit once → slip. Honest Not resolved + exact reason when no path reveals.
+
+## Separate Reschedule Booking page (2026-12-13 23:18 +06)
+
+User: still same problem in one place — separate reschedule option like
+the zip. New sidebar option **Reschedule Booking** (agent, SVP Work,
+menu key `rescheduleBooking`, follows Exam Booking visibility for
+previously saved agent menus; admin: **My Reschedule Booking** in My
+Agent Work). Own page/view (`RescheduleBookingView`) with fully
+isolated state mirroring zip `reschedule/create.blade.php`: candidate
+picker (saved Active Qiwa candidates) → occupation → check-credit
+banner (Credits Available / No reservation credit honest) → city →
+available date → exam language → **Load Sessions** → sessions with
+centre + Verified Test Centers 1-Click Direct cards (date chips,
+scan/import, reveal-candidate setting, auto scan) → Reschedule
+Direct / session Reserve → preview popup (centre verified) →
+Confirm applies 1 credit once (keep-one) → slip download; preview
+Cancel releases the draft, no credit. Server actions reused
+(paccoRescheduleCredits, paccoBookingResolveSessions,
+paccoVerifiedCenters/Scan/Import, paccoRevealCandidate,
+paccoBookingReserve, paccoRescheduleApplyCredit,
+paccoBookingTicket, paccoBookingCancel). Exam Booking page kept as
+is (booking without credit + My Bookings) with a link button to
+Reschedule Booking. Mock `/tmp/veo-reschedule-page-test.ts` 18/18;
+typecheck/build clean. Not pushed at build time.
