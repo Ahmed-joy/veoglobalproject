@@ -17,6 +17,10 @@ import { and, desc, eq, isNull, or, sql } from "drizzle-orm";
 import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import * as schema from "./schema";
 import { runOcrImage } from "./passport-ocr";
+import {
+  learnVerifiedSessions,
+  parseVerifiedCentersImport,
+} from "./verified-import";
 
 type Db = BunSQLiteDatabase<typeof schema>;
 
@@ -4423,6 +4427,227 @@ async function paccoSingleCenterCity(
   };
 }
 
+// Multi-date Verified scan (user 2026-12-13 22:38 +06: not just
+// the seeded dates — whichever date has a session, its centre
+// shows for that date, like the booking system resolves per
+// date). Reads ALL available dates for occupation+city, then
+// resolves each date that has no verified card yet through the
+// same resolver as booking (DB → scanner → bounded probe+payment
+// reveal where Qiwa allows), learning every resolved centre into
+// the shared verified DB. Safety unchanged: sequential dates, ONE
+// shared probe budget for the whole run (never multiplied per
+// date), stop on credit-block / pending lock / auth / limit /
+// probe block, never spend credit, probe reservations released
+// (not kept as drafts here). A credit-holding account is detected
+// up front: Qiwa refuses the payment reveal while credit exists,
+// so no probe is even attempted — DB/scanner learning still runs
+// and the note says centres populate from booking searches on
+// accounts without credit, or Import.
+const VERIFIED_SCAN_MAX_DATES = 12;
+
+async function paccoVerifiedAvailableDates(
+  token: string,
+  args: { categoryId: number; city: string; countryId?: number | null },
+): Promise<string[]> {
+  const today = paccoDhakaToday();
+  const params: Record<string, string | number> = {
+    category_id: args.categoryId,
+    start_at_date_from: today,
+    available_seats: "greater_than::0",
+    status: "scheduled",
+  };
+  if (args.countryId !== null && args.countryId !== undefined) {
+    params.country_id = args.countryId;
+  }
+  const dates = new Set<string>();
+  try {
+    const items = await paccoFetchAvailableDates(token, params);
+    for (const item of items) {
+      const tc = paccoTestCenterOf(item);
+      const itemCity = tc
+        ? (paccStr(tc.city) ?? paccStr(tc.test_center_city))
+        : null;
+      if (
+        itemCity !== null &&
+        itemCity.trim().toLowerCase() !== args.city.trim().toLowerCase()
+      )
+        continue;
+      const d =
+        paccStr(item.start_date_in_tc_time_zone) ??
+        paccStr(item.start_at_in_tc_time_zone) ??
+        paccoSessionDate(item);
+      if (d) dates.add(d.slice(0, 10));
+    }
+  } catch {
+    // Fall through to the sessions-derived list below.
+  }
+  if (dates.size === 0) {
+    const sessions = await paccoFetchSessions(token, {
+      category_id: args.categoryId,
+      city: args.city,
+    });
+    for (const s of sessions) {
+      const d = paccoSessionDate(s);
+      if (d) dates.add(d);
+    }
+  }
+  return [...dates].filter((d) => d >= today).sort();
+}
+
+async function paccoVerifiedMultiDateScan(
+  db: Db,
+  userId: number,
+  cred: QiwaCredentialRow,
+  args: {
+    credentialId: number;
+    occupationId: string;
+    categoryId: number;
+    city: string;
+    countryId?: number | null;
+    languageCode?: string | null;
+    date?: string;
+  },
+): Promise<{
+  availableDates: string[];
+  scannedDates: string[];
+  creditBlocked: boolean;
+  note: string;
+}> {
+  const token = cred.token as string;
+  const before = await paccoVerifiedCentreRows(db, args);
+  const coveredBefore = new Set(before.map((c) => c.date));
+  let availableDates: string[] = [];
+  try {
+    availableDates = await paccoVerifiedAvailableDates(token, args);
+  } catch (e) {
+    const centers = await paccoVerifiedCentreRows(db, args);
+    return {
+      availableDates,
+      scannedDates: [],
+      creditBlocked: false,
+      note: `Qiwa did not answer the available-dates list (${e instanceof Error ? e.message : "unknown error"}), so no dates were scanned. ${centers.length} previously verified centre(s) are listed for ${args.city}.`,
+    };
+  }
+  const missing = availableDates.filter((d) => !coveredBefore.has(d));
+  // Selected booking date first, then nearest dates.
+  const ordered = [
+    ...(args.date && missing.includes(args.date) ? [args.date] : []),
+    ...missing.filter((d) => d !== args.date),
+  ];
+  const credits = await paccoReservationCredits(token, args.occupationId);
+  const creditBlocked = (credits.credits ?? 0) > 0;
+  const probeBudget = {
+    remaining: creditBlocked ? 0 : PROBE_RESERVATION_MAX_PER_RUN,
+  };
+  const scannedDates: string[] = [];
+  const skipped: string[] = [];
+  let stoppedReason: string | null = null;
+  for (const date of ordered.slice(0, VERIFIED_SCAN_MAX_DATES)) {
+    const finderArgs: CenterFinderArgs = {
+      credentialId: args.credentialId,
+      categoryId: args.categoryId,
+      occupationId: args.occupationId,
+      city: args.city,
+      date,
+      countryId: args.countryId ?? null,
+      languageCode: args.languageCode ?? "en",
+      keepProbeDrafts: false,
+      probeBudget,
+    };
+    const lastRun =
+      centerFinderLastRun.get(centerFinderKey(userId, finderArgs)) ?? 0;
+    if (Date.now() - lastRun < CENTER_FINDER_MIN_RERUN_MS) {
+      skipped.push(date);
+      continue;
+    }
+    // Never probe a date where the operator already holds a kept
+    // draft — the pre-probe guard would engage the probe block on
+    // their own booking. That date resolves via the draft/booking.
+    const drafts = await paccoDraftRowsForCombo(
+      db,
+      userId,
+      cred.id,
+      date,
+    );
+    if (drafts.length > 0) {
+      skipped.push(date);
+      continue;
+    }
+    let result: z.infer<typeof centerFinderResultShape>;
+    try {
+      result = await centerFinderRunFixSearch(db, userId, cred, finderArgs);
+    } catch (e) {
+      stoppedReason =
+        e instanceof Error ? e.message : "Session resolution failed.";
+      break;
+    }
+    scannedDates.push(date);
+    const note = result.note ?? "";
+    if (
+      result.sessions.some((s) => s.source === "credit_centre_unknown") ||
+      note.includes("holds reservation credit")
+    ) {
+      stoppedReason =
+        "Qiwa refused the centre reveal because this account holds reservation credit";
+      break;
+    }
+    if (result.probeBlock) {
+      stoppedReason =
+        "probing is blocked for this account until the held reservation is cleaned up";
+      break;
+    }
+    if (
+      note.includes("pending") &&
+      (note.includes("checkout") || note.includes("locks this category"))
+    ) {
+      stoppedReason =
+        "a pending Qiwa checkout locks this category for about 8-10 minutes";
+      break;
+    }
+    if (/HTTP 40[13]\b/.test(note)) {
+      stoppedReason = "Qiwa rejected the credential (reboot it for a fresh code)";
+      break;
+    }
+    if (note.includes("exam code") || note.includes("probe limit")) {
+      stoppedReason = "Qiwa's probe/exam-code limit for this run was reached";
+      break;
+    }
+  }
+  const centers = await paccoVerifiedCentreRows(db, args);
+  const coveredNow = new Set(centers.map((c) => c.date));
+  const found = Math.max(0, centers.length - before.length);
+  const parts: string[] = [
+    `Auto scan: ${availableDates.length} date(s) with sessions in ${args.city}, scanned ${scannedDates.length} date(s)${scannedDates.length ? ` (${scannedDates.join(", ")})` : ""}, found ${found} new verified centre(s), ${centers.length} verified centre(s) listed across ${coveredNow.size} date(s). No credit was used.`,
+  ];
+  if (skipped.length > 0) {
+    parts.push(
+      `Skipped ${skipped.join(", ")} (resolved less than 5 minutes ago or a kept draft already holds that date).`,
+    );
+  }
+  if (ordered.length > VERIFIED_SCAN_MAX_DATES) {
+    parts.push(
+      `${ordered.length - VERIFIED_SCAN_MAX_DATES} more date(s) will populate on the next scan or booking search (bounded scan).`,
+    );
+  }
+  if (creditBlocked) {
+    parts.push(
+      "This account holds reservation credit, so Qiwa refuses the payment lookup that reveals centres — no probe was attempted and no credit spent. Centres for the remaining dates populate from booking searches on accounts without credit, or paste a verified-centers response with Import below; seeded/imported centres still show per date above.",
+    );
+  } else if (stoppedReason) {
+    parts.push(
+      `Scan stopped: ${stoppedReason}. Centres already learned are listed; the remaining dates populate on a later scan or booking search.`,
+    );
+  } else if (missing.length === 0 && availableDates.length > 0) {
+    parts.push("Every available date already has a verified centre.");
+  }
+  return {
+    availableDates,
+    scannedDates,
+    creditBlocked: creditBlocked || Boolean(stoppedReason?.includes("reservation credit")),
+    note: parts.join(" "),
+  };
+}
+
 type PaccoReservationsList = {
   status: number;
   items: PaccObj[];
@@ -5427,6 +5652,10 @@ type CenterFinderArgs = {
   // Exam Booking keeps probe reservations as adoptable drafts
   // (Pacco reveal semantics); Find Exam Center releases them.
   keepProbeDrafts?: boolean;
+  // Multi-date Verified scan shares ONE probe budget across every
+  // date in the run, so scanning many dates can never multiply the
+  // per-run probe cap (5 total, sequential).
+  probeBudget?: { remaining: number };
 };
 
 function centerFinderKey(userId: number, args: CenterFinderArgs): string {
@@ -5860,10 +6089,13 @@ async function centerFinderRunFixSearch(
         // (Find Exam Center). Sequential reserve->payment->reserve
         // hit Qiwa's pending-transaction 422 live on 2026-12-13.
         const placeholderById = new Map(mapped.map((m) => [m.id, m]));
-        const targets = rows
-          .filter(needsProbe)
-          .slice(0, PROBE_RESERVATION_MAX_PER_RUN);
+        const probeCap = Math.min(
+          PROBE_RESERVATION_MAX_PER_RUN,
+          Math.max(0, args.probeBudget?.remaining ?? PROBE_RESERVATION_MAX_PER_RUN),
+        );
+        const targets = rows.filter(needsProbe).slice(0, probeCap);
         const probesUsed = targets.length;
+        if (args.probeBudget) args.probeBudget.remaining -= probesUsed;
         const states: { row: CenterFinderRow; state: ProbeState }[] = [];
         let stopNote: string | null = null;
         let examCodeStop = false;
@@ -6025,12 +6257,13 @@ async function centerFinderRunFixSearch(
         if (stopNote) notes.push(stopNote);
         if (
           rows.some((r) => !r.resolved) &&
-          probesUsed >= PROBE_RESERVATION_MAX_PER_RUN &&
+          probeCap > 0 &&
+          probesUsed >= probeCap &&
           targets.length < rows.filter((r) => !r.resolved).length &&
           !notes.some((n) => n.includes("probe limit"))
         ) {
           notes.push(
-            `Fix Search used its ${PROBE_RESERVATION_MAX_PER_RUN}-probe limit for this run — remaining sessions stay Not resolved and may resolve on a later run. Diagnostics: ${scannerDiagnostic}; ${safetyListDiagnostic}.`,
+            `Fix Search used its ${probeCap}-probe limit for this run — remaining sessions stay Not resolved and may resolve on a later run. Diagnostics: ${scannerDiagnostic}; ${safetyListDiagnostic}.`,
           );
         }
       }
@@ -12877,18 +13110,29 @@ export const Actions = {
 
   paccoVerifiedCentersScan: defineAction({
     description:
-      "Operator-confirmed bounded scanner backfill (Pacco SessionScannerController::scanByCity, max 10 pages of 100, named sessions only) to populate Verified Test Centers for this occupation/category + city, then returns the verified list. Read-only against Qiwa: no reservation, no payment, no credit spent. Caps unchanged from the resolver scanner.",
+      "Multi-date Verified Test Centers scan (auto + manual): reads ALL available dates for this occupation/category + city, then resolves each date with no verified card yet through the same resolver as booking (shared DB, scanner backfill, bounded probe+payment-detail reveal where Qiwa allows), learning every resolved centre into the shared verified DB so cards show per date. Sequential dates, ONE shared probe budget for the whole run, stop on credit-block/pending lock/auth/limit/probe block; probe reservations are released, never kept; no credit is ever spent. A credit-holding account is detected up front — Qiwa refuses the payment reveal while credit exists, so no probe is attempted and the note says so honestly.",
     request: z.object({
-      token: z.string().min(1),
+      token: tokenArg,
       credentialId: z.number().int().positive(),
       occupationId: z.string().trim().min(1).max(50),
       categoryId: z.number().int(),
       city: z.string().trim().min(1).max(100),
       languageCode: z.string().trim().min(1).max(20).optional(),
+      countryId: z.number().int().nullable().optional(),
+      // Selected booking date: scanned first when it has no
+      // verified card yet.
+      date: z
+        .string()
+        .trim()
+        .regex(/^\d{4}-\d{2}-\d{2}$/)
+        .optional(),
     }),
     response: z.object({
       centers: z.array(paccoVerifiedCentreShape),
       singleCenterCity: paccoSingleCenterCityShape,
+      availableDates: z.array(z.string()),
+      scannedDates: z.array(z.string()),
+      creditBlocked: z.boolean(),
       note: z.string(),
     }),
     async handler(ctx, args) {
@@ -12899,26 +13143,57 @@ export const Actions = {
         args.credentialId,
       );
       const db = ctx.db<typeof schema>();
-      const scan = await paccoScanCitySessions(
-        db,
-        cred.token as string,
-        {
-          credentialId: args.credentialId,
-          categoryId: args.categoryId,
-          occupationId: args.occupationId,
-          city: args.city,
-          date: paccoDhakaToday(),
-          languageCode: args.languageCode ?? null,
-        },
+      const scan = await paccoVerifiedMultiDateScan(db, user.id, cred, args);
+      return {
+        centers: await paccoVerifiedCentreRows(db, args),
+        singleCenterCity: await paccoSingleCenterCity(db, args.city),
+        availableDates: scan.availableDates,
+        scannedDates: scan.scannedDates,
+        creditBlocked: scan.creditBlocked,
+        note: scan.note,
+      };
+    },
+  }),
+
+  paccoVerifiedCentersImport: defineAction({
+    description:
+      "Operator import of a verified-centers response (same shape as Pacco GET /verified-centers: {verified_sessions:[{numeric_session_id,test_center_name,address,city,date,time,category_id}]}) into the shared learned exam_sessions DB, marked source verified_import. Lets the operator resync Verified Test Centers after a redeploy wipes the DB, when the scanner sees only load-balancer placeholders and probe reveal is refused while credit exists. Each row validated (numeric id, real centre name, future date, category, city); junk rejected with reasons. No Qiwa call, no reservation, no credit spent.",
+    request: z.object({
+      token: z.string().min(1),
+      credentialId: z.number().int().positive(),
+      occupationId: z.string().trim().min(1).max(50),
+      categoryId: z.number().int(),
+      city: z.string().trim().min(1).max(100),
+      jsonText: z.string().min(2).max(200_000),
+    }),
+    response: z.object({
+      centers: z.array(paccoVerifiedCentreShape),
+      singleCenterCity: paccoSingleCenterCityShape,
+      imported: z.number(),
+      rejected: z.array(
+        z.object({ index: z.number(), reason: z.string() }),
+      ),
+      note: z.string(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      await paccoBookingCredential(ctx, user.id, args.credentialId);
+      const db = ctx.db<typeof schema>();
+      const { rows, rejected } = parseVerifiedCentersImport(
+        args.jsonText,
+        paccoDhakaToday(),
       );
+      const imported = learnVerifiedSessions(db, rows);
       const centers = await paccoVerifiedCentreRows(db, args);
       return {
         centers,
         singleCenterCity: await paccoSingleCenterCity(db, args.city),
+        imported,
+        rejected,
         note:
-          scan.status >= 200 && scan.status < 300
-            ? `Scan complete: ${scan.pages} page(s), ${scan.found} session(s) seen, ${scan.named} named a centre, ${scan.learned} learned. ${centers.length} verified centre(s) now listed for ${args.city}.`
-            : `Qiwa answered HTTP ${scan.status} to the scan, so no new centres were learned. ${centers.length} previously verified centre(s) are listed.`,
+          imported > 0
+            ? `Imported ${imported} verified centre session(s)${rejected.length ? `, rejected ${rejected.length} row(s)` : ""}. ${centers.length} verified centre(s) now listed for ${args.city}.`
+            : `Nothing imported${rejected.length ? ` — ${rejected.length} row(s) rejected` : ""}. ${centers.length} verified centre(s) listed for ${args.city}.`,
       };
     },
   }),

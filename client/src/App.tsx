@@ -78,6 +78,10 @@ import {
   searchBookings,
   sortBookings,
   verifiedCentreCards,
+  verifiedAutoScanNeeded,
+  verifiedDateChips,
+  verifiedMissingDates,
+  filterVerifiedCardsByDate,
   VERIFIED_CENTRES_EMPTY,
   type BookingFilter,
   type VerifiedCentreCard,
@@ -8402,6 +8406,19 @@ function ExamBookingView({ token }: { token: string }) {
   } | null>(null);
   const [scanConfirm, setScanConfirm] = useState(false);
   const [verifiedNote, setVerifiedNote] = useState<string | null>(null);
+  // Auto scan runs once per occupation/city/credential combo when
+  // the verified list loads empty/stale (no button click needed).
+  const autoScannedRef = useRef<Set<string>>(new Set());
+  const [autoScanning, setAutoScanning] = useState(false);
+  // Date-chip filter for Verified cards: null = all upcoming dates
+  // (nearest first, zip order); a date shows only that date's cards.
+  const [verifiedDateFilter, setVerifiedDateFilter] = useState<
+    string | null
+  >(null);
+  // Operator import: paste a verified-centers response to resync
+  // after a redeploy wipes the learned DB.
+  const [importOpen, setImportOpen] = useState(false);
+  const [importText, setImportText] = useState("");
   // My Bookings organizing (2026-12-13): Active default so drafts and
   // cancelled history don't bury the booking that needs action.
   const [bookingFilter, setBookingFilter] =
@@ -8777,18 +8794,38 @@ function ExamBookingView({ token }: { token: string }) {
       categoryId !== null &&
       city !== "",
   });
+  const dhakaToday = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Dhaka",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
   const verifiedCards = verifiedCentreCards(
     verifiedCenters.data?.centers ?? [],
-    {
-      today: new Intl.DateTimeFormat("en-CA", {
-        timeZone: "Asia/Dhaka",
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit",
-      }).format(new Date()),
-      city,
-    },
+    { today: dhakaToday, city },
   );
+  const verifiedChips = verifiedDateChips(verifiedCards);
+  const verifiedShownCards = filterVerifiedCardsByDate(
+    verifiedCards,
+    verifiedDateFilter,
+  );
+  const availableSessionDates = dates.data?.dates ?? [];
+  const verifiedMissing = verifiedMissingDates(
+    verifiedCards,
+    availableSessionDates,
+    dhakaToday,
+  );
+  // Preselect the booking date's chip when it has verified cards,
+  // so centre-for-this-date shows first; All dates otherwise.
+  const verifiedCardDatesKey = verifiedChips.map((c) => c.date).join(",");
+  useEffect(() => {
+    setVerifiedDateFilter(
+      date !== "" && verifiedCardDatesKey.split(",").includes(date)
+        ? date
+        : null,
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [date, verifiedCardDatesKey]);
 
   const scanVerified = useMutation({
     mutationFn: async () =>
@@ -8799,17 +8836,94 @@ function ExamBookingView({ token }: { token: string }) {
         categoryId: categoryId as number,
         city,
         languageCode: language === "" ? undefined : language,
+        countryId: cityCountryId,
+        date: date === "" ? undefined : date,
       }),
     onSuccess: (r) => {
       setScanConfirm(false);
+      setAutoScanning(false);
       setVerifiedNote(r.note);
       setError(null);
       void verifiedCenters.refetch();
     },
     onError: (e) => {
       setScanConfirm(false);
+      setAutoScanning(false);
       setError(
         e instanceof Error ? e.message : "Scan failed — try again.",
+      );
+    },
+  });
+
+  // Auto scan: section loaded with occupation + city and the list
+  // is empty/stale OR some available session date has no verified
+  // card yet -> run the multi-date scan by itself, once per
+  // combo + missing-date set (a credit-blocked scan leaves the
+  // missing set unchanged, so it never loops). The scan resolves
+  // each missing date like booking (DB, scanner, bounded probe
+  // reveal where Qiwa allows); it never spends credit.
+  useEffect(() => {
+    if (!creditContext) return;
+    if (credentialId === null || !occupation || categoryId === null)
+      return;
+    if (city === "") return;
+    if (!verifiedCenters.isSuccess || scanVerified.isPending) return;
+    if (
+      !verifiedAutoScanNeeded(
+        verifiedCards,
+        dhakaToday,
+        availableSessionDates,
+      )
+    )
+      return;
+    const key = `${credentialId}|${occupation.id}|${categoryId}|${city}|${verifiedMissing.join(",")}`;
+    if (autoScannedRef.current.has(key)) return;
+    autoScannedRef.current.add(key);
+    setAutoScanning(true);
+    setVerifiedNote(
+      verifiedMissing.length > 0
+        ? `Auto scan cholche — scanning dates ${verifiedMissing.slice(0, 12).join(", ")} for verified centres… (no credit used)`
+        : "Auto scan cholche — verified centre khujtesi… (no credit used)",
+    );
+    scanVerified.mutate();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    creditContext,
+    credentialId,
+    occupation?.id,
+    categoryId,
+    city,
+    verifiedCenters.isSuccess,
+    verifiedCards.length,
+    availableSessionDates.join(","),
+  ]);
+
+  const importVerified = useMutation({
+    mutationFn: async () =>
+      await api.paccoVerifiedCentersImport({
+        token,
+        credentialId: credentialId as number,
+        occupationId: occupation?.id as string,
+        categoryId: categoryId as number,
+        city,
+        jsonText: importText,
+      }),
+    onSuccess: (r) => {
+      setImportOpen(false);
+      setImportText("");
+      setVerifiedNote(
+        r.rejected.length
+          ? `${r.note} Rejected: ${r.rejected
+              .map((x) => `#${x.index + 1} ${x.reason}`)
+              .join("; ")}`
+          : r.note,
+      );
+      setError(null);
+      void verifiedCenters.refetch();
+    },
+    onError: (e) => {
+      setError(
+        e instanceof Error ? e.message : "Import failed — try again.",
       );
     },
   });
@@ -9954,12 +10068,14 @@ function ExamBookingView({ token }: { token: string }) {
             </span>
           </div>
           <p className="mt-1 text-sm font-semibold text-[var(--text)]">
-            Centre dekhe slip tulun — these centres were verified
-            earlier for {occupation.name} in {city}, so the centre is
-            visible before the slip even while reservation credit is
-            available. First click opens exactly that centre. Seats
-            can change after verification; if a session is full or
-            gone, no credit is used.
+            Centre dekhe slip tulun — verified centres for{" "}
+            {occupation.name} in {city}, per date: whichever date has
+            a session, its centre shows for that date (auto scan
+            resolves every available date like booking), so the
+            centre is visible before the slip even while reservation
+            credit is available. First click opens exactly that
+            centre. Seats can change after verification; if a
+            session is full or gone, no credit is used.
           </p>
           {verifiedCenters.data?.singleCenterCity?.isSingle ? (
             <p className="mt-2 rounded-xl bg-[#0b2a5b] px-3 py-2 text-sm font-bold text-white">
@@ -9989,8 +10105,45 @@ function ExamBookingView({ token }: { token: string }) {
               {VERIFIED_CENTRES_EMPTY}
             </p>
           ) : (
-            <div className="mt-3 grid gap-3 md:grid-cols-2">
-              {verifiedCards.map((card) => (
+            <>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => setVerifiedDateFilter(null)}
+                  className={
+                    verifiedDateFilter === null
+                      ? "rounded-full bg-[#0b2a5b] px-3 py-1 text-xs font-extrabold text-white"
+                      : "rounded-full bg-[var(--surface-soft)] px-3 py-1 text-xs font-extrabold text-[var(--dim)] ring-1 ring-[var(--border)]"
+                  }
+                >
+                  All dates ({verifiedCards.length})
+                </button>
+                {verifiedChips.map((chip) => (
+                  <button
+                    key={chip.date}
+                    type="button"
+                    onClick={() => setVerifiedDateFilter(chip.date)}
+                    className={
+                      verifiedDateFilter === chip.date
+                        ? "rounded-full bg-[#0b2a5b] px-3 py-1 text-xs font-extrabold text-white"
+                        : "rounded-full bg-[var(--surface-soft)] px-3 py-1 text-xs font-extrabold text-[var(--dim)] ring-1 ring-[var(--border)]"
+                    }
+                  >
+                    {chip.date} ({chip.count})
+                  </button>
+                ))}
+              </div>
+              {verifiedShownCards.length === 0 ? (
+                <p className="mt-3 text-sm font-semibold text-[var(--dim)]">
+                  No verified centre for {verifiedDateFilter} yet —
+                  auto scan / Scan verified centres resolves each
+                  available date; centres also populate from booking
+                  searches on accounts without credit, or Import
+                  below.
+                </p>
+              ) : null}
+              <div className="mt-3 grid gap-3 md:grid-cols-2">
+                {verifiedShownCards.map((card) => (
                 <div
                   key={card.sessionId}
                   className="rounded-2xl border border-[var(--border)] bg-[var(--surface-soft)] p-4"
@@ -10026,19 +10179,59 @@ function ExamBookingView({ token }: { token: string }) {
                     </PrimaryButton>
                   </div>
                 </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            </>
           )}
-          <div className="mt-3">
+          <div className="mt-3 flex flex-wrap gap-2">
             <GhostButton
               onClick={() => setScanConfirm(true)}
               disabled={scanVerified.isPending}
             >
               {scanVerified.isPending
-                ? "Scanning verified centres…"
+                ? autoScanning
+                  ? "Auto scanning verified centres…"
+                  : "Scanning verified centres…"
                 : "Scan verified centres"}
             </GhostButton>
+            <GhostButton onClick={() => setImportOpen((v) => !v)}>
+              Import verified centres
+            </GhostButton>
           </div>
+          {importOpen ? (
+            <div className="mt-3 rounded-2xl border border-[var(--border)] bg-[var(--surface-soft)] p-4">
+              <p className="text-sm font-semibold text-[var(--text)]">
+                Paste the verified-centers response JSON (the
+                verified_sessions list from your Pacco) — valid rows
+                are learned here so centre cards show again after a
+                redeploy. No Qiwa call, no reservation, no credit
+                used. Junk rows are rejected with the reason.
+              </p>
+              <textarea
+                className="mt-2 w-full rounded-xl border border-[var(--border)] bg-white p-3 text-xs font-semibold text-[var(--text)]"
+                rows={8}
+                placeholder='{"success":true,"verified_sessions":[{"numeric_session_id":"2368997","test_center_name":"Bangladesh German TTC","address":"Mirpur -2, Dhaka 1216, Bangladesh","city":"Dhaka","date":"2026-12-22","time":"02:00 PM","category_id":159}]}'
+                value={importText}
+                onChange={(e) => setImportText(e.target.value)}
+              />
+              <div className="mt-2 flex flex-wrap gap-2">
+                <PrimaryButton
+                  type="button"
+                  disabled={
+                    importVerified.isPending || importText.trim() === ""
+                  }
+                  onClick={() => importVerified.mutate()}
+                >
+                  {importVerified.isPending
+                    ? "Importing…"
+                    : "Import verified centres"}
+                </PrimaryButton>
+                <GhostButton onClick={() => setImportOpen(false)}>
+                  Cancel
+                </GhostButton>
+              </div>
+            </div>
+          ) : null}
 
           {directFor ? (
             <ListModal
@@ -10151,10 +10344,14 @@ function ExamBookingView({ token }: { token: string }) {
               onClose={() => setScanConfirm(false)}
             >
               <p className="text-sm font-semibold text-[var(--text)]">
-                This reads Qiwa sessions for {occupation.name} in {city}{" "}
-                (bounded scan, named centres only) and learns verified
-                centres for this list. It creates no reservation, no
-                payment, and spends no credit.
+                This scans every available date for {occupation.name}{" "}
+                in {city} and resolves each date with no verified
+                centre yet, like booking (database, scanner, bounded
+                probe reveal where Qiwa allows — one shared probe
+                limit for the whole scan, probe reservations
+                released). It spends no credit; while reservation
+                credit is available Qiwa refuses the centre reveal,
+                so no probe is attempted on this account.
               </p>
               <div className="mt-3 flex flex-wrap gap-2">
                 <PrimaryButton

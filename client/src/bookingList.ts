@@ -303,4 +303,60 @@ export function verifiedCentreCards(
 }
 
 export const VERIFIED_CENTRES_EMPTY =
-  "No verified test centres yet for this occupation and city. Verified centres appear here after a centre resolves once — a booking search on a date, or Scan verified centres below. Nothing is invented: Qiwa does not show the centre while reservation credit is available, so only centres VEO has already verified can be listed.";
+  "No verified test centres yet for this occupation and city. Auto scan runs by itself across every available date and resolves each date like booking; while reservation credit is available Qiwa refuses the centre reveal, so centres then populate from booking searches on accounts without credit, or paste a verified-centers response with Import verified centres below. Nothing is invented — only centres VEO has actually verified are listed, per date.";
+
+// Auto scan (user direction 2026-12-13 22:35 +06: "auto scan hoye
+// show korbe center ta"; expanded 22:38 +06: not just the seeded
+// dates — whichever date has a session, its centre shows for that
+// date, like the booking system resolves per date): when the
+// Verified section loads with occupation + city chosen and the list
+// is empty/stale OR some available session date has no verified
+// card yet, run the multi-date scan automatically — no button
+// click. The scan resolves each missing date through the same
+// resolver as booking (DB → scanner → bounded probe+payment reveal
+// where Qiwa allows); on a credit-blocked account reveal is
+// refused, the scan stops honestly, and seeded/imported cards
+// still show per date.
+export function verifiedMissingDates(
+  cards: VerifiedCentreCard[],
+  availableDates: string[],
+  today: string,
+): string[] {
+  const covered = new Set(cards.map((c) => c.date));
+  return [...new Set(availableDates)]
+    .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d) && d >= today)
+    .filter((d) => !covered.has(d))
+    .sort();
+}
+
+export function verifiedAutoScanNeeded(
+  cards: VerifiedCentreCard[],
+  today: string,
+  availableDates: string[] = [],
+): boolean {
+  if (cards.length === 0) return true;
+  if (cards.every((c) => c.date <= today)) return true;
+  return verifiedMissingDates(cards, availableDates, today).length > 0;
+}
+
+// Date chips: every date that has verified sessions, with counts,
+// nearest first. Selecting a chip filters cards to that date;
+// "All dates" (null) keeps the zip order (all upcoming,
+// nearest-first).
+export function verifiedDateChips(
+  cards: VerifiedCentreCard[],
+): { date: string; count: number }[] {
+  const counts = new Map<string, number>();
+  for (const c of cards) counts.set(c.date, (counts.get(c.date) ?? 0) + 1);
+  return [...counts.entries()]
+    .map(([date, count]) => ({ date, count }))
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+}
+
+export function filterVerifiedCardsByDate(
+  cards: VerifiedCentreCard[],
+  selectedDate: string | null,
+): VerifiedCentreCard[] {
+  if (!selectedDate) return cards;
+  return cards.filter((c) => c.date === selectedDate);
+}

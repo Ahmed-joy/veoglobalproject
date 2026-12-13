@@ -859,3 +859,60 @@ banner UI, limit 60, date/name ordering, date-filter parity, time
 preview Confirm; preview Cancel releases the draft, no credit).
 Mock 27/27 + reschedule-system regression 17/17, bundle
 main-w6zy8ka6.js. Not pushed.
+
+## Verified centres seed + import + auto scan (2026-12-13)
+
+Live: Verified section showed 0 verified — redeploy wiped the
+learned DB, scanner saw 8 load-balancer placeholders (0 named), and
+probe/payment reveal is refused while reservation credit exists.
+Zip `SessionScannerController::scanOccupation`/`scanByCity` only
+reads `exam_sessions` with the chosen credential's token and names a
+centre only when the list embeds `test_center` — no probe, no
+payment reveal, no master credential — so Bangladesh placeholders
+name nothing there either.
+
+Fix (staging, not pushed): (1) the operator's supplied
+verified-centers response (22:27 +06; German TTC 2026-12-22
+#2368997, Arkan Al-Taameer 2026-12-24 #2401915, category 159 Dhaka)
+is seeded into `exam_sessions`/`test_centers` on server start if
+absent (idempotent by numeric session id, `source='verified_import'`,
+migration 0016; future-date filter expires them naturally).
+(2) "Import verified centres" in the Verified section: paste a
+verified-centers JSON, each row validated (numeric id, real centre
+name, future date, category, city), junk rejected with reasons,
+count reported — resync after any DB wipe. (3) Auto scan (user
+22:35 +06 "auto scan hoye show korbe center ta"): when the section
+loads with occupation + city and the list is empty/stale, the
+bounded read-only scan runs automatically once per combo — never
+probes, never payment-reveals, never spends credit; on a
+credit-blocked account the note stays honest and seeded/imported
+cards still show. Manual Scan/search learning unchanged.
+
+## Verified centres multi-date scan + date chips (2026-12-13 22:38 +06)
+
+User: not just the 2 seeded dates — whichever date has a session,
+its centre shows for that date, like booking resolves per date.
+`paccoVerifiedCentersScan` is now a multi-date scan: reads ALL
+available dates (available_dates, sessions fallback), then resolves
+each date with no verified card yet (selected date first, then
+nearest, max 12 dates/run) through the same resolver as booking
+(DB → scanner → bounded probe+payment reveal), learning every
+resolved centre into the shared verified DB. One shared probe
+budget (5 total) across the whole run — never multiplied per date;
+sequential; stop on credit-block/pending lock/auth/limit/probe
+block; probe reservations released, never kept; dates with a kept
+draft or resolved <5 min ago are skipped. Credit balance is read
+up front: while credit exists Qiwa refuses the payment reveal, so
+probe budget is 0 (DB/scanner learning still runs) and the note
+says centres populate from booking searches on accounts without
+credit, or Import. Response adds availableDates/scannedDates/
+creditBlocked. UI: date chips (All dates + each verified date with
+count, nearest first), chip filters cards to that date, selected
+booking date preselects its chip when cards exist. Auto scan now
+triggers when the list is empty/stale OR any available session
+date lacks a verified card, once per combo + missing-date set (a
+credit-blocked scan leaves the set unchanged, so no loop), with a
+"scanning dates …" progress note. Seed/import unchanged.
+Mock: multi-date 30/30, seed/import regression 20/20,
+verified-centres 27/27, reschedule-system 17/17; typecheck/build
+clean, bundle main-bzpfdd1v.js. Not pushed.

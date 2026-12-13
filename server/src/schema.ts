@@ -356,6 +356,10 @@ export const examSessions = sqliteTable("exam_sessions", {
   time: text("time"),
   language: text("language"),
   availableSeats: integer("available_seats"),
+  // How this row was learned: verified_import for operator-seeded /
+  // pasted verified-centers rows (2026-12-13), null for scanner /
+  // probe / booking learning.
+  source: text("source"),
   createdAt: ts("created_at"),
   updatedAt: ts("updated_at"),
 });
