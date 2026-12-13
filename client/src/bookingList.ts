@@ -1,0 +1,147 @@
+// My Bookings organizing helpers (2026-12-13): filters, sort,
+// status-correct buttons, draft age, centre-name fallback, search.
+// Pure functions so they can be mock-tested without rendering.
+
+export type BookingFilter = "active" | "drafts" | "cancelled" | "all";
+
+export interface BookingListRow {
+  id: number;
+  bookingId: string | null;
+  occupation: string | null;
+  occupationName: string | null;
+  city: string | null;
+  testCenterName: string | null;
+  testCenterCity: string | null;
+  paymentStatus: string;
+  createdAt: string;
+}
+
+export const BOOKING_FILTERS: { key: BookingFilter; label: string }[] = [
+  { key: "active", label: "Active" },
+  { key: "drafts", label: "Drafts" },
+  { key: "cancelled", label: "Cancelled" },
+  { key: "all", label: "All" },
+];
+
+export function bookingFilterCounts<T extends BookingListRow>(
+  rows: T[],
+): Record<BookingFilter, number> {
+  return {
+    active: rows.filter(
+      (b) => b.paymentStatus === "pending" || b.paymentStatus === "paid",
+    ).length,
+    drafts: rows.filter((b) => b.paymentStatus === "draft").length,
+    cancelled: rows.filter((b) => b.paymentStatus === "cancelled").length,
+    all: rows.length,
+  };
+}
+
+export function filterBookings<T extends BookingListRow>(
+  rows: T[],
+  filter: BookingFilter,
+): T[] {
+  if (filter === "all") return [...rows];
+  if (filter === "drafts")
+    return rows.filter((b) => b.paymentStatus === "draft");
+  if (filter === "cancelled")
+    return rows.filter((b) => b.paymentStatus === "cancelled");
+  return rows.filter(
+    (b) => b.paymentStatus === "pending" || b.paymentStatus === "paid",
+  );
+}
+
+// Active: Pending first (action needed), then Paid; newest first
+// within each group. Other filters: newest first.
+export function sortBookings<T extends BookingListRow>(
+  rows: T[],
+  filter: BookingFilter,
+): T[] {
+  const rank = (b: T) =>
+    filter === "active" && b.paymentStatus === "paid" ? 1 : 0;
+  return [...rows].sort((a, b) => {
+    if (rank(a) !== rank(b)) return rank(a) - rank(b);
+    const t =
+      new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    return t !== 0 ? t : b.id - a.id;
+  });
+}
+
+export type BookingAction =
+  | "payNow"
+  | "checkPayment"
+  | "downloadSlip"
+  | "reschedule"
+  | "cancel"
+  | "cancelDraft"
+  | "cancelRebook";
+
+// Buttons strictly by status. Drafts are centre-reveal leftovers, not
+// bookings: guidance + cancel only. Cancelled rows are history.
+export function bookingActions(status: string): BookingAction[] {
+  if (status === "draft") return ["cancelDraft"];
+  if (status === "pending")
+    return ["payNow", "checkPayment", "reschedule", "cancel"];
+  if (status === "paid")
+    return ["downloadSlip", "checkPayment", "cancelRebook"];
+  return [];
+}
+
+export const STALE_DRAFT_MS = 60 * 60 * 1000;
+
+export function draftAge(
+  createdAt: string,
+  now: number = Date.now(),
+): { label: string; stale: boolean } {
+  const ms = Math.max(0, now - new Date(createdAt).getTime());
+  const mins = Math.floor(ms / 60000);
+  const label =
+    mins < 1
+      ? "just now"
+      : mins < 60
+        ? `${mins} min ago`
+        : mins < 1440
+          ? `${Math.floor(mins / 60)}h ${mins % 60}m ago`
+          : `${Math.floor(mins / 1440)}d ago`;
+  return { label, stale: ms > STALE_DRAFT_MS };
+}
+
+// Never show Pacco's "No Name Found" placeholder to operators.
+export function centreDisplayName(
+  name: string | null | undefined,
+): string {
+  const t = (name ?? "").trim();
+  if (t === "" || t === "No Name Found")
+    return "Centre name not provided by Qiwa";
+  return t;
+}
+
+export function searchBookings<T extends BookingListRow>(
+  rows: T[],
+  query: string,
+): T[] {
+  const q = query.trim().toLowerCase();
+  if (q === "") return rows;
+  return rows.filter((b) =>
+    [
+      b.bookingId,
+      b.occupationName,
+      b.occupation,
+      centreDisplayName(b.testCenterName),
+      b.testCenterCity,
+      b.city,
+    ].some((v) => (v ?? "").toLowerCase().includes(q)),
+  );
+}
+
+export function bookingEmptyText(
+  filter: BookingFilter,
+  searching: boolean,
+): string {
+  if (searching) return "No bookings match your search.";
+  if (filter === "active")
+    return "No active bookings — reserve a session above and it will show here.";
+  if (filter === "drafts")
+    return "No centre-reveal drafts. Drafts appear here while a search reveals centres, until you Reserve or cancel them.";
+  if (filter === "cancelled") return "No cancelled bookings.";
+  return "No bookings yet — reserve a session above and it will show here.";
+}

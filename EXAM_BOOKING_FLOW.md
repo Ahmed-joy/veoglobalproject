@@ -292,3 +292,84 @@ verified + credit after; credit apply paid; credit failure honest;
 native reschedule). Prior harness 40/42 — G1/G3 expectations
 superseded by design: list-down + kept checkout now adopts instead
 of throwing (zero POSTs preserved). Typecheck/build clean.
+
+## My Bookings organizing pass (2026-12-13, staging, not pushed)
+
+User delegated keep/remove decisions. Kept: all rows and every
+existing flow (Pay now, Check payment, Download slip, native
+Reschedule, Cancel & rebook, Apply credit, cancel confirmations,
+paid-only-on-live-evidence). Changed presentation only:
+
+- Filters with counts: Active (Pending + Paid, default), Drafts,
+  Cancelled, All. Active sorts Pending first (action needed), then
+  Paid, newest first within group.
+- Buttons strictly by status (`client/src/bookingList.ts`
+  `bookingActions`): Draft → guidance + "Cancel draft" only (no
+  Reschedule/Check payment); Pending → Pay now, Check payment,
+  Reschedule, Cancel (+ Apply credit when credit exists); Paid →
+  Download slip, Check payment, Cancel & rebook; Cancelled → none.
+- Draft age shown; draft older than 1h labelled stale with cancel
+  guidance. Nothing auto-cancels — operator action only.
+- "No Name Found" never shown: server `paccoBookingPublic` resolves
+  the centre name from shared `test_centers` by centre id, then
+  learned `exam_sessions` by session/token, else honest "Centre
+  name not provided by Qiwa". New rows store NULL instead of the
+  placeholder. Session cards/Review/reschedule options guard the
+  placeholder client-side too.
+- Search box filters by reservation id / occupation / centre / city;
+  per-filter empty states.
+
+Mock `/tmp/veo-organize-test.ts` 20/20 (counts, sort, button sets,
+stale label, fallback chain incl. server list, search, empty
+states); reschedule harness 17/17 no regression. Typecheck/build
+clean, bundle `main-t046sa05.js`. No migration, no new dependencies.
+
+## Takamol Entry moved inside Exam Booking (2026-12-13, staging, not pushed)
+
+User directives: (1) the Exam Booking subtitle text is removed
+entirely; (2) no separate Takamol Entry menu/page — Qiwa login and
+the candidate list live inside Exam Booking.
+
+- Exam Booking opens on the Qiwa login panel (existing
+  `QiwaLoginPanel` exactly: real SVPI first, Pacco, SVP panel,
+  manual OTP fallback — login logic unchanged) with the candidate
+  list below it (`QiwaCandidatesPanel` + `LaborListing`, heading
+  "Candidates"). A successful login adds the candidate there.
+- Each saved candidate row: **Booking** (opens the stepper + My
+  Bookings for that candidate, credential preselected; disabled
+  with "Reboot to book" when Expired), Reboot/Auto-refresh or
+  Check token/Log out by status, Use this account, and **Delete**
+  (in-page confirmation first, then the existing
+  `paccoQiwaDelete` flow; deleting the selected candidate clears
+  the stepper selection). Manual (unsaved) rows show Booking
+  disabled ("Log in above to save & book") and Delete removes the
+  local entry after confirmation.
+- Booking section has "← Back to candidates" and names the
+  candidate being booked. Login dashboard "Start Booking" opens
+  the stepper for that signed-in saved credential; an unsaved
+  login stays on the candidates with an honest notice. Returning
+  from the HyperPay payment page opens the booking section
+  directly (agent and admin).
+- Navigation: Takamol Entry removed from agent sidebar, Menu
+  Manager defs, view routing, and server `AGENT_MENU_KEYS`
+  (stale saved `entry` menu keys are filtered out server-side).
+  Admin "My Takamol Entries" becomes "My Exam Booking" (same
+  Exam Booking page); admin "All Takamol Entries" (entry records)
+  is unchanged. Registration's "Create Takamol Entry" (entry
+  record creation) is unchanged.
+- Find Exam Center empty state now says log in in Exam Booking
+  with a "Go to Exam Booking" button (agent → Exam Booking,
+  admin → My Exam Booking). Candidates, Exam Booking and Find
+  Exam Center all read the same `pacco-credentials` store
+  (`paccoQiwaList`); SVP Registration is untouched.
+- Tutorial step 2 now points at adding a candidate in Exam
+  Booking. Payment/reschedule/adoption behaviour and the My
+  Bookings organizing pass are unchanged.
+
+Mock `/tmp/veo-restructure-test.ts` 24/24 (subtitle gone in source
++ bundle, candidates-first structure, Booking wiring, expired/
+manual disabled reasons, delete confirmation before delete flow,
+no Takamol Entry nav/routing/menu key, finder links, shared
+credential store); organizing harness 20/20 no regression.
+Typecheck/build clean, bundle `main-p4d6z6gf.js`. No migration, no
+new dependencies, blue-only.

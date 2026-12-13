@@ -62,6 +62,18 @@ ZoomOut,
 } from "lucide-react";
 import { api, type ApiResponse } from "./api";
 import { FIELDS } from "./fields";
+import {
+  BOOKING_FILTERS,
+  bookingActions,
+  bookingEmptyText,
+  bookingFilterCounts,
+  centreDisplayName,
+  draftAge,
+  filterBookings,
+  searchBookings,
+  sortBookings,
+  type BookingFilter,
+} from "./bookingList";
 const TOKEN_KEY = "takamol_svp_token";
 
 type Bootstrap = ApiResponse<typeof api, "getBootstrap">;
@@ -777,11 +789,11 @@ type CenterRow = ApiResponse<typeof api, "listCenters">["centers"][number];
 function CentersView({
   token,
   manage,
-  onGoToEntry,
+  onGoToExamBooking,
 }: {
   token: string;
   manage: boolean;
-  onGoToEntry: () => void;
+  onGoToExamBooking: () => void;
 }) {
   const queryClient = useQueryClient();
   // Two tabs: the finder (default — check centers for an occupation,
@@ -882,7 +894,7 @@ function CentersView({
         <CenterFinderView
           token={token}
           embedded
-          onGoToEntry={onGoToEntry}
+          onGoToExamBooking={onGoToExamBooking}
         />
       ) : (
         <>
@@ -1222,8 +1234,8 @@ function TutorialView({ token }: { token: string }) {
       body: "Go to Payments Request, send money by bKash / Nagad / bank, and submit the amount with the transaction ID. Once the admin approves it, the money lands in your Balance on the dashboard.",
     },
     {
-      title: "2. Make a Takamol Entry",
-      body: "Open Takamol Entry and sign in to a candidate's Qiwa SVP account — email + password, reCAPTCHA, then the 6-digit code. Accounts you sign in with show up in the Labor Listing below the login.",
+      title: "2. Add a candidate in Exam Booking",
+      body: "Open Exam Booking and sign in to a candidate's Qiwa SVP account — email + password, reCAPTCHA, then the 6-digit code. Accounts you sign in with show up in the candidate list below the login; press Booking on a candidate to book for them.",
     },
     {
       title: "3. Register a candidate for SVP",
@@ -1466,7 +1478,7 @@ function TutorialsAdmin({ token }: { token: string }) {
   );
 }
 
-// ---------- qiwa login clone (inside Takamol Entry) ----------
+// ---------- qiwa login clone (inside Exam Booking) ----------
 //
 // Clone of the real Qiwa SVP labour login flow, verified live 2026-12-05:
 // Email + Password -> real Google reCAPTCHA solved manually on VEO
@@ -1750,7 +1762,7 @@ function QiwaLoginPanel({
   token: string;
   prefillEmail?: string;
   prefillKey?: number;
-  // Set by the Labor Listing's Reboot button: the panel calls
+  // Set by the candidate list's Reboot button: the panel calls
   // paccoQiwaReboot for this saved credential and opens its OTP step.
   rebootTarget?: { credentialId: number; email: string; at: number } | null;
   onLoginSuccess?: (a: {
@@ -1759,10 +1771,9 @@ function QiwaLoginPanel({
     savedOnServer?: boolean;
   }) => void;
   onCredentialsChanged?: () => void;
-  // Agent Panel: Start Booking opens the Exam Booking page instead of
-  // the old in-panel 4-step clone. Unset in the SVP Registration clone,
-  // where the old panel still toggles.
-  onStartBooking?: () => void;
+  // Exam Booking: Start Booking opens the booking stepper for the
+  // signed-in saved credential instead of the old in-panel 4-step clone.
+  onStartBooking?: (credentialId: number | null, email: string) => void;
 }) {
   const [step, setStep] = useState<"login" | "otp" | "dashboard">("login");
   const [email, setEmail] = useState("");
@@ -1806,8 +1817,8 @@ function QiwaLoginPanel({
   const [paccoLogin, setPaccoLogin] = useState(false);
   // Saved credential row created/refreshed by the Pacco login that is
   // currently signed in. Signing out of the panel does NOT clear it —
-  // the credential stays saved in the Labor Listing for reuse.
-  const [, setLoggedInCredId] = useState<number | null>(null);
+  // the credential stays saved in the candidate list for reuse.
+  const [loggedInCredId, setLoggedInCredId] = useState<number | null>(null);
   const [dashTab, setDashTab] = useState<"dashboard" | "transactions">(
     "dashboard",
   );
@@ -1821,7 +1832,7 @@ function QiwaLoginPanel({
       .trim()
       .toUpperCase() || "LABOR";
 
-  // A labor account picked from the Labor Listing fills its email here.
+  // A labor account picked from the candidate list fills its email here.
   useEffect(() => {
     if (!prefillEmail) return;
     setEmail(prefillEmail);
@@ -1831,7 +1842,7 @@ function QiwaLoginPanel({
     setError(null);
   }, [prefillEmail, prefillKey]);
 
-  // Reboot from the Labor Listing: the server asks Qiwa for a fresh
+  // Reboot from the candidate list: the server asks Qiwa for a fresh
   // code for the saved credential (decrypted password, POST
   // /sessions/login), then the OTP step opens in Pacco mode.
   useEffect(() => {
@@ -2065,7 +2076,7 @@ function QiwaLoginPanel({
     // is now verified against Qiwa for real (paccoQiwaManualOtp) and
     // the credential is saved on success — the old code accepted ANY
     // 6-digit code here without calling the server at all, so the
-    // Labor Listing stayed empty and booking could not start. A wrong
+    // candidate list stayed empty and booking could not start. A wrong
     // code stays on this step with Qiwa's real error.
     if (manualOtp && password.length === 0) {
       setError(
@@ -2279,7 +2290,7 @@ function QiwaLoginPanel({
     void api.qiwaRealLogout({ token }).catch(() => undefined);
     // The saved Pacco credential is NOT cleared here — its token stays
     // in the Labor Listing so it can be reused (or rebooted). Clearing
-    // a saved token is the listing's own "Log out" button instead.
+    // a saved token is the candidate list's own "Log out" button instead.
     setStep("login");
     setPassword("");
     setPassportNo("");
@@ -2445,14 +2456,14 @@ function QiwaLoginPanel({
             <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
               The code was sent to your email by Qiwa (Pacco login). Enter
               the 6-digit code here — when it checks out, this account is
-              saved in the Labor Listing below with its token, so it can be
+              saved in the candidate list below with its token, so it can be
               rebooted later without the password.
             </p>
           ) : realLogin ? (
             <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
               The code was sent to your email by the real Qiwa site. Enter
               the 6-digit code here — when it checks out, this account is
-              saved in the Labor Listing below with its token. Or get a
+              saved in the candidate list below with its token. Or get a
               code from the real Qiwa site with the buttons below.
             </p>
           ) : (
@@ -2501,7 +2512,7 @@ function QiwaLoginPanel({
                 onClick={() => {
                   // Explicit opt-in only: view the dashboard WITHOUT
                   // the code being verified and WITHOUT saving the
-                  // account. It will NOT appear in the Labor Listing
+                  // account. It will NOT appear in the candidate list
                   // and cannot be used for booking.
                   onLoginSuccess?.({
                     email: email.trim(),
@@ -2609,7 +2620,7 @@ function QiwaLoginPanel({
                     type="button"
                     onClick={() => {
                       if (onStartBooking) {
-                        onStartBooking();
+                        onStartBooking(loggedInCredId, email.trim());
                         return;
                       }
                       setBookingOpen((v) => !v);
@@ -2700,14 +2711,17 @@ function QiwaLoginPanel({
   );
 }
 
-// ---------- labor listing (under Takamol Entry login) ----------
+// ---------- candidate list (under the Exam Booking Qiwa login) ----------
 //
 // Saved Qiwa labor accounts for this agent, kept on the server
 // (qiwa_credentials — Pacco Flow A): token + AES-GCM-encrypted password,
 // status Active/Expired, Reboot for expired ones, live token check, and
-// Delete. Manual logins (code entered after a real Qiwa login, never
-// verified by a server) still live in this browser's local storage and
-// are shown underneath as "Manual" — they have no saved token to reboot.
+// Delete. Each candidate row's Booking button opens the Exam Booking
+// stepper for that candidate; Delete asks for confirmation first.
+// Manual logins (code entered after a real Qiwa login, never verified
+// by a server) still live in this browser's local storage and are shown
+// underneath as "Manual" — they have no saved token, so Booking is
+// disabled with the reason until the candidate is logged in and saved.
 // Nothing is fabricated — with no saved login the list is empty.
 
 type LaborAccount = {
@@ -2734,8 +2748,10 @@ function LaborListing({
   busyId,
   error,
   onSelect,
+  onBooking,
   onReboot,
   onDelete,
+  onDeleteManual,
   onLogout,
   onCheck,
   onAutoRefresh,
@@ -2745,28 +2761,77 @@ function LaborListing({
   busyId: number | null;
   error: string | null;
   onSelect: (email: string) => void;
+  onBooking: (credential: SavedCredential) => void;
   onReboot: (id: number, email: string) => void;
   onDelete: (id: number) => void;
+  onDeleteManual: (email: string) => void;
   onLogout: (id: number) => void;
   onCheck: (id: number) => void;
   onAutoRefresh: (id: number) => void;
 }) {
   const isDakbox = (email: string) =>
     email.toLowerCase().endsWith("@dakbox.net");
+  // Delete is confirmed in-page before anything is removed — the
+  // existing credential delete flow only runs after Confirm delete.
+  const [confirmDelete, setConfirmDelete] = useState<
+    | { kind: "saved"; credential: SavedCredential }
+    | { kind: "manual"; account: LaborAccount }
+    | null
+  >(null);
   return (
     <section className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
       <h3 className="text-[18px] font-black text-[var(--accent)]">
-        Labor Listing
+        Candidates
       </h3>
+      {confirmDelete ? (
+        <div className="mt-3 rounded-xl border border-red-200 bg-red-50 p-3">
+          <p className="text-sm font-black text-red-700">
+            Delete candidate{" "}
+            {confirmDelete.kind === "saved"
+              ? confirmDelete.credential.name ||
+                confirmDelete.credential.email
+              : confirmDelete.account.name || confirmDelete.account.email}
+            ?
+          </p>
+          <p className="mt-1 text-sm font-semibold text-red-700">
+            {confirmDelete.kind === "saved"
+              ? "This removes the saved Qiwa login (token and encrypted password) from VEO. The Qiwa account itself and any bookings already made on Qiwa are not deleted. Log the candidate in again above to add them back."
+              : "This removes the manual entry from this browser only. The Qiwa account itself is not deleted."}
+          </p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={
+                confirmDelete.kind === "saved" &&
+                busyId === confirmDelete.credential.id
+              }
+              onClick={() => {
+                if (confirmDelete.kind === "saved") {
+                  onDelete(confirmDelete.credential.id);
+                } else {
+                  onDeleteManual(confirmDelete.account.email);
+                }
+                setConfirmDelete(null);
+              }}
+              className="rounded-lg bg-red-600 px-3 py-1.5 text-[13px] font-extrabold text-white transition hover:brightness-110 disabled:opacity-50"
+            >
+              Confirm delete
+            </button>
+            <GhostButton onClick={() => setConfirmDelete(null)}>
+              Keep candidate
+            </GhostButton>
+          </div>
+        </div>
+      ) : null}
       {credentials.length === 0 && manualAccounts.length === 0 ? (
         <div className="mt-3">
-          <EmptyState text="No labor accounts yet — accounts appear here after a successful Qiwa login." />
+          <EmptyState text="No candidates yet — candidates appear here after a successful Qiwa login above." />
         </div>
       ) : (
         <>
           {credentials.length > 0 ? (
             <div className="mt-3 overflow-x-auto rounded-xl border border-[var(--border)]">
-              <table className="w-full min-w-[760px] text-left text-sm">
+              <table className="w-full min-w-[820px] text-left text-sm">
                 <thead>
                   <tr className="border-b border-[var(--border)] text-[var(--dim)]">
                     {["Name", "Email", "Passport", "Last login", "Status", ""].map(
@@ -2811,12 +2876,21 @@ function LaborListing({
                         >
                           {c.status}
                         </span>
+                        {c.status !== "Active" ? (
+                          <span className="mt-1 block text-[11px] font-bold text-[var(--dim)]">
+                            Reboot to book
+                          </span>
+                        ) : null}
                       </td>
                       <td className="px-3 py-2 text-right">
-                        <div className="flex flex-wrap justify-end gap-1.5">
-                          <GhostButton onClick={() => onSelect(c.email)}>
-                            Use this account
-                          </GhostButton>
+                        <div className="flex flex-wrap items-center justify-end gap-1.5">
+                          <PrimaryButton
+                            type="button"
+                            disabled={c.status !== "Active" || busyId === c.id}
+                            onClick={() => onBooking(c)}
+                          >
+                            Booking
+                          </PrimaryButton>
                           {c.status === "Expired" ? (
                             <>
                               <GhostButton
@@ -2850,10 +2924,15 @@ function LaborListing({
                               </GhostButton>
                             </>
                           )}
+                          <GhostButton onClick={() => onSelect(c.email)}>
+                            Use this account
+                          </GhostButton>
                           <GhostButton
                             danger
                             disabled={busyId === c.id}
-                            onClick={() => onDelete(c.id)}
+                            onClick={() =>
+                              setConfirmDelete({ kind: "saved", credential: c })
+                            }
                           >
                             Delete
                           </GhostButton>
@@ -2867,7 +2946,7 @@ function LaborListing({
           ) : null}
           {manualAccounts.length > 0 ? (
             <div className="mt-3 overflow-x-auto rounded-xl border border-[var(--border)]">
-              <table className="w-full min-w-[640px] text-left text-sm">
+              <table className="w-full min-w-[720px] text-left text-sm">
                 <thead>
                   <tr className="border-b border-[var(--border)] text-[var(--dim)]">
                     {["Name", "Email", "Role", "Last login", "Status", ""].map(
@@ -2906,11 +2985,27 @@ function LaborListing({
                         <span className="rounded-full bg-sky-100 px-2.5 py-1 text-xs font-extrabold text-sky-700">
                           Manual
                         </span>
+                        <span className="mt-1 block text-[11px] font-bold text-[var(--dim)]">
+                          Log in above to save &amp; book
+                        </span>
                       </td>
                       <td className="px-3 py-2 text-right">
-                        <GhostButton onClick={() => onSelect(a.email)}>
-                          Use this account
-                        </GhostButton>
+                        <div className="flex flex-wrap items-center justify-end gap-1.5">
+                          <PrimaryButton type="button" disabled>
+                            Booking
+                          </PrimaryButton>
+                          <GhostButton onClick={() => onSelect(a.email)}>
+                            Use this account
+                          </GhostButton>
+                          <GhostButton
+                            danger
+                            onClick={() =>
+                              setConfirmDelete({ kind: "manual", account: a })
+                            }
+                          >
+                            Delete
+                          </GhostButton>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -2927,55 +3022,35 @@ function LaborListing({
   );
 }
 
-// ---------- takamol entry ----------
+// ---------- Qiwa login + candidates (inside Exam Booking) ----------
+//
+// User direction 2026-12-13: no separate Takamol Entry page. The Qiwa
+// login lives at the top of Exam Booking; a successful login adds the
+// candidate to the list below it, and each candidate row's Booking
+// button opens the booking stepper for that candidate (Delete removes
+// the saved login after confirmation). Login logic is the existing
+// QiwaLoginPanel exactly — real SVPI first, Pacco, SVP panel, manual
+// OTP fallback.
 
-function EntryView({
+function QiwaCandidatesPanel({
   token,
-  user,
-  adminPanel = false,
-  onNavigate,
+  onBooking,
+  onStartBooking,
+  onCredentialDeleted,
 }: {
   token: string;
-  user: SessionUser;
-  stats: Stats;
-  adminPanel?: boolean;
-  // Agent Panel only: where "Start Booking" goes (the new Exam Booking
-  // page). The admin's My Agent Work view has no agent nav, so it stays
-  // unset there and the old in-panel booking flow is used instead.
-  onNavigate?: (v: ViewKey) => void;
+  onBooking: (credential: SavedCredential) => void;
+  onStartBooking: (credentialId: number | null, email: string) => void;
+  onCredentialDeleted: (credentialId: number) => void;
 }) {
   const queryClient = useQueryClient();
-  const isAdmin = adminPanel && user.role === "admin";
-
-  // Admin view only: the list of every agent's entries, for status updates.
-  // The agent view is only the Qiwa login system — the candidate entry form
-  // (Candidate name, Passport number, Occupation, Center, Phone, Submit Entry)
-  // and its entries list were removed at the user's request.
-  const entries = useQuery({
-    queryKey: ["entries", token, adminPanel ? "all" : "mine"],
-    queryFn: () =>
-      api.listEntries({ token, scope: adminPanel ? "all" : "mine" }),
-    enabled: adminPanel,
-  });
-  const refresh = () => {
-    void queryClient.invalidateQueries({ queryKey: ["entries"] });
-    void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
-  };
-  const setStatus = useMutation({
-    mutationFn: async (v: {
-      id: number;
-      status: "submitted" | "processing" | "done" | "rejected";
-    }) => await api.updateEntryStatus({ token, id: v.id, status: v.status }),
-    onSuccess: refresh,
-  });
-
-  // Labor Listing (agent view only): saved Qiwa labor accounts, kept in
-  // this browser's local storage and added only after a successful Qiwa
-  // login in the panel above.
+  // Candidate list: saved Qiwa labor accounts for this operator,
+  // added only after a successful Qiwa login in the panel above.
+  // Manual (unsaved) logins are kept in this browser's local storage.
   const [prefill, setPrefill] = useState<{ email: string; at: number } | null>(
     null,
   );
-  // Reboot requested from the Labor Listing: the panel asks the server
+  // Reboot requested from the candidate list: the panel asks the server
   // for a fresh code for this saved credential and opens its OTP step.
   const [rebootTarget, setRebootTarget] = useState<{
     credentialId: number;
@@ -3080,54 +3155,99 @@ function EntryView({
     });
   };
 
-  if (!adminPanel) {
-    return (
-      <div>
-        <PageTitle>Takamol Entry</PageTitle>
-        <QiwaLoginPanel
-          token={token}
-          onStartBooking={
-            onNavigate ? () => onNavigate("examBooking") : undefined
-          }
-          prefillEmail={prefill?.email}
-          prefillKey={prefill?.at}
-          rebootTarget={rebootTarget}
-          onLoginSuccess={saveLaborAccount}
-          onCredentialsChanged={refreshCreds}
-        />
-        <LaborListing
-          credentials={savedCreds.data?.credentials ?? []}
-          manualAccounts={manualAccounts}
-          busyId={credBusyId}
-          error={credError}
-          onSelect={(email) => setPrefill({ email, at: Date.now() })}
-          onReboot={(id, email) =>
-            setRebootTarget({ credentialId: id, email, at: Date.now() })
-          }
-          onDelete={(id) =>
-            void runCredAction(id, () =>
-              api.paccoQiwaDelete({ token, credentialId: id }),
-            )
-          }
-          onLogout={(id) =>
-            void runCredAction(id, () =>
-              api.paccoQiwaLogout({ token, credentialId: id }),
-            )
-          }
-          onCheck={(id) => void checkCred(id)}
-          onAutoRefresh={(id) =>
-            void runCredAction(id, async () => {
-              const r = await api.paccoQiwaMasterRefresh({
-                token,
-                credentialId: id,
-              });
-              if (!r.ok) setCredError(r.message);
-            })
-          }
-        />
-      </div>
-    );
-  }
+  const deleteManualAccount = (email: string) => {
+    setLaborAccounts((prev) => {
+      const next = prev.filter(
+        (a) => a.email.toLowerCase() !== email.toLowerCase(),
+      );
+      try {
+        localStorage.setItem("veo-labor-accounts", JSON.stringify(next));
+      } catch {
+        // Storage unavailable — the entry returns on reload.
+      }
+      return next;
+    });
+  };
+
+  return (
+    <div>
+      <QiwaLoginPanel
+        token={token}
+        onStartBooking={onStartBooking}
+        prefillEmail={prefill?.email}
+        prefillKey={prefill?.at}
+        rebootTarget={rebootTarget}
+        onLoginSuccess={saveLaborAccount}
+        onCredentialsChanged={refreshCreds}
+      />
+      <LaborListing
+        credentials={savedCreds.data?.credentials ?? []}
+        manualAccounts={manualAccounts}
+        busyId={credBusyId}
+        error={credError}
+        onSelect={(email) => setPrefill({ email, at: Date.now() })}
+        onBooking={onBooking}
+        onReboot={(id, email) =>
+          setRebootTarget({ credentialId: id, email, at: Date.now() })
+        }
+        onDelete={(id) =>
+          void runCredAction(id, async () => {
+            await api.paccoQiwaDelete({ token, credentialId: id });
+            onCredentialDeleted(id);
+          })
+        }
+        onDeleteManual={deleteManualAccount}
+        onLogout={(id) =>
+          void runCredAction(id, () =>
+            api.paccoQiwaLogout({ token, credentialId: id }),
+          )
+        }
+        onCheck={(id) => void checkCred(id)}
+        onAutoRefresh={(id) =>
+          void runCredAction(id, async () => {
+            const r = await api.paccoQiwaMasterRefresh({
+              token,
+              credentialId: id,
+            });
+            if (!r.ok) setCredError(r.message);
+          })
+        }
+      />
+    </div>
+  );
+}
+
+// ---------- all takamol entries (Admin Panel only) ----------
+
+function EntryView({
+  token,
+  user,
+}: {
+  token: string;
+  user: SessionUser;
+  stats: Stats;
+}) {
+  const queryClient = useQueryClient();
+  const isAdmin = user.role === "admin";
+
+  // Every agent's Takamol entry records, for status updates. (The Qiwa
+  // login / candidate list that used to be the agent Takamol Entry page
+  // now lives inside Exam Booking — see QiwaCandidatesPanel above.)
+  const entries = useQuery({
+    queryKey: ["entries", token, "all"],
+    queryFn: () => api.listEntries({ token, scope: "all" }),
+  });
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: ["entries"] });
+    void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
+  };
+  const setStatus = useMutation({
+    mutationFn: async (v: {
+      id: number;
+      status: "submitted" | "processing" | "done" | "rejected";
+    }) => await api.updateEntryStatus({ token, id: v.id, status: v.status }),
+    onSuccess: refresh,
+  });
 
   return (
     <div>
@@ -7043,7 +7163,6 @@ const MENU_DEFS: { key: string; label: string; section: string }[] = [
   { key: "centers", label: "Takamol Center", section: "Main" },
   { key: "prices", label: "Price List", section: "Main" },
   { key: "tutorial", label: "Tutorial", section: "Main" },
-  { key: "entry", label: "Takamol Entry", section: "SVP Work" },
   { key: "registration", label: "SVP Registration", section: "SVP Work" },
   { key: "examBooking", label: "Exam Booking", section: "SVP Work" },
   { key: "logs", label: "My Logs", section: "SVP Work" },
@@ -7364,7 +7483,6 @@ type ViewKey =
   | "centers"
   | "prices"
   | "tutorial"
-  | "entry"
   | "registration"
   | "examBooking"
   | "logs"
@@ -7377,7 +7495,7 @@ type ViewKey =
   | "profile"
   // Admin Panel → My Agent Work (the admin's own agent-side work, kept
   // inside the Admin Panel — there is no switch into the Agent Panel)
-  | "myEntry"
+  | "myExamBooking"
   | "myRegistration"
   | "myPayments"
   | "myTransactions"
@@ -7435,12 +7553,6 @@ const AGENT_NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
   {
     title: "SVP Work",
     items: [
-      {
-        key: "entry",
-        label: "Takamol Entry",
-        icon: <ClipboardList size={19} />,
-        menuKey: "entry",
-      },
       {
         key: "registration",
         label: "SVP Registration",
@@ -7614,9 +7726,9 @@ const ADMIN_NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
     title: "My Agent Work",
     items: [
       {
-        key: "myEntry",
-        label: "My Takamol Entries",
-        icon: <ClipboardList size={19} />,
+        key: "myExamBooking",
+        label: "My Exam Booking",
+        icon: <CalendarCheck size={19} />,
         adminOnly: true,
       },
       {
@@ -8276,13 +8388,7 @@ function PaymentPanel({
   );
 }
 
-function ExamBookingView({
-  token,
-  onGoToEntry,
-}: {
-  token: string;
-  onGoToEntry: () => void;
-}) {
+function ExamBookingView({ token }: { token: string }) {
   const queryClient = useQueryClient();
   const [credentialId, setCredentialId] = useState<number | null>(null);
   const [occupation, setOccupation] = useState<BookingOccupation | null>(
@@ -8343,6 +8449,24 @@ function ExamBookingView({
   } | null>(null);
   const [useCredit, setUseCredit] = useState(false);
   const [creditBusy, setCreditBusy] = useState<number | null>(null);
+  // My Bookings organizing (2026-12-13): Active default so drafts and
+  // cancelled history don't bury the booking that needs action.
+  const [bookingFilter, setBookingFilter] =
+    useState<BookingFilter>("active");
+  const [bookingSearch, setBookingSearch] = useState("");
+  // Page structure (2026-12-13): Exam Booking opens on the Qiwa login
+  // + candidate list (the old Takamol Entry, moved inside). A
+  // candidate's Booking button opens the stepper + My Bookings for
+  // that candidate; Back returns to the candidates. Returning from
+  // the HyperPay payment page opens the booking section directly.
+  const [bookingOpen, setBookingOpen] = useState<boolean>(
+    () =>
+      new URLSearchParams(window.location.search).get("paymentReturn") ===
+      "1",
+  );
+  const [candidateNotice, setCandidateNotice] = useState<string | null>(
+    null,
+  );
 
   const creds = useQuery({
     queryKey: ["pacco-credentials", token],
@@ -9005,6 +9129,7 @@ function ExamBookingView({
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get("paymentReturn") !== "1") return;
+    setBookingOpen(true);
     const bookingId = Number(params.get("bookingId"));
     window.history.replaceState(null, "", window.location.pathname);
     if (!Number.isInteger(bookingId) || bookingId <= 0) return;
@@ -9057,11 +9182,79 @@ function ExamBookingView({
                   ? 7
                   : 8;
 
+  const selectedCredential =
+    savedCreds.find((c) => c.id === credentialId) ?? null;
+  const openBookingFor = (id: number) => {
+    if (id !== credentialId) pickCredential(id);
+    setCandidateNotice(null);
+    setBookingOpen(true);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+  // Start Booking on the Qiwa login dashboard: open the stepper for
+  // that signed-in candidate. An unsaved/manual login has no saved
+  // credential to book with — say so and stay on the candidates.
+  const startBookingFromLogin = (
+    credId: number | null,
+    email: string,
+  ) => {
+    const match =
+      (credId !== null
+        ? savedCreds.find((c) => c.id === credId)
+        : undefined) ??
+      savedCreds.find(
+        (c) => c.email.toLowerCase() === email.toLowerCase(),
+      );
+    if (match && match.status === "Active") {
+      openBookingFor(match.id);
+      return;
+    }
+    setCandidateNotice(
+      match
+        ? "This candidate's saved Qiwa login is expired — Reboot it in the candidate list below, then press Booking."
+        : "This login was not saved, so it cannot be used for booking yet. Log in above so the candidate is saved in the list below, then press Booking on their row.",
+    );
+  };
+
   return (
     <div>
-      <PageTitle sub="Live booking through Qiwa — pick a saved Qiwa account, then occupation, city, date, language, test center and session. For Bangladesh, centre/time/seats come from the shared session database, scanner backfill, or probe reservations kept as draft bookings with their checkout ready. Reserve keeps the chosen draft, cancels the other drafts, and opens the HyperPay payment page; after payment completes the exam slip downloads here.">
-        Exam Booking
-      </PageTitle>
+      <PageTitle>Exam Booking</PageTitle>
+
+      <div className={bookingOpen ? "hidden" : undefined}>
+        {candidateNotice ? (
+          <div className="mb-5">
+            <FormError message={candidateNotice} />
+          </div>
+        ) : null}
+        <QiwaCandidatesPanel
+          token={token}
+          onBooking={(c) => openBookingFor(c.id)}
+          onStartBooking={startBookingFromLogin}
+          onCredentialDeleted={(id) => {
+            if (id === credentialId) {
+              setCredentialId(null);
+              setOccupation(null);
+              resetDownstream();
+              setBookingOpen(false);
+            }
+          }}
+        />
+      </div>
+
+      <div className={bookingOpen ? undefined : "hidden"}>
+        <div className="mb-5 flex flex-wrap items-center gap-3">
+          <GhostButton onClick={() => setBookingOpen(false)}>
+            ← Back to candidates
+          </GhostButton>
+          {selectedCredential ? (
+            <span className="text-sm font-extrabold text-[var(--text)]">
+              Booking for {selectedCredential.name || selectedCredential.email}
+              <span className="font-bold text-[var(--dim)]">
+                {" "}
+                · {selectedCredential.email} ({selectedCredential.status})
+              </span>
+            </span>
+          ) : null}
+        </div>
 
       {rebookMode ? (
         <div className="mb-5 rounded-2xl border border-[#0ea5e9] bg-[var(--accent-soft)] p-4">
@@ -9126,10 +9319,13 @@ function ExamBookingView({
 
         {savedCreds.length === 0 ? (
           <div className="mt-4">
-            <EmptyState text="No Qiwa account saved yet — log in a Qiwa account on Takamol Entry first, then come back here to book." />
+            <EmptyState text="No Qiwa account saved yet — go back to the candidates and log in a Qiwa account first, then press Booking on the candidate." />
             <div className="mt-3">
-              <PrimaryButton type="button" onClick={onGoToEntry}>
-                Go to Takamol Entry
+              <PrimaryButton
+                type="button"
+                onClick={() => setBookingOpen(false)}
+              >
+                Back to candidates
               </PrimaryButton>
             </div>
           </div>
@@ -9356,7 +9552,7 @@ function ExamBookingView({
                 ? "Languages are the usual Qiwa set — the language list on the server is empty."
                 : null}
               {occupation && categoryId === null
-                ? " This occupation has no exam category from Qiwa, so city and language cannot load — pick another occupation or reboot the credential on Takamol Entry."
+                ? " This occupation has no exam category from Qiwa, so city and language cannot load — pick another occupation or go back to the candidates and reboot the credential."
                 : null}
               {(() => {
                 // Show Qiwa's REAL reason when a list fails — never
@@ -9476,7 +9672,9 @@ function ExamBookingView({
                     {s.time ?? s.startAt ?? (s.resolved ? date : "Not resolved")}
                   </span>
                   <span className="mt-1 block text-sm font-bold text-[var(--dim)]">
-                    {s.testCenterName ??
+                    {(s.testCenterName && s.testCenterName !== "No Name Found"
+                      ? s.testCenterName
+                      : null) ??
                       (s.time || s.startAt || s.availableSeats !== null
                         ? "Centre not resolved"
                         : "—")}
@@ -9527,9 +9725,9 @@ function ExamBookingView({
                 city,
                 date,
                 displaySession.time ?? displaySession.startAt,
-                displaySession.testCenterName ??
-                  testCenter?.name ??
-                  "Test center",
+                centreDisplayName(
+                  displaySession.testCenterName ?? testCenter?.name,
+                ),
                 displaySession.availableSeats === null
                   ? "Seats: —"
                   : `${displaySession.availableSeats} seats`,
@@ -9572,20 +9770,71 @@ function ExamBookingView({
       </div>
 
       <div className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
-        <h3 className="text-[17px] font-black text-[var(--text)]">
-          My Bookings
-        </h3>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-[17px] font-black text-[var(--text)]">
+            My Bookings
+          </h3>
+          <input
+            className={inputCls}
+            style={{ maxWidth: 260 }}
+            placeholder="Search reservation, occupation, centre, city…"
+            value={bookingSearch}
+            onChange={(e) => setBookingSearch(e.target.value)}
+          />
+        </div>
+        <div className="mt-2 flex flex-wrap gap-2">
+          {BOOKING_FILTERS.map((f) => {
+            const counts = bookingFilterCounts(
+              bookings.data?.bookings ?? [],
+            );
+            const active = bookingFilter === f.key;
+            return (
+              <button
+                key={f.key}
+                type="button"
+                onClick={() => setBookingFilter(f.key)}
+                className={
+                  active
+                    ? "rounded-full bg-[#0b2a5b] px-3 py-1 text-xs font-extrabold text-white"
+                    : "rounded-full bg-[var(--surface-soft)] px-3 py-1 text-xs font-extrabold text-[var(--dim)] ring-1 ring-[var(--border)]"
+                }
+              >
+                {f.label} ({counts[f.key]})
+              </button>
+            );
+          })}
+        </div>
         {bookings.isPending ? (
           <p className="mt-2 text-sm font-semibold text-[var(--dim)]">
             Loading bookings…
           </p>
-        ) : (bookings.data?.bookings ?? []).length === 0 ? (
+        ) : sortBookings(
+            searchBookings(
+              filterBookings(bookings.data?.bookings ?? [], bookingFilter),
+              bookingSearch,
+            ),
+            bookingFilter,
+          ).length === 0 ? (
           <div className="mt-3">
-            <EmptyState text="No bookings yet — reserve a session above and it will show here." />
+            <EmptyState
+              text={bookingEmptyText(
+                bookingFilter,
+                bookingSearch.trim() !== "",
+              )}
+            />
           </div>
         ) : (
           <div className="mt-3 space-y-3">
-            {bookings.data?.bookings.map((b) => (
+            {sortBookings(
+              searchBookings(
+                filterBookings(
+                  bookings.data?.bookings ?? [],
+                  bookingFilter,
+                ),
+                bookingSearch,
+              ),
+              bookingFilter,
+            ).map((b) => (
               <div
                 key={b.id}
                 className="rounded-xl border border-[var(--border)] p-3"
@@ -9597,13 +9846,21 @@ function ExamBookingView({
                       {b.availableDate ?? "—"}
                     </p>
                     <p className="text-sm font-semibold text-[var(--dim)]">
-                      {b.testCenterName ?? "Test center"}
+                      {centreDisplayName(b.testCenterName)}
                       {b.testCenterAddress
                         ? ` — ${b.testCenterAddress}`
                         : ""}{" "}
                       · {b.testCenterCity ?? b.city ?? ""}
                       {b.examTime ? ` · ${b.examTime}` : ""}
                     </p>
+                    {b.paymentStatus === "draft" ? (
+                      <p className="text-xs font-bold text-[var(--dim)]">
+                        Draft created {draftAge(b.createdAt).label}
+                        {draftAge(b.createdAt).stale
+                          ? " — stale draft: Reserve this session above to book it, or cancel the draft so it does not pile up."
+                          : ""}
+                      </p>
+                    ) : null}
                     <p className="text-xs font-bold text-[var(--dim)]">
                       Qiwa reservation {b.bookingId ?? "—"} · Language{" "}
                       {b.examLanguage ?? "—"}
@@ -9620,9 +9877,9 @@ function ExamBookingView({
                   <StatusPill status={b.paymentStatus} />
                 </div>
 
-                {b.paymentStatus !== "cancelled" ? (
+                {bookingActions(b.paymentStatus).length > 0 ? (
                   <div className="mt-2 flex flex-wrap items-center gap-2">
-                    {b.paymentStatus === "pending" ? (
+                    {bookingActions(b.paymentStatus).includes("payNow") ? (
                       <PrimaryButton
                         type="button"
                         disabled={payInitBusy === b.id}
@@ -9631,7 +9888,7 @@ function ExamBookingView({
                         {payInitBusy === b.id ? "Opening…" : "Pay now"}
                       </PrimaryButton>
                     ) : null}
-                    {b.paymentStatus === "paid" ? (
+                    {bookingActions(b.paymentStatus).includes("downloadSlip") ? (
                       <PrimaryButton
                         type="button"
                         disabled={slipBusy === b.id}
@@ -9642,18 +9899,35 @@ function ExamBookingView({
                           : "Download slip"}
                       </PrimaryButton>
                     ) : null}
-                    {b.paymentStatus === "draft" ? (
-                      <span className="text-xs font-bold text-[var(--dim)]">
-                        Centre-reveal draft — Reserve this session above
-                        to book it, or cancel the draft.
-                      </span>
+                    {bookingActions(b.paymentStatus).includes(
+                      "cancelDraft",
+                    ) ? (
+                      <>
+                        <span className="text-xs font-bold text-[var(--dim)]">
+                          Centre-reveal draft — Reserve this session
+                          above to book it, or cancel the draft.
+                        </span>
+                        <GhostButton
+                          danger
+                          onClick={() => {
+                            setCancelFor(cancelFor === b.id ? null : b.id);
+                            setCancelReason("");
+                          }}
+                        >
+                          Cancel draft
+                        </GhostButton>
+                      </>
                     ) : null}
-                    <GhostButton
-                      onClick={() => void checkPayment(b.id)}
-                      disabled={payBusy === b.id}
-                    >
-                      {payBusy === b.id ? "Checking…" : "Check payment"}
-                    </GhostButton>
+                    {bookingActions(b.paymentStatus).includes(
+                      "checkPayment",
+                    ) ? (
+                      <GhostButton
+                        onClick={() => void checkPayment(b.id)}
+                        disabled={payBusy === b.id}
+                      >
+                        {payBusy === b.id ? "Checking…" : "Check payment"}
+                      </GhostButton>
+                    ) : null}
                     {b.paymentStatus === "pending" &&
                     creditsAvailable !== null &&
                     creditsAvailable > 0 &&
@@ -9669,7 +9943,7 @@ function ExamBookingView({
                           : "Apply credit"}
                       </GhostButton>
                     ) : null}
-                    {b.paymentStatus === "paid" && b.bookingId ? (
+                    {bookingActions(b.paymentStatus).includes("cancelRebook") && b.bookingId ? (
                       <GhostButton
                         onClick={() => {
                           setRebookFor(rebookFor === b.id ? null : b.id);
@@ -9681,9 +9955,12 @@ function ExamBookingView({
                           : "Cancel & rebook (Reschedule)"}
                       </GhostButton>
                     ) : null}
-                    <GhostButton
-                      onClick={() => {
-                        setRescheduleFor(
+                    {bookingActions(b.paymentStatus).includes(
+                      "reschedule",
+                    ) ? (
+                      <GhostButton
+                        onClick={() => {
+                          setRescheduleFor(
                           rescheduleFor === b.id ? null : b.id,
                         );
                         setNewDate("");
@@ -9692,19 +9969,22 @@ function ExamBookingView({
                           setCredentialId(b.credentialId);
                       }}
                     >
-                      {rescheduleFor === b.id
-                        ? "Close reschedule"
-                        : "Reschedule"}
-                    </GhostButton>
-                    <GhostButton
-                      danger
-                      onClick={() => {
-                        setCancelFor(cancelFor === b.id ? null : b.id);
-                        setCancelReason("");
-                      }}
-                    >
-                      Cancel
-                    </GhostButton>
+                        {rescheduleFor === b.id
+                          ? "Close reschedule"
+                          : "Reschedule"}
+                      </GhostButton>
+                    ) : null}
+                    {bookingActions(b.paymentStatus).includes("cancel") ? (
+                      <GhostButton
+                        danger
+                        onClick={() => {
+                          setCancelFor(cancelFor === b.id ? null : b.id);
+                          setCancelReason("");
+                        }}
+                      >
+                        Cancel
+                      </GhostButton>
+                    ) : null}
                   </div>
                 ) : null}
 
@@ -9717,7 +9997,7 @@ function ExamBookingView({
                       This cancels Qiwa reservation {b.bookingId} (
                       {b.occupationName ?? b.occupation ?? "Exam"} ·{" "}
                       {b.availableDate ?? "—"} ·{" "}
-                      {b.testCenterName ?? "test center"}) on Qiwa. A
+                      {centreDisplayName(b.testCenterName)}) on Qiwa. A
                       reservation credit should appear on the account; you
                       then choose the new centre/date/session in the booking
                       flow above and Reserve, and the credit pays the new
@@ -9863,7 +10143,7 @@ function ExamBookingView({
                             {reschedSessions.data?.sessions.map((s) => (
                               <option key={s.id} value={s.id}>
                                 {s.time ?? s.startAt ?? s.date ?? newDate} —{" "}
-                                {s.testCenterName ?? "Test center"} (
+                                {centreDisplayName(s.testCenterName)} (
                                 {s.availableSeats === null
                                   ? "—"
                                   : `${s.availableSeats} seats`}
@@ -9916,6 +10196,8 @@ function ExamBookingView({
             ))}
           </div>
         )}
+      </div>
+
       </div>
 
       {paymentPanel ? (
@@ -10004,11 +10286,11 @@ export function formatFinderDate(iso: string): string {
 
 function CenterFinderView({
   token,
-  onGoToEntry,
+  onGoToExamBooking,
   embedded,
 }: {
   token: string;
-  onGoToEntry: () => void;
+  onGoToExamBooking: () => void;
   // Inside the Takamol Center tabs the page title already says
   // "Takamol Center", so the section skips its own big title.
   embedded?: boolean;
@@ -10253,10 +10535,10 @@ function CenterFinderView({
       <div className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
         {savedCreds.length === 0 ? (
           <div>
-            <EmptyState text="No Qiwa account saved yet — log in a Qiwa account on Takamol Entry first, then come back here to check centers." />
+            <EmptyState text="No Qiwa account saved yet — log in a Qiwa account in Exam Booking first, then come back here to check centers." />
             <div className="mt-3">
-              <PrimaryButton type="button" onClick={onGoToEntry}>
-                Go to Takamol Entry
+              <PrimaryButton type="button" onClick={onGoToExamBooking}>
+                Go to Exam Booking
               </PrimaryButton>
             </div>
           </div>
@@ -10601,16 +10883,14 @@ function AgentPanel({
         <CentersView
           token={token}
           manage={false}
-          onGoToEntry={() => setView("entry")}
+          onGoToExamBooking={() => setView("examBooking")}
         />
       ) : view === "prices" ? (
         <PricesView token={token} manage={false} />
       ) : view === "tutorial" ? (
         <TutorialView token={token} />
-      ) : view === "entry" ? (
-        <EntryView token={token} user={user} stats={stats} onNavigate={setView} />
       ) : view === "examBooking" ? (
-        <ExamBookingView token={token} onGoToEntry={() => setView("entry")} />
+        <ExamBookingView token={token} />
       ) : view === "registration" ? (
         <RegistrationView token={token} user={user} />
       ) : view === "logs" ? (
@@ -10698,7 +10978,12 @@ function AdminPanel({
   onLogout: () => void;
 }) {
   const { user, stats, notices, agentMenus } = boot;
-  const [view, setView] = useState<ViewKey>("sub");
+  const [view, setView] = useState<ViewKey>(() =>
+    new URLSearchParams(window.location.search).get("paymentReturn") ===
+    "1"
+      ? "myExamBooking"
+      : "sub",
+  );
 
   return (
     <PanelShell
@@ -10717,7 +11002,7 @@ function AdminPanel({
       ) : view === "staff" ? (
         <StaffView token={token} me={user} />
       ) : view === "adminEntries" ? (
-        <EntryView token={token} user={user} stats={stats} adminPanel />
+        <EntryView token={token} user={user} stats={stats} />
       ) : view === "adminRegistrations" ? (
         <RegistrationView token={token} user={user} adminPanel />
       ) : view === "adminPayments" ? (
@@ -10728,7 +11013,7 @@ function AdminPanel({
         <CentersView
           token={token}
           manage
-          onGoToEntry={() => setView("myEntry")}
+          onGoToExamBooking={() => setView("myExamBooking")}
         />
       ) : view === "adminPrices" ? (
         <PricesView token={token} manage />
@@ -10738,8 +11023,8 @@ function AdminPanel({
         <WorksView token={token} manage />
       ) : view === "noticesAdmin" ? (
         <NoticesPage token={token} />
-      ) : view === "myEntry" ? (
-        <EntryView token={token} user={user} stats={stats} />
+      ) : view === "myExamBooking" ? (
+        <ExamBookingView token={token} />
       ) : view === "myRegistration" ? (
         <RegistrationView token={token} user={user} />
       ) : view === "myPayments" ? (

@@ -69,9 +69,9 @@ already uses:
 | Centers + sessions for the picked date | `paccoBookingSessions` (no language sent — the Prometric path defaults to `en` server-side; the targeted path does not use it). Centers come from inside the sessions, exactly like Exam Booking's dated-centers approach. |
 
 If no Qiwa credential is saved, the page shows the plain
-"No Qiwa account saved yet — log in a Qiwa account on Takamol Entry
+"No Qiwa account saved yet — log in a Qiwa account in Exam Booking
 first, then come back here to check centers." state with a
-"Go to Takamol Entry" button, never a fake list.
+"Go to Exam Booking" button, never a fake list.
 
 ## Bangladesh honesty rule — CRITICAL
 

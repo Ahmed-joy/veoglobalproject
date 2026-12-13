@@ -213,7 +213,6 @@ export const AGENT_MENU_KEYS = [
   "centers",
   "prices",
   "tutorial",
-  "entry",
   "registration",
   "examBooking",
   "logs",
@@ -237,7 +236,12 @@ async function getAgentMenus(db: Db): Promise<string[]> {
   try {
     const parsed: unknown = JSON.parse(raw);
     if (Array.isArray(parsed)) {
-      return parsed.filter((k): k is string => typeof k === "string");
+      // Drop keys for menus that no longer exist (e.g. the old
+      // Takamol Entry menu, moved inside Exam Booking 2026-12-13).
+      return parsed.filter(
+        (k): k is string =>
+          typeof k === "string" && AGENT_MENU_KEYS.includes(k),
+      );
     }
   } catch {
     /* fall through to default */
@@ -2370,6 +2374,46 @@ async function paccoBookingPublic(
       .limit(1);
     occupationName = occ[0]?.name ?? null;
   }
+  // Centre-name fallback (2026-12-13 organizing pass): never surface
+  // Pacco's "No Name Found" placeholder. Resolve from the shared
+  // test_centers DB by centre id, then the learned exam_sessions DB
+  // by session/token; otherwise say honestly Qiwa gave no name.
+  let testCenterName = b.testCenterName;
+  let testCenterAddress = b.testCenterAddress;
+  if (!testCenterName || testCenterName === "No Name Found") {
+    testCenterName = null;
+    if (b.testCenterId) {
+      const c = await db
+        .select()
+        .from(schema.testCenters)
+        .where(eq(schema.testCenters.centerId, b.testCenterId))
+        .limit(1);
+      if (c[0]?.name && c[0].name !== "No Name Found") {
+        testCenterName = c[0].name;
+        if (!testCenterAddress) testCenterAddress = c[0].address;
+      }
+    }
+    if (!testCenterName && b.examSession) {
+      const s = await db
+        .select()
+        .from(schema.examSessions)
+        .where(
+          or(
+            eq(schema.examSessions.session, b.examSession),
+            eq(schema.examSessions.token, b.examSession),
+          ),
+        )
+        .orderBy(desc(schema.examSessions.id))
+        .limit(1);
+      if (
+        s[0]?.testCenterName &&
+        s[0].testCenterName !== "No Name Found"
+      )
+        testCenterName = s[0].testCenterName;
+    }
+    if (!testCenterName)
+      testCenterName = "Centre name not provided by Qiwa";
+  }
   return {
     id: b.id,
     bookingId: b.bookingId,
@@ -2381,8 +2425,8 @@ async function paccoBookingPublic(
     examLanguage: b.examLanguage,
     examSession: b.examSession,
     testCenterId: b.testCenterId,
-    testCenterName: b.testCenterName,
-    testCenterAddress: b.testCenterAddress,
+    testCenterName,
+    testCenterAddress,
     testCenterCity: b.testCenterCity,
     examTime: b.examTime,
     availableSeats: b.availableSeats,
@@ -4588,7 +4632,7 @@ async function paccoProbeFinishPhase(
           examLanguage: args.languageCode ?? "en",
           examSession: args.placeholder.id,
           testCenterId: centre?.id ?? null,
-          testCenterName: centre?.name ?? "No Name Found",
+          testCenterName: centre?.name ?? null,
           testCenterAddress: centre?.address ?? "",
           testCenterCity: centre?.city ?? args.city,
           examTime: startAt,
@@ -11489,7 +11533,7 @@ export const Actions = {
             examLanguage: args.languageCode,
             examSession: verifiedNumericSessionId ?? args.sessionId,
             testCenterId: centre?.id ?? null,
-            testCenterName: centre?.name ?? "No Name Found",
+            testCenterName: centre?.name ?? null,
             testCenterAddress: centre?.address ?? "",
             testCenterCity: centre?.city ?? args.city,
             examTime,
