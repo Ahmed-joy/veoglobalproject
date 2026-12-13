@@ -385,6 +385,156 @@ export function autoRevealNoneNote(
   }
 }
 
+// ---------- reschedule centre recheck (2026-12-14) ----------
+//
+// Live problem: Reschedule Booking Load Sessions resolved on the
+// credit credential, Qiwa refused the payment-detail reveal
+// (credit_centre_unknown / Not resolved), and nothing ever ran the
+// auto reveal that centre search already had — paccoVerifiedCentersScan
+// only used a manually configured reveal candidate, so with none
+// configured and credit on the account the probe budget was 0 and
+// verified stayed 0 forever. Worse, credit_centre_unknown cache rows
+// served as fresh/stable, so even after a scan populated the verified
+// DB, Load Sessions could keep showing centre-unknown rows without
+// re-checking that DB. Helpers below are the pure, mock-testable core:
+// auto-pick ordering excluding the credit credential, the honest
+// no-candidate note, exact-match verified merge onto sessions, and
+// the Load Sessions auto-reveal trigger predicate.
+
+// Configured candidate preferred, credit credential excluded,
+// Active + token only, balance checks bounded (same cap as centre
+// search).
+export function orderRescheduleRevealCandidates(
+  candidates: AutoRevealCandidate[],
+  configuredId: number | null,
+  excludeId: number | null,
+  maxChecks = AUTO_REVEAL_MAX_BALANCE_CHECKS,
+): AutoRevealCandidate[] {
+  return orderAutoRevealCandidates(
+    candidates.filter((c) => c.id !== excludeId),
+    configuredId === excludeId ? null : configuredId,
+    maxChecks,
+  );
+}
+
+// Honest blocker note for reschedule/verified scan (no public-list
+// claim — that wording belongs to no-login centre search). The
+// common live case is all_credit / none_saved: only the credit
+// candidate is saved, so the operator must login a zero-credit
+// candidate once in Exam Booking.
+export function rescheduleAutoRevealNoneNote(
+  kind: "none_saved" | "all_credit" | "unconfirmed" | "blocked",
+): string {
+  switch (kind) {
+    case "none_saved":
+      return "Centre reveal could not run automatically: no other saved candidate is available to reveal centres with, and Qiwa refuses the centre reveal on this credit account. Login a candidate without credit once in Exam Booking (Qiwa login, Active), then Load Sessions / Scan again — reveal will auto-pick that candidate (probes released, no credit or card). Verified centres already learned still show below.";
+    case "all_credit":
+      return "Centre reveal could not run automatically: every other saved candidate also holds reservation credit, and Qiwa refuses the centre reveal on credit accounts. Login a candidate without credit once in Exam Booking, then Load Sessions / Scan again — reveal will auto-pick that candidate (probes released, no credit or card). Verified centres already learned still show below.";
+    case "blocked":
+      return "Centre reveal could not run automatically: saved candidate(s) without credit are probe-blocked — clean up the held reservation in Exam Booking first, then Load Sessions / Scan again. Verified centres already learned still show below; no credit was used.";
+    case "unconfirmed":
+      return "Centre reveal could not run automatically: saved candidate(s) could not be confirmed credit-free (token may be expired — reboot in Exam Booking), so no reveal probe ran. Verified centres already learned still show below; no credit was used.";
+  }
+}
+
+export type VerifiedMergeRow = VerifiedCentreRow & {
+  // Placeholder token learned alongside the numeric session id
+  // during a reveal probe (exam_sessions.token). Load-balancer
+  // session rows carry the placeholder, verified rows the numeric
+  // id — the token is the exact bridge between them.
+  token?: string | null;
+};
+
+export type MergeableSession = {
+  sessionId: string;
+  resolved: boolean;
+  source: string;
+  centerId: string | null;
+  centerName: string | null;
+  centerAddress: string | null;
+  centerCity: string | null;
+  examTime: string | null;
+  startAt: string | null;
+  availableSeats: number | null;
+  reservationId: string | null;
+};
+
+// Merge verified-DB centres onto unresolved/credit-unknown session
+// rows. Exact match only: numeric session id, or the placeholder
+// token learned with that numeric id. A verified row for the same
+// date+city that does NOT exact-match a session is never borrowed
+// onto it (Dhaka has many centres; another slot's centre would
+// mislabel this session) — it is counted so the caller can point
+// at the Verified Test Centers cards, where that exact session is
+// directly bookable. Resolved = centre + time proved; a centre
+// merged without a time keeps credit_centre_unknown source when it
+// had it, so the kept draft stays selectable in credit context
+// while the real centre name shows.
+export function mergeVerifiedCentresOntoSessions<T extends MergeableSession>(
+  sessions: T[],
+  verified: VerifiedMergeRow[],
+  date: string,
+): {
+  sessions: T[];
+  mergedCount: number;
+  exactDateVerifiedCount: number;
+} {
+  const exactDate = verified.filter((v) => v.date === date);
+  const byKey = new Map<string, VerifiedMergeRow>();
+  for (const v of exactDate) {
+    if (!byKey.has(v.sessionId)) byKey.set(v.sessionId, v);
+    if (v.token && !byKey.has(v.token)) byKey.set(v.token, v);
+  }
+  let mergedCount = 0;
+  const out = sessions.map((s) => {
+    if (s.resolved && s.centerName) return s;
+    const v = byKey.get(s.sessionId);
+    if (!v || !v.centerName.trim()) return s;
+    const time =
+      s.examTime ??
+      (v.time && v.time.trim() !== "" && v.time.trim() !== "—"
+        ? v.time.trim()
+        : null);
+    const resolved = Boolean(v.centerName && (time || s.startAt));
+    mergedCount++;
+    return {
+      ...s,
+      centerName: v.centerName,
+      centerAddress: s.centerAddress ?? v.centerAddress,
+      centerCity: s.centerCity ?? v.centerCity,
+      examTime: time,
+      availableSeats: s.availableSeats ?? v.availableSeats,
+      resolved,
+      source: resolved
+        ? "verified_database"
+        : s.source === "credit_centre_unknown"
+          ? s.source
+          : "verified_database",
+    };
+  });
+  return {
+    sessions: out,
+    mergedCount,
+    exactDateVerifiedCount: exactDate.length,
+  };
+}
+
+// Load Sessions auto-reveal trigger: only in credit context (a
+// credit_centre_unknown row proves it, or a positive balance read),
+// only while something is still unresolved. Normal Exam Booking
+// resolution without credit never probes another candidate.
+export function shouldAutoRevealOnLoadSessions(args: {
+  sessions: { resolved: boolean; source: string }[];
+  credits: number | null;
+}): boolean {
+  const unresolved = args.sessions.some((s) => !s.resolved);
+  if (!unresolved) return false;
+  const creditUnknown = args.sessions.some(
+    (s) => !s.resolved && s.source === "credit_centre_unknown",
+  );
+  return creditUnknown || (args.credits !== null && args.credits > 0);
+}
+
 // Occupation mapping: learned rows may carry the occupation_key
 // (e.g. Load and Unload Worker 933301) instead of the occupation
 // id (2061), or a category id as text. Match any of category /

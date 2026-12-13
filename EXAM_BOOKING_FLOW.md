@@ -1012,3 +1012,43 @@ paccoBookingTicket, paccoBookingCancel). Exam Booking page kept as
 is (booking without credit + My Bookings) with a link button to
 Reschedule Booking. Mock `/tmp/veo-reschedule-page-test.ts` 18/18;
 typecheck/build clean. Not pushed at build time.
+
+## Reschedule centre recheck + auto reveal (2026-12-14)
+
+Root causes ranked: (1) `paccoVerifiedCentersScan` only used a
+manually configured reveal candidate — none configured + credit on
+the account = probe budget 0, verified 0 forever, while no-login
+centre search already auto-picked any saved zero-credit candidate.
+(2) Reschedule Load Sessions (`paccoBookingResolveSessions`)
+resolved only on the credit credential (payment reveal refused
+under credit → `credit_centre_unknown` / Not resolved) with no auto
+reveal scan and no verified merge afterwards. (3)
+`credit_centre_unknown` cache rows served as stable/fresh, hiding
+centres learned later in the verified DB. Language was not a cause:
+the Reschedule UI sends the exam-engine code from the languages
+list, and the resolver substitutes bare ISO via
+`paccoResolveProbeLanguage` (Bengali LOABB for Load and Unload
+Worker; mock-asserted).
+
+Fix: shared `paccoAutoPickRevealCandidate` (configured preferred,
+otherwise any saved Active zero-credit candidate, credit credential
+excluded, balance checks bounded at 5, probe-block checked) now
+used by centre search, `paccoVerifiedCentersScan`, and Load
+Sessions. Load Sessions re-checks the verified DB before serving
+any cached/resolved result and exact-merges centres (numeric
+session id or learned placeholder token only — same date+city rows
+are never borrowed onto another session; they show as Verified
+Test Centers cards and the note points there), persisting merged
+rows to the combo cache. Still unresolved in credit context
+(`credit_centre_unknown` row or positive balance; normal
+zero-credit Exam Booking never probes another candidate) runs one
+bounded multi-date auto reveal scan (selected date first, shared
+probe budget/caps/block unchanged, probes released, no credit or
+card), 5-minute per-combo guard, then merges again. No zero-credit
+candidate saved → honest note: login a candidate without credit
+once in Exam Booking; the blocker also surfaces in the Verified
+section and verified cards refetch after Load Sessions. Find Exam
+Center cached serves re-check the verified DB the same way.
+Mock `/tmp/veo-reschedule-centre-recheck-test.ts` 47/47, regression
+`/tmp/veo-svp-reg-revert-test.ts` 13/13; typecheck/build clean,
+bundle `main-034nqejm.js`. Not pushed; no live calls made.

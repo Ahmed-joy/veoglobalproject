@@ -30,13 +30,17 @@ import {
   mergeCityOptions,
   mergeOccupationOptions,
   mergePublicCentres,
-  orderAutoRevealCandidates,
+  mergeVerifiedCentresOntoSessions,
+  orderRescheduleRevealCandidates,
   parsePublicTestCenters,
   pickAutoRevealCandidate,
   pickProbeLanguageCode,
   probeLanguageNoneNote,
   probeLanguageNote,
   type ProbeLanguagePick,
+  rescheduleAutoRevealNoneNote,
+  shouldAutoRevealOnLoadSessions,
+  type VerifiedMergeRow,
   splitVerifiedByDate,
   toSessionCards,
   verifiedRowMatchesSearch,
@@ -4760,6 +4764,197 @@ async function paccoRevealCandidateId(db: Db, userId: number): Promise<number | 
   const n = Number(rows[0]?.value);
   return Number.isInteger(n) && n > 0 ? n : null;
 }
+// Auto-pick a reveal candidate for centre reveal: configured
+// candidate preferred, otherwise ANY saved Active candidate of this
+// operator with zero reservation credit (balance checks bounded,
+// probe-block checked), excluding the credit credential itself.
+// Shared by no-login centre search (exclude null), the verified
+// scan, and Reschedule Load Sessions — previously only centre
+// search auto-picked, so reschedule scan/Load Sessions with no
+// configured candidate and credit on the account revealed nothing
+// forever (probe budget 0). Probes on the picked candidate are
+// released by the resolver; no credit/card on either account.
+async function paccoAutoPickRevealCandidate(
+  db: Db,
+  userId: number,
+  args: { occupationId: string; excludeCredentialId: number | null },
+): Promise<{
+  configuredId: number | null;
+  pick: Awaited<ReturnType<typeof pickAutoRevealCandidate>>;
+  cred: QiwaCredentialRow | null;
+}> {
+  const configuredId = await paccoRevealCandidateId(db, userId);
+  const saved = await db
+    .select()
+    .from(schema.qiwaCredentials)
+    .where(eq(schema.qiwaCredentials.userId, userId));
+  const ordered = orderRescheduleRevealCandidates(
+    saved.map((r) => ({
+      id: r.id,
+      name: r.name,
+      status: r.status,
+      hasToken: Boolean(r.token),
+    })),
+    configuredId,
+    args.excludeCredentialId,
+  );
+  const byId = new Map(saved.map((r) => [r.id, r]));
+  const pick = await pickAutoRevealCandidate(ordered, async (c) => {
+    const cred = byId.get(c.id)!;
+    const rc = await paccoReservationCredits(
+      cred.token as string,
+      args.occupationId,
+    );
+    return {
+      credits: rc.credits,
+      blocked:
+        rc.credits === 0
+          ? Boolean(await probeBlockCheck(db, userId, cred))
+          : false,
+    };
+  });
+  return {
+    configuredId,
+    pick,
+    cred: pick.kind === "picked" ? (byId.get(pick.candidate.id) ?? null) : null,
+  };
+}
+
+// Load Sessions auto-reveal guard: one bounded auto reveal scan per
+// user+credit credential+category+city+date per 5 minutes, on top
+// of the scan's own per-date rerun guards. Prevents Load Sessions
+// re-probing another candidate on every click while credit blocks
+// the reveal on the booking account.
+const rescheduleRevealScanLastRun = new Map<string, number>();
+
+// Verified-DB rows for one date, token-aware: the placeholder token
+// learned with the numeric session id is the exact bridge to
+// load-balancer session rows (which carry the placeholder). Same
+// occupation/category/city matching as Verified Test Centers.
+async function paccoVerifiedMergeRows(
+  db: Db,
+  args: {
+    categoryId: number;
+    occupationId: string;
+    city: string;
+    date: string;
+  },
+): Promise<VerifiedMergeRow[]> {
+  const rows = await db
+    .select()
+    .from(schema.examSessions)
+    .where(eq(schema.examSessions.date, args.date));
+  const out: VerifiedMergeRow[] = [];
+  const seen = new Set<string>();
+  const sorted = [...rows].sort((a, b) => b.id - a.id);
+  for (const row of sorted) {
+    if (!/^\d+$/.test(row.session)) continue;
+    if (!paccoValidCentreName(row.testCenterName)) continue;
+    if (
+      !verifiedRowMatchesSearch(row, {
+        categoryId: args.categoryId,
+        occupationId: args.occupationId,
+        city: args.city,
+      })
+    )
+      continue;
+    if (seen.has(row.session)) continue;
+    seen.add(row.session);
+    const centre = await paccoCentreInfoFromDbRow(db, row.testCenterName!, {
+      city: row.city ?? args.city,
+    });
+    if (
+      centre.city &&
+      centre.city.trim().toLowerCase() !== args.city.trim().toLowerCase()
+    )
+      continue;
+    out.push({
+      sessionId: row.session,
+      token: row.token,
+      centerName: centre.name,
+      centerAddress: centre.address,
+      centerCity: centre.city ?? row.city ?? args.city,
+      date: args.date,
+      time: row.time ?? "—",
+      availableSeats:
+        row.availableSeats !== null && row.availableSeats > 0
+          ? row.availableSeats
+          : null,
+      language: row.language,
+      source: row.source ?? null,
+    });
+  }
+  return out;
+}
+
+// Cache recheck: unresolved / credit_centre_unknown rows must
+// re-check the verified DB before serving. credit_centre_unknown
+// used to serve as a stable fresh end state, so a centre learned
+// later (auto reveal scan, booking search, import) stayed hidden
+// behind the cached unknown row. Exact session/token merge only;
+// merged rows are persisted back to the combo cache. Returns merge
+// + exact-date verified counts for the honest note.
+async function paccoMergeVerifiedIntoResult(
+  db: Db,
+  userId: number,
+  args: CenterFinderArgs,
+  result: z.infer<typeof centerFinderResultShape>,
+): Promise<{ mergedCount: number; exactDateVerifiedCount: number }> {
+  if (!result.sessions.some((row) => !row.resolved)) {
+    return { mergedCount: 0, exactDateVerifiedCount: 0 };
+  }
+  const verified = await paccoVerifiedMergeRows(db, args);
+  const before = new Map(result.sessions.map((row) => [row.sessionId, row]));
+  const merged = mergeVerifiedCentresOntoSessions(
+    result.sessions,
+    verified,
+    args.date,
+  );
+  result.sessions = merged.sessions;
+  result.resolvedCount = result.sessions.filter((row) => row.resolved).length;
+  result.unresolvedCount = result.sessions.filter(
+    (row) => !row.resolved,
+  ).length;
+  if (merged.mergedCount > 0) {
+    for (const row of result.sessions) {
+      const prev = before.get(row.sessionId);
+      if (
+        !prev ||
+        (prev.centerName === row.centerName &&
+          prev.resolved === row.resolved &&
+          prev.source === row.source)
+      )
+        continue;
+      await db
+        .update(schema.centerFinderSessions)
+        .set({
+          centerId: row.centerId,
+          centerName: row.centerName,
+          centerAddress: row.centerAddress,
+          centerCity: row.centerCity,
+          examTime: row.examTime,
+          availableSeats: row.availableSeats,
+          resolved: row.resolved ? 1 : 0,
+          source: row.source,
+        })
+        .where(
+          and(
+            eq(schema.centerFinderSessions.veoUserId, userId),
+            eq(schema.centerFinderSessions.credentialId, args.credentialId),
+            eq(schema.centerFinderSessions.categoryId, args.categoryId),
+            eq(schema.centerFinderSessions.city, args.city),
+            eq(schema.centerFinderSessions.examDate, args.date),
+            eq(schema.centerFinderSessions.sessionId, row.sessionId),
+          ),
+        );
+    }
+  }
+  return {
+    mergedCount: merged.mergedCount,
+    exactDateVerifiedCount: merged.exactDateVerifiedCount,
+  };
+}
+
 async function paccoVerifiedMultiDateScan(
   db: Db,
   userId: number,
@@ -4805,22 +5000,23 @@ async function paccoVerifiedMultiDateScan(
   const creditBlocked = (credits.credits ?? 0) > 0;
   // Credit process (zip): centre-before-slip comes from the verified
   // DB bridge; Qiwa refuses payment reveal on the credit account.
-  // Operator-configured reveal candidate (saved candidate WITHOUT
-  // credit, confirmed once in UI) auto-runs the booking resolver
-  // probes, released, centres learned into shared DB. No credit/card.
+  // Reveal candidate (configured preferred, otherwise auto-picked
+  // saved candidate WITHOUT credit — see paccoAutoPickRevealCandidate)
+  // auto-runs the booking resolver probes, released, centres learned
+  // into shared DB. No credit/card.
   let probeCred = cred;
   let revealNote: string | null = null;
   if (creditBlocked && revealCred && revealCred.id !== cred.id) {
     const rc = await paccoReservationCredits(revealCred.token as string, args.occupationId);
     if (rc.credits === 0 && !(await probeBlockCheck(db, userId, revealCred))) {
       probeCred = revealCred;
-      revealNote = "Centre reveal ran automatically on your configured reveal candidate (no credit on that account); probe reservations were released and centres learned into the shared verified database. No credit or card was used on either account; a reveal checkout may lock that category on the reveal candidate for about 8-10 minutes.";
+      revealNote = "Centre reveal ran automatically on a saved candidate without credit (configured candidate preferred, otherwise auto-picked); probe reservations were released and centres learned into the shared verified database. No credit or card was used on either account; a reveal checkout may lock that category on the reveal candidate for about 8-10 minutes.";
     } else {
       revealNote = rc.credits === null
-        ? "Configured reveal candidate could not be confirmed credit-free, so no reveal probe ran."
+        ? "Reveal candidate could not be confirmed credit-free, so no reveal probe ran."
         : rc.credits > 0
-          ? "Configured reveal candidate also holds reservation credit, so no reveal probe ran — pick a candidate without credit."
-          : "Configured reveal candidate is probe-blocked, so no reveal probe ran — clean up its held reservation first.";
+          ? "Reveal candidate also holds reservation credit, so no reveal probe ran — login a candidate without credit once in Exam Booking."
+          : "Reveal candidate is probe-blocked, so no reveal probe ran — clean up its held reservation first.";
     }
   }
   const probeBudget = {
@@ -4919,7 +5115,7 @@ async function paccoVerifiedMultiDateScan(
   if (revealNote) parts.push(revealNote);
   if (creditBlocked && probeCred.id === cred.id) {
     parts.push(
-      "This account holds reservation credit, so Qiwa refuses the payment lookup that reveals centres — no probe was attempted and no credit spent. Set a reveal candidate below (a saved candidate without credit, confirmed once) and centre reveal will run automatically, or paste a verified-centers response with Import; learned/imported centres still show per date above.",
+      "This account holds reservation credit, so Qiwa refuses the payment lookup that reveals centres — no probe was attempted on it and no credit spent. Login a candidate without credit once in Exam Booking and centre reveal will auto-pick that candidate on the next Load Sessions / Scan (a configured reveal candidate is preferred when set), or paste a verified-centers response with Import; learned/imported centres still show per date above.",
     );
   } else if (stoppedReason) {
     parts.push(
@@ -12221,12 +12417,16 @@ export const Actions = {
       const lastRun = centerFinderLastRun.get(key) ?? 0;
       if (Date.now() - lastRun < CENTER_FINDER_MIN_RERUN_MS) {
         const rows = await centerFinderReadCache(db, user.id, args);
-        return centerFinderToResult(db, user.id, cred, args, rows, {
+        const cached = await centerFinderToResult(db, user.id, cred, args, rows, {
           stale: false,
           fixSearchRan: false,
           fixSearchSkipped: true,
           note: "Fix Search ran less than 5 minutes ago — showing the cached result.",
         });
+        // Verified-DB recheck: a centre learned since the cached
+        // run must not stay hidden behind an unknown row.
+        await paccoMergeVerifiedIntoResult(db, user.id, args, cached);
+        return cached;
       }
       return centerFinderRunFixSearch(db, user.id, cred, args);
     },
@@ -12348,41 +12548,17 @@ export const Actions = {
             "Auto scan ran less than 5 minutes ago for this occupation/city/date — showing what it verified; search again after 5 minutes to scan more dates.";
         } else {
           try {
-            const saved = await db
-              .select()
-              .from(schema.qiwaCredentials)
-              .where(eq(schema.qiwaCredentials.userId, user.id));
-            const ordered = orderAutoRevealCandidates(
-              saved.map((r) => ({
-                id: r.id,
-                name: r.name,
-                status: r.status,
-                hasToken: Boolean(r.token),
-              })),
-              revealId,
-            );
-            const byId = new Map(saved.map((r) => [r.id, r]));
-            const pick = await pickAutoRevealCandidate(
-              ordered,
-              async (c) => {
-                const cred = byId.get(c.id)!;
-                const rc = await paccoReservationCredits(
-                  cred.token as string,
-                  args.occupationId,
-                );
-                return {
-                  credits: rc.credits,
-                  blocked:
-                    rc.credits === 0
-                      ? Boolean(await probeBlockCheck(db, user.id, cred))
-                      : false,
-                };
-              },
-            );
-            if (pick.kind !== "picked") {
-              scanNote = autoRevealNoneNote(pick.kind);
+            const { pick, cred: pickedCred } =
+              await paccoAutoPickRevealCandidate(db, user.id, {
+                occupationId: args.occupationId,
+                excludeCredentialId: null,
+              });
+            if (pick.kind !== "picked" || !pickedCred) {
+              scanNote = autoRevealNoneNote(
+                pick.kind === "picked" ? "unconfirmed" : pick.kind,
+              );
             } else {
-              const revealCred = byId.get(pick.candidate.id)!;
+              const revealCred = pickedCred;
               centreSearchScanLastRun.set(guardKey, Date.now());
               autoScanRan = true;
               autoRevealUsed = pick.candidate.id !== revealId;
@@ -12479,22 +12655,26 @@ export const Actions = {
       const newest = rows.reduce((m, r) => Math.max(m, r.resolvedAt ?? 0), 0);
       const fresh = rows.length > 0 && now - newest < CENTER_FINDER_STALE_MS;
       if (fresh) {
-        return centerFinderToResult(db, user.id, cred, args, rows, {
+        const cached = await centerFinderToResult(db, user.id, cred, args, rows, {
           stale: false,
           fixSearchRan: false,
           fixSearchSkipped: false,
           note: null,
         });
+        await paccoMergeVerifiedIntoResult(db, user.id, args, cached);
+        return cached;
       }
       const key = centerFinderKey(user.id, args);
       const lastRun = centerFinderLastRun.get(key) ?? 0;
       if (now - lastRun < CENTER_FINDER_MIN_RERUN_MS) {
-        return centerFinderToResult(db, user.id, cred, args, rows, {
+        const cached = await centerFinderToResult(db, user.id, cred, args, rows, {
           stale: rows.length > 0,
           fixSearchRan: false,
           fixSearchSkipped: true,
           note: "Fix Search ran less than 5 minutes ago — showing the cached result.",
         });
+        await paccoMergeVerifiedIntoResult(db, user.id, args, cached);
+        return cached;
       }
       try {
         return await centerFinderRunFixSearch(db, user.id, cred, args);
@@ -12515,7 +12695,7 @@ export const Actions = {
 
   paccoBookingResolveSessions: defineAction({
     description:
-      "Resolve the picked date's sessions for Exam Booking through the same rebuilt Pacco centre/session core as Find Exam Center: shared DB, scanner backfill, batch probes in Pacco revealDateCenters phases (reserve all first, parallel payment-detail reveals, shared DB learning); probe reservations are kept as draft bookings with their checkout ready, and paccoBookingReserve adopts the chosen draft and cancels the rest, so the pending checkout lock never blocks Reserve. POST /payments creates a checkout object only to read detail; no card charge.",
+      "Resolve the picked date's sessions for Exam Booking through the same rebuilt Pacco centre/session core as Find Exam Center: shared DB, scanner backfill, batch probes in Pacco revealDateCenters phases (reserve all first, parallel payment-detail reveals, shared DB learning); probe reservations are kept as draft bookings with their checkout ready, and paccoBookingReserve adopts the chosen draft and cancels the rest, so the pending checkout lock never blocks Reserve. POST /payments creates a checkout object only to read detail; no card charge. Unresolved/credit-centre-unknown rows re-check the verified DB before serving (exact session/token merge); in credit context a bounded multi-date auto reveal scan (selected date first, 5-minute guard) runs on an auto-picked saved zero-credit candidate (configured preferred, credit credential excluded, probes released, no credit/card), then merges again — honest note when no zero-credit candidate is saved.",
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
@@ -12601,11 +12781,15 @@ export const Actions = {
       // that resolved earlier the same day). Unresolved rows
       // re-run the resolver, still subject to the 5-minute rerun
       // guard below.
-      // Credit-centre-unknown rows are a stable end state, not a
-      // transient failure: re-probing only piles up more drafts
-      // while Qiwa keeps refusing the payment reveal. They serve
-      // from cache like resolved rows (the kept draft is adoptable
-      // in credit rebook).
+      // Credit-centre-unknown rows do not re-probe on this account
+      // (Qiwa keeps refusing the payment reveal while credit
+      // exists; re-probing only piles up drafts), and the kept
+      // draft stays adoptable in credit rebook. They are NOT a
+      // stable end state for display, though: below, every serve
+      // re-checks the verified DB (a centre learned later by an
+      // auto reveal scan / booking search / import must show), and
+      // in credit context a bounded auto reveal scan on an
+      // auto-picked zero-credit candidate runs when still unknown.
       const hasUnresolved = rows.some(
         (r) => !r.resolved && r.source !== "credit_centre_unknown",
       );
@@ -12653,6 +12837,130 @@ export const Actions = {
             });
           }
         }
+      }
+      // Cache recheck + credit auto reveal (2026-12-14). Whatever
+      // path produced `result` (fresh cache, 5-minute guard cache,
+      // resolver, error cache), unresolved / credit_centre_unknown
+      // rows first re-check the verified DB and exact-match centres
+      // merge onto the sessions. If still unresolved in credit
+      // context, run ONE bounded multi-date auto reveal scan
+      // (selected date first) on an auto-picked saved zero-credit
+      // candidate (configured preferred, this credential excluded;
+      // probes released, shared caps/block unchanged, no credit or
+      // card), then merge again. Guarded to once per combo per 5
+      // minutes so Load Sessions cannot loop probes; the scan's own
+      // per-date guards also apply. Normal zero-credit Exam Booking
+      // resolution never probes another candidate.
+      const extraNotes: string[] = [];
+      let mergeInfo = await paccoMergeVerifiedIntoResult(
+        db,
+        user.id,
+        finderArgs,
+        result,
+      );
+      if (mergeInfo.mergedCount > 0) {
+        extraNotes.push(
+          `${mergeInfo.mergedCount} session centre(s) shown from the verified database (learned by an earlier real Qiwa reveal) — no new probe was needed for those.`,
+        );
+      }
+      if (result.sessions.some((r) => !r.resolved)) {
+        const hasCreditUnknown = result.sessions.some(
+          (r) => !r.resolved && r.source === "credit_centre_unknown",
+        );
+        const credits = hasCreditUnknown
+          ? null
+          : (
+              await paccoReservationCredits(
+                cred.token as string,
+                args.occupationId,
+              )
+            ).credits;
+        if (
+          shouldAutoRevealOnLoadSessions({
+            sessions: result.sessions,
+            credits,
+          })
+        ) {
+          const guardKey = [
+            user.id,
+            cred.id,
+            args.categoryId,
+            args.city.trim().toLowerCase(),
+            args.date,
+          ].join("|");
+          const lastReveal = rescheduleRevealScanLastRun.get(guardKey) ?? 0;
+          if (Date.now() - lastReveal < CENTER_FINDER_MIN_RERUN_MS) {
+            extraNotes.push(
+              "Auto centre reveal ran less than 5 minutes ago for this occupation/city/date — showing what it verified in the sessions and Verified Test Centers below; Load Sessions again after 5 minutes to reveal more. No credit was used.",
+            );
+          } else {
+            try {
+              const { pick, cred: pickedCred } =
+                await paccoAutoPickRevealCandidate(db, user.id, {
+                  occupationId: args.occupationId,
+                  excludeCredentialId: cred.id,
+                });
+              if (pick.kind !== "picked" || !pickedCred) {
+                extraNotes.push(
+                  rescheduleAutoRevealNoneNote(
+                    pick.kind === "picked" ? "unconfirmed" : pick.kind,
+                  ),
+                );
+              } else {
+                rescheduleRevealScanLastRun.set(guardKey, Date.now());
+                const scan = await paccoVerifiedMultiDateScan(
+                  db,
+                  user.id,
+                  cred,
+                  pickedCred,
+                  {
+                    credentialId: cred.id,
+                    occupationId: args.occupationId,
+                    categoryId: args.categoryId,
+                    city: args.city,
+                    countryId: args.countryId ?? null,
+                    languageCode: args.languageCode ?? null,
+                    date: args.date,
+                  },
+                );
+                const who = pick.candidate.name
+                  ? ` (${pick.candidate.name})`
+                  : "";
+                extraNotes.push(
+                  `Auto centre reveal ran on a saved candidate without credit${who} — probe reservations released, centres learned into the verified database, no credit or card used on either account. ${scan.note}`,
+                );
+                mergeInfo = await paccoMergeVerifiedIntoResult(
+                  db,
+                  user.id,
+                  finderArgs,
+                  result,
+                );
+                if (mergeInfo.mergedCount > 0) {
+                  extraNotes.push(
+                    `${mergeInfo.mergedCount} session centre(s) now shown from the verified database after the auto reveal.`,
+                  );
+                }
+              }
+            } catch (e) {
+              extraNotes.push(
+                `Auto centre reveal could not run (${e instanceof Error ? e.message : "unknown error"}) — sessions and verified centres already learned are shown; no credit was used.`,
+              );
+            }
+          }
+        }
+      }
+      if (
+        result.sessions.some((r) => !r.resolved) &&
+        mergeInfo.exactDateVerifiedCount > 0
+      ) {
+        extraNotes.push(
+          `${mergeInfo.exactDateVerifiedCount} verified centre(s) for ${args.date} in ${args.city} are in Verified Test Centers below — that exact session can be booked with Reschedule Direct even while this session row stays centre-unknown.`,
+        );
+      }
+      if (extraNotes.length > 0) {
+        result.note = [result.note, ...extraNotes]
+          .filter(Boolean)
+          .join(" ");
       }
       return {
         loadBalancer: result.loadBalancer,
@@ -14100,7 +14408,7 @@ export const Actions = {
 
   paccoVerifiedCentersScan: defineAction({
     description:
-      "Multi-date Verified Test Centers scan (auto + manual): reads ALL available dates for this occupation/category + city, then resolves each date with no verified card yet through the same resolver as booking (shared DB, scanner backfill, bounded probe+payment-detail reveal where Qiwa allows), learning every resolved centre into the shared verified DB so cards show per date. Sequential dates, ONE shared probe budget for the whole run, stop on credit-block/pending lock/auth/limit/probe block; probe reservations are released, never kept; no credit is ever spent. A credit-holding account is detected up front — Qiwa refuses the payment reveal while credit exists, so no probe is attempted and the note says so honestly.",
+      "Multi-date Verified Test Centers scan (auto + manual): reads ALL available dates for this occupation/category + city, then resolves each date with no verified card yet through the same resolver as booking (shared DB, scanner backfill, bounded probe+payment-detail reveal where Qiwa allows), learning every resolved centre into the shared verified DB so cards show per date. Sequential dates, ONE shared probe budget for the whole run, stop on credit-block/pending lock/auth/limit/probe block; probe reservations are released, never kept; no credit is ever spent. A credit-holding account is detected up front — Qiwa refuses the payment reveal while credit exists, so the scan auto-picks a saved Active zero-credit candidate (configured reveal candidate preferred, credit credential excluded) to run the reveal probes; if none is saved the note says to login a candidate without credit once in Exam Booking.",
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
@@ -14133,10 +14441,39 @@ export const Actions = {
         args.credentialId,
       );
       const db = ctx.db<typeof schema>();
-      const revealId = await paccoRevealCandidateId(db, user.id);
+      // Auto-pick reveal candidate like centre search: configured
+      // preferred, otherwise ANY saved Active zero-credit candidate
+      // (credit credential excluded). Previously only a manually
+      // configured candidate was used, so with none configured and
+      // credit on this account the scan probe budget was 0 and
+      // verified stayed 0 forever. Auto-pick when this account
+      // holds credit (or its balance is unconfirmed — the scan
+      // re-checks and only uses the reveal candidate under credit);
+      // a confirmed zero-credit account reveals on itself.
       let revealCred: QiwaCredentialRow | null = null;
-      if (revealId && revealId !== cred.id) {
-        try { revealCred = await paccoBookingCredential(ctx, user.id, revealId); } catch { revealCred = null; }
+      let autoPickNote: string | null = null;
+      const ownCredits = await paccoReservationCredits(
+        cred.token as string,
+        args.occupationId,
+      );
+      if (ownCredits.credits === null || ownCredits.credits > 0) {
+        const { pick, cred: pickedCred } =
+          await paccoAutoPickRevealCandidate(db, user.id, {
+            occupationId: args.occupationId,
+            excludeCredentialId: cred.id,
+          });
+        if (pick.kind === "picked" && pickedCred) {
+          revealCred = pickedCred;
+        } else {
+          autoPickNote = rescheduleAutoRevealNoneNote(
+            pick.kind === "picked" ? "unconfirmed" : pick.kind,
+          );
+        }
+      } else {
+        const revealId = await paccoRevealCandidateId(db, user.id);
+        if (revealId && revealId !== cred.id) {
+          try { revealCred = await paccoBookingCredential(ctx, user.id, revealId); } catch { revealCred = null; }
+        }
       }
       const scan = await paccoVerifiedMultiDateScan(db, user.id, cred, revealCred, args);
       return {
@@ -14145,7 +14482,13 @@ export const Actions = {
         availableDates: scan.availableDates,
         scannedDates: scan.scannedDates,
         creditBlocked: scan.creditBlocked,
-        note: scan.note,
+        // None-note only when the scan actually hit the credit
+        // block — an unconfirmed own balance that turned out
+        // zero-credit reveals on itself and needs no blocker note.
+        note:
+          autoPickNote && scan.creditBlocked
+            ? `${scan.note} ${autoPickNote}`
+            : scan.note,
       };
     },
   }),

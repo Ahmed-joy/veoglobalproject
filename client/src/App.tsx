@@ -10475,8 +10475,8 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
             </p>
             <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
               {revealSetting.data?.revealCredentialId
-                ? `Configured: ${savedCreds.find((c) => c.id === revealSetting.data?.revealCredentialId)?.name ?? savedCreds.find((c) => c.id === revealSetting.data?.revealCredentialId)?.email ?? "saved candidate"} — centre reveal runs on that candidate automatically when this account holds credit. Probes are released; no credit or card on either account.`
-                : "Qiwa refuses centre reveal on a credit account. Pick a saved candidate WITHOUT credit once — centre reveal will then run automatically on that candidate (probes released, no credit or card), and centres show here before the slip."}
+                ? `Configured: ${savedCreds.find((c) => c.id === revealSetting.data?.revealCredentialId)?.name ?? savedCreds.find((c) => c.id === revealSetting.data?.revealCredentialId)?.email ?? "saved candidate"} — centre reveal prefers that candidate automatically when this account holds credit. Probes are released; no credit or card on either account.`
+                : "Qiwa refuses centre reveal on a credit account. Centre reveal auto-picks any saved candidate WITHOUT credit (probes released, no credit or card) so centres show here before the slip — login one once in Exam Booking if none is saved. Setting a reveal candidate below only makes it the preferred pick."}
             </p>
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <select
@@ -11390,6 +11390,17 @@ function RescheduleBookingView({ token }: { token: string }) {
       setProbeBlock(r.probeBlock);
       setSessionId("");
       setError(null);
+      // Surface the reveal blocker in the Verified section too —
+      // that is where the operator looks for centres, and the
+      // verified refetch below shows any centres the auto reveal
+      // just learned.
+      if (r.note && /login a candidate without credit/i.test(r.note)) {
+        const blocker = r.note
+          .split(/(?<=[.!?])\s+/)
+          .filter((part) => /login a candidate without credit/i.test(part))
+          .join(" ");
+        if (blocker) setVerifiedNote(blocker);
+      }
       void queryClient.invalidateQueries({ queryKey: ["pacco-bookings"] });
       void verifiedCenters.refetch();
     },
@@ -11707,8 +11718,8 @@ function RescheduleBookingView({ token }: { token: string }) {
             <p className="text-sm font-black text-[#0b2a5b]">Reveal candidate (credit process centre reveal)</p>
             <p className="text-xs font-semibold text-[var(--dim)]">
               {revealSetting.data?.revealCredentialId
-                ? `Configured: ${savedCreds.find((c) => c.id === revealSetting.data?.revealCredentialId)?.email ?? revealSetting.data.revealCredentialId}. Auto scan uses it to reveal centres; no credit/card on either account.`
-                : "Set a saved candidate without credit once — auto scan then reveals real centres for the verified list."}
+                ? `Configured: ${savedCreds.find((c) => c.id === revealSetting.data?.revealCredentialId)?.email ?? revealSetting.data.revealCredentialId}. Load Sessions / auto scan prefer it to reveal centres; no credit/card on either account.`
+                : "Load Sessions / auto scan auto-pick any saved candidate without credit to reveal real centres — login one once in Exam Booking if none is saved. Setting a reveal candidate here only makes it the preferred pick."}
             </p>
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <select className={inputCls} style={{ maxWidth: 360 }} value={revealPick ?? ""}
