@@ -1156,3 +1156,14 @@ secondary VEO entry, Card 3 Save Credential (optional manual OTP)
 rules. Existing registration list stays below the assistant;
 New Passport Entry scrolls to the assistant. Captcha + OTP manual
 on Qiwa; no console script. Mock 31/31, bundle main-m2hqmr5q.js.
+
+## Revert to previous SVP Registration system (2026-12-14, staging, not pushed)
+
+Per user direction the zip 1-tap assistant page was removed
+(`client/src/svpRegistrationPage.tsx` deleted, no rendering in
+RegistrationView). SVP Registration is back to the previous system:
+registration list first, + New Passport Entry opens the Passport Info
+modal (passport upload + OCR + review form, proper data fill with
+education/experience/certification/email/password/reference defaults
+kept in the modal). Server registration actions/data unchanged;
+booking/reschedule/centre search/volume fix untouched.

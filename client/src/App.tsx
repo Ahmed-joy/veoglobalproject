@@ -87,7 +87,6 @@ import {
   type BookingFilter,
   type VerifiedCentreCard,
 } from "./bookingList";
-import { SvpRegistrationAssistant } from "./svpRegistrationPage";
 import {
   BookingCentreBoxes,
   BookingDateBoxes,
@@ -4952,29 +4951,6 @@ function RegistrationView({
     void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
   };
 
-  const handleCreated = async (email: string, name: string, id: number) => {
-    setEntryOpen(false);
-    setPage(1);
-    setOk(
-      `Registration saved for ${name}. Candidate email prepared: ${email}. Open Manage to run Make Registration.`,
-    );
-    try {
-      await queryClient.cancelQueries({ queryKey: ["registrations"] });
-      const full = await api.getRegistration({ token, id });
-      const created: RegRow = { ...full.registration, agentName: user.name };
-      const key = ["registrations", token, adminPanel ? "all" : "mine"] as const;
-      queryClient.setQueryData<{ registrations: RegRow[] }>(key, (old) => ({
-        registrations: [
-          created,
-          ...(old?.registrations ?? []).filter((r) => r.id !== created.id),
-        ],
-      }));
-    } catch {
-      // Fall through to invalidation below.
-    }
-    refresh();
-  };
-
   const setStatus = useMutation({
     mutationFn: async (v: {
       id: number;
@@ -5102,9 +5078,7 @@ function RegistrationView({
             type="button"
             onClick={() => {
               setError(null);
-              document
-                .getElementById("svp-registration-assistant")
-                ?.scrollIntoView({ behavior: "smooth", block: "start" });
+              setEntryOpen(true);
             }}
             className="flex items-center gap-1.5 rounded-full bg-[#f5a623] px-4 py-2 text-sm font-extrabold text-[#1f2937] shadow-sm hover:bg-[#e8960f]"
           >
@@ -5124,22 +5098,7 @@ function RegistrationView({
         </div>
       </div>
 
-      <div className="mt-4">
-        <SvpRegistrationAssistant
-          token={token}
-          defaultNationality={nationality}
-          recent={rows.map((r) => ({
-            email: r.email,
-            name: r.candidateName,
-            passport: r.passportNo,
-            status: regRunDisplay(r).label,
-          }))}
-          onCreated={(email, name, id) => void handleCreated(email, name, id)}
-        />
-      </div>
-
-      <h3 className="mt-6 text-lg font-black text-[#0b2a5b]">Registration List</h3>
-      <div className="mt-2 space-y-2">
+      <div className="mt-4 space-y-2">
         <FormError message={error} />
         {ok ? (
           <div className="flex items-start justify-between gap-3 rounded-2xl border border-green-200 bg-green-50 px-4 py-3 text-sm font-bold text-green-800">
