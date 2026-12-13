@@ -8043,10 +8043,12 @@ function PanelShell({
 // Step order: Credential -> Occupation -> City -> Date -> Language
 // -> Test Center -> Session -> Review. For load-balancer countries
 // (Bangladesh) the dated list is placeholders; after date + language
-// the server resolves each placeholder by Pacco's probe-reservation
-// mechanism (brief reservation, read centre/time/seats, delete it
-// immediately, cached) so Test Center and Session show real data
-// with its source. Reserve is the only booking step and is always
+// the server resolves each placeholder by probe-reservation
+// (brief reservation, centre read from the reservations list,
+// released via POST /cancel immediately, cached) so Test Center
+// and Session show real data with its source. A release that
+// cannot be confirmed blocks probing for that credential until
+// cleanup. Reserve is the only booking step and is always
 // operator-confirmed. No payment is taken here.
 
 type BookingOccupation = ApiResponse<
@@ -8063,6 +8065,100 @@ type ResolvedBookingSession = ApiResponse<
   typeof api,
   "paccoBookingResolveSessions"
 >["sessions"][number];
+
+type ProbeBlock = ApiResponse<
+  typeof api,
+  "centerFinderSessions"
+>["probeBlock"];
+
+// Probe-block cleanup, shown wherever the probe-block warning
+// appears (Exam Booking + Find Exam Center). Both buttons are
+// explicit operator actions — nothing here fires automatically.
+// "Cancel probe reservation" POSTs Qiwa's official cancel for the
+// recorded reservation and clears the block only when release is
+// confirmed; "I cancelled it on Qiwa" clears on the operator's word.
+function ProbeBlockBox({
+  token,
+  credentialId,
+  probeBlock,
+  onCleared,
+}: {
+  token: string;
+  credentialId: number;
+  probeBlock: NonNullable<ProbeBlock>;
+  onCleared: (message: string) => void;
+}) {
+  const [busy, setBusy] = useState<"cancel" | "confirm" | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const run = async (kind: "cancel" | "confirm") => {
+    if (busy !== null) return;
+    setBusy(kind);
+    setMessage(null);
+    try {
+      const r =
+        kind === "cancel"
+          ? await api.paccoProbeCleanup({
+              token,
+              credentialId,
+              reservationId: probeBlock.reservationId,
+            })
+          : await api.paccoProbeConfirmCleanup({ token, credentialId });
+      const cleared =
+        kind === "cancel"
+          ? (r as { released: boolean }).released
+          : (r as { cleared: boolean }).cleared;
+      if (cleared && r.probeBlock === null) {
+        onCleared(r.message);
+      } else {
+        setMessage(r.message);
+      }
+    } catch (e) {
+      setMessage(
+        e instanceof Error ? e.message : "Cleanup failed — try again.",
+      );
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <div className="mt-3 rounded-xl border border-[#0ea5e9] bg-sky-50 p-3">
+      <p className="text-sm font-bold text-[#0b2a5b]">
+        Probing is blocked for this Qiwa account —{" "}
+        {probeBlock.reservationId === "unknown"
+          ? "a probe reservation may have been created but Qiwa never answered, so its id is unknown."
+          : `unpaid reservation ${probeBlock.reservationId} could not be confirmed released.`}{" "}
+        Clean it up to probe again; read-only results still show.
+      </p>
+      <div className="mt-2 flex flex-wrap gap-2">
+        {probeBlock.reservationId !== "unknown" ? (
+          <button
+            type="button"
+            disabled={busy !== null}
+            onClick={() => void run("cancel")}
+            className="rounded-xl bg-[#0b2a5b] px-4 py-2 text-[14px] font-extrabold text-white shadow-sm transition hover:brightness-110 disabled:opacity-50"
+          >
+            {busy === "cancel"
+              ? "Cancelling on Qiwa…"
+              : "Cancel probe reservation"}
+          </button>
+        ) : null}
+        <button
+          type="button"
+          disabled={busy !== null}
+          onClick={() => void run("confirm")}
+          className="rounded-xl border border-[#0b2a5b] px-4 py-2 text-[14px] font-extrabold text-[#0b2a5b] transition hover:bg-white disabled:opacity-50"
+        >
+          {busy === "confirm"
+            ? "Confirming…"
+            : "I cancelled it on Qiwa"}
+        </button>
+      </div>
+      {message ? (
+        <p className="mt-2 text-sm font-bold text-[#0b2a5b]">{message}</p>
+      ) : null}
+    </div>
+  );
+}
 
 function ExamBookingView({
   token,
@@ -8098,6 +8194,7 @@ function ExamBookingView({
   const [resolveError, setResolveError] = useState<string | null>(null);
   const [resolvePending, setResolvePending] = useState(false);
   const [resolvedAt, setResolvedAt] = useState<number | null>(null);
+  const [probeBlock, setProbeBlock] = useState<ProbeBlock>(null);
   // Guards resolution so a re-render never probes twice for the same
   // combo. The server cache + 5-minute guard are the durable caps;
   // this ref only stops duplicate calls from this page.
@@ -8376,6 +8473,7 @@ function ExamBookingView({
         setResolvedSessions(r.sessions);
         setResolveNote(r.note);
         setResolvedAt(r.resolvedAt);
+        setProbeBlock(r.probeBlock);
         setResolveError(null);
       })
       .catch((e) =>
@@ -8396,7 +8494,9 @@ function ExamBookingView({
       : null;
   const sourceLabel = (source: string): string =>
     source === "probe_reservation"
-      ? "probe reservation (deleted)"
+      ? "probe reservation"
+      : source === "probe_coordinates"
+        ? "probe reservation (centre matched by location)"
       : source === "own_reservation"
         ? "this account's Qiwa reservation"
         : source === "own_booking"
@@ -8627,7 +8727,7 @@ function ExamBookingView({
 
   return (
     <div>
-      <PageTitle sub="Live booking through Qiwa — pick a saved Qiwa account, then occupation, city, date, language, test center and session. For Bangladesh, centre/time/seats are resolved from Qiwa by brief probe reservations that are deleted immediately; Reserve is the only booking step. No payment is taken here.">
+      <PageTitle sub="Live booking through Qiwa — pick a saved Qiwa account, then occupation, city, date, language, test center and session. For Bangladesh, centre/time/seats are resolved from Qiwa by brief probe reservations cancelled immediately after reading; Reserve is the only booking step. No payment is taken here.">
         Exam Booking
       </PageTitle>
 
@@ -8907,6 +9007,20 @@ function ExamBookingView({
           </div>
         )}
 
+        {probeBlock && credentialId !== null ? (
+          <ProbeBlockBox
+            token={token}
+            credentialId={credentialId}
+            probeBlock={probeBlock}
+            onCleared={(message) => {
+              setProbeBlock(null);
+              setResolveNote(message);
+              resolveKeyRef.current = "";
+              setResolveRetry((n) => n + 1);
+            }}
+          />
+        ) : null}
+
         {/* No centers for the picked date: show the REAL reason — the
             server's `detail` says how many sessions came back without
             a center. Never a blank step. NOT shown for load-balancer
@@ -8947,9 +9061,10 @@ function ExamBookingView({
               <p className="mt-2 text-sm font-bold text-[var(--dim)]">
                 Qiwa publishes only placeholders for this date. VEO
                 resolves centre, time and seats with brief probe
-                reservations that are deleted immediately — this does
-                not book or pay. If a delete fails, you are told the
-                reservation id.
+                reservations cancelled immediately after reading —
+                this does not book or pay. If a release cannot be
+                confirmed, you are told the reservation id and
+                probing blocks until cleanup.
                 {resolvedAt
                   ? ` Checked ${new Date(resolvedAt).toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}.`
                   : ""}
@@ -8979,17 +9094,20 @@ function ExamBookingView({
                   } ${!s.resolved ? "cursor-not-allowed opacity-60" : ""}`}
                 >
                   <span className="block text-[15px] font-black text-[var(--text)]">
-                    {s.resolved ? (s.time ?? s.startAt ?? date) : "Not resolved"}
+                    {s.time ?? s.startAt ?? (s.resolved ? date : "Not resolved")}
                   </span>
                   <span className="mt-1 block text-sm font-bold text-[var(--dim)]">
-                    {s.resolved ? (s.testCenterName ?? "—") : "—"}
-                    {s.resolved && s.testCenterAddress
+                    {s.testCenterName ??
+                      (s.time || s.startAt || s.availableSeats !== null
+                        ? "Centre not resolved"
+                        : "—")}
+                    {s.testCenterName && s.testCenterAddress
                       ? ` — ${s.testCenterAddress}`
                       : ""}
                   </span>
                   <span className="mt-1 block text-xs font-bold text-[var(--dim)]">
-                    {s.resolved ? (s.testCenterCity ?? city) : "—"} ·{" "}
-                    {!s.resolved || s.availableSeats === null
+                    {s.testCenterName ? (s.testCenterCity ?? city) : "—"} ·{" "}
+                    {s.availableSeats === null
                       ? "Seats: —"
                       : `${s.availableSeats} seat${s.availableSeats === 1 ? "" : "s"} available`}
                     {" · Source: "}
@@ -9296,12 +9414,15 @@ function ExamBookingView({
 // under "Exam Availability Results" — Center Name / Exam Slot /
 // Exam Time / Seats. Search reads the resolved-session cache; a
 // missing/stale combo runs Fix Search, which resolves load-balancer
-// placeholders by brief probe reservations deleted immediately
-// after reading centre/time/seats. It never books the chosen exam
-// and never pays; a failed delete is reported with its reservation
-// id. Unresolved rows are labelled Not resolved with dashes —
-// centre/time/seats are never invented or borrowed from the public
-// centre list, another date/city, or another booking.
+// placeholders by brief probe reservations: centre read from the
+// reservations list, released via POST /cancel immediately. It
+// never books the chosen exam and never pays; a release that
+// cannot be confirmed is reported with its reservation id and
+// blocks probing until cleanup. Unresolved rows are labelled Not
+// resolved (partial real time/seats are kept, centre labelled not
+// resolved) — centre/time/seats are never invented or borrowed
+// from the public centre list, another date/city, or another
+// booking.
 
 type CenterFinderRow = ApiResponse<
   typeof api,
@@ -9327,6 +9448,7 @@ type CenterFinderResult = {
   fixSearchRan: boolean;
   fixSearchSkipped: boolean;
   note: string | null;
+  probeBlock: ProbeBlock;
   credentialId: number;
   categoryId: number;
   occupationId: string;
@@ -9511,6 +9633,7 @@ function CenterFinderView({
           fixSearchRan: res.fixSearchRan,
           fixSearchSkipped: res.fixSearchSkipped,
           note: res.note,
+          probeBlock: res.probeBlock,
           credentialId,
           categoryId,
           occupationId: occupation.id,
@@ -9560,6 +9683,7 @@ function CenterFinderView({
                 fixSearchRan: res.fixSearchRan,
                 fixSearchSkipped: res.fixSearchSkipped,
                 note: res.note,
+                probeBlock: res.probeBlock,
               }
             : r,
         ),
@@ -9585,7 +9709,7 @@ function CenterFinderView({
   return (
     <div>
       {embedded ? null : (
-        <PageTitle sub="Check which test centers have seats for an occupation, city and date — live from Qiwa. Resolving may use brief probe reservations deleted immediately; nothing here pays.">
+        <PageTitle sub="Check which test centers have seats for an occupation, city and date — live from Qiwa. Resolving may use brief probe reservations cancelled immediately after reading; nothing here pays.">
           Find Exam Center
         </PageTitle>
       )}
@@ -9698,9 +9822,10 @@ function CenterFinderView({
             <p className="mt-3 text-[12px] font-bold text-[var(--dim)]">
               For Bangladesh, Qiwa publishes only session placeholders.
               Search/Fix Search resolves centre, time and seats with
-              brief probe reservations that are deleted immediately —
-              it never pays, and if a delete fails you are told the
-              reservation id.
+              brief probe reservations cancelled immediately after
+              reading — it never pays, and if a release cannot be
+              confirmed you are told the reservation id and probing
+              blocks until cleanup.
             </p>
             {searchError ? (
               <div className="mt-4">
@@ -9760,20 +9885,33 @@ function CenterFinderView({
                             className="border-b border-[var(--border)] last:border-0"
                           >
                             <td className="py-2 pr-3 font-semibold">
-                              {s.centerName ?? "—"}
+                              {s.centerName ??
+                                (s.examTime ||
+                                s.startAt ||
+                                s.availableSeats !== null
+                                  ? "Centre not resolved"
+                                  : "—")}
                             </td>
                             <td className="py-2 pr-3 font-semibold">
-                              {s.resolved ? "Available" : "Not resolved"}
+                              {s.resolved
+                                ? "Available"
+                                : s.examTime ||
+                                    s.startAt ||
+                                    s.availableSeats !== null
+                                  ? "Centre not resolved"
+                                  : "Not resolved"}
                               <span className="block text-[11px] font-bold text-[var(--dim)]">
                                 {s.source === "probe_reservation"
-                                  ? "probe reservation (deleted)"
-                                  : s.source === "own_reservation"
-                                    ? "own Qiwa reservation"
-                                    : s.source === "own_booking"
-                                      ? "VEO booking record"
-                                      : s.source === "live_list"
-                                        ? "Qiwa session list"
-                                        : "no source yet"}
+                                  ? "probe reservation"
+                                  : s.source === "probe_coordinates"
+                                    ? "probe reservation (centre matched by location)"
+                                    : s.source === "own_reservation"
+                                      ? "own Qiwa reservation"
+                                      : s.source === "own_booking"
+                                        ? "VEO booking record"
+                                        : s.source === "live_list"
+                                          ? "Qiwa session list"
+                                          : "no source yet"}
                               </span>
                             </td>
                             <td className="py-2 pr-3 font-semibold">
@@ -9801,6 +9939,22 @@ function CenterFinderView({
                   <p className="mt-2 text-sm font-bold text-[var(--dim)]">
                     {r.note}
                   </p>
+                ) : null}
+                {r.probeBlock ? (
+                  <ProbeBlockBox
+                    token={token}
+                    credentialId={r.credentialId}
+                    probeBlock={r.probeBlock}
+                    onCleared={(message) =>
+                      setResults((prev) =>
+                        prev.map((x) =>
+                          x.key === r.key
+                            ? { ...x, probeBlock: null, note: message }
+                            : x,
+                        ),
+                      )
+                    }
+                  />
                 ) : null}
                 <div className="mt-3 flex flex-wrap items-center gap-3">
                   <button
@@ -9835,11 +9989,12 @@ function CenterFinderView({
                 </div>
                 <p className="mt-2 text-[12px] font-bold text-[var(--dim)]">
                   Fix Search creates a brief probe reservation for
-                  each unresolved session, reads its centre, time and
-                  seats, then deletes it immediately — it never pays.
-                  If a delete fails, the note above gives the
-                  reservation id. Sessions it could not resolve stay
-                  “Not resolved”.
+                  each unresolved session, reads its centre from the
+                  reservations list, then cancels it immediately — it
+                  never pays. If a release cannot be confirmed, the
+                  note above gives the reservation id and probing
+                  blocks until cleanup. Sessions it could not resolve
+                  stay “Not resolved”.
                 </p>
               </div>
             ))}

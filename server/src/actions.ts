@@ -13,7 +13,7 @@
 // powers the Transaction Report and Bill Report.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "./sdk";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import * as schema from "./schema";
 import { runOcrImage } from "./passport-ocr";
@@ -3088,28 +3088,62 @@ function paccoReservationDetails(
 
 // ---------- probe-reservation session resolution (Pacco) ----------
 //
-// Pacco's proven pre-booking mechanism for load-balancer placeholders
-// (Client/ExamBookingController::resolveAndSaveTestCenter in the
-// user's 2026-12-13 upload): POST a REAL reservation for the exact
-// placeholder session id, read centre/time/seats from the response
-// (including a failed response that still carries test_center), then
-// DELETE that reservation immediately so the seat is released.
-// VEO deliberately differs from Pacco in three safety respects:
-//   - probes run sequentially, never in a parallel pool;
-//   - the POST/DELETE are never retried after a lost connection
-//     (a retry could create a second reservation);
-//   - a DELETE failure is surfaced with the reservation id instead
-//     of swallowed, because an unpaid reservation may remain.
-// Only the operator's own saved Qiwa credential is used. No master
-// token, no payment call, and no GET exam_reservations/{id} (PACC
-// 404s that while the reservation is pending/unpaid).
+// For a load-balancer country (Bangladesh) the dated exam_sessions
+// list is ID-only placeholders: no centre, time or seats. The proven
+// pre-booking source (Pacco code + the real reservation 6558301) is
+// a brief REAL reservation per placeholder. The first VEO version
+// copied Pacco's resolveAndSaveTestCenter, which turned out to be
+// DEAD code (zero callers): its bare DELETE release answered 404
+// live (probe reservation 6577569, 2026-12-13) and the create
+// response carried NO test_center — only the embedded exam_session
+// with time/seats — so 0 sessions resolved and the partial
+// time/seats were thrown away by the name+time gate.
+//
+// The corrected mechanism, from Pacco's live code paths:
+//   1. POST /individual_labor_space/exam_reservations?locale=en with
+//      Bearer + x-tenant-name, body {exam_session_id, language_code,
+//      methodology: "in_person", credential_id, occupation_id}.
+//   2. Centre from the reservations LIST (GET exam_reservations
+//      ?per_page=100, match the probe reservation id, read the list
+//      item's test_center — Pacco getTestCenterBySession), then one
+//      bounded detail GET if the list item lacks it, then
+//      exam_session.location_link coordinates matched only against
+//      centres VEO itself has resolved before (the public centre
+//      list carries no lat/lng). Time/seats come from whichever
+//      response actually carried them and are kept even when the
+//      centre stays unresolved.
+//   3. Release via POST /exam_reservations/{id}/cancel
+//      {cancellation_reason} — Pacco's "Official Cancel endpoint"
+//      (ExamBookingController.php:5525-5533). DELETE is only a
+//      fallback when cancel answers 403/404/422 (Pacco :5540-5549),
+//      and unlike Pacco VEO never treats a DELETE 404 as "gone": a
+//      probe counts as released only on cancel 2xx or when a
+//      follow-up reservations-list check shows it gone/cancelled.
+//
+// Safety rules VEO keeps over Pacco: probes are sequential, never
+// parallel; create/cancel/delete are never retried after a lost
+// connection (a retry could create a second reservation); a release
+// failure is surfaced with the reservation id + Qiwa's status and
+// message, never swallowed; and it engages a persistent
+// per-credential probe block (probe_reservation_blocks, migration
+// 0012) that refuses further probes until the operator cleans up or
+// a list check auto-clears it. Only the operator's own saved Qiwa
+// credential is used — no master token, no payment call.
 const PROBE_RESERVATION_MAX_PER_RUN = 5;
+const PROBE_CANCEL_REASON = "Probe reservation released by VEO";
 
 type ProbeReservationResult = {
   resolved: boolean;
+  // Partial data actually read (time/seats) is returned even when
+  // the centre stayed unresolved — never discarded.
   session: PaccoSessionOut | null;
+  centreSource: "create" | "list" | "detail" | "coordinates" | null;
   reservationId: string | null;
-  deleted: boolean | null;
+  // true = confirmed released (cancel 2xx or list check gone);
+  // false = release NOT confirmed (block engages);
+  // null = no reservation was created, nothing to release.
+  released: boolean | null;
+  releaseVia: "cancel" | "list_gone" | null;
   warning: string | null;
   status: number;
   message: string;
@@ -3127,7 +3161,251 @@ function paccProbeLimitReached(status: number, message: string): boolean {
   );
 }
 
+// Sanitized response KEY STRUCTURE for probe diagnostics: key names
+// and value TYPES only, never values — so the real nesting of Qiwa's
+// probe responses is learnable from server logs without storing any
+// candidate data.
+function paccKeyStructure(data: unknown, depth = 0): string {
+  if (data === null) return "null";
+  if (Array.isArray(data)) {
+    return depth >= 3 || data.length === 0
+      ? `array(${data.length})`
+      : `array(${data.length})[${paccKeyStructure(data[0], depth + 1)}]`;
+  }
+  if (typeof data === "object") {
+    if (depth >= 3) return "object";
+    const entries = Object.entries(data as Record<string, unknown>)
+      .slice(0, 40)
+      .map(([k, v]) => `${k}:${paccKeyStructure(v, depth + 1)}`);
+    return `{${entries.join(",")}}`;
+  }
+  return typeof data;
+}
+
+function probeLog(what: string, data: unknown): void {
+  console.log(`[probe] ${what} keys: ${paccKeyStructure(data)}`);
+}
+
+// One page of this account's Qiwa reservations (read-only GET).
+// Returns the raw items; callers decide what counts as usable.
+async function paccoFetchReservationsList(
+  token: string,
+): Promise<{ status: number; items: PaccObj[] }> {
+  const r = await paccoCallApi(
+    "GET",
+    "/individual_labor_space/exam_reservations?per_page=100",
+    null,
+    token,
+    { retries: 0, timeoutMs: 15_000 },
+  );
+  if (r.status < 200 || r.status >= 300) return { status: r.status, items: [] };
+  const data = paccObj(r.data) ?? {};
+  const items: PaccObj[] = [];
+  for (const item of paccArr(data.exam_reservations ?? data.data)) {
+    const o = paccObj(item);
+    if (o) items.push(o);
+  }
+  return { status: r.status, items };
+}
+
+function paccoReservationItemId(item: PaccObj): string | null {
+  return (
+    paccIdStr(item.id) ??
+    paccIdStr(item.reservation_id) ??
+    paccIdStr(paccObj(item.reservation)?.id) ??
+    null
+  );
+}
+
+function paccoReservationItemGone(item: PaccObj): boolean {
+  const status = (
+    paccStr(item.reservation_status) ??
+    paccStr(item.status) ??
+    ""
+  ).toLowerCase();
+  return (
+    status.includes("cancel") ||
+    status.includes("withdraw") ||
+    status.includes("expired")
+  );
+}
+
+// Is this reservation confirmed gone from the account? Only a
+// successful list read that either lacks the id or shows it
+// cancelled/withdrawn/expired proves it. A failed list read proves
+// nothing (returns false), so a block is never auto-cleared on a
+// guess.
+async function paccoReservationConfirmedGone(
+  token: string,
+  reservationId: string,
+): Promise<boolean> {
+  const list = await paccoFetchReservationsList(token);
+  if (list.status < 200 || list.status >= 300) return false;
+  const item = list.items.find(
+    (i) => paccoReservationItemId(i) === reservationId,
+  );
+  if (!item) return true;
+  return paccoReservationItemGone(item);
+}
+
+// Release one probe reservation, Pacco's live way: POST /cancel
+// first; DELETE only as fallback when cancel answers 403/404/422.
+// Released counts ONLY on cancel 2xx or a follow-up list check
+// showing it gone/cancelled — a DELETE 2xx alone is not proof, and
+// a DELETE 404 is never treated as "gone" (that is what left
+// 6577569 behind). Nothing is retried after a lost connection.
+async function paccoReleaseProbeReservation(
+  token: string,
+  reservationId: string,
+  opts?: { cancelReason?: string; probe?: boolean },
+): Promise<{
+  released: boolean;
+  via: "cancel" | "list_gone" | null;
+  warning: string | null;
+}> {
+  const cancel = await paccoCallApi(
+    "POST",
+    `/individual_labor_space/exam_reservations/${encodeURIComponent(reservationId)}/cancel`,
+    { cancellation_reason: opts?.cancelReason ?? PROBE_CANCEL_REASON },
+    token,
+    { retries: 0, timeoutMs: 15_000 },
+  );
+  console.log(
+    `[probe] cancel reservation ${reservationId} -> HTTP ${cancel.status}`,
+  );
+  if (cancel.status >= 200 && cancel.status < 300) {
+    return { released: true, via: "cancel", warning: null };
+  }
+  const attempts: string[] = [
+    `cancel answered HTTP ${cancel.status}: ${paccBookingMessage(cancel.data)}`,
+  ];
+  if (cancel.status === 403 || cancel.status === 404 || cancel.status === 422) {
+    const del = await paccoCallApi(
+      "DELETE",
+      `/individual_labor_space/exam_reservations/${encodeURIComponent(reservationId)}`,
+      null,
+      token,
+      { retries: 0, timeoutMs: 10_000 },
+    );
+    console.log(
+      `[probe] delete fallback reservation ${reservationId} -> HTTP ${del.status}`,
+    );
+    attempts.push(
+      `delete answered HTTP ${del.status}: ${paccBookingMessage(del.data)}`,
+    );
+  }
+  if (await paccoReservationConfirmedGone(token, reservationId)) {
+    return { released: true, via: "list_gone", warning: null };
+  }
+  return {
+    released: false,
+    via: null,
+    warning:
+      opts?.probe === false
+        ? `Warning: VEO could not confirm releasing reservation ${reservationId} ` +
+          `(${attempts.join("; ")}). An unpaid reservation may remain on this Qiwa account — check it on Qiwa before booking again.`
+        : `Warning: VEO could not confirm releasing probe reservation ${reservationId} ` +
+          `(${attempts.join("; ")}). An unpaid reservation may remain on this Qiwa account. ` +
+          `Probing is blocked for this account until it is cleaned up — use "Cancel probe reservation" below, ` +
+          `or cancel it on Qiwa and confirm here.`,
+  };
+}
+
+// Coordinates from exam_session.location_link: an object with
+// latitude/longitude (or lat/lng), or a maps URL carrying them
+// (q=lat,lng / @lat,lng / !3dlat!4dlng / lat=&lng=).
+function paccoLocationLinkCoords(
+  sessionObj: PaccObj,
+): { lat: number; lng: number } | null {
+  const link = sessionObj.location_link;
+  const obj = paccObj(link);
+  if (obj) {
+    const lat = paccNum(obj.latitude) ?? paccNum(obj.lat);
+    const lng = paccNum(obj.longitude) ?? paccNum(obj.lng) ?? paccNum(obj.lon);
+    if (lat !== null && lng !== null) return { lat, lng };
+    const url = paccStr(obj.url) ?? paccStr(obj.link);
+    if (url) return paccoLocationLinkCoords({ location_link: url });
+    return null;
+  }
+  const s = paccStr(link);
+  if (!s) return null;
+  const patterns = [
+    /[?&]q=(-?\d+\.\d+),(-?\d+\.\d+)/,
+    /@(-?\d+\.\d+),(-?\d+\.\d+)/,
+    /!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/,
+    /[?&]lat=(-?\d+\.\d+)&(?:lng|lon|long)=(-?\d+\.\d+)/,
+    /^(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)$/,
+  ];
+  for (const re of patterns) {
+    const m = s.match(re);
+    if (m) return { lat: Number(m[1]), lng: Number(m[2]) };
+  }
+  return null;
+}
+
+// Match coordinates against centres VEO itself has resolved before
+// (test_centers rows carrying lat/lng — the public centre list has
+// none, so these came from reservation responses VEO actually
+// read). Nearest within ~550 m; anything farther is not a match.
+async function paccoMatchCentreByCoordinates(
+  db: Db,
+  coords: { lat: number; lng: number },
+): Promise<{
+  id: string | null;
+  name: string;
+  address: string | null;
+  city: string | null;
+} | null> {
+  const rows = await db.select().from(schema.testCenters);
+  let best: (typeof rows)[number] | null = null;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (const r of rows) {
+    if (r.latitude === null || r.longitude === null) continue;
+    const dLat = r.latitude - coords.lat;
+    const dLng = r.longitude - coords.lng;
+    const dist = Math.sqrt(dLat * dLat + dLng * dLng);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = r;
+    }
+  }
+  if (!best || bestDist > 0.005) return null;
+  return {
+    id: best.centerId,
+    name: best.name,
+    address: best.address,
+    city: best.city,
+  };
+}
+
+// Centre fields from any reservation-shaped object (create response,
+// list item, detail): nested test_center first, then the embedded
+// exam_session's. Null when no centre name is actually present.
+function paccoCentreFromReservationShape(obj: PaccObj): {
+  id: string | null;
+  name: string;
+  address: string | null;
+  city: string | null;
+} | null {
+  const examSession = paccObj(obj.exam_session) ?? {};
+  const tc =
+    paccObj(obj.test_center) ??
+    paccObj(examSession.test_center) ??
+    paccObj(paccObj(obj.reservation)?.test_center) ??
+    null;
+  if (!tc) return null;
+  const name = paccStr(tc.name) ?? paccStr(tc.test_center_name);
+  if (!name) return null;
+  return {
+    id: paccIdStr(tc.test_center_id) ?? paccIdStr(tc.id),
+    name,
+    address: paccoTestCenterAddress(tc),
+    city: paccStr(tc.city) ?? paccStr(tc.test_center_city),
+  };
+}
+
 async function paccoProbeReservationSession(args: {
+  db: Db;
   token: string;
   credentialId: number;
   occupationId: string;
@@ -3149,9 +3427,11 @@ async function paccoProbeReservationSession(args: {
     args.token,
     { retries: 0, timeoutMs: 20_000 },
   );
+  probeLog(`create HTTP ${post.status}`, post.data);
   const data = paccObj(post.data) ?? {};
   const nested = paccObj(data.data) ?? {};
-  const reservation = paccObj(data.reservation) ?? paccObj(nested.reservation) ?? {};
+  const reservation =
+    paccObj(data.reservation) ?? paccObj(nested.reservation) ?? {};
   const reservationId =
     paccIdStr(data.id) ??
     paccIdStr(data.reservation_id) ??
@@ -3159,30 +3439,85 @@ async function paccoProbeReservationSession(args: {
     paccIdStr(nested.id) ??
     paccIdStr(nested.reservation_id) ??
     null;
-  const examSession =
+  let examSession =
     paccObj(data.exam_session) ??
     paccObj(reservation.exam_session) ??
     paccObj(nested.exam_session) ??
     {};
-  const testCenter =
-    paccObj(data.test_center) ??
-    paccObj(examSession.test_center) ??
-    paccObj(reservation.test_center) ??
-    paccObj(nested.test_center) ??
-    null;
 
-  // Merge only fields this probe response actually carried. The
-  // placeholder id stays the bookable id (Pacco and the real Qiwa
-  // reservation both POST that id); the embedded numeric session id
-  // is not substituted for it.
+  // Centre: create response first (a failed response may still
+  // carry test_center), then the reservations list item, then one
+  // bounded detail GET, then location_link coordinates. The proven
+  // live shape (6558301, 6577569) has NO test_center in the create
+  // response, so the list is the expected source.
+  let centre = paccoCentreFromReservationShape(data);
+  let centreSource: ProbeReservationResult["centreSource"] = centre
+    ? "create"
+    : null;
+  let coords = paccoLocationLinkCoords(examSession);
+  if (reservationId && !centre) {
+    const list = await paccoFetchReservationsList(args.token);
+    const item = list.items.find(
+      (i) => paccoReservationItemId(i) === reservationId,
+    );
+    if (item) {
+      probeLog("list item", item);
+      centre = paccoCentreFromReservationShape(item);
+      if (centre) centreSource = "list";
+      const itemSession = paccObj(item.exam_session);
+      if (itemSession) {
+        // Fill time/seats the create response may have lacked.
+        examSession = { ...itemSession, ...examSession };
+        coords = coords ?? paccoLocationLinkCoords(itemSession);
+      }
+    }
+  }
+  if (reservationId && !centre) {
+    const detail = await paccoCallApi(
+      "GET",
+      `/individual_labor_space/exam_reservations/${encodeURIComponent(reservationId)}`,
+      null,
+      args.token,
+      { retries: 0, timeoutMs: 10_000 },
+    );
+    if (detail.status >= 200 && detail.status < 300) {
+      const detailObj = paccObj(detail.data) ?? {};
+      probeLog(`detail HTTP ${detail.status}`, detail.data);
+      centre = paccoCentreFromReservationShape(detailObj);
+      if (centre) centreSource = "detail";
+      const detailSession = paccObj(detailObj.exam_session);
+      if (detailSession) {
+        examSession = { ...detailSession, ...examSession };
+        coords = coords ?? paccoLocationLinkCoords(detailSession);
+      }
+    }
+  }
+  if (!centre && coords) {
+    const matched = await paccoMatchCentreByCoordinates(args.db, coords);
+    if (matched) {
+      centre = matched;
+      centreSource = "coordinates";
+    }
+  }
+
+  // Merge only fields actually read. The placeholder id stays the
+  // bookable id; the embedded numeric session id is not substituted.
   const merged: PaccObj = { ...examSession, id: args.placeholder.id };
-  if (testCenter) merged.test_center = testCenter;
+  if (centre) {
+    merged.test_center = {
+      id: centre.id,
+      name: centre.name,
+      address: centre.address,
+      city: centre.city ?? args.city,
+    };
+  }
   const parsed = paccoSessionToOut(merged);
   const session: PaccoSessionOut | null = parsed
     ? {
         ...parsed,
         date: parsed.date ?? args.date,
-        testCenterCity: parsed.testCenterCity ?? (parsed.testCenterName ? args.city : null),
+        testCenterCity:
+          parsed.testCenterCity ?? (parsed.testCenterName ? args.city : null),
         siteId: parsed.siteId ?? parsed.testCenterId,
       }
     : null;
@@ -3191,39 +3526,140 @@ async function paccoProbeReservationSession(args: {
   );
   const message = paccBookingMessage(post.data);
 
-  let deleted: boolean | null = null;
+  let released: boolean | null = null;
+  let releaseVia: ProbeReservationResult["releaseVia"] = null;
   let warning: string | null = null;
   if (reservationId) {
-    const del = await paccoCallApi(
-      "DELETE",
-      `/individual_labor_space/exam_reservations/${encodeURIComponent(reservationId)}`,
-      null,
+    const rel = await paccoReleaseProbeReservation(
       args.token,
-      { retries: 0, timeoutMs: 10_000 },
+      reservationId,
     );
-    deleted = del.status >= 200 && del.status < 300;
-    if (!deleted) {
-      warning =
-        `Warning: Qiwa answered HTTP ${del.status} when VEO tried to delete ` +
-        `probe reservation ${reservationId}: ${paccBookingMessage(del.data)} ` +
-        `An unpaid reservation may remain on this Qiwa account — check it on Qiwa before booking or probing again.`;
-    }
+    released = rel.released;
+    releaseVia = rel.via;
+    warning = rel.warning;
   } else if (post.status === 0) {
+    released = false;
     warning =
-      "Warning: Qiwa did not answer the probe reservation request, so VEO could not confirm whether a reservation was created. Check this Qiwa account on Qiwa before booking or probing again.";
+      "Warning: Qiwa did not answer the probe reservation request, so VEO could not confirm whether a reservation was created. Probing is blocked for this account until you check it on Qiwa and confirm here.";
   }
 
   return {
     resolved,
-    session: resolved ? session : null,
+    // Partial time/seats are kept even when the centre did not
+    // resolve — the row shows them with "centre not resolved".
+    session,
+    centreSource: resolved ? centreSource : centre ? centreSource : null,
     reservationId,
-    deleted,
+    released,
+    releaseVia,
     warning,
     status: post.status,
     message,
     limitReached: paccProbeLimitReached(post.status, message),
     authExpired: post.status === 401 || post.status === 403,
     unknownCreation: post.status === 0 && !reservationId,
+  };
+}
+
+// ---------- persistent probe block ----------
+//
+// One active block per VEO user + credential. While blocked, no
+// probes run for that credential (booking resolve + Fix Search);
+// read-only resolution (live list, own reservation/booking, fresh
+// cache) still works. The block clears only by: the operator's
+// "Cancel probe reservation" action confirming release, the
+// operator confirming they cancelled it on Qiwa, or a list check
+// showing the reservation gone/cancelled (auto-clear). An "unknown"
+// reservation id (Qiwa never answered the probe POST) never
+// auto-clears.
+
+type ProbeBlockInfo = {
+  reservationId: string;
+  createdAt: number;
+  reason: "release_failed" | "existing_unpaid";
+};
+
+const probeBlockShape = z
+  .object({
+    reservationId: z.string(),
+    createdAt: z.number(),
+    reason: z.enum(["release_failed", "existing_unpaid"]),
+  })
+  .nullable();
+
+async function probeBlockActiveRow(
+  db: Db,
+  userId: number,
+  credentialId: number,
+): Promise<typeof schema.probeReservationBlocks.$inferSelect | null> {
+  const rows = await db
+    .select()
+    .from(schema.probeReservationBlocks)
+    .where(
+      and(
+        eq(schema.probeReservationBlocks.veoUserId, userId),
+        eq(schema.probeReservationBlocks.credentialId, credentialId),
+        isNull(schema.probeReservationBlocks.clearedAt),
+      ),
+    )
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+async function probeBlockEngage(
+  db: Db,
+  userId: number,
+  credentialId: number,
+  reservationId: string,
+): Promise<void> {
+  const existing = await probeBlockActiveRow(db, userId, credentialId);
+  if (existing) return;
+  await db.insert(schema.probeReservationBlocks).values({
+    veoUserId: userId,
+    credentialId,
+    reservationId,
+    createdAt: Date.now(),
+    clearedAt: null,
+    clearReason: null,
+  });
+}
+
+async function probeBlockClear(
+  db: Db,
+  blockId: number,
+  reason: string,
+): Promise<void> {
+  await db
+    .update(schema.probeReservationBlocks)
+    .set({ clearedAt: Date.now(), clearReason: reason })
+    .where(eq(schema.probeReservationBlocks.id, blockId));
+}
+
+// The active block for this credential, auto-clearing it first when
+// a reservations-list check proves the probe reservation is gone.
+// Returns null when probing may proceed.
+async function probeBlockCheck(
+  db: Db,
+  userId: number,
+  cred: QiwaCredentialRow,
+): Promise<ProbeBlockInfo | null> {
+  const row = await probeBlockActiveRow(db, userId, cred.id);
+  if (!row) return null;
+  if (
+    row.reservationId !== "unknown" &&
+    cred.token &&
+    (await paccoReservationConfirmedGone(
+      cred.token as string,
+      row.reservationId,
+    ))
+  ) {
+    await probeBlockClear(db, row.id, "list_gone");
+    return null;
+  }
+  return {
+    reservationId: row.reservationId,
+    createdAt: row.createdAt,
+    reason: "release_failed",
   };
 }
 
@@ -3234,14 +3670,15 @@ async function paccoProbeReservationSession(args: {
 // placeholder. Read-only sources are tried first (the dated list
 // itself, this account's own reservations, VEO's own bookings).
 // Still-unresolved load-balancer placeholders are then resolved by
-// Pacco's probe-reservation mechanism (see
-// paccoProbeReservationSession): one brief real reservation per
-// placeholder, read centre/time/seats from that response, delete it
-// immediately. This is deterministic 1:1 placeholder mapping, unlike
-// the old random temp-hold assignment. Probes are capped, cached and
-// reused; a delete failure is reported with the reservation id.
-// Nothing here pays, and the operator's own saved credential is the
-// only token source (never a master token).
+// probe-reservation (see paccoProbeReservationSession): one brief
+// real reservation per placeholder, centre read from the
+// reservations list, released via POST /cancel immediately. This is
+// deterministic 1:1 placeholder mapping, unlike the old random
+// temp-hold assignment. Probes are capped, cached and reused; a
+// release that cannot be confirmed engages a persistent
+// per-credential probe block. Nothing here pays, and the operator's
+// own saved credential is the only token source (never a master
+// token).
 //
 // A combo is stale when its newest row is older than 3h; a manual
 // Fix Search is allowed at most once per 5 minutes per combo.
@@ -3253,6 +3690,16 @@ const CENTER_FINDER_MIN_RERUN_MS = 5 * 60 * 1000;
 // city + date). A server restart simply clears it; the DB cache is the
 // durable record.
 const centerFinderLastRun = new Map<string, number>();
+
+// After an operator cleanup, let Fix Search run again at once for
+// this credential instead of serving the blocked run's cached rows
+// for the rest of the 5-minute guard window.
+function centerFinderClearRerunGuards(userId: number, credentialId: number) {
+  const prefix = `${userId}|${credentialId}|`;
+  for (const key of [...centerFinderLastRun.keys()]) {
+    if (key.startsWith(prefix)) centerFinderLastRun.delete(key);
+  }
+}
 const centerFinderRunning = new Set<string>();
 
 type CenterFinderArgs = {
@@ -3325,6 +3772,10 @@ const centerFinderResultShape = z.object({
   fixSearchRan: z.boolean(),
   fixSearchSkipped: z.boolean(),
   note: z.string().nullable(),
+  // Active probe block for this credential, when probing is refused
+  // until cleanup. The UI shows the cleanup buttons wherever this
+  // appears.
+  probeBlock: probeBlockShape,
 });
 
 const centerFinderRequestShape = {
@@ -3356,73 +3807,60 @@ type CenterFinderOwnReservation = {
   availableSeats: number | null;
 };
 
-// This account's own Qiwa reservations (read-only GET). Only
-// reservations that actually name a test centre can resolve anything;
-// withdrawn / cancelled / expired ones are skipped. A non-2xx answer
-// other than 401/403 is tolerated as "no reservations" — it must not
-// fail the whole search, the rows simply stay unresolved.
-async function centerFinderFetchOwnReservations(
-  token: string,
-): Promise<CenterFinderOwnReservation[]> {
-  const r = await paccoCallApi(
-    "GET",
-    "/individual_labor_space/exam_reservations?per_page=100",
-    null,
-    token,
-  );
-  if (r.status === 401 || r.status === 403) {
-    throw new Error(
-      "This Qiwa token is expired — reboot the credential for a fresh code.",
-    );
+// Exam date of one reservations-list item, in test-centre time
+// (the placeholder list is dated that way). The *_time_zone values
+// are ISO datetimes ("2026-12-10T10:00:00") and toIsoDate only
+// understands bare dates, so slice the date part first.
+function paccoReservationItemDate(item: PaccObj): string | null {
+  const sessionObj = paccObj(item.exam_session) ?? {};
+  const dateRaw =
+    paccStr(sessionObj.start_date_in_tc_time_zone) ??
+    paccStr(sessionObj.start_date_in_browser_time_zone) ??
+    paccStr(sessionObj.start_at)?.slice(0, 10) ??
+    paccStr(sessionObj.test_date) ??
+    null;
+  const datePart = dateRaw ? dateRaw.slice(0, 10) : null;
+  return datePart ? toIsoDate(datePart) || null : null;
+}
+
+function paccoReservationItemCategoryIds(item: PaccObj): number[] {
+  const sessionObj = paccObj(item.exam_session) ?? {};
+  const categoryIds: number[] = [];
+  for (const c of paccArr(sessionObj.categories)) {
+    const o = paccObj(c);
+    const id = o ? paccNum(o.id) : null;
+    if (id !== null) categoryIds.push(id);
   }
-  if (r.status < 200 || r.status >= 300) return [];
+  const cat = paccObj(sessionObj.category);
+  if (cat) {
+    const id = paccNum(cat.id);
+    if (id !== null) categoryIds.push(id);
+  }
+  return categoryIds;
+}
+
+// This account's own Qiwa reservations that can resolve a session:
+// only ones naming a test centre; withdrawn / cancelled / expired
+// are skipped. Derived from one reservations-list read the resolver
+// already made (the same list feeds the pre-probe guard).
+function centerFinderOwnReservationsFromItems(
+  items: PaccObj[],
+): CenterFinderOwnReservation[] {
   const out: CenterFinderOwnReservation[] = [];
-  for (const item of paccArr(paccObj(r.data)?.exam_reservations)) {
-    const res = paccObj(item);
-    if (!res) continue;
-    const status = (paccStr(res.reservation_status) ?? "").toLowerCase();
-    if (
-      status.includes("withdraw") ||
-      status.includes("cancel") ||
-      status.includes("expired")
-    )
-      continue;
+  for (const res of items) {
+    if (paccoReservationItemGone(res)) continue;
     const details = paccoReservationDetails(res, "");
     if (!details.testCenterName) continue;
     if (!details.testCenterCity) continue;
     const sessionObj = details.sessionObj;
-    // Prefer the test-centre date (the placeholder list is dated in
-    // test-centre time); fall back to the browser-time date, then
-    // start_at, then a DD/MM/YYYY test_date. The *_time_zone values
-    // are ISO datetimes ("2026-12-10T10:00:00") and toIsoDate only
-    // understands bare dates, so slice the date part first.
-    const dateRaw =
-      paccStr(sessionObj.start_date_in_tc_time_zone) ??
-      paccStr(sessionObj.start_date_in_browser_time_zone) ??
-      paccStr(sessionObj.start_at)?.slice(0, 10) ??
-      paccStr(sessionObj.test_date) ??
-      null;
-    const datePart = dateRaw ? dateRaw.slice(0, 10) : null;
-    const date = datePart ? toIsoDate(datePart) || null : null;
-    const categoryIds: number[] = [];
-    for (const c of paccArr(sessionObj.categories)) {
-      const o = paccObj(c);
-      const id = o ? paccNum(o.id) : null;
-      if (id !== null) categoryIds.push(id);
-    }
-    const cat = paccObj(sessionObj.category);
-    if (cat) {
-      const id = paccNum(cat.id);
-      if (id !== null) categoryIds.push(id);
-    }
     out.push({
       reservationId:
         paccIdStr(res.id) ?? paccIdStr(res.reservation_id) ?? "",
       // The real session id this reservation booked.
       sessionId: paccIdStr(sessionObj.id) ?? null,
       city: details.testCenterCity,
-      date,
-      categoryIds,
+      date: paccoReservationItemDate(res),
+      categoryIds: paccoReservationItemCategoryIds(res),
       centerId: details.testCenterId,
       centerName: details.testCenterName,
       centerAddress: details.testCenterAddress,
@@ -3437,6 +3875,34 @@ async function centerFinderFetchOwnReservations(
     });
   }
   return out;
+}
+
+// Pre-probe guard: an unpaid, still-live reservation already on the
+// account for the same occupation category + date (a leftover probe
+// like 6577569, or the operator's own unpaid booking). Probing on
+// top of it risks piling up reservations, so probing is skipped and
+// the reservation is surfaced for cleanup instead.
+function centerFinderExistingUnpaid(
+  items: PaccObj[],
+  args: CenterFinderArgs,
+): string | null {
+  for (const item of items) {
+    if (paccoReservationItemGone(item)) continue;
+    if (item.paid === true) continue;
+    const status = (
+      paccStr(item.reservation_status) ??
+      paccStr(item.status) ??
+      ""
+    ).toLowerCase();
+    if (status.includes("complet")) continue;
+    if (paccoReservationItemDate(item) !== args.date) continue;
+    const categoryIds = paccoReservationItemCategoryIds(item);
+    if (categoryIds.length > 0 && !categoryIds.includes(args.categoryId))
+      continue;
+    const id = paccoReservationItemId(item);
+    if (id) return id;
+  }
+  return null;
 }
 
 // Centres for one city from Qiwa's PUBLIC test-centers list (no token).
@@ -3539,6 +4005,7 @@ async function centerFinderReadCache(
 
 async function centerFinderToResult(
   db: Db,
+  userId: number,
   cred: QiwaCredentialRow,
   args: CenterFinderArgs,
   rows: (typeof schema.centerFinderSessions.$inferSelect)[],
@@ -3582,6 +4049,10 @@ async function centerFinderToResult(
   const centers = await centerFinderReadCenters(db, args.city);
   const resolvedAt =
     rows.reduce((m, r) => Math.max(m, r.resolvedAt ?? 0), 0) || null;
+  // Surface an active probe block on every read (auto-clearing it
+  // first when a list check proves the reservation is gone), so the
+  // cleanup buttons are wherever the warning is.
+  const probeBlock = await probeBlockCheck(db, userId, cred);
   return {
     loadBalancer,
     sessions,
@@ -3593,6 +4064,7 @@ async function centerFinderToResult(
     fixSearchRan: opts.fixSearchRan,
     fixSearchSkipped: opts.fixSearchSkipped,
     note: opts.note,
+    probeBlock,
   };
 }
 
@@ -3610,7 +4082,11 @@ async function centerFinderToResult(
 //   - a fresh cached resolved row for the same placeholder is
 //     reused as-is (no new probe for the same combo);
 //   - otherwise one probe reservation for that exact placeholder
-//     -> "probe_reservation", deleted immediately after reading.
+//     -> "probe_reservation" (centre from the reservations list,
+//     released via POST /cancel immediately after reading), or
+//     "probe_coordinates" when the centre was matched by
+//     location_link coordinates. Partial time/seats a probe read
+//     are kept with the centre labelled not resolved.
 // With several placeholders sharing a date+city there is no honest
 // way to map an own reservation to a placeholder, so that pass
 // leaves them unresolved; probes resolve each placeholder directly.
@@ -3623,7 +4099,7 @@ async function centerFinderRunFixSearch(
   const key = centerFinderKey(userId, args);
   if (centerFinderRunning.has(key)) {
     const rows = await centerFinderReadCache(db, userId, args);
-    return centerFinderToResult(db, cred, args, rows, {
+    return centerFinderToResult(db, userId, cred, args, rows, {
       stale: false,
       fixSearchRan: false,
       fixSearchSkipped: true,
@@ -3651,6 +4127,19 @@ async function centerFinderRunFixSearch(
         )
         .map((r) => [r.sessionId, r]),
     );
+    // Fresh partial rows (real time/seats read by an earlier probe,
+    // centre still unresolved) carry their data over so a blocked or
+    // skipped probe pass never blanks data actually read.
+    const freshPartialBySession = new Map(
+      existingCache
+        .filter(
+          (r) =>
+            r.resolved !== 1 &&
+            (r.examTime || r.startAt || r.availableSeats !== null) &&
+            Date.now() - (r.resolvedAt ?? 0) < CENTER_FINDER_STALE_MS,
+        )
+        .map((r) => [r.sessionId, r]),
+    );
 
     // 1. Dated sessions list (read-only GET, same params as
     // paccoBookingSessions — no available_seats filter for
@@ -3673,13 +4162,14 @@ async function centerFinderRunFixSearch(
       loadBalancer = true;
     }
 
-    // 2. Own Qiwa reservations (read-only GET).
-    let ownReservations: CenterFinderOwnReservation[] = [];
-    try {
-      ownReservations = await centerFinderFetchOwnReservations(token);
-    } catch {
-      ownReservations = [];
-    }
+    // 2. This account's Qiwa reservations (one read-only list GET):
+    // feeds the own-reservation pass and the pre-probe guard. A
+    // failed list read tolerates as "no reservations" — it must not
+    // fail the whole search, rows simply stay unresolved.
+    const reservationsList = await paccoFetchReservationsList(token);
+    const ownReservations = centerFinderOwnReservationsFromItems(
+      reservationsList.items,
+    );
     const resCandidates = ownReservations.filter(
       (r) =>
         r.city.toLowerCase() === args.city.toLowerCase() &&
@@ -3771,91 +4261,162 @@ async function centerFinderRunFixSearch(
         row.availableSeats =
           (b.availableSeats ?? 0) > 0 ? b.availableSeats : null;
         row.reservationId = b.bookingId;
+      } else {
+        const partial = freshPartialBySession.get(m.id);
+        if (partial) {
+          row.source = partial.source;
+          row.examTime = partial.examTime;
+          row.startAt = partial.startAt;
+          row.availableSeats = partial.availableSeats;
+          row.reservationId = partial.reservationId;
+        }
       }
       rows.push(row);
     }
 
-    // 5b. Probe-reservation resolution (Pacco's mechanism, from the
-    // user's uploaded code). Sequential and capped: at most
-    // PROBE_RESERVATION_MAX_PER_RUN probes in one run. Stop on an
-    // auth failure, a Qiwa limit answer, an unknown-creation network
-    // failure, a DELETE failure, or two consecutive unresolved probe
-    // answers. Every stop note carries Qiwa's HTTP status and its
-    // own message text (sanitized), never a generic substitute.
+    // 5b. Probe-reservation resolution. Sequential and capped: at
+    // most PROBE_RESERVATION_MAX_PER_RUN probes in one run. Refused
+    // entirely while a probe block is active for this credential,
+    // and skipped when the account already holds an unpaid
+    // reservation for this occupation + date (pre-probe guard — the
+    // guard engages the block so cleanup is one button away). Stop
+    // on an auth failure, a Qiwa limit answer, an unknown-creation
+    // network failure, a release that cannot be confirmed, or two
+    // consecutive unresolved probe answers. Every stop note carries
+    // Qiwa's HTTP status and its own message text (sanitized),
+    // never a generic substitute.
     const probeNotes: string[] = [];
+    let probeBlock: ProbeBlockInfo | null = null;
     if (loadBalancer && mapped.length > 0) {
-      const placeholderById = new Map(mapped.map((m) => [m.id, m]));
-      let probesUsed = 0;
-      let consecutiveUnresolved = 0;
-      for (const row of rows) {
-        if (row.resolved) continue;
-        if (probesUsed >= PROBE_RESERVATION_MAX_PER_RUN) break;
-        const placeholder = placeholderById.get(row.sessionId);
-        if (!placeholder) continue;
-        probesUsed++;
-        const probe = await paccoProbeReservationSession({
-          token,
-          credentialId: cred.id,
-          occupationId: args.occupationId,
-          languageCode: args.languageCode ?? "en",
-          placeholder,
-          city: args.city,
-          date: args.date,
-        });
-        if (probe.resolved && probe.session) {
-          row.resolved = true;
-          row.source = "probe_reservation";
-          row.centerId = probe.session.testCenterId;
-          row.centerName = probe.session.testCenterName;
-          row.centerAddress = probe.session.testCenterAddress;
-          row.centerCity = probe.session.testCenterCity;
-          row.examTime = probe.session.time;
-          row.startAt = probe.session.startAt;
-          row.availableSeats = probe.session.availableSeats;
-          // Only a failed delete leaves an id worth keeping: it is
-          // the operator's handle for checking Qiwa. A deleted probe
-          // is not a booking and is not recorded as one.
-          row.reservationId = probe.deleted === false ? probe.reservationId : null;
-          consecutiveUnresolved = 0;
-        } else {
-          consecutiveUnresolved++;
-          if (probe.deleted === false) row.reservationId = probe.reservationId;
-        }
-        if (probe.warning) probeNotes.push(probe.warning);
-        if (probe.deleted === false || probe.unknownCreation) break;
-        if (probe.authExpired) {
+      probeBlock = await probeBlockCheck(db, userId, cred);
+      const needsProbe = rows.some((r) => !r.resolved);
+      if (needsProbe && !probeBlock) {
+        const existingUnpaidId = centerFinderExistingUnpaid(
+          reservationsList.items,
+          args,
+        );
+        if (existingUnpaidId) {
+          await probeBlockEngage(db, userId, cred.id, existingUnpaidId);
+          probeBlock = {
+            reservationId: existingUnpaidId,
+            createdAt: Date.now(),
+            reason: "existing_unpaid",
+          };
           probeNotes.push(
-            `Qiwa answered HTTP ${probe.status}: ${probe.message} Reboot this Qiwa credential for a fresh code, then run Fix Search again.`,
-          );
-          break;
-        }
-        if (probe.limitReached) {
-          probeNotes.push(
-            `Qiwa answered HTTP ${probe.status}: ${probe.message} Fix Search stopped; sessions already resolved are kept.`,
-          );
-          break;
-        }
-        if (!probe.resolved && consecutiveUnresolved >= 2) {
-          probeNotes.push(
-            `Qiwa answered HTTP ${probe.status}: ${probe.message} Fix Search stopped after two unresolved probe answers; unresolved sessions stay Not resolved.`,
-          );
-          break;
-        }
-        if (!probe.resolved && probe.status !== 0) {
-          probeNotes.push(
-            `One session stayed Not resolved — Qiwa answered HTTP ${probe.status}: ${probe.message}`,
+            `Probing skipped: this Qiwa account already holds unpaid reservation ${existingUnpaidId} for this occupation on ${args.date}. ` +
+              `Clean it up below (or cancel it on Qiwa and confirm here) before probing again, so reservations do not pile up.`,
           );
         }
       }
-      const stillUnresolved = rows.some((r) => !r.resolved);
-      if (
-        stillUnresolved &&
-        probesUsed >= PROBE_RESERVATION_MAX_PER_RUN &&
-        !probeNotes.some((n) => n.includes("probe limit"))
-      ) {
+      if (needsProbe && probeBlock && probeBlock.reason === "release_failed") {
         probeNotes.push(
-          `Fix Search used its ${PROBE_RESERVATION_MAX_PER_RUN}-probe limit for this run — remaining sessions stay Not resolved and may resolve on a later run.`,
+          `Probing is blocked for this Qiwa account: probe reservation ${probeBlock.reservationId} could not be confirmed released. ` +
+            `Clean it up below (or cancel it on Qiwa and confirm here) — read-only results above are still shown.`,
         );
+      }
+      if (!probeBlock) {
+        const placeholderById = new Map(mapped.map((m) => [m.id, m]));
+        let probesUsed = 0;
+        let consecutiveUnresolved = 0;
+        for (const row of rows) {
+          if (row.resolved) continue;
+          if (probesUsed >= PROBE_RESERVATION_MAX_PER_RUN) break;
+          const placeholder = placeholderById.get(row.sessionId);
+          if (!placeholder) continue;
+          probesUsed++;
+          const probe = await paccoProbeReservationSession({
+            db,
+            token,
+            credentialId: cred.id,
+            occupationId: args.occupationId,
+            languageCode: args.languageCode ?? "en",
+            placeholder,
+            city: args.city,
+            date: args.date,
+          });
+          if (probe.session) {
+            // Keep whatever the probe actually read. Resolved only
+            // with centre + time; otherwise the real time/seats
+            // stay on the row with the centre not resolved.
+            row.source =
+              probe.centreSource === "coordinates"
+                ? "probe_coordinates"
+                : "probe_reservation";
+            if (probe.session.testCenterName) {
+              row.centerId = probe.session.testCenterId;
+              row.centerName = probe.session.testCenterName;
+              row.centerAddress = probe.session.testCenterAddress;
+              row.centerCity = probe.session.testCenterCity;
+            }
+            row.examTime = probe.session.time ?? row.examTime;
+            row.startAt = probe.session.startAt ?? row.startAt;
+            row.availableSeats =
+              probe.session.availableSeats ?? row.availableSeats;
+          }
+          if (probe.resolved) {
+            row.resolved = true;
+            consecutiveUnresolved = 0;
+          } else {
+            consecutiveUnresolved++;
+          }
+          // Only an unconfirmed release leaves an id worth keeping:
+          // it is the operator's cleanup handle. A released probe is
+          // not a booking and is not recorded as one.
+          row.reservationId =
+            probe.released === false ? probe.reservationId : null;
+          if (probe.warning) probeNotes.push(probe.warning);
+          if (probe.released === false) {
+            // Pile-up safety: block further probes for this
+            // credential until cleanup is confirmed.
+            await probeBlockEngage(
+              db,
+              userId,
+              cred.id,
+              probe.reservationId ?? "unknown",
+            );
+            probeBlock = {
+              reservationId: probe.reservationId ?? "unknown",
+              createdAt: Date.now(),
+              reason: "release_failed",
+            };
+            break;
+          }
+          if (probe.authExpired) {
+            probeNotes.push(
+              `Qiwa answered HTTP ${probe.status}: ${probe.message} Reboot this Qiwa credential for a fresh code, then run Fix Search again.`,
+            );
+            break;
+          }
+          if (probe.limitReached) {
+            probeNotes.push(
+              `Qiwa answered HTTP ${probe.status}: ${probe.message} Fix Search stopped; sessions already resolved are kept.`,
+            );
+            break;
+          }
+          if (!probe.resolved && consecutiveUnresolved >= 2) {
+            probeNotes.push(
+              `Qiwa answered HTTP ${probe.status}: ${probe.message} Fix Search stopped after two unresolved probe answers; unresolved sessions stay Not resolved.`,
+            );
+            break;
+          }
+          if (!probe.resolved && probe.status !== 0) {
+            probeNotes.push(
+              probe.session && (probe.session.time || probe.session.startAt)
+                ? `One session's centre stayed not resolved (its real time/seats are shown) — Qiwa answered HTTP ${probe.status}: ${probe.message}`
+                : `One session stayed Not resolved — Qiwa answered HTTP ${probe.status}: ${probe.message}`,
+            );
+          }
+        }
+        const stillUnresolved = rows.some((r) => !r.resolved);
+        if (
+          stillUnresolved &&
+          probesUsed >= PROBE_RESERVATION_MAX_PER_RUN &&
+          !probeNotes.some((n) => n.includes("probe limit"))
+        ) {
+          probeNotes.push(
+            `Fix Search used its ${PROBE_RESERVATION_MAX_PER_RUN}-probe limit for this run — remaining sessions stay Not resolved and may resolve on a later run.`,
+          );
+        }
       }
     }
     const probeNote = probeNotes.length > 0 ? probeNotes.join(" ") : null;
@@ -3905,6 +4466,7 @@ async function centerFinderRunFixSearch(
       fixSearchRan: true,
       fixSearchSkipped: false,
       note: probeNote,
+      probeBlock,
     };
   } finally {
     centerFinderRunning.delete(key);
@@ -8960,7 +9522,7 @@ export const Actions = {
 
   centerFinderFixSearch: defineAction({
     description:
-      "Fix Search for Find Exam Center: resolves the dated sessions for one occupation + city + date into centre name + time + seats and writes the result into the center_finder_sessions cache. Read-only sources first (live list, own reservations, own VEO bookings, fresh cache); for load-balancer countries each still-unresolved placeholder is resolved by Pacco's probe-reservation mechanism — a brief real reservation for that exact session, read centre/time/seats from the response (even a failed response carrying test_center), then DELETE it immediately. At most 5 probes per run, sequential; stops on auth/limit/delete-failure/unknown-creation or two unresolved answers, surfacing Qiwa's status and message. A failed delete is reported with the reservation id because an unpaid reservation may remain. It never pays. At most one run per combo per 5 minutes.",
+      "Fix Search for Find Exam Center: resolves the dated sessions for one occupation + city + date into centre name + time + seats and writes the result into the center_finder_sessions cache. Read-only sources first (live list, own reservations, own VEO bookings, fresh cache); for load-balancer countries each still-unresolved placeholder is resolved by Pacco's probe-reservation mechanism — a brief real reservation for that exact session, read centre/time/seats from the response (even a failed response carrying test_center), centre read from the reservations list, then released via POST /cancel immediately (DELETE only as fallback). At most 5 probes per run, sequential; stops on auth/limit/unconfirmed-release/unknown-creation or two unresolved answers, surfacing Qiwa's status and message. A release that cannot be confirmed is reported with the reservation id and blocks further probes for that credential until cleanup. It never pays. At most one run per combo per 5 minutes.",
     request: z.object({ ...centerFinderRequestShape }),
     response: centerFinderResultShape,
     async handler(ctx, args) {
@@ -8971,7 +9533,7 @@ export const Actions = {
       const lastRun = centerFinderLastRun.get(key) ?? 0;
       if (Date.now() - lastRun < CENTER_FINDER_MIN_RERUN_MS) {
         const rows = await centerFinderReadCache(db, user.id, args);
-        return centerFinderToResult(db, cred, args, rows, {
+        return centerFinderToResult(db, user.id, cred, args, rows, {
           stale: false,
           fixSearchRan: false,
           fixSearchSkipped: true,
@@ -8984,7 +9546,7 @@ export const Actions = {
 
   centerFinderSessions: defineAction({
     description:
-      "Read the cached resolved sessions for one occupation + city + date. Returns the cache when it is fresh (< 3h old); when it is missing or stale it runs one Fix Search automatically (at most once per 5 minutes per combo) and returns the fresh result. Resolving a load-balancer placeholder may create a brief probe reservation that is deleted immediately after reading centre/time/seats; it never pays, and a failed delete is reported with the reservation id.",
+      "Read the cached resolved sessions for one occupation + city + date. Returns the cache when it is fresh (< 3h old); when it is missing or stale it runs one Fix Search automatically (at most once per 5 minutes per combo) and returns the fresh result. Resolving a load-balancer placeholder may create a brief probe reservation, read its centre from the reservations list, and release it via POST /cancel immediately; it never pays, and a release that cannot be confirmed is reported with the reservation id and blocks further probes until cleanup.",
     request: z.object({ ...centerFinderRequestShape }),
     response: centerFinderResultShape,
     async handler(ctx, args) {
@@ -8996,7 +9558,7 @@ export const Actions = {
       const newest = rows.reduce((m, r) => Math.max(m, r.resolvedAt ?? 0), 0);
       const fresh = rows.length > 0 && now - newest < CENTER_FINDER_STALE_MS;
       if (fresh) {
-        return centerFinderToResult(db, cred, args, rows, {
+        return centerFinderToResult(db, user.id, cred, args, rows, {
           stale: false,
           fixSearchRan: false,
           fixSearchSkipped: false,
@@ -9006,7 +9568,7 @@ export const Actions = {
       const key = centerFinderKey(user.id, args);
       const lastRun = centerFinderLastRun.get(key) ?? 0;
       if (now - lastRun < CENTER_FINDER_MIN_RERUN_MS) {
-        return centerFinderToResult(db, cred, args, rows, {
+        return centerFinderToResult(db, user.id, cred, args, rows, {
           stale: rows.length > 0,
           fixSearchRan: false,
           fixSearchSkipped: true,
@@ -9019,7 +9581,7 @@ export const Actions = {
         // A failed auto-run must not blank the page: return whatever
         // the cache holds (possibly nothing) with the real error as
         // the note, so the operator sees what happened.
-        return centerFinderToResult(db, cred, args, rows, {
+        return centerFinderToResult(db, user.id, cred, args, rows, {
           stale: rows.length > 0,
           fixSearchRan: false,
           fixSearchSkipped: false,
@@ -9032,7 +9594,7 @@ export const Actions = {
 
   paccoBookingResolveSessions: defineAction({
     description:
-      "Resolve the picked date's load-balancer placeholder sessions into real centre name + time + seats for Exam Booking, through the same center_finder_sessions cache and Fix Search resolver Find Exam Center uses. Fresh cached rows are reused without probing; missing/stale combos run one capped probe-reservation Fix Search (brief reservation per placeholder, deleted immediately, never pays; delete failures reported with the reservation id). Returns selectable sessions with resolved/source per row — unresolved rows stay Not resolved with no invented centre/time/seats. This never books the operator's chosen session; paccoBookingReserve remains the only booking step.",
+      "Resolve the picked date's load-balancer placeholder sessions into real centre name + time + seats for Exam Booking, through the same center_finder_sessions cache and Fix Search resolver Find Exam Center uses. Fresh cached rows are reused without probing; missing/stale combos run one capped probe-reservation Fix Search (brief reservation per placeholder, centre from the reservations list, released via POST /cancel immediately, never pays; unconfirmed releases reported with the reservation id and block further probes until cleanup). Returns selectable sessions with resolved/source per row — partial real time/seats are kept with the centre not resolved; nothing is invented. This never books the operator's chosen session; paccoBookingReserve remains the only booking step.",
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
@@ -9071,6 +9633,7 @@ export const Actions = {
       unresolvedCount: z.number(),
       resolvedAt: z.number().nullable(),
       note: z.string().nullable(),
+      probeBlock: probeBlockShape,
     }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
@@ -9091,7 +9654,7 @@ export const Actions = {
         rows.length > 0 && Date.now() - newest < CENTER_FINDER_STALE_MS;
       let result: z.infer<typeof centerFinderResultShape>;
       if (fresh) {
-        result = await centerFinderToResult(db, cred, finderArgs, rows, {
+        result = await centerFinderToResult(db, user.id, cred, finderArgs, rows, {
           stale: false,
           fixSearchRan: false,
           fixSearchSkipped: false,
@@ -9101,7 +9664,7 @@ export const Actions = {
         const key = centerFinderKey(user.id, finderArgs);
         const lastRun = centerFinderLastRun.get(key) ?? 0;
         if (Date.now() - lastRun < CENTER_FINDER_MIN_RERUN_MS) {
-          result = await centerFinderToResult(db, cred, finderArgs, rows, {
+          result = await centerFinderToResult(db, user.id, cred, finderArgs, rows, {
             stale: rows.length > 0,
             fixSearchRan: false,
             fixSearchSkipped: true,
@@ -9116,7 +9679,7 @@ export const Actions = {
               finderArgs,
             );
           } catch (e) {
-            result = await centerFinderToResult(db, cred, finderArgs, rows, {
+            result = await centerFinderToResult(db, user.id, cred, finderArgs, rows, {
               stale: rows.length > 0,
               fixSearchRan: false,
               fixSearchSkipped: false,
@@ -9151,6 +9714,83 @@ export const Actions = {
         unresolvedCount: result.unresolvedCount,
         resolvedAt: result.resolvedAt,
         note: result.note,
+        probeBlock: result.probeBlock,
+      };
+    },
+  }),
+
+  paccoProbeCleanup: defineAction({
+    description:
+      "Operator-triggered cleanup of a probe reservation that could not be confirmed released (or an unpaid reservation the pre-probe guard surfaced): POSTs Qiwa's official /cancel for that reservation on the operator's own saved credential, DELETE only as fallback on 403/404/422. The probe block clears only when release is confirmed (cancel 2xx or a reservations-list check showing it gone/cancelled); failure keeps the block and returns Qiwa's status/message. Never fires automatically.",
+    request: z.object({
+      token: tokenArg,
+      credentialId: z.number().int().positive(),
+      reservationId: z.string().trim().min(1).max(50),
+    }),
+    response: z.object({
+      released: z.boolean(),
+      via: z.enum(["cancel", "list_gone"]).nullable(),
+      message: z.string(),
+      probeBlock: probeBlockShape,
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
+      const db = ctx.db<typeof schema>();
+      const rel = await paccoReleaseProbeReservation(
+        cred.token as string,
+        args.reservationId,
+      );
+      if (rel.released) {
+        const block = await probeBlockActiveRow(db, user.id, cred.id);
+        if (block && block.reservationId === args.reservationId) {
+          await probeBlockClear(db, block.id, "cleanup_cancel");
+        }
+        centerFinderClearRerunGuards(user.id, cred.id);
+      }
+      const probeBlock = await probeBlockCheck(db, user.id, cred);
+      return {
+        released: rel.released,
+        via: rel.via,
+        message: rel.released
+          ? `Probe reservation ${args.reservationId} released on Qiwa${rel.via === "list_gone" ? " (confirmed gone from the reservations list)" : ""}. Probing is unblocked for this account.`
+          : (rel.warning ??
+            `Probe reservation ${args.reservationId} could not be confirmed released — the probe block stays.`),
+        probeBlock,
+      };
+    },
+  }),
+
+  paccoProbeConfirmCleanup: defineAction({
+    description:
+      "Operator confirms they cancelled the blocked probe reservation on Qiwa themselves; clears the per-credential probe block on their word. Explicit UI action only — never automatic. Makes no Qiwa call.",
+    request: z.object({
+      token: tokenArg,
+      credentialId: z.number().int().positive(),
+    }),
+    response: z.object({
+      cleared: z.boolean(),
+      message: z.string(),
+      probeBlock: probeBlockShape,
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
+      const db = ctx.db<typeof schema>();
+      const block = await probeBlockActiveRow(db, user.id, cred.id);
+      if (!block) {
+        return {
+          cleared: false,
+          message: "No probe block is active for this Qiwa account.",
+          probeBlock: null,
+        };
+      }
+      await probeBlockClear(db, block.id, "operator_confirmed");
+      centerFinderClearRerunGuards(user.id, cred.id);
+      return {
+        cleared: true,
+        message: `Probe block cleared on your confirmation (reservation ${block.reservationId}). Probing is unblocked for this account.`,
+        probeBlock: null,
       };
     },
   }),
@@ -9539,22 +10179,23 @@ export const Actions = {
           booking: await paccoBookingPublic(db, booking),
         };
       } catch (e) {
-        const del = await paccoCallApi(
-          "DELETE",
-          `/individual_labor_space/exam_reservations/${encodeURIComponent(remoteId)}`,
-          null,
-          token,
-          { retries: 0, timeoutMs: 10_000 },
-        );
+        // Roll the remote reservation back with Pacco's official
+        // cancel endpoint (bare DELETE 404s on pending reservations
+        // — proven live 2026-12-13), confirmed by cancel 2xx or a
+        // list check, never assumed.
+        const rel = await paccoReleaseProbeReservation(token, remoteId, {
+          cancelReason: "Booking save failed in VEO",
+          probe: false,
+        });
         const saveError =
           e instanceof Error ? e.message : "unknown error";
-        if (del.status >= 200 && del.status < 300) {
+        if (rel.released) {
           throw new Error(
-            `Could not save the booking: ${saveError}. Qiwa reservation ${remoteId} was deleted again.`,
+            `Could not save the booking: ${saveError}. Qiwa reservation ${remoteId} was cancelled again.`,
           );
         }
         throw new Error(
-          `Could not save the booking: ${saveError}. Warning: Qiwa answered HTTP ${del.status} when VEO tried to delete reservation ${remoteId}: ${paccBookingMessage(del.data)} An unpaid reservation may remain on this Qiwa account — check it on Qiwa before booking again.`,
+          `Could not save the booking: ${saveError}. ${rel.warning}`,
         );
       }
     },

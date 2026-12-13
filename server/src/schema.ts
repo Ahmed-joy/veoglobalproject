@@ -355,9 +355,12 @@ export const examSessions = sqliteTable("exam_sessions", {
 // Booking. One row per dated placeholder session for one user +
 // credential + category + city + date. `resolved` is 1 only when a
 // response actually read proved centre + time (see
-// CENTER_FINDER_PACC.md); otherwise the row stays unresolved.
+// CENTER_FINDER_PACC.md); otherwise the row stays unresolved, but
+// may still carry real partial time/seats a probe read (centre not
+// resolved — never dashes over data actually read).
 // `source` is one of "live_list" | "own_reservation" |
-// "own_booking" | "probe_reservation" | "unresolved".
+// "own_booking" | "probe_reservation" | "probe_coordinates" |
+// "unresolved".
 // `resolved_at` is the last CHECK time (epoch ms),
 // not the time the data was resolved — rows older than 3h are stale.
 export const centerFinderSessions = sqliteTable("center_finder_sessions", {
@@ -383,6 +386,26 @@ export const centerFinderSessions = sqliteTable("center_finder_sessions", {
   createdAt: ts("created_at"),
   updatedAt: ts("updated_at"),
 });
+
+// Persistent per-credential probe block (migration 0012). When a
+// probe reservation cannot be confirmed released (POST /cancel 2xx,
+// or a reservations-list check showing it gone/cancelled), the block
+// is recorded here and no further probes run for that credential
+// until the operator cleans it up or a list check auto-clears it.
+// reservation_id "unknown" means Qiwa never answered the probe POST;
+// that block only the operator can clear. cleared_at NULL = active.
+export const probeReservationBlocks = sqliteTable(
+  "probe_reservation_blocks",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    veoUserId: integer("veo_user_id").notNull(),
+    credentialId: integer("credential_id").notNull(),
+    reservationId: text("reservation_id").notNull(),
+    createdAt: integer("created_at").notNull(),
+    clearedAt: integer("cleared_at"),
+    clearReason: text("clear_reason"),
+  },
+);
 
 // Exam bookings. booking_id is the reservation id on the PACC side.
 // payment_status: pending | paid | failed | cancelled.
