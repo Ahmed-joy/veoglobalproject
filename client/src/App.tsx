@@ -8332,6 +8332,17 @@ function ExamBookingView({
     checkoutId: string;
     hyperpayUrl: string;
   } | null>(null);
+  // Reschedule inside Exam Booking (user direction 2026-12-13: no
+  // separate section — a cancelled slip is booked again here).
+  const [rebookFor, setRebookFor] = useState<number | null>(null);
+  const [rebookChecked, setRebookChecked] = useState(false);
+  const [rebookMode, setRebookMode] = useState<{
+    oldReservationId: string;
+    occupationId: string;
+    credits: number | null;
+  } | null>(null);
+  const [useCredit, setUseCredit] = useState(false);
+  const [creditBusy, setCreditBusy] = useState<number | null>(null);
 
   const creds = useQuery({
     queryKey: ["pacco-credentials", token],
@@ -8635,6 +8646,86 @@ function ExamBookingView({
                     ? "Qiwa session list"
                     : "not resolved";
 
+  const creditsQuery = useQuery({
+    queryKey: ["pacco-reschedule-credits", token, credentialId, occupation?.id],
+    queryFn: () =>
+      api.paccoRescheduleCredits({
+        token,
+        credentialId: credentialId as number,
+        occupationId: occupation?.id,
+      }),
+    enabled: credentialId !== null,
+  });
+  const creditsAvailable = creditsQuery.data?.credits ?? null;
+
+  async function applyCredit(bookingId: number, occupationId: string) {
+    setCreditBusy(bookingId);
+    try {
+      const r = await api.paccoRescheduleApplyCredit({
+        token,
+        bookingId,
+        occupationId,
+      });
+      setPayNote((prev) => ({ ...prev, [bookingId]: r.note }));
+      setOk(r.note);
+      setError(null);
+      refreshBookings();
+      void creditsQuery.refetch();
+      if (r.paidVerified) {
+        setRebookMode(null);
+        setUseCredit(false);
+        await downloadSlip(bookingId);
+      }
+    } catch (e) {
+      const msg =
+        e instanceof Error ? e.message : "Credit could not be applied.";
+      setPayNote((prev) => ({ ...prev, [bookingId]: msg }));
+      setError(msg);
+      refreshBookings();
+    } finally {
+      setCreditBusy(null);
+    }
+  }
+
+  const cancelSlipForRebook = useMutation({
+    mutationFn: async (b: {
+      id: number;
+      bookingId: string;
+      credentialId: number;
+      occupation: string;
+    }) =>
+      await api.paccoRescheduleCancelSlip({
+        token,
+        credentialId: b.credentialId,
+        reservationId: b.bookingId,
+        occupationId: b.occupation,
+        reason: "Reschedule — cancel slip and rebook through Exam Booking",
+      }),
+    onSuccess: (r, b) => {
+      setRebookMode({
+        oldReservationId: b.bookingId,
+        occupationId: b.occupation,
+        credits: r.creditsAfter,
+      });
+      setUseCredit(true);
+      setRebookFor(null);
+      setRebookChecked(false);
+      setOk(
+        `${r.note} Credit balance: ${r.creditsAfter ?? "unknown"}. Now choose city, date, language, test center and session above, then Reserve — the credit will be applied to the new booking.`,
+      );
+      setError(null);
+      refreshBookings();
+      void creditsQuery.refetch();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    },
+    onError: (e) =>
+      setError(
+        e instanceof Error
+          ? e.message
+          : "Cancel failed — the slip is unchanged.",
+      ),
+  });
+
   const reserve = useMutation({
     mutationFn: async () =>
       await api.paccoBookingReserve({
@@ -8684,7 +8775,14 @@ function ExamBookingView({
       // Reserve -> payment page: prepare/reuse the HyperPay
       // checkout and show the widget. The operator pays there;
       // slip download unlocks after the live status read says paid.
-      if (r.booking.paymentStatus === "pending") {
+      if (r.booking.paymentStatus === "pending" && (rebookMode || useCredit)) {
+        // Reschedule rebook: apply the reservation credit instead of
+        // opening the card payment page (no double payment).
+        void applyCredit(
+          r.booking.id,
+          rebookMode?.occupationId ?? (occupation?.id as string),
+        );
+      } else if (r.booking.paymentStatus === "pending") {
         void openPayment(r.booking.id);
       } else if (r.booking.paymentStatus === "paid") {
         setOk(
@@ -8964,6 +9062,51 @@ function ExamBookingView({
       <PageTitle sub="Live booking through Qiwa — pick a saved Qiwa account, then occupation, city, date, language, test center and session. For Bangladesh, centre/time/seats come from the shared session database, scanner backfill, or probe reservations kept as draft bookings with their checkout ready. Reserve keeps the chosen draft, cancels the other drafts, and opens the HyperPay payment page; after payment completes the exam slip downloads here.">
         Exam Booking
       </PageTitle>
+
+      {rebookMode ? (
+        <div className="mb-5 rounded-2xl border border-[#0ea5e9] bg-[var(--accent-soft)] p-4">
+          <p className="text-[15px] font-black text-[#0b2a5b]">
+            Reschedule rebook — old slip {rebookMode.oldReservationId} cancelled
+          </p>
+          <p className="mt-1 text-sm font-semibold text-[var(--text)]">
+            Choose the new city, date, language, test center and session
+            below, then Reserve. The reservation credit
+            {rebookMode.credits !== null
+              ? ` (${rebookMode.credits} available)`
+              : ""}{" "}
+            will be applied to the new booking and the new slip will
+            download here. If the credit does not apply, the booking stays
+            pending and you can pay by card from My Bookings — check
+            payment first so you do not pay twice.
+          </p>
+          <div className="mt-2">
+            <GhostButton
+              onClick={() => {
+                setRebookMode(null);
+                setUseCredit(false);
+              }}
+            >
+              Exit reschedule rebook
+            </GhostButton>
+          </div>
+        </div>
+      ) : creditsAvailable !== null && creditsAvailable > 0 ? (
+        <div className="mb-5 rounded-2xl border border-[#0ea5e9] bg-[var(--accent-soft)] p-4">
+          <p className="text-[15px] font-black text-[#0b2a5b]">
+            Reservation credit available: {creditsAvailable}
+          </p>
+          <label className="mt-1 flex items-center gap-2 text-sm font-bold text-[var(--text)]">
+            <input
+              type="checkbox"
+              className="h-5 w-5 accent-[#0B2A5B]"
+              checked={useCredit}
+              onChange={(e) => setUseCredit(e.target.checked)}
+            />
+            Use credit for the next Reserve (cancelled-slip rebook — no card
+            payment)
+          </label>
+        </div>
+      ) : null}
 
       <div className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
         <ol className="flex flex-wrap gap-2">
@@ -9511,6 +9654,33 @@ function ExamBookingView({
                     >
                       {payBusy === b.id ? "Checking…" : "Check payment"}
                     </GhostButton>
+                    {b.paymentStatus === "pending" &&
+                    creditsAvailable !== null &&
+                    creditsAvailable > 0 &&
+                    b.occupation ? (
+                      <GhostButton
+                        disabled={creditBusy === b.id}
+                        onClick={() =>
+                          void applyCredit(b.id, b.occupation as string)
+                        }
+                      >
+                        {creditBusy === b.id
+                          ? "Applying credit…"
+                          : "Apply credit"}
+                      </GhostButton>
+                    ) : null}
+                    {b.paymentStatus === "paid" && b.bookingId ? (
+                      <GhostButton
+                        onClick={() => {
+                          setRebookFor(rebookFor === b.id ? null : b.id);
+                          setRebookChecked(false);
+                        }}
+                      >
+                        {rebookFor === b.id
+                          ? "Close cancel & rebook"
+                          : "Cancel & rebook (Reschedule)"}
+                      </GhostButton>
+                    ) : null}
                     <GhostButton
                       onClick={() => {
                         setRescheduleFor(
@@ -9535,6 +9705,89 @@ function ExamBookingView({
                     >
                       Cancel
                     </GhostButton>
+                  </div>
+                ) : null}
+
+                {rebookFor === b.id && b.bookingId ? (
+                  <div className="mt-2 rounded-xl bg-[var(--surface-soft)] p-3 ring-1 ring-[#0ea5e9]">
+                    <p className="text-sm font-black text-[#0b2a5b]">
+                      Cancel this slip and rebook through Exam Booking?
+                    </p>
+                    <p className="mt-1 text-sm font-semibold text-[var(--text)]">
+                      This cancels Qiwa reservation {b.bookingId} (
+                      {b.occupationName ?? b.occupation ?? "Exam"} ·{" "}
+                      {b.availableDate ?? "—"} ·{" "}
+                      {b.testCenterName ?? "test center"}) on Qiwa. A
+                      reservation credit should appear on the account; you
+                      then choose the new centre/date/session in the booking
+                      flow above and Reserve, and the credit pays the new
+                      booking so the new slip downloads here. Qiwa allows
+                      reschedule only once and at least 72 hours before the
+                      exam — if Qiwa refuses the cancel, nothing changes.
+                      If the rebook or credit fails afterwards, the new
+                      booking stays pending in My Bookings and can be paid
+                      by card; the cancelled slip cannot be restored from
+                      here.
+                    </p>
+                    <label className="mt-2 flex items-center gap-2 text-sm font-bold text-[var(--text)]">
+                      <input
+                        type="checkbox"
+                        className="h-5 w-5 accent-[#0B2A5B]"
+                        checked={rebookChecked}
+                        onChange={(e) => setRebookChecked(e.target.checked)}
+                      />
+                      I understand — cancel slip {b.bookingId} and rebook
+                    </label>
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      <PrimaryButton
+                        type="button"
+                        disabled={
+                          !rebookChecked ||
+                          cancelSlipForRebook.isPending ||
+                          b.credentialId === null ||
+                          !b.occupation
+                        }
+                        onClick={() => {
+                          if (b.credentialId !== null)
+                            setCredentialId(b.credentialId);
+                          const occ = occupations.data?.occupations.find(
+                            (o) => o.id === b.occupation,
+                          );
+                          if (occ) setOccupation(occ);
+                          if (b.city) setCity(b.city);
+                          if (b.examLanguage) setLanguage(b.examLanguage);
+                          setDate("");
+                          setSessionId("");
+                          setTestCenter(null);
+                          setResolvedSessions([]);
+                          resolveKeyRef.current = "";
+                          cancelSlipForRebook.mutate({
+                            id: b.id,
+                            bookingId: b.bookingId as string,
+                            credentialId: b.credentialId as number,
+                            occupation: b.occupation as string,
+                          });
+                        }}
+                      >
+                        {cancelSlipForRebook.isPending
+                          ? "Cancelling slip…"
+                          : "Confirm cancel & rebook"}
+                      </PrimaryButton>
+                      <GhostButton
+                        onClick={() => {
+                          setRebookFor(null);
+                          setRebookChecked(false);
+                        }}
+                      >
+                        Keep this slip
+                      </GhostButton>
+                    </div>
+                    {b.credentialId === null || !b.occupation ? (
+                      <p className="mt-1 text-xs font-bold text-red-700">
+                        This booking has no saved Qiwa credential/occupation
+                        in VEO — cancel and rebook on the real Qiwa site.
+                      </p>
+                    ) : null}
                   </div>
                 ) : null}
 

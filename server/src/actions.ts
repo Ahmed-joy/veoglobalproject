@@ -2576,6 +2576,60 @@ async function paccoPaymentStateForBooking(
   };
 }
 
+
+// Pacco checkCredit: PACC user id is the JWT user_id claim; credit
+// balance from GET /users/{id}/balance?methodology_type=in_person
+// (+occupation_id when known). Read-only; null when unanswered.
+async function paccoReservationCredits(
+  token: string,
+  occupationId?: string,
+): Promise<{ credits: number | null; note: string | null }> {
+  let paccUserId: string | null = null;
+  try {
+    const parts = token.split(".");
+    if (parts.length >= 2) {
+      const b64 = (parts[1] ?? "").replace(/-/g, "+").replace(/_/g, "/");
+      const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+      const payload = JSON.parse(
+        Buffer.from(padded, "base64").toString("utf8"),
+      ) as PaccObj;
+      paccUserId = paccIdStr(payload.user_id);
+    }
+  } catch {
+    paccUserId = null;
+  }
+  if (!paccUserId) {
+    return { credits: null, note: "Could not read the Qiwa user id from the saved token — reboot the credential." };
+  }
+  const q = new URLSearchParams({ methodology_type: "in_person" });
+  if (occupationId && /^\d+$/.test(occupationId))
+    q.set("occupation_id", occupationId);
+  const r = await paccoCallApi(
+    "GET",
+    `/users/${encodeURIComponent(paccUserId)}/balance?${q.toString()}`,
+    null,
+    token,
+    { retries: 0, timeoutMs: 20_000 },
+  );
+  if (r.status < 200 || r.status >= 300) {
+    return {
+      credits: null,
+      note: `Qiwa did not return the credit balance (HTTP ${r.status}): ${paccBookingMessage(r.data)}`,
+    };
+  }
+  const data = paccObj(r.data) ?? {};
+  const nested = paccObj(data.data) ?? {};
+  const credits =
+    paccNum(data.reservation_credits) ??
+    paccNum(nested.reservation_credits) ??
+    paccNum(data.credits) ??
+    paccNum(data.balance);
+  return {
+    credits: credits === null ? null : Math.trunc(credits),
+    note: credits === null ? "Qiwa answered without a credit count." : null,
+  };
+}
+
 // Load one saved credential the operator owns, with a usable token.
 async function paccoBookingCredential(
   ctx: Ctx,
@@ -3423,12 +3477,17 @@ function paccoReservationRoot(data: unknown): PaccObj {
 function paccoReservationIdFromShape(data: unknown): string | null {
   const root = paccObj(data) ?? {};
   const nested = paccObj(root.data);
+  const reservation = paccObj(root.reservation);
   return (
     paccIdStr(root.id) ??
     paccIdStr(root.reservation_id) ??
     paccIdStr(root.exam_reservation_id) ??
     paccIdStr(nested?.id) ??
-    paccIdStr(nested?.reservation_id)
+    paccIdStr(nested?.reservation_id) ??
+    // List/detail items can wrap the reservation: {reservation:{id}}.
+    // Missing this made a kept draft "not in list" live 2026-12-13.
+    paccIdStr(reservation?.id) ??
+    paccIdStr(reservation?.reservation_id)
   );
 }
 
@@ -10965,6 +11024,11 @@ export const Actions = {
         itemFound: false,
         itemGone: false,
         itemPaid: false,
+        listSize: 0,
+        listComplete: false,
+        verifySource: "none",
+        paymentFound: false,
+        paymentState: "not checked",
       };
       const draftQuery = (sessionKey: string) =>
         db
@@ -11016,6 +11080,8 @@ export const Actions = {
         adoptDiag.draftCheckout = paccoValidCheckoutId(draft.checkoutId);
         const list = await paccoFetchReservationsList(token);
         adoptDiag.listStatus = list.status;
+        adoptDiag.listSize = list.items.length;
+        adoptDiag.listComplete = list.complete;
         const item = list.items.find(
           (i) => paccoReservationItemId(i) === draft.bookingId,
         );
@@ -11024,17 +11090,77 @@ export const Actions = {
         adoptDiag.itemPaid =
           item !== undefined && paccoReservationRoot(item).paid === true;
         const listOk = list.status >= 200 && list.status < 300;
-        if (!listOk || (!item && !list.complete)) {
-          // Liveness unknown: never mark the draft cancelled and
-          // never fall through to a fresh POST (it would hit the
-          // pending lock or duplicate the reservation).
+        // Live 2026-12-13 16:31: draft with checkout, reveal ~0 min
+        // earlier, was absent from a complete HTTP-200 reservations
+        // list and adoption fell through into the pending lock.
+        // Pacco never list-checks a kept booking before reusing it
+        // (PaymentController checkout reuse / pending-recovery trust
+        // the stored reservation + checkout). So absence from the
+        // list is NOT proof of gone: only positive proof (list item
+        // cancelled/expired, payment/detail status cancelled) stops
+        // adoption. Verification order: list item -> payments list
+        // (+ reservation detail fallback) -> trust draft+checkout
+        // and let payment-init reuse the checkout. Never POST a
+        // fresh reservation into a known pending lock.
+        let provenGone = false;
+        let provenPaid = false;
+        if (item && adoptDiag.itemPaid) {
+          provenPaid = true;
+          adoptDiag.verifySource = "reservations list (paid)";
+        } else if (item && adoptDiag.itemGone) {
+          provenGone = true;
+          adoptDiag.verifySource = "reservations list (gone)";
+        } else if (item) {
+          adoptDiag.verifySource = "reservations list";
+        } else {
+          const pay = await paccoPaymentStateForBooking(
+            token,
+            draft.bookingId,
+          );
+          adoptDiag.paymentFound = pay.found;
+          adoptDiag.paymentState = pay.state;
+          const rStatus = (pay.reservationStatus ?? "").toLowerCase();
+          if (pay.state === "paid") {
+            provenPaid = true;
+            adoptDiag.verifySource = "payments list/detail (paid)";
+          } else if (
+            rStatus.includes("cancel") ||
+            rStatus.includes("withdraw") ||
+            rStatus.includes("expired")
+          ) {
+            provenGone = true;
+            adoptDiag.verifySource = "reservation detail (gone)";
+          } else if (pay.found) {
+            // The reveal payment object exists for this reservation:
+            // the draft is real even though the list omitted it.
+            adoptDiag.verifySource = "payments list";
+          } else if (adoptDiag.draftCheckout) {
+            adoptDiag.verifySource = "kept draft + checkout";
+          } else if (listOk && list.complete) {
+            provenGone = true;
+            adoptDiag.verifySource = "complete list absence, no checkout";
+          }
+        }
+        if (provenPaid) {
+          const updated = await db
+            .update(schema.examBookings)
+            .set({ paymentStatus: "paid" })
+            .where(eq(schema.examBookings.id, draft.id))
+            .returning();
+          return {
+            ok: true as const,
+            alreadyBooked: true,
+            booking: await paccoBookingPublic(db, updated[0] ?? draft),
+          };
+        }
+        if (!provenGone && adoptDiag.verifySource === "none") {
+          // Liveness unknown and no checkout to trust: never mark
+          // the draft cancelled, never fall through to a fresh POST.
           throw new Error(
-            `Could not confirm draft reservation ${draft.bookingId} on Qiwa (reservations list HTTP ${list.status}${item ? "" : ", draft not in the returned page"}). Nothing was booked or cancelled — try Reserve again. Reserve diagnostics: draft found yes, draft checkout present ${paccYesNo(adoptDiag.draftCheckout)}, other drafts for this date ${adoptDiag.otherDrafts}.`,
+            `Could not confirm draft reservation ${draft.bookingId} on Qiwa (reservations list HTTP ${list.status}, ${list.items.length} item(s), draft not in list, no checkout kept). Nothing was booked or cancelled — try Reserve again. Reserve diagnostics: draft found yes, draft checkout present no, other drafts for this date ${adoptDiag.otherDrafts}, list complete ${paccYesNo(list.complete)}, payment found ${paccYesNo(adoptDiag.paymentFound)}, payment state ${adoptDiag.paymentState}.`,
           );
         }
-        const stillLive =
-          item !== undefined && !adoptDiag.itemGone && !adoptDiag.itemPaid;
-        if (stillLive) {
+        if (!provenGone) {
           const others = await db
             .select()
             .from(schema.examBookings)
@@ -11085,7 +11211,7 @@ export const Actions = {
             db,
             user.id,
             "exam-booking",
-            `Reserved ${booking.testCenterName ?? "exam"} on ${args.date} (Qiwa reservation ${draft.bookingId}, adopted from centre-reveal draft; checkout reused).`,
+            `Reserved ${booking.testCenterName ?? "exam"} on ${args.date} (Qiwa reservation ${draft.bookingId}, adopted from centre-reveal draft via ${adoptDiag.verifySource}; checkout reused).`,
           );
           return {
             ok: true as const,
@@ -11093,8 +11219,7 @@ export const Actions = {
             booking: await paccoBookingPublic(db, booking),
           };
         }
-        // Draft gone/expired on Qiwa: mark it cancelled locally and
-        // fall through to a fresh reservation POST.
+        // Proven gone on Qiwa: mark cancelled locally, fresh POST below.
         await db
           .update(schema.examBookings)
           .set({ paymentStatus: "cancelled" })
@@ -11254,7 +11379,7 @@ export const Actions = {
                 ? `The reveal was about ${lockAgeMin} minute(s) ago, so the lock should clear in about ${Math.max(0, 8 - lockAgeMin)}-${Math.max(0, 10 - lockAgeMin)} more minute(s). `
                 : "Wait about 8-10 minutes from the reveal for the lock to expire. ") +
               "Search this date again (resolution now keeps an adoptable draft for revealed sessions), then Reserve adopts its draft reservation and reuses its checkout — or wait for the lock to expire and try again. No booking was created. " +
-              `Reserve diagnostics: draft found ${paccYesNo(adoptDiag.draftFound)}, draft checkout present ${paccYesNo(adoptDiag.draftCheckout)}, other drafts for this date ${adoptDiag.otherDrafts}, liveness list HTTP ${adoptDiag.listStatus ?? "not checked"}, draft in list ${paccYesNo(adoptDiag.itemFound)}, draft gone ${paccYesNo(adoptDiag.itemGone)}, draft paid ${paccYesNo(adoptDiag.itemPaid)}.`,
+              `Reserve diagnostics: draft found ${paccYesNo(adoptDiag.draftFound)}, draft checkout present ${paccYesNo(adoptDiag.draftCheckout)}, other drafts for this date ${adoptDiag.otherDrafts}, liveness list HTTP ${adoptDiag.listStatus ?? "not checked"} (${adoptDiag.listSize} item(s), complete ${paccYesNo(adoptDiag.listComplete)}), draft in list ${paccYesNo(adoptDiag.itemFound)}, draft gone ${paccYesNo(adoptDiag.itemGone)}, draft paid ${paccYesNo(adoptDiag.itemPaid)}, verification ${adoptDiag.verifySource}, payment found ${paccYesNo(adoptDiag.paymentFound)}, payment state ${adoptDiag.paymentState}.`,
           );
         }
         // Surface Qiwa's REAL error text with its status — never the
@@ -11756,6 +11881,198 @@ export const Actions = {
           .where(eq(schema.examBookings.id, booking.id));
       }
       return { ok: true as const };
+    },
+  }),
+
+
+  // ----- Reschedule inside Exam Booking (zip-traced 2026-12-13) -----
+  // Zip has two paths: (A) native POST exam_reservations/{id}/
+  // reschedule (ReservedExamBookingController, existing
+  // paccoBookingReschedule above); (B) credit rebook
+  // (ExamBookingController rescheduleCreate/checkCredit/
+  // rescheduleBookSingleSession/rescheduleKeepOneCancelRest):
+  // cancelling a paid slip leaves a reservation credit on the Qiwa
+  // account (GET /users/{paccUserId}/balance?methodology_type=
+  // in_person), the operator books again normally, then POST
+  // /individual_labor_space/reservation_credits/use
+  // {methodology_type, reservation_id, occupation_id} pays the new
+  // booking with the credit — no card. User direction 2026-12-13:
+  // NO separate Reschedule section; cancelled bookings are booked
+  // again through Exam Booking itself.
+
+  paccoRescheduleCredits: defineAction({
+    description:
+      "Reservation-credit balance for one saved Qiwa account (Pacco checkCredit: decode PACC user id from the token, GET /users/{id}/balance?methodology_type=in_person). Read-only. credits is null when Qiwa did not answer — never guessed.",
+    request: z.object({
+      token: tokenArg,
+      credentialId: z.number().int().positive(),
+      occupationId: z.string().trim().min(1).max(50).optional(),
+    }),
+    response: z.object({
+      credits: z.number().nullable(),
+      note: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
+      const r = await paccoReservationCredits(
+        cred.token as string,
+        args.occupationId,
+      );
+      return { credits: r.credits, note: r.note };
+    },
+  }),
+
+  paccoRescheduleCancelSlip: defineAction({
+    description:
+      "Operator-confirmed cancel of a paid/active slip so it can be rebooked through Exam Booking (zip credit-reschedule path). POST exam_reservations/{id}/cancel, verified against the reservations list, VEO row marked cancelled, credit balance re-read afterwards. Never called automatically — the UI confirmation names the slip first.",
+    request: z.object({
+      token: tokenArg,
+      credentialId: z.number().int().positive(),
+      reservationId: z.string().trim().min(1).max(50),
+      occupationId: z.string().trim().min(1).max(50).optional(),
+      reason: z.string().trim().min(1).max(255),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      verifiedGone: z.boolean(),
+      creditsAfter: z.number().nullable(),
+      note: z.string(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
+      const token = cred.token as string;
+      const db = ctx.db<typeof schema>();
+      const r = await paccoCallApi(
+        "POST",
+        `/individual_labor_space/exam_reservations/${encodeURIComponent(args.reservationId)}/cancel`,
+        { cancellation_reason: args.reason },
+        token,
+        { retries: 0, timeoutMs: 20_000 },
+      );
+      if (r.status < 200 || r.status >= 300) {
+        paccoLogApiFailure("paccoRescheduleCancelSlip", r);
+        throw new Error(
+          `Cancel failed. Qiwa answered HTTP ${r.status}: ${paccBookingMessage(r.data)} Nothing was cancelled — the slip is unchanged.`,
+        );
+      }
+      const gone = await paccoReservationGoneCheck(token, args.reservationId);
+      await db
+        .update(schema.examBookings)
+        .set({ paymentStatus: "cancelled" })
+        .where(
+          and(
+            eq(schema.examBookings.veoUserId, user.id),
+            eq(schema.examBookings.bookingId, args.reservationId),
+          ),
+        );
+      const credits = await paccoReservationCredits(token, args.occupationId);
+      await logActivity(
+        db,
+        user.id,
+        "exam-booking-reschedule",
+        `Cancelled Qiwa slip ${args.reservationId} for rebook through Exam Booking (${args.reason}). Credits after: ${credits.credits ?? "unknown"}.`,
+      );
+      return {
+        ok: true as const,
+        verifiedGone: gone.gone,
+        creditsAfter: credits.credits,
+        note: gone.gone
+          ? "Slip cancelled on Qiwa (verified). Choose the new centre/date/session in Exam Booking and Reserve — the reservation credit pays the new booking."
+          : "Qiwa accepted the cancel but the reservations list has not confirmed it yet. Check My Bookings / Qiwa before rebooking; if a credit appears, book through Exam Booking and apply it.",
+      };
+    },
+  }),
+
+  paccoRescheduleApplyCredit: defineAction({
+    description:
+      "Apply a reservation credit to a pending Exam Booking reservation (Pacco rescheduleKeepOneCancelRest step 8: POST /individual_labor_space/reservation_credits/use {methodology_type:'in_person', reservation_id, occupation_id}). Paid is marked only on a live payment-state read; otherwise the booking stays pending and the operator can pay by card instead.",
+    request: z.object({
+      token: tokenArg,
+      bookingId: z.number().int().positive(),
+      occupationId: z.string().trim().min(1).max(50),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      paidVerified: z.boolean(),
+      booking: paccoBookingShape,
+      note: z.string(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.examBookings)
+        .where(
+          and(
+            eq(schema.examBookings.id, args.bookingId),
+            eq(schema.examBookings.veoUserId, user.id),
+          ),
+        )
+        .limit(1);
+      const booking = rows[0];
+      if (!booking || !booking.bookingId)
+        throw new Error("Booking not found.");
+      if (booking.paymentStatus === "paid") {
+        return {
+          ok: true as const,
+          paidVerified: true,
+          booking: await paccoBookingPublic(db, booking),
+          note: "This booking is already paid — no credit was used.",
+        };
+      }
+      const cred = booking.credentialId
+        ? await paccoLoadCredential(ctx, user.id, booking.credentialId)
+        : null;
+      if (!cred || !cred.token)
+        throw new Error("The Qiwa credential for this booking is gone.");
+      const r = await paccoCallApi(
+        "POST",
+        "/individual_labor_space/reservation_credits/use",
+        {
+          methodology_type: "in_person",
+          reservation_id: Number(booking.bookingId),
+          occupation_id: Number(args.occupationId),
+        },
+        cred.token,
+        { retries: 0, timeoutMs: 30_000 },
+      );
+      if (r.status < 200 || r.status >= 300) {
+        paccoLogApiFailure("paccoRescheduleApplyCredit", r);
+        throw new Error(
+          `Credit could not be applied. Qiwa answered HTTP ${r.status}: ${paccBookingMessage(r.data)} The booking is still pending — pay by card from My Bookings, or check the credit balance and try again.`,
+        );
+      }
+      const state = await paccoPaymentStateForBooking(
+        cred.token,
+        booking.bookingId,
+      );
+      const paidVerified = state.state === "paid";
+      let row = booking;
+      if (paidVerified) {
+        const updated = await db
+          .update(schema.examBookings)
+          .set({ paymentStatus: "paid" })
+          .where(eq(schema.examBookings.id, booking.id))
+          .returning();
+        row = updated[0] ?? booking;
+        await logActivity(
+          db,
+          user.id,
+          "exam-booking-reschedule",
+          `Reservation credit applied to Qiwa reservation ${booking.bookingId}; payment verified paid.`,
+        );
+      }
+      return {
+        ok: true as const,
+        paidVerified,
+        booking: await paccoBookingPublic(db, row),
+        note: paidVerified
+          ? "Credit applied and Qiwa confirms the booking is paid. The exam slip can be downloaded from My Bookings."
+          : "Qiwa accepted the credit, but payment is not confirmed paid yet. Use Check payment in My Bookings in a minute — do not pay by card until you have checked, to avoid paying twice.",
+      };
     },
   }),
 

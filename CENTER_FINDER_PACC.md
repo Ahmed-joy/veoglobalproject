@@ -302,3 +302,11 @@ status check (paid only on live evidence); paid -> exam slip PDF
 from `tickets/{id}/show_pdf` downloads, also via My Bookings
 Download slip. Mock 42/42 (`/tmp/veo-payment-test.ts`), bundle
 `main-eyfcskam.js`, typecheck/build clean. Not pushed.
+
+## 2026-12-13 (later) — draft adoption vs reservations list
+
+A kept Exam Booking draft with checkout can be absent from a
+complete HTTP-200 reservations list seconds after reveal (live
+16:31). Absence is not proof of gone; Reserve now verifies via
+payments list/detail or trusts draft+checkout (see
+EXAM_BOOKING_FLOW.md). Finder probes are still cancelled as before.

@@ -236,3 +236,59 @@ checkout reuse/recovery, paid->slip, unpaid->no slip, Finder
 probe release + lock note). Typecheck/build clean, bundle
 `main-eyfcskam.js`. Not pushed; live payment step needs explicit
 approval, card entry is the operator's.
+
+## 2026-12-13 (later) — adoption when draft absent from list + reschedule inside Exam Booking
+
+Live 16:31: both sessions resolved, Reserve 422 pending-transaction,
+diagnostics "draft found yes, draft checkout present yes, other
+drafts 1, liveness list HTTP 200, draft in list no, gone no, paid
+no", reveal ~0 min earlier. Root cause: adoption treated absence
+from a complete reservations list as proven gone, marked the draft
+cancelled locally and fell through to a fresh POST into the pending
+lock. Pacco never list-checks a kept booking before reusing it
+(PaymentController checkout reuse / pending-recovery trust the stored
+reservation + checkout). Fix: absence is not proof of gone. Verify
+in order — list item (paid/gone/live) -> payments list (+ detail
+fallback; payment object for the reservation proves the draft) ->
+trust kept draft+checkout and let payment-init reuse the checkout.
+Only positive proof (list/detail cancelled/expired) stops adoption;
+paid proof returns the booking paid; no checkout + complete-list
+absence = gone; otherwise honest retry error, no fresh POST.
+Diagnostics extended (list size/complete, verification source,
+payment found/state). `paccoReservationIdFromShape` also reads
+nested `reservation.id`.
+
+Reschedule (user direction: NO separate section — cancelled slips
+are booked again through Exam Booking). Zip mechanisms traced:
+(A) native `POST exam_reservations/{id}/reschedule` (existing
+My Bookings Reschedule, pending confirm/revert); (B) credit rebook
+— cancelling a paid slip leaves a reservation credit
+(`GET /users/{paccUserId}/balance?methodology_type=in_person`),
+book again normally, `POST reservation_credits/use
+{methodology_type, reservation_id, occupation_id}` pays the new
+booking. Built inside Exam Booking: paid booking gets
+"Cancel & rebook (Reschedule)" with a confirmation naming the slip
+(once/72h warning, checkbox) -> `paccoRescheduleCancelSlip`
+(cancel verified vs list, credits re-read) -> rebook banner +
+stepper prefilled -> Reserve adopts draft -> credit applied
+(`paccoRescheduleApplyCredit`, paid only on live read) -> slip
+download. Credit banner + "use credit" toggle when the account
+already holds credit; Apply credit button on pending bookings.
+Credit failure leaves the booking pending with card-payment
+fallback and double-pay warning. No live cancel/rebook/payment
+without explicit go-ahead; card entry is the operator's.
+
+Payment review vs zip: payment-init already matches
+PaymentController (fresh-checkout reuse <15 min, POST /payments
+payable Reservation, fallback reuse, pending-recovery from
+GET /payments, eu-prod.oppwa.com widget, checkout-id validation).
+Numeric `payable_id` kept — live-proven by centre reveal; zip sends
+a string, unproven difference, not changed.
+
+Mock: `/tmp/veo-reschedule-test.ts` 17/17 (list-absent adoption via
+payments + via draft/checkout trust, zero fresh POSTs; proven-gone
+and no-checkout fresh POST; paid draft; credits read; cancel slip
+verified + credit after; credit apply paid; credit failure honest;
+native reschedule). Prior harness 40/42 — G1/G3 expectations
+superseded by design: list-down + kept checkout now adopts instead
+of throwing (zero POSTs preserved). Typecheck/build clean.
