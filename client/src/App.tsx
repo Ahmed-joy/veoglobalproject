@@ -9485,7 +9485,7 @@ function ExamBookingView({ token }: { token: string }) {
             </div>
                         <p className="self-end text-xs font-semibold text-[var(--dim)]">
               {languages.data?.fromDefaults
-                ? "Languages are the usual Qiwa set — the language list on the server is empty."
+                ? "Qiwa listed no exam languages for this occupation, so these are the usual set — they are not registered exam codes and booking may answer 'Exam engine code not found'. Try another occupation or reboot the credential."
                 : null}
               {occupation && categoryId === null
                 ? " This occupation has no exam category from Qiwa, so city and language cannot load — pick another occupation or go back to the candidates and reboot the credential."

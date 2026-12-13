@@ -3550,6 +3550,103 @@ function paccPendingTransaction(message: string): boolean {
   return /already a transaction with pending status|pending transaction/i.test(message);
 }
 
+// Live 2026-12-13 (Water Tanks Cleaner, Bengali): probe create
+// answered HTTP 422 "Exam engine code not found" — the language_code
+// sent is not a registered exam-engine code for this category.
+// Retrying the same code on the next session only burns Qiwa's
+// rate limit (the next probe answered 429), so probing stops at
+// the first such answer.
+function paccExamEngineCodeNotFound(status: number, message: string): boolean {
+  return status === 422 && /exam engine code/i.test(message);
+}
+
+// Pacco PaccCatalogService::extractInPersonLanguages, mirrored
+// exactly: exam_engine_codes ONLY, methodology strictly in_person,
+// code + language_code required; pool = targeted + the category's
+// primary exam_engine (exam_engine_name match), else targeted,
+// else any in-person; dedup by language_code; Bengali first.
+// VEO previously read prometric_codes first, allowed a missing
+// methodology, and ignored the primary engine — for categories
+// where the prometric entry differs from the registered exam
+// engine code, probe/reserve then sent a code Qiwa does not know
+// ("Exam engine code not found", Water Tanks Cleaner 2026-12-13).
+type PaccExamLanguage = {
+  code: string;
+  languageCode: string;
+  name: string;
+};
+
+const PACC_LANGUAGE_PRIORITY: Record<string, number> = {
+  bn: 1,
+  en: 2,
+  ar: 3,
+  hi: 4,
+  ur: 5,
+  ne: 6,
+};
+
+function paccSortExamLanguages(
+  langs: PaccExamLanguage[],
+): PaccExamLanguage[] {
+  return [...langs].sort((a, b) => {
+    const pa = PACC_LANGUAGE_PRIORITY[a.languageCode] ?? 99;
+    const pb = PACC_LANGUAGE_PRIORITY[b.languageCode] ?? 99;
+    if (pa !== pb) return pa - pb;
+    return a.name.localeCompare(b.name, undefined, {
+      sensitivity: "base",
+    });
+  });
+}
+
+function paccExtractInPersonLanguages(
+  engineCodes: unknown,
+  preferredEngine: string | null,
+): PaccExamLanguage[] {
+  type Entry = PaccExamLanguage & {
+    nonTargeted: boolean;
+    engineName: string | null;
+  };
+  const inPerson: Entry[] = [];
+  for (const c of paccArr(engineCodes)) {
+    const o = paccObj(c);
+    if (!o) continue;
+    if (paccStr(o.methodology)?.toLowerCase() !== "in_person") continue;
+    const code = paccStr(o.code);
+    const languageCode = paccStr(o.language_code)?.toLowerCase();
+    if (!code || !languageCode) continue;
+    inPerson.push({
+      code,
+      languageCode,
+      name:
+        paccStr(o.english_name) ??
+        paccStr(o.arabic_name) ??
+        languageCode.toUpperCase(),
+      nonTargeted: o.non_targeted === true,
+      engineName: paccStr(o.exam_engine_name)?.toLowerCase() ?? null,
+    });
+  }
+  if (inPerson.length === 0) return [];
+  const preferred = preferredEngine?.toLowerCase() ?? null;
+  let pool = inPerson.filter(
+    (c) =>
+      !c.nonTargeted &&
+      (!preferred || !c.engineName || c.engineName === preferred),
+  );
+  if (pool.length === 0) pool = inPerson.filter((c) => !c.nonTargeted);
+  if (pool.length === 0) pool = inPerson;
+  const byLang = new Map<string, PaccExamLanguage>();
+  for (const c of pool) {
+    if (!byLang.has(c.languageCode)) {
+      byLang.set(c.languageCode, {
+        code: c.code,
+        languageCode: c.languageCode,
+        name: c.name,
+      });
+    }
+  }
+  return paccSortExamLanguages([...byLang.values()]);
+}
+
 function paccYesNo(v: boolean): string {
   return v ? "yes" : "no";
 }
@@ -4766,7 +4863,8 @@ async function paccoProbeFinishPhase(
   }
 
   const diagnostic =
-    `Probe diagnostics: create HTTP ${post.status}, ` +
+    `Probe diagnostics: language code sent ${args.languageCode || "en"}, ` +
+    `create HTTP ${post.status}, ` +
     `reservation id parsed ${paccYesNo(Boolean(reservationId))}, ` +
     `create keys ${paccShapeKeyNames(post.data)}, ` +
     `create centre ${paccYesNo(createPresence.centre)}, ` +
@@ -5400,6 +5498,7 @@ async function centerFinderRunFixSearch(
         const probesUsed = targets.length;
         const states: { row: CenterFinderRow; state: ProbeState }[] = [];
         let stopNote: string | null = null;
+        let examCodeStop = false;
         for (const row of targets) {
           const state = await paccoProbeCreatePhase({
             db,
@@ -5424,6 +5523,17 @@ async function centerFinderRunFixSearch(
           }
           if (state.postStatus === 401 || state.postStatus === 403) {
             stopNote = `Qiwa answered HTTP ${state.postStatus}: ${msg} Reboot this Qiwa credential for a fresh code, then run Fix Search again.`;
+            break;
+          }
+          if (paccExamEngineCodeNotFound(state.postStatus, msg)) {
+            // Same code would fail identically on every remaining
+            // session and only burn Qiwa's rate limit (live
+            // 2026-12-13: 422 exam-code, then 429). Stop now and
+            // say plainly what is wrong.
+            examCodeStop = true;
+            stopNote =
+              `Qiwa answered HTTP ${state.postStatus}: ${msg} ` +
+              `Qiwa has no exam code '${args.languageCode ?? "en"}' for this occupation in the selected language, so no session can be probed or booked in it — probing stopped instead of repeating the same failure. Pick another exam language above and search again; if every language answers this, Qiwa has not registered an in-person exam code for this occupation category. Sessions already resolved are kept.`;
             break;
           }
           if (paccProbeLimitReached(state.postStatus, msg)) {
@@ -5506,6 +5616,14 @@ async function centerFinderRunFixSearch(
             );
           }
           if (
+            examCodeStop &&
+            paccExamEngineCodeNotFound(probe.status, probe.message)
+          ) {
+            // stopNote below explains it in plain language; keep
+            // the raw diagnostics once, skip the generic
+            // per-session failure note.
+            notes.push(diagnostic);
+          } else if (
             !row.resolved &&
             !probe.warning &&
             !probe.pendingTransaction &&
@@ -9992,54 +10110,33 @@ export const Actions = {
         out.push({ id: key, name, categoryId });
         // Sync this category's languages from the list payload
         // (Pacco PaccCatalogService::fetchOccupationsAndSyncLanguages:
-        // category.exam_engine_codes, in_person + targeted, stored
-        // with prometric_code as the language id). Without this the
+        // category.exam_engine_codes through
+        // extractInPersonLanguages — strict in_person, targeted +
+        // primary exam_engine preferred — stored with the exam
+        // code as prometric_code). Without this the
         // occupation_languages table stayed empty and categories
         // whose detail shape differs fell back to ISO defaults
-        // (bn/en) that probe/reserve cannot use. Best effort.
+        // (bn/en) that probe/reserve cannot use. Best effort; a
+        // category with no in-person exam-engine codes leaves any
+        // existing rows untouched (Pacco likewise only syncs
+        // non-empty language sets).
         if (
           categoryId !== null &&
           !langSyncedCategories.has(categoryId)
         ) {
           const cat = paccObj(occ.category);
-          const rawCodes = [
-            ...paccArr(cat?.exam_engine_codes),
-            ...paccArr(cat?.prometric_codes),
-          ];
-          const langRows: {
-            categoryId: number;
-            prometricCode: string;
-            languageName: string;
-            languageCode: string;
-            isActive: number;
-            updatedAt: Date;
-          }[] = [];
-          const seenLang = new Set<string>();
-          for (const c of rawCodes) {
-            const o = paccObj(c);
-            if (!o) continue;
-            const methodology =
-              paccStr(o.methodology)?.toLowerCase() ?? null;
-            if (methodology !== null && methodology !== "in_person")
-              continue;
-            if (o.non_targeted === true) continue;
-            const code = paccStr(o.code);
-            const languageCode = paccStr(o.language_code)?.toLowerCase();
-            if (!code || !languageCode || seenLang.has(languageCode))
-              continue;
-            seenLang.add(languageCode);
-            langRows.push({
-              categoryId,
-              prometricCode: code,
-              languageName:
-                paccStr(o.english_name) ??
-                paccStr(o.arabic_name) ??
-                languageCode.toUpperCase(),
-              languageCode,
-              isActive: 1,
-              updatedAt: now,
-            });
-          }
+          const extracted = paccExtractInPersonLanguages(
+            cat?.exam_engine_codes,
+            paccStr(cat?.exam_engine),
+          );
+          const langRows = extracted.map((l) => ({
+            categoryId,
+            prometricCode: l.code,
+            languageName: l.name,
+            languageCode: l.languageCode,
+            isActive: 1,
+            updatedAt: now,
+          }));
           if (langRows.length > 0) {
             langSyncedCategories.add(categoryId);
             try {
@@ -11050,6 +11147,12 @@ export const Actions = {
         z.object({ code: z.string(), name: z.string() }),
       ),
       fromDefaults: z.boolean(),
+      // Where the codes came from: exam_engine (Pacco catalog,
+      // the codes reservation create accepts), prometric (live
+      // site list fallback), table (synced exam-engine codes), or
+      // defaults (ISO set — NOT exam codes; Qiwa may answer
+      // "Exam engine code not found").
+      source: z.enum(["exam_engine", "prometric", "table", "defaults"]),
     }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
@@ -11077,6 +11180,36 @@ export const Actions = {
             const occ =
               paccObj(data.occupation) ?? paccObj(data.data) ?? data;
             const cat = paccObj(occ?.category);
+            // Primary source, Pacco PaccCatalogService exactly:
+            // category.exam_engine_codes through
+            // extractInPersonLanguages (strict in_person, targeted
+            // + primary exam_engine preferred). These are the
+            // codes reservation create accepts as language_code.
+            // Reading prometric_codes first (the previous VEO
+            // order) could pick an entry Qiwa has not registered
+            // as an exam-engine code for the category — live
+            // 2026-12-13 Water Tanks Cleaner/Bengali probe create
+            // answered 422 "Exam engine code not found".
+            const engineLangs = paccExtractInPersonLanguages(
+              cat?.exam_engine_codes,
+              paccStr(cat?.exam_engine),
+            );
+            if (engineLangs.length > 0) {
+              return {
+                languages: engineLangs.map((l) => ({
+                  code: l.code,
+                  name: l.name,
+                })),
+                fromDefaults: false,
+                source: "exam_engine" as const,
+              };
+            }
+            // Fallback: the live site's prometric_codes list
+            // (BookingAppointment.getLanguagesList), filtered by
+            // the country's targeted flag. For working occupations
+            // these codes match the exam-engine codes (LOABB,
+            // OFFBB); only used when the category carries no
+            // in-person exam-engine codes at all.
             type LangCode = {
               code: string;
               languageCode: string;
@@ -11085,18 +11218,8 @@ export const Actions = {
               methodology: string | null;
             };
             const codes: LangCode[] = [];
-            // Both code lists: the live site reads prometric_codes,
-            // Pacco's catalog sync reads exam_engine_codes (filtered
-            // to methodology in_person + targeted). A category that
-            // carries only exam_engine_codes left VEO with the ISO
-            // defaults (bn/en/...) — and "bn" is never a valid
-            // language_code for probe/reserve. Read both, prefer
-            // in-person entries.
             const seenCode = new Set<string>();
-            for (const c of [
-              ...paccArr(cat?.prometric_codes),
-              ...paccArr(cat?.exam_engine_codes),
-            ]) {
+            for (const c of paccArr(cat?.prometric_codes)) {
               const o = paccObj(c);
               if (!o) continue;
               const code = paccStr(o.code);
@@ -11139,20 +11262,28 @@ export const Actions = {
               if (picked.length === 0) picked = pool0;
               // One option per language; when the targeted flag is
               // unknown, prefer the targeted variant first.
-              const byLang = new Map<string, { code: string; name: string }>();
+              const byLang = new Map<string, PaccExamLanguage>();
               for (const c of [...picked].sort(
                 (a, b) => Number(a.nonTargeted) - Number(b.nonTargeted),
               )) {
-                if (!byLang.has(c.languageCode)) {
-                  byLang.set(c.languageCode, {
+                const lc = c.languageCode.toLowerCase();
+                if (!byLang.has(lc)) {
+                  byLang.set(lc, {
                     code: c.code,
+                    languageCode: lc,
                     name: c.name,
                   });
                 }
               }
-              const languages = [...byLang.values()];
+              const languages = paccSortExamLanguages([
+                ...byLang.values(),
+              ]).map((l) => ({ code: l.code, name: l.name }));
               if (languages.length > 0) {
-                return { languages, fromDefaults: false };
+                return {
+                  languages,
+                  fromDefaults: false,
+                  source: "prometric" as const,
+                };
               }
             }
           }
@@ -11172,13 +11303,17 @@ export const Actions = {
         .orderBy(schema.occupationLanguages.languageName);
       if (rows.length > 0) {
         return {
-          languages: rows
-            .map((r) => ({
-              code: r.prometricCode ?? r.languageCode ?? "",
-              name: r.languageName ?? "",
-            }))
-            .filter((l) => l.code && l.name),
+          languages: paccSortExamLanguages(
+            rows
+              .map((r) => ({
+                code: r.prometricCode ?? r.languageCode ?? "",
+                languageCode: (r.languageCode ?? "").toLowerCase(),
+                name: r.languageName ?? "",
+              }))
+              .filter((l) => l.code && l.name),
+          ).map((l) => ({ code: l.code, name: l.name })),
           fromDefaults: false,
+          source: "table" as const,
         };
       }
       return {
@@ -11189,6 +11324,7 @@ export const Actions = {
           { code: "ur", name: "Urdu" },
         ],
         fromDefaults: true,
+        source: "defaults" as const,
       };
     },
   }),

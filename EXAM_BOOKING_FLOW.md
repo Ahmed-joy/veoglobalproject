@@ -564,3 +564,52 @@ table area 996px @1366 viewport, 1070px @1440 — both >= 940px,
 no scroll. Mock `/tmp/veo-width-test.ts` 18/18; typecheck/build
 clean, bundle `main-0z17xpyg.js`. Changed: `client/src/App.tsx`,
 this doc. Not pushed.
+
+## Exam engine code selection + probe stop (2026-12-13, staging)
+
+Live: Water Tanks Cleaner / Feni / 2026-12-21 / Bengali — sessions
+loaded after the resilient-fetch fix, but probe create answered
+HTTP 422 "Exam engine code not found", the next probe HTTP 429.
+Root cause: VEO language selection diverged from Pacco. Pacco
+(`PaccCatalogService::extractInPersonLanguages`) reads ONLY
+`category.exam_engine_codes`, methodology strictly `in_person`,
+pool = targeted + category's primary `exam_engine`
+(`exam_engine_name` match), else targeted, else any in-person,
+dedup by `language_code`, Bengali first; that code is what
+probe/reserve send as `language_code`. VEO read `prometric_codes`
+first, allowed missing methodology, ignored the primary engine,
+and fell back to ISO defaults (`bn`/`en`) — any of those sends a
+code Qiwa has not registered for the category. Working
+occupations (LOABB, OFFBB) have identical prometric/exam-engine
+codes, so they never hit it.
+
+Fix: `paccExtractInPersonLanguages` mirrors Pacco exactly and is
+now the primary source in `paccoBookingLanguages` and the
+occupations language sync (sync no longer merges prometric_codes
+or null-methodology rows, and never wipes existing rows for a
+category with no in-person exam-engine codes). `prometric_codes`
+(live-site list, targeted-filtered) is fallback only when the
+category has no in-person exam-engine codes; then the synced
+table; then ISO defaults. Response carries
+`source: exam_engine|prometric|table|defaults`; the client
+defaults warning now says these are not registered exam codes.
+Probe diagnostics include `language code sent <code>`. Probing
+stops at the first 422 exam-engine-code answer with a plain note
+("Qiwa has no exam code '<code>' for this occupation in the
+selected language… Pick another exam language") instead of
+repeating the failure into a 429. Caps/block/429 stop unchanged.
+
+Mock `/tmp/veo-examcode-test.ts` 13/13 (primary-engine preference,
+online excluded, non-targeted fallback pool, prometric fallback,
+defaults flagged, missing methodology excluded, one probe POST
+then stop, honest note, diagnostics code); Water Tanks harness
+regression 18/18; typecheck/build clean, bundle
+`main-03np6v1r.js`. Changed: `server/src/actions.ts`,
+`client/src/App.tsx`, this doc. Not pushed.
+
+Still live-only: Water Tanks Cleaner's actual category payload
+(`exam_engine`, `exam_engine_codes` Bengali entry
+code/methodology/non_targeted/exam_engine_name, and whether
+`prometric_codes` Bengali differs). If the category genuinely
+has no in-person Bengali exam-engine code, the honest note above
+is the correct behaviour and another language must be picked.
