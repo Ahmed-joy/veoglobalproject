@@ -11783,6 +11783,227 @@ export function formatFinderDate(iso: string): string {
   return `${dd}-${mm}-${dt.getFullYear()} • ${weekday}`;
 }
 
+// ---------- no-Qiwa-login centre search (Takamol Center) ----------
+// User 2026-12-13 23:33 +06: occupation + city + date search
+// shows centre without any ID login. Shows verified DB sessions
+// (exact date, then nearby dates labelled) + Qiwa public centre
+// list. The login-based Fix Search below stays unchanged.
+function NoLoginCentreSearch({ token }: { token: string }) {
+  const [occupationId, setOccupationId] = useState("");
+  const [city, setCity] = useState("");
+  const [date, setDate] = useState("");
+  const [result, setResult] = useState<ApiResponse<
+    typeof api,
+    "takamolCentreSearch"
+  > | null>(null);
+  const [searched, setSearched] = useState<{
+    occupationName: string;
+    city: string;
+    date: string;
+  } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const options = useQuery({
+    queryKey: ["takamol-centre-search-options", token],
+    queryFn: () => api.takamolCentreSearchOptions({ token }),
+    staleTime: 5 * 60 * 1000,
+  });
+  const occupation =
+    options.data?.occupations.find((o) => o.id === occupationId) ?? null;
+  const canSearch =
+    occupation !== null &&
+    occupation.categoryId !== null &&
+    city !== "" &&
+    date !== "" &&
+    !busy;
+
+  const search = async () => {
+    if (!canSearch || !occupation || occupation.categoryId === null) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.takamolCentreSearch({
+        token,
+        occupationId: occupation.id,
+        categoryId: occupation.categoryId,
+        city,
+        date,
+      });
+      setResult(res);
+      setSearched({ occupationName: occupation.name, city, date });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Search failed — try again.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const centreCard = (
+    c: ApiResponse<typeof api, "takamolCentreSearch">["exact"][number],
+    badge: string,
+  ) => (
+    <article
+      key={c.sessionId}
+      className="rounded-2xl border border-[var(--border)] bg-white p-4 shadow-[0_1px_3px_rgba(11,42,91,0.08)]"
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <h4 className="text-[15px] font-black text-[var(--text)]">
+          {c.centerName}
+        </h4>
+        <span className="rounded-full bg-[#0b2a5b] px-2 py-0.5 text-[11px] font-extrabold text-white">
+          {badge}
+        </span>
+      </div>
+      <p className="mt-1 text-sm font-bold text-[var(--dim)]">
+        {formatFinderDate(c.date)} · {c.time}
+        {c.availableSeats !== null ? ` · ${c.availableSeats} seats` : ""}
+        {c.language ? ` · ${c.language}` : ""}
+      </p>
+      {c.centerAddress ? (
+        <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
+          {c.centerAddress}
+          {c.centerCity ? `, ${c.centerCity}` : ""}
+        </p>
+      ) : null}
+      <p className="mt-1 text-[12px] font-bold text-[var(--dim)]">
+        #{c.sessionId} ·{" "}
+        {c.source === "verified_import"
+          ? "Imported verified centre (operator-pasted response)"
+          : "Learned from a real Qiwa centre reveal"}
+      </p>
+    </article>
+  );
+
+  return (
+    <div className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
+      <h3 className="text-[17px] font-black text-[var(--text)]">
+        Centre Search — No Qiwa Login
+      </h3>
+      <p className="mt-1 text-sm font-bold text-[var(--dim)]">
+        Occupation, city ar date diye search koro — kono Qiwa ID login
+        lagbe na. Verified centre database theke centre show korbe.
+      </p>
+      <div className="mt-4 grid gap-4 md:grid-cols-3">
+        <Field label="Occupation*">
+          <select
+            className={inputCls}
+            value={occupationId}
+            onChange={(e) => setOccupationId(e.target.value)}
+            disabled={options.isPending}
+          >
+            <option value="">
+              {options.isPending ? "Loading occupations…" : "Select occupation"}
+            </option>
+            {options.data?.occupations.map((o) => (
+              <option key={o.id} value={o.id}>
+                {o.name}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Field label="City*">
+          <select
+            className={inputCls}
+            value={city}
+            onChange={(e) => setCity(e.target.value)}
+            disabled={options.isPending}
+          >
+            <option value="">Select city</option>
+            {options.data?.cities.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Field label="Exam Date*">
+          <input
+            type="date"
+            className={inputCls}
+            value={date}
+            onChange={(e) => setDate(e.target.value)}
+          />
+        </Field>
+      </div>
+      <div className="mt-4">
+        <PrimaryButton
+          type="button"
+          onClick={() => void search()}
+          disabled={!canSearch}
+        >
+          {busy ? "Searching centres…" : "Search Centre"}
+        </PrimaryButton>
+      </div>
+      {error ? (
+        <div className="mt-4">
+          <FormError message={error} />
+        </div>
+      ) : null}
+      {result && searched ? (
+        <div className="mt-5">
+          <h4 className="text-[15px] font-black text-[var(--text)]">
+            {searched.city} • {searched.occupationName} •{" "}
+            {formatFinderDate(searched.date)}
+          </h4>
+          <p className="mt-2 text-sm font-bold text-[var(--dim)]">
+            {result.note}
+          </p>
+          {result.exact.length > 0 ? (
+            <div className="mt-3 grid gap-3 md:grid-cols-2">
+              {result.exact.map((c) => centreCard(c, "Verified — this date"))}
+            </div>
+          ) : null}
+          {result.nearby.length > 0 ? (
+            <>
+              <h5 className="mt-4 text-sm font-black text-[var(--text)]">
+                Nearby verified dates
+              </h5>
+              <div className="mt-2 grid gap-3 md:grid-cols-2">
+                {result.nearby.map((c) =>
+                  centreCard(c, `Verified — ${c.date}`),
+                )}
+              </div>
+            </>
+          ) : null}
+          {result.exact.length === 0 && result.publicCentres.length > 0 ? (
+            <>
+              <h5 className="mt-4 text-sm font-black text-[var(--text)]">
+                Centres in {searched.city} — centre list, session not
+                verified for this date
+              </h5>
+              <div className="mt-2 grid gap-3 md:grid-cols-2">
+                {result.publicCentres.map((c) => (
+                  <article
+                    key={c.name}
+                    className="rounded-2xl border border-[var(--border)] bg-white p-4"
+                  >
+                    <h4 className="text-[15px] font-black text-[var(--text)]">
+                      {c.name}
+                    </h4>
+                    {c.address ? (
+                      <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
+                        {c.address}
+                        {c.city ? `, ${c.city}` : ""}
+                      </p>
+                    ) : null}
+                    <p className="mt-1 text-[12px] font-bold text-[var(--dim)]">
+                      {result.publicSource === "public_list"
+                        ? "Qiwa public centre list"
+                        : "VEO centre database"}{" "}
+                      — not dated availability
+                    </p>
+                  </article>
+                ))}
+              </div>
+            </>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function CenterFinderView({
   token,
   onGoToExamBooking,
@@ -12030,6 +12251,8 @@ function CenterFinderView({
           Find Exam Center
         </PageTitle>
       )}
+
+      <NoLoginCentreSearch token={token} />
 
       <div className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
         {savedCreds.length === 0 ? (

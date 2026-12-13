@@ -196,3 +196,22 @@ reservations-list/detail centre lookup, own-reservation/own-booking
 branch trace, diagnostics, and safety deviations:
 `CENTER_FINDER_PACC.md`. Mock 76/76 + 21/21, typecheck/build clean,
 bundle `main-c5dqkf90.js`. Not pushed; no live calls made.
+
+## No-Qiwa-login centre search (2026-12-13 23:33 +06)
+
+Takamol Center → Find Exam Center now opens with "Centre Search —
+No Qiwa Login": occupation + city + date, no Qiwa ID login.
+Server actions `takamolCentreSearchOptions` / `takamolCentreSearch`
+read no credential and run no probe/booking/payment. Occupations
+come from the synced cache, learned verified sessions, and a
+static mapping fallback (fresh DB); cities are the Bangladesh list
+plus DB cities. Results: verified DB sessions exact-date first,
+then nearby future dates labelled with their own dates (centre/
+address/time/seats-if-known/session id, source labelled learned
+vs imported), plus Qiwa's public `visitor_space/test_centers`
+list for the city merged with DB test_centers — labelled "centre
+list, session not verified for this date". Honest empty state;
+nothing invented. The login-based Fix Search below is unchanged.
+Helpers in `server/src/centre-search.ts`; mock
+`/tmp/veo-centre-search-test.ts` 21/21; bundle `main-jp1bw23b.js`.
+Not pushed.

@@ -21,6 +21,14 @@ import {
   learnVerifiedSessions,
   parseVerifiedCentersImport,
 } from "./verified-import";
+import {
+  centreSearchNote,
+  mergeCityOptions,
+  mergeOccupationOptions,
+  mergePublicCentres,
+  parsePublicTestCenters,
+  splitVerifiedByDate,
+} from "./centre-search";
 
 type Db = BunSQLiteDatabase<typeof schema>;
 
@@ -11859,6 +11867,134 @@ export const Actions = {
         });
       }
       return centerFinderRunFixSearch(db, user.id, cred, args);
+    },
+  }),
+
+  // ----- Takamol Center centre search, NO Qiwa ID login -----
+  // User 2026-12-13 23:33 +06: occupation + city + date search
+  // shows centre without any ID login. Qiwa's live reveal needs
+  // a labour token, so this reads only what VEO already
+  // verified (shared exam_sessions DB) plus Qiwa's public
+  // test_centers list (name/address, no dated availability).
+  // No credential is read, no probe/booking/payment happens.
+  takamolCentreSearchOptions: defineAction({
+    description:
+      "Occupation + city options for the no-Qiwa-login Takamol Center centre search: occupations from the synced cache, learned verified sessions, and a static mapping fallback; Bangladesh cities plus DB cities. No Qiwa credential or call.",
+    request: z.object({ token: z.string().min(1) }),
+    response: z.object({
+      occupations: z.array(
+        z.object({
+          id: z.string(),
+          name: z.string(),
+          categoryId: z.number().nullable(),
+          source: z.enum(["cache", "learned", "static"]),
+        }),
+      ),
+      cities: z.array(z.string()),
+    }),
+    async handler(ctx, args) {
+      await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const cached = await db.select().from(schema.occupations);
+      const learned = await db.select().from(schema.examSessions);
+      const centres = await db.select().from(schema.testCenters);
+      return {
+        occupations: mergeOccupationOptions(
+          cached
+            .filter((r) => r.paccId && r.name)
+            .map((r) => ({
+              id: r.paccId as string,
+              name: r.name,
+              categoryId: r.categoryId,
+            })),
+          learned.map((r) => ({
+            occupationId: r.occupationId,
+            categoryId: r.categoryId,
+          })),
+        ),
+        cities: mergeCityOptions([
+          ...centres.map((c) => c.city),
+          ...learned.map((r) => r.city),
+        ]),
+      };
+    },
+  }),
+
+  takamolCentreSearch: defineAction({
+    description:
+      "No-Qiwa-login centre search for Takamol Center: verified DB sessions for occupation/category + city, exact date first then nearby future dates labelled with their own dates, plus Qiwa's public test_centers list for the city (name/address only, session not verified for the date). No credential read, no probe, booking or payment; nothing invented.",
+    request: z.object({
+      token: z.string().min(1),
+      occupationId: z.string().trim().min(1).max(50),
+      categoryId: z.number().int(),
+      city: z.string().trim().min(1).max(100),
+      date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/),
+    }),
+    response: z.object({
+      exact: z.array(paccoVerifiedCentreShape),
+      nearby: z.array(paccoVerifiedCentreShape),
+      publicCentres: z.array(
+        z.object({
+          name: z.string(),
+          address: z.string().nullable(),
+          city: z.string().nullable(),
+        }),
+      ),
+      publicSource: z.enum(["public_list", "database", "none"]),
+      note: z.string(),
+    }),
+    async handler(ctx, args) {
+      await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const rows = await paccoVerifiedCentreRows(db, {
+        categoryId: args.categoryId,
+        occupationId: args.occupationId,
+        city: args.city,
+      });
+      const { exact, nearby } = splitVerifiedByDate(rows, args.date);
+      // Public centre list: DB rows for the city + Qiwa public
+      // endpoint (no token). Graceful failure — DB only.
+      const dbCentres = (await db.select().from(schema.testCenters))
+        .filter(
+          (c) =>
+            (c.city ?? "").trim().toLowerCase() ===
+            args.city.trim().toLowerCase(),
+        )
+        .map((c) => ({ name: c.name, address: c.address, city: c.city }));
+      let publicRows: ReturnType<typeof parsePublicTestCenters> = [];
+      try {
+        const r = await paccoCallApi(
+          "GET",
+          `/visitor_space/test_centers?country_id=78&city=${encodeURIComponent(args.city)}&per_page=100`,
+          null,
+          null,
+          { retries: 0, timeoutMs: 15_000 },
+        );
+        if (r.status >= 200 && r.status < 300) {
+          publicRows = parsePublicTestCenters(r.data, args.city);
+        }
+      } catch {
+        publicRows = [];
+      }
+      const publicCentres = mergePublicCentres(dbCentres, publicRows);
+      return {
+        exact,
+        nearby,
+        publicCentres,
+        publicSource:
+          publicRows.length > 0
+            ? ("public_list" as const)
+            : dbCentres.length > 0
+              ? ("database" as const)
+              : ("none" as const),
+        note: centreSearchNote({
+          exactCount: exact.length,
+          nearbyCount: nearby.length,
+          publicCount: publicCentres.length,
+          date: args.date,
+          city: args.city,
+        }),
+      };
     },
   }),
 
