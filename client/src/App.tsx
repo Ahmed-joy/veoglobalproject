@@ -68,9 +68,12 @@ import {
   bookingEmptyText,
   bookingFilterCounts,
   centreDisplayName,
+  CREDIT_CENTRE_UNKNOWN_LABEL,
   draftAge,
   filterBookings,
+  isCreditCentreUnknown,
   reserveCentreCheck,
+  sessionSelectable,
   searchBookings,
   sortBookings,
   type BookingFilter,
@@ -8371,6 +8374,10 @@ function ExamBookingView({ token }: { token: string }) {
   } | null>(null);
   const [useCredit, setUseCredit] = useState(false);
   const [creditBusy, setCreditBusy] = useState<number | null>(null);
+  // Explicit operator confirmation for the credit-centre-unknown
+  // flow: centre is verified only after Reserve + credit.
+  const [creditUnknownConfirmed, setCreditUnknownConfirmed] =
+    useState(false);
   // My Bookings organizing (2026-12-13): Active default so drafts and
   // cancelled history don't bury the booking that needs action.
   const [bookingFilter, setBookingFilter] =
@@ -8691,8 +8698,14 @@ function ExamBookingView({ token }: { token: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resolveKey]);
 
+  const creditContext = Boolean(rebookMode) || useCredit;
+  const selectedCreditUnknown = selectedSession
+    ? isCreditCentreUnknown(selectedSession)
+    : false;
   const displaySession =
-    selectedSession && (!loadBalancer || selectedSession.resolved)
+    selectedSession &&
+    (!loadBalancer ||
+      sessionSelectable(selectedSession, creditContext))
       ? selectedSession
       : null;
   const sourceLabel = (source: string): string =>
@@ -8711,9 +8724,15 @@ function ExamBookingView({ token }: { token: string }) {
                 ? "single-centre city database"
                 : source === "probe_reservation"
                   ? "probe reservation"
-                  : source === "live_list"
-                    ? "Qiwa session list"
-                    : "not resolved";
+                  : source === "probe_reservation_list"
+                    ? "reservations list (credit state)"
+                    : source === "probe_ticket"
+                      ? "ticket list (credit state)"
+                      : source === "credit_centre_unknown"
+                        ? "kept draft — Qiwa blocks centre reveal while credit exists"
+                        : source === "live_list"
+                          ? "Qiwa session list"
+                          : "not resolved";
 
   const creditsQuery = useQuery({
     queryKey: ["pacco-reschedule-credits", token, credentialId, occupation?.id],
@@ -8805,6 +8824,7 @@ function ExamBookingView({ token }: { token: string }) {
         centreName:
           displaySession?.testCenterName ?? testCenter?.name ?? null,
         date,
+        creditUnknown: selectedCreditUnknown,
       };
       const r = await api.paccoBookingReserve({
         token,
@@ -8861,7 +8881,11 @@ function ExamBookingView({ token }: { token: string }) {
       // centre; the operator can cancel it or pay/apply credit
       // manually after checking.
       const centreCheck = reserveCentreCheck(chosen, r.booking);
-      if (r.booking.paymentStatus === "pending" && centreCheck !== "match") {
+      if (
+        r.booking.paymentStatus === "pending" &&
+        centreCheck !== "match" &&
+        !chosen.creditUnknown
+      ) {
         setOk(null);
         setError(
           centreCheck === "mismatch"
@@ -9455,7 +9479,11 @@ function ExamBookingView({ token }: { token: string }) {
                           ? "Select language first"
                           : resolvePending
                             ? "Resolving centres from Qiwa…"
-                            : "No resolved test centre yet"
+                            : resolvedSessions.some((s) =>
+                                  isCreditCentreUnknown(s),
+                                )
+                              ? "Centre not shown by Qiwa while reservation credit is available — pick a session below"
+                              : "No resolved test centre yet"
                     }
                     onSelect={(centre) => {
                       const picked =
@@ -9609,13 +9637,31 @@ function ExamBookingView({ token }: { token: string }) {
             ) : null}
             <div className="mt-3">
               <BookingSessionBoxes
-                sessions={visibleBookingSessions}
+                sessions={visibleBookingSessions.map((s) => ({
+                  ...s,
+                  selectable: sessionSelectable(s, creditContext),
+                  creditCentreUnknown: isCreditCentreUnknown(s),
+                }))}
                 selectedId={sessionId}
                 city={city}
                 date={date}
                 sourceLabel={sourceLabel}
-                onSelect={setSessionId}
+                onSelect={(id) => {
+                  setSessionId(id);
+                  setCreditUnknownConfirmed(false);
+                }}
               />
+              {visibleBookingSessions.some((s) =>
+                isCreditCentreUnknown(s),
+              ) && !creditContext ? (
+                <p className="mt-2 text-sm font-semibold text-[var(--dim)]">
+                  Qiwa is not showing the centre because this account
+                  holds reservation credit. Turn on “Use credit” above
+                  (reschedule rebook) to select a session — the centre
+                  is verified right after Reserve applies the credit.
+                  No credit is used by searching.
+                </p>
+              ) : null}
             </div>
           </div>
         ) : date !== "" && sessions.isError ? (
@@ -9651,9 +9697,11 @@ function ExamBookingView({ token }: { token: string }) {
               },
               {
                 label: "Test centre",
-                value: centreDisplayName(
-                  displaySession.testCenterName ?? testCenter?.name,
-                ),
+                value: selectedCreditUnknown
+                  ? CREDIT_CENTRE_UNKNOWN_LABEL
+                  : centreDisplayName(
+                      displaySession.testCenterName ?? testCenter?.name,
+                    ),
               },
               {
                 label: "Seats",
@@ -9674,17 +9722,44 @@ function ExamBookingView({ token }: { token: string }) {
             ]}
             source={sourceLabel(displaySession.source)}
           >
+            {selectedCreditUnknown ? (
+              <label className="mb-3 flex items-start gap-2 text-sm font-semibold text-[var(--text)]">
+                <input
+                  type="checkbox"
+                  className="mt-1"
+                  checked={creditUnknownConfirmed}
+                  onChange={(e) =>
+                    setCreditUnknownConfirmed(e.target.checked)
+                  }
+                />
+                <span>
+                  I understand Qiwa is not showing the test centre
+                  while reservation credit is available. Reserve adopts
+                  this kept draft in {city} on {date}, applies 1
+                  reservation credit, and VEO then verifies the
+                  official centre and city immediately. If Qiwa
+                  assigned a centre outside {city}, VEO will say so at
+                  once — the credit cannot be un-used after that.
+                </span>
+              </label>
+            ) : null}
             <PrimaryButton
               type="button"
               disabled={
                 reserve.isPending ||
                 language === "" ||
                 (loadBalancer &&
-                  (resolvePending || !displaySession.resolved))
+                  (resolvePending ||
+                    !sessionSelectable(displaySession, creditContext))) ||
+                (selectedCreditUnknown && !creditUnknownConfirmed)
               }
               onClick={() => reserve.mutate()}
             >
-              {reserve.isPending ? "Reserving on Qiwa…" : "Reserve / Book"}
+              {reserve.isPending
+                ? "Reserving on Qiwa…"
+                : selectedCreditUnknown
+                  ? "Reserve + apply credit"
+                  : "Reserve / Book"}
             </PrimaryButton>
           </BookingReviewBox>
         ) : null}

@@ -3516,6 +3516,9 @@ type ProbeReservationResult = {
     | "probe_database"
     | "probe_coordinates"
     | "probe_payment"
+    | "probe_reservation_list"
+    | "probe_ticket"
+    | "credit_centre_unknown"
     | null;
   reservationId: string | null;
   released: boolean | null;
@@ -3530,6 +3533,11 @@ type ProbeReservationResult = {
   keptDraft: boolean;
   authExpired: boolean;
   unknownCreation: boolean;
+  // Qiwa refused payment creation because the account holds
+  // reservation credit (live 2026-12-13 21:45) — the payment-detail
+  // centre reveal cannot work until the credit is spent on the
+  // operator's chosen Reserve.
+  creditBlocked: boolean;
   diagnostic: string;
 };
 
@@ -3558,6 +3566,22 @@ function paccPendingTransaction(message: string): boolean {
 // the first such answer.
 function paccExamEngineCodeNotFound(status: number, message: string): boolean {
   return status === 422 && /exam engine code/i.test(message);
+}
+
+// Live 2026-12-13 21:45 (reschedule rebook, credit given): probe
+// create HTTP 200, but POST /payments answered HTTP 400 "There are
+// available reservation credits in your account". Qiwa refuses
+// card-payment creation while reservation credit exists, so the
+// payment-detail centre reveal cannot work in reschedule state.
+// Zip evidence: Pacco's credit reschedule (ExamBookingController
+// rescheduleBookAllSessions/rescheduleKeepOneCancelRest) has no
+// other reveal either — DB or payment detail, else "Test Center
+// Unknown", and its view still lets the operator click the Unknown
+// card, confirm, spend the credit, then read the official centre
+// from the reservation detail. VEO mirrors that honestly and never
+// spends credit on a probe/draft to reveal a centre.
+function paccCreditBlockedPayment(message: string): boolean {
+  return /available reservation credits/i.test(message);
 }
 
 // Pacco PaccCatalogService::extractInPersonLanguages, mirrored
@@ -4496,6 +4520,8 @@ async function paccoFetchCentreViaPayment(
   coords: { lat: number; lng: number } | null;
   checkoutId: string | null;
   paymentCreated: boolean;
+  creditBlocked: boolean;
+  readSource: "probe_reservation_list" | "probe_ticket" | null;
   diagnostic: string;
 }> {
   type RevealOut = {
@@ -4507,6 +4533,8 @@ async function paccoFetchCentreViaPayment(
     coords: { lat: number; lng: number } | null;
     checkoutId: string | null;
     paymentCreated: boolean;
+    creditBlocked: boolean;
+    readSource: "probe_reservation_list" | "probe_ticket" | null;
     diagnostic: string;
   };
   const empty: RevealOut = {
@@ -4518,6 +4546,8 @@ async function paccoFetchCentreViaPayment(
     coords: null,
     checkoutId: null,
     paymentCreated: false,
+    creditBlocked: false,
+    readSource: null,
     diagnostic: "",
   };
   // Parse centre/time/seats/checkout out of one reservation shape
@@ -4525,7 +4555,7 @@ async function paccoFetchCentreViaPayment(
   const fromReservation = (
     reservation: unknown,
     checkoutSources: unknown[],
-  ): Omit<RevealOut, "paymentCreated" | "diagnostic"> => {
+  ): Omit<RevealOut, "paymentCreated" | "creditBlocked" | "readSource" | "diagnostic"> => {
     const session = paccoExamSessionFromReservationShape(reservation);
     const parsed = paccoSessionToOut({ ...session, id: "diagnostic" });
     let checkoutId: string | null = null;
@@ -4549,7 +4579,7 @@ async function paccoFetchCentreViaPayment(
     paymentId: string,
     extraCheckoutSources: unknown[],
   ): Promise<{
-    out: Omit<RevealOut, "paymentCreated" | "diagnostic">;
+    out: Omit<RevealOut, "paymentCreated" | "creditBlocked" | "readSource" | "diagnostic">;
     diag: string;
   }> => {
     const detail = await paccoCallApi(
@@ -4598,6 +4628,8 @@ async function paccoFetchCentreViaPayment(
     return {
       ...out,
       paymentCreated: true,
+      creditBlocked: false,
+      readSource: null,
       diagnostic:
         `payment create HTTP ${post.status}, payment id parsed yes, ${diag}`,
     };
@@ -4621,7 +4653,7 @@ async function paccoFetchCentreViaPayment(
     { retries: 0, timeoutMs: 15_000 },
   );
   probeLog(`payment recovery list HTTP ${list.status}`, list.data);
-  let recovered: Omit<RevealOut, "paymentCreated" | "diagnostic"> | null =
+  let recovered: Omit<RevealOut, "paymentCreated" | "creditBlocked" | "readSource" | "diagnostic"> | null =
     null;
   if (list.status >= 200 && list.status < 300) {
     for (const p of paccArr(paccObj(list.data)?.payments)) {
@@ -4660,11 +4692,95 @@ async function paccoFetchCentreViaPayment(
       diag += "; reservation detail not available";
     }
   }
+  // Credit state (live 2026-12-13 21:45): Qiwa refused payment
+  // creation because reservation credit exists. Exhaust the zip's
+  // remaining non-consuming reads before giving up on the centre —
+  // the reservations list (Pacco slipDownloaderReservations /
+  // getTestCenterBySession shapes carry test_center) and the ticket
+  // list (slipDownloaderTicket). Neither spends the credit; credit
+  // is only ever applied to the operator's chosen Reserve.
+  const creditBlocked = paccCreditBlockedPayment(errText);
+  let readSource: RevealOut["readSource"] = null;
+  if (creditBlocked && !recovered?.centre) {
+    const resList = await paccoFetchReservationsList(token);
+    const item = resList.items.find(
+      (i) => paccoReservationItemId(i) === reservationId,
+    );
+    if (item) {
+      const fromList = fromReservation(item, []);
+      diag +=
+        `; credit state: reservations list HTTP ${resList.status}, ` +
+        `reservation in list yes, centre ${paccYesNo(Boolean(fromList.centre))}`;
+      if (fromList.centre || fromList.time || fromList.seats !== null) {
+        recovered = {
+          centre: fromList.centre ?? recovered?.centre ?? null,
+          numericSessionId:
+            fromList.numericSessionId ?? recovered?.numericSessionId ?? null,
+          time: fromList.time ?? recovered?.time ?? null,
+          startAt: fromList.startAt ?? recovered?.startAt ?? null,
+          seats: fromList.seats ?? recovered?.seats ?? null,
+          coords: fromList.coords ?? recovered?.coords ?? null,
+          checkoutId: recovered?.checkoutId ?? null,
+        };
+        if (fromList.centre) readSource = "probe_reservation_list";
+      }
+    } else {
+      diag +=
+        `; credit state: reservations list HTTP ${resList.status}, ` +
+        `reservation in list no (fresh unpaid reservations are omitted from the list)`;
+    }
+  }
+  if (creditBlocked && !recovered?.centre) {
+    const tickets = await paccoCallApi(
+      "GET",
+      `/individual_labor_space/tickets?reservation_id=${encodeURIComponent(reservationId)}`,
+      null,
+      token,
+      { retries: 0, timeoutMs: 15_000 },
+    );
+    probeLog(`ticket list HTTP ${tickets.status}`, tickets.data);
+    const ticketItems = (
+      paccArr(paccObj(tickets.data)?.tickets).length > 0
+        ? paccArr(paccObj(tickets.data)?.tickets)
+        : paccArr(paccObj(tickets.data)?.data)
+    )
+      .map((t) => paccObj(t))
+      .filter((t): t is PaccObj => t !== null);
+    let ticketCentre = false;
+    for (const t of ticketItems) {
+      const fromTicket = fromReservation(
+        paccObj(t.reservation) ?? t,
+        [],
+      );
+      if (fromTicket.centre || fromTicket.time || fromTicket.seats !== null) {
+        recovered = {
+          centre: fromTicket.centre ?? recovered?.centre ?? null,
+          numericSessionId:
+            fromTicket.numericSessionId ??
+            recovered?.numericSessionId ??
+            null,
+          time: fromTicket.time ?? recovered?.time ?? null,
+          startAt: fromTicket.startAt ?? recovered?.startAt ?? null,
+          seats: fromTicket.seats ?? recovered?.seats ?? null,
+          coords: fromTicket.coords ?? recovered?.coords ?? null,
+          checkoutId: recovered?.checkoutId ?? null,
+        };
+        ticketCentre = Boolean(fromTicket.centre);
+        if (ticketCentre) readSource = "probe_ticket";
+        break;
+      }
+    }
+    diag +=
+      `; credit state: ticket list HTTP ${tickets.status}, ` +
+      `tickets ${ticketItems.length}, centre ${paccYesNo(ticketCentre)}`;
+  }
   return {
     ...(recovered ?? empty),
     // A recovered payment/checkout is a real pending checkout on
     // Qiwa even though this call did not create it.
     paymentCreated: Boolean(recovered?.checkoutId),
+    creditBlocked,
+    readSource,
     diagnostic: diag,
   };
 }
@@ -4698,6 +4814,7 @@ type ProbeState = {
   dbDiagnostic: string; exactDbDiagnostic: string;
   paymentDiagnostic: string;
   paymentCreated: boolean; checkoutId: string | null;
+  creditBlocked: boolean;
 };
 
 async function paccoProbeCreatePhase(args: ProbeState["args"]): Promise<ProbeState> {
@@ -4798,6 +4915,7 @@ async function paccoProbeCreatePhase(args: ProbeState["args"]): Promise<ProbeSta
       "payment lookup not checked (centre already read or create did not succeed)",
     paymentCreated: false,
     checkoutId: null,
+    creditBlocked: false,
   };
 }
 
@@ -4813,9 +4931,10 @@ async function paccoProbePaymentPhase(state: ProbeState): Promise<void> {
   state.paymentDiagnostic = viaPayment.diagnostic;
   state.paymentCreated = viaPayment.paymentCreated;
   state.checkoutId = viaPayment.checkoutId;
+  state.creditBlocked = viaPayment.creditBlocked;
   if (viaPayment.centre && !state.centre) {
     state.centre = viaPayment.centre;
-    state.centreSource = "probe_payment";
+    state.centreSource = viaPayment.readSource ?? "probe_payment";
   }
   state.numericSessionId = state.numericSessionId ?? viaPayment.numericSessionId;
   state.time = state.time ?? viaPayment.time;
@@ -4837,7 +4956,7 @@ async function paccoProbeFinishPhase(
   const post = { status: state.postStatus, data: state.postData };
   const reservationId = state.reservationId;
   const centre = state.centre;
-  const centreSource = state.centreSource;
+  let centreSource = state.centreSource;
   const numericSessionId = state.numericSessionId;
   const time = state.time;
   const startAt = state.startAt;
@@ -4957,6 +5076,16 @@ async function paccoProbeFinishPhase(
       "Warning: Qiwa answered the probe reservation request successfully but VEO could not parse a reservation id, so it could not confirm release. An unpaid reservation may remain on this Qiwa account. Probing is blocked for this account until you check it on Qiwa and confirm here.";
   }
 
+  // Credit state with no centre from any non-consuming read: the
+  // kept draft is still the operator's adoptable reservation (zip
+  // credit-reschedule lets the operator pick the "Test Center
+  // Unknown" card and confirm; the centre is read after credit).
+  // Label it distinctly so Exam Booking can offer exactly that
+  // honest flow — never as a resolved centre.
+  if (state.creditBlocked && !centre && keptDraft) {
+    centreSource = "credit_centre_unknown";
+  }
+
   const diagnostic =
     `Probe diagnostics: language code sent ${args.languageCode || "en"}, ` +
     `create HTTP ${post.status}, ` +
@@ -4991,6 +5120,7 @@ async function paccoProbeFinishPhase(
     unknownCreation:
       !reservationId &&
       (post.status === 0 || (post.status >= 200 && post.status < 300)),
+    creditBlocked: state.creditBlocked,
     diagnostic,
   };
 }
@@ -5710,7 +5840,17 @@ async function centerFinderRunFixSearch(
               "Centre reveal created a Qiwa payment checkout, which stays pending for about 8-10 minutes and locks this category (no payment-cancel endpoint exists). Resolved sessions are learned in the shared database, so repeat searches resolve without probing; a brand-new reservation in this category may need to wait for the lock to expire.",
             );
           }
-          if (
+          if (probe.creditBlocked && !row.resolved) {
+            // Qiwa refuses payment creation while reservation
+            // credit exists (live 2026-12-13 21:45), so no
+            // non-consuming read could name the centre. The draft
+            // is kept; in credit rebook the operator can still pick
+            // this session, confirm, and the centre is verified
+            // after Reserve + credit (zip credit-reschedule flow).
+            notes.push(
+              `Qiwa would not show this session's test centre: this account holds reservation credit, and Qiwa refuses the payment lookup VEO uses to reveal centres while credit is available. No credit was used. ${probe.keptDraft ? "The session is kept as a draft — in reschedule rebook (Use credit on) you can still select it, confirm, and VEO verifies the centre right after Reserve applies the credit." : "Search again from Exam Booking in reschedule rebook to book it with the credit."} ${diagnostic}`,
+            );
+          } else if (
             examCodeStop &&
             paccExamEngineCodeNotFound(probe.status, probe.message)
           ) {
@@ -11087,7 +11227,14 @@ export const Actions = {
       // that resolved earlier the same day). Unresolved rows
       // re-run the resolver, still subject to the 5-minute rerun
       // guard below.
-      const hasUnresolved = rows.some((r) => !r.resolved);
+      // Credit-centre-unknown rows are a stable end state, not a
+      // transient failure: re-probing only piles up more drafts
+      // while Qiwa keeps refusing the payment reveal. They serve
+      // from cache like resolved rows (the kept draft is adoptable
+      // in credit rebook).
+      const hasUnresolved = rows.some(
+        (r) => !r.resolved && r.source !== "credit_centre_unknown",
+      );
       let result: z.infer<typeof centerFinderResultShape>;
       if (fresh && !missingDrafts && !hasUnresolved) {
         result = await centerFinderToResult(db, user.id, cred, finderArgs, rows, {
@@ -11637,6 +11784,19 @@ export const Actions = {
             adoptDiag.verifySource = "payments list";
           } else if (adoptDiag.draftCheckout) {
             adoptDiag.verifySource = "kept draft + checkout";
+          } else if (
+            ((await paccoReservationCredits(token, args.occupationId))
+              .credits ?? 0) > 0
+          ) {
+            // Credit state: Qiwa refused payment creation for this
+            // draft ("available reservation credits", live
+            // 2026-12-13 21:45), so it has no checkout, and fresh
+            // unpaid reservations are omitted from the list. That
+            // absence is not proof of gone — trust the kept draft
+            // like Pacco's keep-one path; the credit applies to
+            // exactly this reservation next.
+            adoptDiag.verifySource =
+              "kept draft + reservation credit (Qiwa blocks payment creation while credit exists)";
           } else if (listOk && list.complete) {
             provenGone = true;
             adoptDiag.verifySource = "complete list absence, no checkout";
@@ -12592,28 +12752,87 @@ export const Actions = {
         booking.bookingId,
       );
       const paidVerified = state.state === "paid";
+      // Pacco rescheduleKeepOneCancelRest reads the reservation
+      // detail after credit for the official centre. In credit
+      // state this is the first moment Qiwa names the centre (the
+      // payment reveal was refused), so refresh centre/time/seats,
+      // learn the shared mapping, and verify the centre city
+      // against the chosen city in the note.
+      const detail = await paccoFetchReservation(
+        cred.token,
+        booking.bookingId,
+      );
+      const d = detail
+        ? paccoReservationDetails(detail, booking.city ?? "")
+        : null;
+      const centre = detail
+        ? paccoCentreFromReservationShape(detail)
+        : null;
       let row = booking;
-      if (paidVerified) {
+      const patch: Partial<typeof schema.examBookings.$inferInsert> = {};
+      if (paidVerified) patch.paymentStatus = "paid";
+      if (d?.testCenterName) {
+        patch.testCenterId = d.testCenterId;
+        patch.testCenterName = d.testCenterName;
+        patch.testCenterAddress = d.testCenterAddress;
+        patch.testCenterCity = d.testCenterCity;
+        patch.city = d.testCenterCity;
+      }
+      if (d?.startAt) patch.examTime = d.startAt;
+      if (d && d.availableSeats > 0)
+        patch.availableSeats = d.availableSeats;
+      if (Object.keys(patch).length > 0) {
         const updated = await db
           .update(schema.examBookings)
-          .set({ paymentStatus: "paid" })
+          .set(patch)
           .where(eq(schema.examBookings.id, booking.id))
           .returning();
         row = updated[0] ?? booking;
+      }
+      if (centre) {
+        const sessionObj = d?.sessionObj ?? {};
+        await paccoLearnCentreSession(db, {
+          numericSessionId: paccIdStr(sessionObj.id),
+          placeholderToken:
+            booking.examSession && !/^\d+$/.test(booking.examSession)
+              ? booking.examSession
+              : null,
+          centre,
+          coords: detail
+            ? paccoCoordsFromReservationShape(detail)
+            : null,
+          occupationId: args.occupationId,
+          city: centre.city ?? booking.city,
+          date: booking.availableDate,
+          time: d?.time ?? null,
+          seats:
+            d && d.availableSeats > 0 ? d.availableSeats : null,
+          languageCode: booking.examLanguage,
+        });
+      }
+      if (paidVerified) {
         await logActivity(
           db,
           user.id,
           "exam-booking-reschedule",
-          `Reservation credit applied to Qiwa reservation ${booking.bookingId}; payment verified paid.`,
+          `Reservation credit applied to Qiwa reservation ${booking.bookingId}; payment verified paid${d?.testCenterName ? `; centre ${d.testCenterName} (${d.testCenterCity})` : ""}.`,
         );
       }
+      const chosenCity = (booking.city ?? "").trim();
+      const centreNote = d?.testCenterName
+        ? chosenCity !== "" &&
+          d.testCenterCity.trim().toLowerCase() !==
+            chosenCity.toLowerCase()
+          ? ` Qiwa assigned centre ${d.testCenterName} in ${d.testCenterCity} — that is NOT the chosen city ${chosenCity}. The credit is already used; check the slip in My Bookings and contact Qiwa support if this centre is not acceptable.`
+          : ` Centre verified after credit: ${d.testCenterName}${d.testCenterAddress ? `, ${d.testCenterAddress}` : ""}, ${d.testCenterCity}.`
+        : " Qiwa still did not name the centre after credit — check the exam slip in My Bookings for the official centre before travelling.";
       return {
         ok: true as const,
         paidVerified,
         booking: await paccoBookingPublic(db, row),
         note: paidVerified
-          ? "Credit applied and Qiwa confirms the booking is paid. The exam slip can be downloaded from My Bookings."
-          : "Qiwa accepted the credit, but payment is not confirmed paid yet. Use Check payment in My Bookings in a minute — do not pay by card until you have checked, to avoid paying twice.",
+          ? `Credit applied and Qiwa confirms the booking is paid.${centreNote} The exam slip can be downloaded from My Bookings.`
+          : `Qiwa accepted the credit, but payment is not confirmed paid yet.${centreNote} Use Check payment in My Bookings in a minute — do not pay by card until you have checked, to avoid paying twice.`,
       };
     },
   }),

@@ -23,6 +23,11 @@ export type BookingCentreBoxData = {
 export type BookingSessionBoxData = {
   id: string;
   resolved: boolean;
+  // Credit rebook only: Qiwa would not name the centre while
+  // reservation credit exists, but the kept draft is adoptable and
+  // the centre is verified after Reserve + credit.
+  selectable?: boolean;
+  creditCentreUnknown?: boolean;
   time?: string | null;
   startAt?: string | null;
   testCenterName?: string | null;
@@ -279,11 +284,14 @@ export function BookingSessionBoxes({
             : null;
         const centreLine =
           centreName ??
-          (session.time ||
-          session.startAt ||
-          session.availableSeats !== null
-            ? "Centre not resolved"
-            : "—");
+          (session.creditCentreUnknown
+            ? "Centre not shown by Qiwa while reservation credit is available — verified after Reserve applies the credit"
+            : session.time ||
+                session.startAt ||
+                session.availableSeats !== null
+              ? "Centre not resolved"
+              : "—");
+        const selectable = session.resolved || session.selectable === true;
         const seats =
           session.availableSeats === null
             ? "Seats: —"
@@ -297,11 +305,11 @@ export function BookingSessionBoxes({
             type="button"
             data-booking-session-box={session.id}
             aria-pressed={selected}
-            disabled={!session.resolved}
+            disabled={!selectable}
             onClick={() => onSelect(session.id)}
             className={`${choiceBase} min-h-[154px] ${
               selected ? choiceSelected : choiceIdle
-            } ${!session.resolved ? choiceDisabled : ""}`}
+            } ${!selectable ? choiceDisabled : ""}`}
           >
             <SelectedMark selected={selected} />
             <span className="flex flex-wrap items-center gap-2 pr-8">
@@ -317,7 +325,9 @@ export function BookingSessionBoxes({
               <span className="text-[19px] font-black leading-tight tracking-tight">
                 {session.time ??
                   session.startAt ??
-                  (session.resolved ? date : "Not resolved")}
+                  (session.resolved || session.creditCentreUnknown
+                    ? date
+                    : "Not resolved")}
               </span>
               <span
                 className={`rounded-full px-2.5 py-1 text-[11px] font-black uppercase tracking-wide ${
@@ -332,7 +342,9 @@ export function BookingSessionBoxes({
                   ? "Selected"
                   : session.resolved
                     ? "Resolved"
-                    : "Not resolved"}
+                    : session.creditCentreUnknown
+                      ? "Credit — centre after Reserve"
+                      : "Not resolved"}
               </span>
             </span>
 
@@ -358,7 +370,11 @@ export function BookingSessionBoxes({
             >
               <span className="inline-flex items-center gap-1">
                 <MapPin className="h-3.5 w-3.5 text-[#0ea5e9]" aria-hidden="true" />
-                {centreName ? (session.testCenterCity ?? city) : "—"}
+                {centreName
+                  ? (session.testCenterCity ?? city)
+                  : session.creditCentreUnknown
+                    ? city
+                    : "—"}
               </span>
               <span className="inline-flex items-center gap-1">
                 <Users className="h-3.5 w-3.5 text-[#0ea5e9]" aria-hidden="true" />

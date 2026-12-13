@@ -686,3 +686,67 @@ Regression `/tmp/veo-reschedule-centre-test.ts` 7/7. Changed:
 Not pushed.
 
 Typecheck/build clean, bundle `main-g7qjegnx.js`.
+
+## Credit-state centre reveal (2026-12-13 21:45 live error)
+
+Reschedule rebook (Load and Unload Worker/Dhaka/2026-12-28/Bengali,
+credit given): probe create HTTP 200 (LOABB, id parsed), payment
+create HTTP 400 "There are available reservation credits in your
+account", payment recovery list empty, reservation detail
+unavailable — both sessions Not resolved. Qiwa refuses card-payment
+creation while reservation credit exists, so the payment-detail
+centre reveal cannot work in reschedule state.
+
+Zip trace (user note: "reschedule er akta option ache zip a"): the
+zip has TWO reschedule systems. (A) ReservedExamBookingController
+"Reserved Exam Booking (Without Cancel)": native POST
+exam_reservations/{id}/reschedule {id, exam_session_id,
+language_code} on the existing paid reservation, pending row,
+confirm/revert; sessions from dated exam_sessions, preview via
+POST temporary_seats + GET exam_sessions/{id}. No cancel, no
+credit, no payment. VEO already mirrors this
+(paccoBookingReschedule/Confirm/Revert). It cannot help once the
+slip is already cancelled and only credit remains. (B) Credit
+reschedule (ExamBookingController rescheduleCreate/checkCredit/
+rescheduleBookSingleSession/rescheduleBookAllSessions/
+rescheduleKeepOneCancelRest + client/reschedule/create.blade.php):
+checkCredit reads GET /users/{paccUserId}/balance; reveal is DB or
+fetchTestCenterViaPayment only, else "Test Center Unknown"; the
+view still lets the operator click the Unknown card, confirm
+("1 credit will be used"), keep-one applies POST
+reservation_credits/use, cancels the rest, then reads reservation
+detail for the official centre. No zip read reveals the centre
+pre-commit in credit state; credit is never spent on a probe.
+
+Fix mirrors (B), only this problem:
+- Payment-create credit error now exhausts non-consuming reads:
+  payments recovery, reservation detail, reservations list
+  (slipDownloaderReservations/getTestCenterBySession shapes),
+  ticket list (slipDownloaderTicket). Sources
+  probe_reservation_list / probe_ticket when they reveal.
+- Still unknown: kept draft labelled credit_centre_unknown,
+  honest "Centre not shown by Qiwa while reservation credit is
+  available", selectable only in credit context (rebook mode / Use
+  credit) with explicit confirmation checkbox; time/seats shown
+  only if actually read. Normal unresolved stays disabled.
+- Reserve adopts the exact credit draft despite no checkout and
+  list absence when credit balance > 0 (zero fresh POST).
+- Credit applies only to the chosen draft; after credit the
+  reservation detail refreshes centre/time/seats, learns the
+  shared DB mapping, and the note verifies centre city vs chosen
+  city (mismatch surfaced immediately).
+- Credit-unknown cache rows serve like resolved rows so repeat
+  searches do not pile up drafts. DB learning note: this combo
+  resolved earlier the same day but the redeploy wiped learned
+  rows; Railway Volume + DATABASE_PATH remains the durable fix
+  (not built here).
+
+Mock /tmp/veo-credit-centre-test.ts 15/15 (list reveal, ticket
+reveal, unknown honest draft, no credit spent in resolution,
+Reserve adopts with zero fresh POST, credit once + centre
+verified + DB learned, city mismatch surfaced, client selectable
+only in credit context). Regressions: payment400 6/6,
+reschedule-centre 7/7. Typecheck/build clean, bundle
+main-9cxy8sge.js. Changed: server/src/actions.ts,
+client/src/App.tsx, client/src/bookingBoxes.tsx,
+client/src/bookingList.ts, this doc. NOT pushed.

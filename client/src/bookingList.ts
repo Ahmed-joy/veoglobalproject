@@ -156,6 +156,39 @@ export function bookingEmptyText(
 // apply / payment page), confirm the booked centre + date are the
 // chosen ones; "unknown" (Qiwa gave no centre name) also blocks the
 // automatic step so the operator checks My Bookings first.
+// Credit-centre-unknown sessions (live 2026-12-13 21:45): Qiwa
+// refuses the payment lookup that reveals centres while the account
+// holds reservation credit, so a reschedule-rebook session can stay
+// centre-unknown through every non-consuming read. The zip's credit
+// reschedule still lets the operator pick that "Test Center
+// Unknown" card, confirm, spend the credit, then read the official
+// centre. Mirror that only in credit context (rebook mode / Use
+// credit on) with explicit confirmation; normal unresolved sessions
+// stay disabled, and credit is never spent to reveal a centre.
+export interface CreditSessionLike {
+  resolved: boolean;
+  source: string;
+}
+
+export function isCreditCentreUnknown(
+  session: CreditSessionLike,
+): boolean {
+  return !session.resolved && session.source === "credit_centre_unknown";
+}
+
+export function sessionSelectable(
+  session: CreditSessionLike,
+  creditContext: boolean,
+): boolean {
+  return (
+    session.resolved ||
+    (creditContext && isCreditCentreUnknown(session))
+  );
+}
+
+export const CREDIT_CENTRE_UNKNOWN_LABEL =
+  "Centre not shown by Qiwa while reservation credit is available";
+
 export type ReserveCentreCheck = "match" | "mismatch" | "unknown";
 
 export function reserveCentreCheck(
