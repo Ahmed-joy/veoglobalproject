@@ -111,6 +111,11 @@ export const registrations = sqliteTable("registrations", {
   takamolEntryCreated: integer("takamol_entry_created").notNull().default(0),
   nid: text("nid").notNull().default(""),
   mobile: text("mobile").notNull().default(""),
+  // Zip SVP registration method (2026-12-14): Step 2 experience /
+  // institute and the operator reference note.
+  experience: text("experience").notNull().default(""),
+  institute: text("institute").notNull().default(""),
+  reference: text("reference").notNull().default(""),
   createdAt: ts("created_at"),
 });
 

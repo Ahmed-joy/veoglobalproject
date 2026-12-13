@@ -94,6 +94,17 @@ import {
   BookingSessionBoxes,
   bookingDateParts,
 } from "./bookingBoxes";
+import {
+  buildSvpRegPayload,
+  SVP_DEFAULT_EDUCATION,
+  SVP_DEFAULT_EXPERIENCE,
+  SVP_DEFAULT_INSTITUTE,
+  SVP_EDUCATION_OPTIONS,
+  SVP_EXPERIENCE_OPTIONS,
+  SVP_INSTITUTE_OPTIONS,
+  svpGeneratePassword,
+  svpLaunchUrl,
+} from "../../server/src/svp-registration-method";
 const TOKEN_KEY = "takamol_svp_token";
 
 type Bootstrap = ApiResponse<typeof api, "getBootstrap">;
@@ -3353,8 +3364,12 @@ function defaultRegEmail(firstName: string, passportNo: string): string {
   return `${(firstName + passportNo).toLowerCase().replace(/[^a-z0-9]/g, "")}@yopmail.com`;
 }
 
-function defaultRegPassword(firstName: string, passportNo: string): string {
-  return `${firstName.replace(/\s+/g, "")}${passportNo.toUpperCase()}`;
+function defaultRegPassword(
+  firstName: string,
+  passportNo: string,
+  lastName = "",
+): string {
+  return svpGeneratePassword(firstName, lastName, passportNo);
 }
 
 // Shrink a passport photo in the browser (longest side 2200px, JPEG
@@ -3546,6 +3561,14 @@ function PassportEntryModal({
   const [sex, setSex] = useState("");
   const [mobile, setMobile] = useState("");
   const [nationality, setNationality] = useState(defaultNationality);
+  const [education, setEducation] = useState(SVP_DEFAULT_EDUCATION);
+  const [experience, setExperience] = useState(SVP_DEFAULT_EXPERIENCE);
+  const [institute, setInstitute] = useState(SVP_DEFAULT_INSTITUTE);
+  const [regEmail, setRegEmail] = useState("");
+  const [regPassword, setRegPassword] = useState("");
+  const [reference, setReference] = useState("");
+  const [saveOtp, setSaveOtp] = useState("");
+  const [saveNote, setSaveNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [cropMode, setCropMode] = useState(false);
@@ -3710,7 +3733,12 @@ function PassportEntryModal({
         nid,
         mobile,
         phone: mobile,
-        education: "",
+        education,
+        experience,
+        institute,
+        reference,
+        email: regEmail.trim() || undefined,
+        password: regPassword.trim() || undefined,
         residence: nationality || "Bangladesh",
         passportDocUrl: img?.dataUrl ?? "",
         pictureDocUrl: picture?.dataUrl ?? "",
@@ -3723,6 +3751,33 @@ function PassportEntryModal({
     }
   };
 
+  const launchSvp = () => {
+    const email = regEmail.trim() || defaultRegEmail(noFirstName ? "" : givenName, passport);
+    const password = regPassword.trim() || defaultRegPassword(noFirstName ? "" : givenName, passport, noLastName ? "" : surname);
+    const { payload, errors } = buildSvpRegPayload({
+      firstName: givenName, noFirstName, lastName: surname, noLastName,
+      passportNumber: passport, country: nationality || "Bangladesh",
+      nationality: nationality || "Bangladesh", dob, sex: sex || "Male",
+      passportExpiry: expiry, nationalId: nid, educationLevel: education,
+      experienceLevel: experience, institute, password, email, phone: mobile,
+    });
+    if (!payload) { setError(errors.join(" ")); return; }
+    window.open(svpLaunchUrl(payload), "_blank", "noopener");
+    setSaveNote("SVP register page opened with Step 1+2+3 packed for the autofill extension. Upload photos, solve reCAPTCHA and enter OTP manually on Qiwa, then Save credential below.");
+  };
+  const saveCredential = async () => {
+    const email = regEmail.trim() || defaultRegEmail(noFirstName ? "" : givenName, passport);
+    const password = regPassword.trim() || defaultRegPassword(noFirstName ? "" : givenName, passport, noLastName ? "" : surname);
+    setSaving(true); setError(null);
+    try {
+      const res = await api.saveSvpCredential({ token, email, password,
+        name: `${noFirstName ? "" : givenName} ${noLastName ? "" : surname}`.trim(),
+        passport: passport.trim().toUpperCase(), phone: mobile, reference,
+        otp: saveOtp.trim() || undefined });
+      setSaveNote(res.message);
+    } catch (e) { setError(e instanceof Error ? e.message : "Could not save credential."); }
+    finally { setSaving(false); }
+  };
   const emailPreview = defaultRegEmail(
     noFirstName ? "" : givenName,
     passport,
@@ -4087,6 +4142,12 @@ function PassportEntryModal({
                   {formRow("MOBILE", mobile, setMobile, {
                     placeholder: "e.g. 01700000000",
                   })}
+                  {formRow("EDUCATION", education, setEducation, { select: [...SVP_EDUCATION_OPTIONS] })}
+                  {formRow("EXPERIENCE", experience, setExperience, { select: [...SVP_EXPERIENCE_OPTIONS] })}
+                  {formRow("CERTIFICATION", institute, setInstitute, { select: [...SVP_INSTITUTE_OPTIONS] })}
+                  {formRow("EMAIL", regEmail, setRegEmail, { placeholder: "Blank = Yopmail default" })}
+                  {formRow("PASSWORD", regPassword, setRegPassword, { placeholder: "Blank = auto strong password" })}
+                  {formRow("REFERENCE", reference, setReference, { placeholder: "Agent note (optional)" })}
                   <div className="grid grid-cols-[104px_1fr_20px] items-center gap-2 py-1.5">
                     <span className="text-[11px] font-bold tracking-wide text-slate-500">
                       PICTURE DOC (OPTIONAL)
@@ -4134,7 +4195,7 @@ function PassportEntryModal({
                       {emailPreview || "—"}
                     </span>
                     <br />
-                    Password defaults to first name + passport number.
+                    Password auto: Firstname + lastname + @ + passport (zip method).
                   </div>
                 </div>
               </div>
@@ -4148,11 +4209,18 @@ function PassportEntryModal({
               <p role="alert" className="text-xs font-bold text-red-600">
                 {error}
               </p>
+            ) : saveNote ? (
+              <p className="text-xs font-bold text-green-700">{saveNote}</p>
             ) : (
               <p className="text-xs font-semibold text-slate-400">
                 Nationality / residence defaults to {nationality || "Bangladesh"}.
               </p>
             )}
+          </div>
+          <div className="flex shrink-0 flex-wrap gap-2">
+            <button type="button" onClick={launchSvp} className="rounded-lg bg-[#0b2a5b] px-3 py-2.5 text-xs font-extrabold text-white hover:bg-[#0a1f45]">1-Tap Open SVP Auto-Fill</button>
+            <input value={saveOtp} onChange={(e) => setSaveOtp(e.target.value)} placeholder="Login OTP (optional)" className="w-36 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-semibold outline-none" />
+            <button type="button" onClick={() => void saveCredential()} disabled={saving} className="rounded-lg border border-[#0b2a5b] px-3 py-2.5 text-xs font-extrabold text-[#0b2a5b] hover:bg-sky-50 disabled:opacity-50">Save Credential</button>
           </div>
           <button
             type="button"

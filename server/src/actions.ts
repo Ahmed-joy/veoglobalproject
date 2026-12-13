@@ -41,6 +41,13 @@ import {
   toSessionCards,
   verifiedRowMatchesSearch,
 } from "./centre-search";
+import {
+  SVP_DEFAULT_EDUCATION,
+  SVP_DEFAULT_EXPERIENCE,
+  SVP_DEFAULT_INSTITUTE,
+  SVP_DEFAULT_REFERENCE,
+  svpGeneratePassword,
+} from "./svp-registration-method";
 
 type Db = BunSQLiteDatabase<typeof schema>;
 
@@ -3297,7 +3304,7 @@ function paccoReservationDetails(
     if (/bachelor|degree|honou?rs|masters?|mba|msc|bsc|bba|b\.?com|b\.?a\b/.test(e))
       return "bachelors_degree_or_more";
     if (/diploma/.test(e)) return "educational_diploma";
-    if (/hsc|intermediate|higher secondary|12th|class 12|a-?level/.test(e))
+    if (/secondary \(12|hsc|intermediate|higher secondary|12th|class 12|a-?level/.test(e))
       return "more_than_12";
     if (/ssc|matric|10th|class 10|o-?level/.test(e))
       return "between_10_and_12";
@@ -8596,6 +8603,9 @@ export const Actions = {
       mobile: z.string().trim().max(20).optional(),
       phone: z.string().trim().max(20).optional(),
       education: z.string().trim().max(80).optional(),
+      experience: z.string().trim().max(80).optional(),
+      institute: z.string().trim().max(120).optional(),
+      reference: z.string().trim().max(120).optional(),
       residence: z.string().trim().max(40).optional(),
       email: z.string().trim().max(120).optional(),
       password: z.string().trim().max(72).optional(),
@@ -8632,7 +8642,7 @@ export const Actions = {
             ? "Male"
             : "";
       const password =
-        args.password || `${firstName.replace(/\s+/g, "")}${passport}`;
+        args.password || svpGeneratePassword(firstName, lastName, passport);
       // "Already registered": refuse a second row for a passport that
       // already has an entry the user can see (own entries for an
       // agent, all entries for an admin). A failed row can be deleted
@@ -8661,7 +8671,10 @@ export const Actions = {
           nid: args.nid ?? "",
           mobile: args.mobile ?? "",
           phone: args.phone ?? "",
-          education: args.education || "Primary",
+          education: args.education || SVP_DEFAULT_EDUCATION,
+          experience: args.experience || SVP_DEFAULT_EXPERIENCE,
+          institute: args.institute || SVP_DEFAULT_INSTITUTE,
+          reference: args.reference || SVP_DEFAULT_REFERENCE,
           residence: args.residence || "Bangladesh",
           passwordEnc,
           passportDocUrl: args.passportDocUrl ?? "",
@@ -8682,6 +8695,84 @@ export const Actions = {
       );
       ctx.invalidateQueries();
       return { id: row.id, email };
+    },
+  }),
+
+
+  // Zip SvpRegistrationController::saveCredential: after the operator
+  // finishes registration on the real Qiwa site (captcha + OTP manual
+  // there), save the account as a Qiwa credential. Optional manually
+  // entered login OTP activates it immediately via POST /sessions/otp.
+  saveSvpCredential: defineAction({
+    description:
+      "Zip SVP registration method: saves a newly registered Qiwa account as a credential (email, password encrypted, name, passport, phone, reference). Optional manually entered login OTP activates it via Qiwa POST /sessions/otp; without OTP it saves inactive (Expired) for Reboot later. OTP is never auto-read.",
+    request: z.object({
+      token: z.string().min(1),
+      email: z.string().trim().email().max(255),
+      password: z.string().min(6).max(120),
+      name: z.string().trim().max(150).optional(),
+      passport: z.string().trim().max(30).optional(),
+      phone: z.string().trim().max(30).optional(),
+      reference: z.string().trim().max(120).optional(),
+      otp: z.string().trim().max(12).optional(),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      activated: z.boolean(),
+      credentialId: z.number(),
+      status: z.string(),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const user = await requireUser(ctx, args.token);
+      const email = args.email.toLowerCase();
+      const key = await paccoCredKey(ctx);
+      const passwordEnc = await paccoEncryptPassword(key, args.password);
+      let activated = false;
+      let otpMessage = "";
+      if (args.otp) {
+        const r = await paccoCallApi("POST", "/sessions/otp", {
+          user: { login: email, password: args.password, otp_attempt: args.otp },
+        });
+        const access =
+          r.status >= 200 && r.status < 300 ? qiwaFindAccess(r.data) : null;
+        if (access) {
+          const profile = await paccoRefreshProfile(access);
+          const row = await paccoSaveCredential(
+            ctx, user.id, email, passwordEnc, access, {
+              name: profile?.name || args.name || "",
+              passportNo: profile?.passportNo || (args.passport || "").toUpperCase(),
+              phone: profile?.phone || args.phone || "",
+              passportUrl: profile?.passportUrl || "",
+              photoUrl: profile?.photoUrl || "",
+            },
+          );
+          ctx.invalidateQueries();
+          return { ok: true as const, activated: true, credentialId: row.id, status: row.status, message: `Credential #${row.id} saved and Active.` };
+        }
+        otpMessage = svpMessage(r.data) ?? "OTP did not verify — credential saved inactive; use Reboot to activate.";
+      }
+      const existing = await db.select().from(schema.qiwaCredentials)
+        .where(and(eq(schema.qiwaCredentials.userId, user.id), eq(schema.qiwaCredentials.email, email))).limit(1);
+      const values = {
+        passwordEnc,
+        name: args.name || existing[0]?.name || "",
+        passportNo: (args.passport || existing[0]?.passportNo || "").toUpperCase(),
+        phone: args.phone || existing[0]?.phone || "",
+      };
+      let id: number;
+      if (existing[0]) {
+        await db.update(schema.qiwaCredentials).set(values).where(eq(schema.qiwaCredentials.id, existing[0].id));
+        id = existing[0].id;
+      } else {
+        const inserted = await db.insert(schema.qiwaCredentials)
+          .values({ userId: user.id, email, ...values, status: "Expired" as const })
+          .returning({ id: schema.qiwaCredentials.id });
+        id = inserted[0]?.id ?? 0;
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const, activated, credentialId: id, status: existing[0]?.status ?? "Expired", message: otpMessage || `Credential #${id} saved. Activate it from Exam Booking candidates (Reboot) when needed.` };
     },
   }),
 
@@ -8717,6 +8808,9 @@ export const Actions = {
           mobile: z.string(),
           phone: z.string(),
           education: z.string(),
+          experience: z.string(),
+          institute: z.string(),
+          reference: z.string(),
           residence: z.string(),
           runState: z.string(),
           runDetail: z.string(),
@@ -8768,6 +8862,9 @@ export const Actions = {
           mobile: r.mobile,
           phone: r.phone,
           education: r.education,
+          experience: r.experience,
+          institute: r.institute,
+          reference: r.reference,
           residence: r.residence,
           runState: r.runState,
           runDetail: r.runDetail,
@@ -8908,6 +9005,9 @@ export const Actions = {
         mobile: z.string(),
         phone: z.string(),
         education: z.string(),
+        experience: z.string(),
+        institute: z.string(),
+        reference: z.string(),
         residence: z.string(),
         runState: z.string(),
         runDetail: z.string(),
@@ -8941,6 +9041,9 @@ export const Actions = {
           mobile: reg.mobile,
           phone: reg.phone,
           education: reg.education,
+          experience: reg.experience,
+          institute: reg.institute,
+          reference: reg.reference,
           residence: reg.residence,
           runState: reg.runState,
           runDetail: reg.runDetail,

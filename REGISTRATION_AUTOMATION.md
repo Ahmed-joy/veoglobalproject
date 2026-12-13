@@ -1114,3 +1114,28 @@ shows (`regRunDisplay(...).key === "failed"`):
   and do NOT pay unless the user explicitly asks for a real booking.
 - Reschedule for a load-balancer booking still uses the plain session
   dropdown (no assign step) — same placeholder problem, not fixed.
+
+## Zip SVP registration method added (2026-12-14, staging, not pushed)
+
+Traced `SvpRegistrationController` + `client/svp-registration/index.blade.php`
+in the operator zip. Zip method: passport upload -> browser OCR/MRZ
+(ICAO checks, NID from MRZ personal number, emergency-page phone) +
+bio/face auto-crops under 2MB; Step 1 Passport Information, Step 2
+Other Details (NID, education Secondary (12 years and more) default,
+experience Less than 3 years. default, institute No certifications
+default, strong password Firstname+lastname@Passport), Step 3 Contact
+(email, mobile, reference); 1-Tap packs Step 1+2+3 into the real Qiwa
+register URL hash `#pacco_reg=<base64>` for the operator autofill
+extension — operator uploads photos, solves reCAPTCHA and enters OTP
+manually on Qiwa; then Save Credential stores the account and an
+optional manually entered login OTP activates it.
+
+VEO adaptation (`server/src/svp-registration-method.ts`, migration
+0017 experience/institute/reference): Passport Info modal now collects
+education/experience/certification/email/password/reference with zip
+defaults, auto strong password, **1-Tap Open SVP Auto-Fill** launcher,
+and **Save Credential** (`saveSvpCredential`, OTP manual activate,
+inactive save otherwise). Existing server validate -> awaiting_otp
+(manual OTP) -> create path unchanged; Success only on real Qiwa
+Confirmation ID; no captcha bypass. The zip zero-extension console
+script was NOT copied.
