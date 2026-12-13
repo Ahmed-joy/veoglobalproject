@@ -1139,3 +1139,20 @@ inactive save otherwise). Existing server validate -> awaiting_otp
 (manual OTP) -> create path unchanged; Success only on real Qiwa
 Confirmation ID; no captcha bypass. The zip zero-extension console
 script was NOT copied.
+
+## Zip-style SVP Registration page (2026-12-14, staging, not pushed)
+
+SVP Registration view now opens with the zip page itself
+(`client/src/svpRegistrationPage.tsx`, mirroring
+`client/svp-registration/index.blade.php`): hero, 4-step roadmap,
+Card 1 passport upload + auto OCR/MRZ + bio/face auto-crops +
+downloads + MRZ paste/parse, Card 2 Step 1 Passport Information /
+Step 2 Other Details / Step 3 Contact with zip defaults (Bangladesh,
+Secondary education, Less than 3 years, No certifications, strong
+password Firstname+lastname@Passport, reference SVP 1-Tap Reg),
+1-Tap launcher hash payload as primary flow, Verify & Create as
+secondary VEO entry, Card 3 Save Credential (optional manual OTP)
++ recent credentials, right column 1-Click Copy Tray + official
+rules. Existing registration list stays below the assistant;
+New Passport Entry scrolls to the assistant. Captcha + OTP manual
+on Qiwa; no console script. Mock 31/31, bundle main-m2hqmr5q.js.
