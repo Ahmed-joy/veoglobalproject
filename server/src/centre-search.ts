@@ -272,6 +272,7 @@ export function centreSearchNote(args: {
   city: string;
   revealConfigured?: boolean;
   autoScanRan?: boolean;
+  autoRevealUsed?: boolean;
 }): string {
   let base: string;
   if (args.exactCount > 0) {
@@ -283,12 +284,167 @@ export function centreSearchNote(args: {
   } else {
     base = `No verified centre yet for this occupation in ${args.city} on ${args.date}, and Qiwa's public centre list did not answer. Centres appear here after a booking/reschedule search verifies them; nothing is invented.`;
   }
-  if (args.exactCount === 0 && args.autoScanRan) {
+  if (args.autoScanRan && args.exactCount > 0) {
+    base += args.autoRevealUsed
+      ? " Auto reveal ran automatically on a saved candidate without credit (probes released, no credit or card)."
+      : " Auto scan ran on the configured reveal candidate (probes released, no credit or card).";
+  } else if (args.exactCount === 0 && args.autoScanRan) {
     base +=
-      " Auto scan ran on the configured reveal candidate (probes released, no credit or card) and the sessions above are what it verified.";
+      " Auto scan ran (probes released, no credit or card) and the sessions above are what it verified.";
   } else if (args.exactCount === 0 && args.revealConfigured === false) {
     base +=
-      " Set a reveal candidate once in the Reschedule Booking / Verified Test Centers section (a saved candidate without credit) and centre search will auto-populate sessions like this; verified/imported sessions still show without it.";
+      " Login a candidate without credit once in Exam Booking and centre search will auto-populate sessions with centre name and seats; verified/imported sessions still show without it.";
   }
   return base;
+}
+
+// ---------- auto reveal candidate (just works) ----------
+// User 2026-12-13 23:46 +06: occupation + city selected should
+// show sessions with centre name and seats — it did not, because
+// auto-scan only ran with a manually configured reveal candidate
+// and the verified DB was empty. Now an exact-date miss auto-picks
+// ANY saved Active candidate of the operator with zero reservation
+// credit (configured candidate preferred, balance checks bounded).
+export type AutoRevealCandidate = {
+  id: number;
+  name: string;
+  status: string;
+  hasToken: boolean;
+};
+
+export const AUTO_REVEAL_MAX_BALANCE_CHECKS = 5;
+
+export function orderAutoRevealCandidates(
+  candidates: AutoRevealCandidate[],
+  configuredId: number | null,
+  maxChecks = AUTO_REVEAL_MAX_BALANCE_CHECKS,
+): AutoRevealCandidate[] {
+  const usable = candidates.filter(
+    (c) => c.status === "Active" && c.hasToken,
+  );
+  const configured = usable.filter((c) => c.id === configuredId);
+  const rest = usable
+    .filter((c) => c.id !== configuredId)
+    .sort((a, b) => b.id - a.id);
+  return [...configured, ...rest].slice(0, Math.max(0, maxChecks));
+}
+
+export type AutoRevealPick =
+  | { kind: "picked"; candidate: AutoRevealCandidate; checked: number }
+  | {
+      kind: "none_saved" | "all_credit" | "unconfirmed" | "blocked";
+      checked: number;
+    };
+
+// Pure pick logic; actions.ts supplies live balance/block checks.
+// credits: 0 = usable, >0 = holds credit, null = unconfirmed.
+export async function pickAutoRevealCandidate(
+  ordered: AutoRevealCandidate[],
+  check: (
+    c: AutoRevealCandidate,
+  ) => Promise<{ credits: number | null; blocked: boolean }>,
+): Promise<AutoRevealPick> {
+  if (ordered.length === 0) return { kind: "none_saved", checked: 0 };
+  let sawCredit = false;
+  let sawUnconfirmed = false;
+  let sawBlocked = false;
+  let checked = 0;
+  for (const candidate of ordered) {
+    checked++;
+    const r = await check(candidate);
+    if (r.credits === 0 && !r.blocked)
+      return { kind: "picked", candidate, checked };
+    if (r.credits === 0 && r.blocked) sawBlocked = true;
+    else if (r.credits !== null && r.credits > 0) sawCredit = true;
+    else sawUnconfirmed = true;
+  }
+  return {
+    kind: sawCredit
+      ? "all_credit"
+      : sawBlocked
+        ? "blocked"
+        : sawUnconfirmed
+          ? "unconfirmed"
+          : "unconfirmed",
+    checked,
+  };
+}
+
+export function autoRevealNoneNote(
+  kind: "none_saved" | "all_credit" | "unconfirmed" | "blocked",
+): string {
+  switch (kind) {
+    case "none_saved":
+      return "No saved candidate to reveal centres with yet — login a candidate without credit once in Exam Booking (Qiwa login, Active), then search here again and sessions with centre name and seats will show automatically. The public centre list below still shows.";
+    case "all_credit":
+      return "Every saved candidate holds reservation credit, and Qiwa refuses the centre reveal on credit accounts — login a candidate without credit once in Exam Booking, then search here again. The public centre list below still shows.";
+    case "blocked":
+      return "Saved candidate(s) without credit are probe-blocked — clean up the held reservation in Exam Booking first, then search here again. The public centre list below still shows.";
+    case "unconfirmed":
+      return "Saved candidate(s) could not be confirmed credit-free (token may be expired — reboot in Exam Booking), so no auto scan ran. The public centre list below still shows.";
+  }
+}
+
+// Occupation mapping: learned rows may carry the occupation_key
+// (e.g. Load and Unload Worker 933301) instead of the occupation
+// id (2061), or a category id as text. Match any of category /
+// occupation id / occupation key; city case-insensitive, a row
+// with no city passes (centre city is checked separately).
+export const OCCUPATION_KEY_BY_ID: Record<string, string> = {
+  "2061": "933301",
+  "2099": "933101",
+  "2063": "911203",
+  "2021": "832201",
+  "2121": "912902",
+  "2146": "912201",
+  "2119": "921101",
+  "2028": "931201",
+  "2018": "753301",
+  "2007": "711901",
+  "2023": "832203",
+  "2017": "751101",
+  "2010": "512001",
+  "2038": "522101",
+  "2081": "933402",
+  "2096": "941201",
+  "2033": "932903",
+  "2025": "833201",
+  "2151": "9141055",
+  "2044": "522308",
+  "2062": "941202",
+  "2076": "931302",
+};
+
+export function occupationAliases(occupationId: string): string[] {
+  const id = occupationId.trim();
+  const key = OCCUPATION_KEY_BY_ID[id];
+  const reverse = Object.entries(OCCUPATION_KEY_BY_ID).find(
+    ([, k]) => k === id,
+  )?.[0];
+  return [...new Set([id, key, reverse].filter(Boolean) as string[])];
+}
+
+export function verifiedRowMatchesSearch(
+  row: {
+    categoryId: unknown;
+    occupationId: unknown;
+    city: string | null;
+  },
+  search: { categoryId: number; occupationId: string; city?: string },
+): boolean {
+  const rowCategory = Number(row.categoryId);
+  const categoryMatch =
+    Number.isFinite(rowCategory) && rowCategory === search.categoryId;
+  const rowOccupation =
+    row.occupationId === null || row.occupationId === undefined
+      ? ""
+      : String(row.occupationId).trim();
+  const occupationMatch =
+    rowOccupation !== "" &&
+    occupationAliases(search.occupationId).includes(rowOccupation);
+  if (!categoryMatch && !occupationMatch) return false;
+  const wantedCity = (search.city ?? "").trim().toLowerCase();
+  if (wantedCity === "") return true;
+  const rowCity = (row.city ?? "").trim().toLowerCase();
+  return rowCity === "" || rowCity === wantedCity;
 }

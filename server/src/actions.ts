@@ -22,14 +22,17 @@ import {
   parseVerifiedCentersImport,
 } from "./verified-import";
 import {
+  autoRevealNoneNote,
   centreSearchNote,
   mergeCityOptions,
   mergeOccupationOptions,
   mergePublicCentres,
+  orderAutoRevealCandidates,
   parsePublicTestCenters,
-  shouldAutoScanCentreSearch,
+  pickAutoRevealCandidate,
   splitVerifiedByDate,
   toSessionCards,
+  verifiedRowMatchesSearch,
 } from "./centre-search";
 
 type Db = BunSQLiteDatabase<typeof schema>;
@@ -4362,12 +4365,16 @@ async function paccoVerifiedCentreRows(
     if (!paccoValidCentreName(row.testCenterName)) continue;
     if (!row.date || row.date < today) continue;
     if (args.date && row.date !== args.date) continue;
+    // Occupation mapping: category OR occupation id OR
+    // occupation_key alias (Load and Unload Worker id 2061 /
+    // key 933301 / category 159); city case-insensitive.
     if (
-      row.categoryId !== args.categoryId &&
-      row.occupationId !== args.occupationId
+      !verifiedRowMatchesSearch(row, {
+        categoryId: args.categoryId,
+        occupationId: args.occupationId,
+        city: args.city,
+      })
     )
-      continue;
-    if (city !== "" && row.city && row.city.trim().toLowerCase() !== city)
       continue;
     if (seen.has(row.session)) continue;
     seen.add(row.session);
@@ -11955,6 +11962,7 @@ export const Actions = {
       ),
       publicSource: z.enum(["public_list", "database", "none"]),
       autoScanRan: z.boolean(),
+      autoRevealUsed: z.boolean(),
       revealConfigured: z.boolean(),
       scanNote: z.string().nullable(),
       note: z.string(),
@@ -11970,43 +11978,65 @@ export const Actions = {
         });
       let rows = await readRows();
       let { exact, nearby } = splitVerifiedByDate(rows, args.date);
-      // Exact-date miss: auto-populate via the operator's
-      // configured reveal candidate, if any. The searcher logs
-      // in with no Qiwa ID; probes run on that candidate only,
-      // released, bounded by the scan's shared budget/caps.
+      // Exact-date miss: auto-populate so occupation + city
+      // just shows sessions with centre name and seats (user
+      // 2026-12-13 23:46 +06). Configured reveal candidate is
+      // preferred; otherwise auto-pick ANY saved Active
+      // candidate of this operator with zero reservation credit
+      // (balance checks bounded). Probes released, caps/block
+      // unchanged, no credit/card. Searcher logs in with no
+      // Qiwa ID.
       const revealId = await paccoRevealCandidateId(db, user.id);
       const revealConfigured = revealId !== null;
       let autoScanRan = false;
+      let autoRevealUsed = false;
       let scanNote: string | null = null;
-      if (shouldAutoScanCentreSearch(exact.length, revealConfigured)) {
+      if (exact.length === 0) {
         const guardKey = `${user.id}|${args.occupationId}|${args.city.trim().toLowerCase()}|${args.date}`;
         const lastScan = centreSearchScanLastRun.get(guardKey) ?? 0;
         if (Date.now() - lastScan < CENTER_FINDER_MIN_RERUN_MS) {
           scanNote =
             "Auto scan ran less than 5 minutes ago for this occupation/city/date — showing what it verified; search again after 5 minutes to scan more dates.";
         } else {
-          centreSearchScanLastRun.set(guardKey, Date.now());
           try {
-            const revealCred = await paccoBookingCredential(
-              ctx,
-              user.id,
-              revealId as number,
+            const saved = await db
+              .select()
+              .from(schema.qiwaCredentials)
+              .where(eq(schema.qiwaCredentials.userId, user.id));
+            const ordered = orderAutoRevealCandidates(
+              saved.map((r) => ({
+                id: r.id,
+                name: r.name,
+                status: r.status,
+                hasToken: Boolean(r.token),
+              })),
+              revealId,
             );
-            const rc = await paccoReservationCredits(
-              revealCred.token as string,
-              args.occupationId,
+            const byId = new Map(saved.map((r) => [r.id, r]));
+            const pick = await pickAutoRevealCandidate(
+              ordered,
+              async (c) => {
+                const cred = byId.get(c.id)!;
+                const rc = await paccoReservationCredits(
+                  cred.token as string,
+                  args.occupationId,
+                );
+                return {
+                  credits: rc.credits,
+                  blocked:
+                    rc.credits === 0
+                      ? Boolean(await probeBlockCheck(db, user.id, cred))
+                      : false,
+                };
+              },
             );
-            if (rc.credits === null) {
-              scanNote =
-                "Configured reveal candidate could not be confirmed credit-free, so no auto scan ran.";
-            } else if (rc.credits > 0) {
-              scanNote =
-                "Configured reveal candidate holds reservation credit, so no auto scan ran — set a candidate without credit in the Reschedule Booking / Verified Test Centers section.";
-            } else if (await probeBlockCheck(db, user.id, revealCred)) {
-              scanNote =
-                "Configured reveal candidate is probe-blocked, so no auto scan ran — clean up its held reservation first.";
+            if (pick.kind !== "picked") {
+              scanNote = autoRevealNoneNote(pick.kind);
             } else {
+              const revealCred = byId.get(pick.candidate.id)!;
+              centreSearchScanLastRun.set(guardKey, Date.now());
               autoScanRan = true;
+              autoRevealUsed = pick.candidate.id !== revealId;
               const scan = await paccoVerifiedMultiDateScan(
                 db,
                 user.id,
@@ -12020,12 +12050,15 @@ export const Actions = {
                   date: args.date,
                 },
               );
-              scanNote = scan.note;
+              const who = pick.candidate.name
+                ? ` (${pick.candidate.name})`
+                : "";
+              scanNote = `${autoRevealUsed ? "Auto reveal ran automatically" : "Auto scan ran"} on a saved candidate without credit${who} — probes released, no credit or card. ${scan.note}`;
               rows = await readRows();
               ({ exact, nearby } = splitVerifiedByDate(rows, args.date));
             }
           } catch (e) {
-            scanNote = `Auto scan could not run (${e instanceof Error ? e.message : "unknown error"}) — showing verified/imported sessions only.`;
+            scanNote = `Auto scan could not run (${e instanceof Error ? e.message : "unknown error"}) — showing verified/imported sessions and the public centre list.`;
           }
         }
       }
@@ -12066,6 +12099,7 @@ export const Actions = {
               ? ("database" as const)
               : ("none" as const),
         autoScanRan,
+        autoRevealUsed,
         revealConfigured,
         scanNote,
         note: centreSearchNote({
@@ -12076,6 +12110,7 @@ export const Actions = {
           city: args.city,
           revealConfigured,
           autoScanRan,
+          autoRevealUsed,
         }),
       };
     },

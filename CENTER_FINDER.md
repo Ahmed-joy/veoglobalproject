@@ -240,3 +240,30 @@ Helpers `toSessionCards` / `shouldAutoScanCentreSearch` in
 `/tmp/veo-centre-search-sessions-test.ts` 28/28 + centre-search
 regression 21/21; typecheck/build clean, bundle
 `main-18xaxy7j.js`. Not pushed; no live calls made.
+
+## Auto reveal candidate — search just works (2026-12-13 23:46 +06)
+
+User: still not working — occupation + city selected should show
+sessions with centre name and seats. Root cause: auto-scan only
+ran with a manually configured reveal candidate and the verified
+DB was empty, so search showed nothing/public list only. Now an
+exact-date miss auto-picks ANY saved Active candidate of the
+operator with zero reservation credit (configured reveal
+candidate preferred, balance checks bounded to 5, probe-block
+checked), runs the bounded multi-date scan (probes released,
+caps/block unchanged, no credit/card), learns centres, re-reads
+and shows session cards centre+seats; scan note names auto
+reveal + candidate name. No saved candidate / all hold credit /
+blocked / unconfirmed: honest note to login a candidate without
+credit once in Exam Booking; public centre list still shows.
+5-minute guard now set only when a scan actually runs, so retry
+after login works. Occupation mapping fixed: verified rows match
+category OR occupation id OR occupation_key alias (Load and
+Unload Worker 2061 / 933301 / category 159), city
+case-insensitive (`verifiedRowMatchesSearch`). Helpers
+`orderAutoRevealCandidates` / `pickAutoRevealCandidate` /
+`autoRevealNoneNote` in `server/src/centre-search.ts`; mock
+`/tmp/veo-centre-search-autoreveal-test.ts` 25/25 + regressions
+28/28 + 21/21; typecheck/build clean, bundle
+`main-18xaxy7j.js` (client unchanged, server-only fix). Not
+pushed; no live calls made.
