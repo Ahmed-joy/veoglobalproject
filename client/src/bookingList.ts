@@ -186,6 +186,29 @@ export function sessionSelectable(
   );
 }
 
+// Credit context must survive the shared booking/reschedule page
+// state being reset (redeploy wipe + Qiwa re-login loses the
+// in-memory rebookMode/useCredit flags — live 2026-12-13 22:06:
+// credit on the account, note said selectable in rebook, but the
+// boxes stayed disabled because neither flag was set). The account
+// itself is the source of truth: a positive credit balance read, or
+// a session Qiwa already refused to reveal BECAUSE credit exists,
+// both prove credit context. Searching/selecting never spends
+// credit; Reserve still needs the explicit confirmation checkbox.
+export function creditContextFor(args: {
+  rebookMode: boolean;
+  useCredit: boolean;
+  creditsAvailable: number | null;
+  sessions: CreditSessionLike[];
+}): boolean {
+  return (
+    args.rebookMode ||
+    args.useCredit ||
+    (args.creditsAvailable !== null && args.creditsAvailable > 0) ||
+    args.sessions.some((s) => isCreditCentreUnknown(s))
+  );
+}
+
 export const CREDIT_CENTRE_UNKNOWN_LABEL =
   "Centre not shown by Qiwa while reservation credit is available";
 

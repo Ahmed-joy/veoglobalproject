@@ -5807,6 +5807,14 @@ async function centerFinderRunFixSearch(
           row.resolved = Boolean(
             row.centerName && (row.examTime || row.startAt),
           );
+          // Credit-blocked kept draft: label the row explicitly,
+          // independent of the session-data condition above, so
+          // the client box is the selectable credit draft (zip
+          // "Test Center Unknown" card), never a plain
+          // Not-resolved box (live 2026-12-13 22:06).
+          if (probe.creditBlocked && probe.keptDraft && !row.resolved) {
+            row.source = "credit_centre_unknown";
+          }
           row.reservationId =
             probe.keptDraft || probe.released === false
               ? probe.reservationId
@@ -12730,17 +12738,71 @@ export const Actions = {
         : null;
       if (!cred || !cred.token)
         throw new Error("The Qiwa credential for this booking is gone.");
-      const r = await paccoCallApi(
-        "POST",
-        "/individual_labor_space/reservation_credits/use",
-        {
-          methodology_type: "in_person",
-          reservation_id: Number(booking.bookingId),
-          occupation_id: Number(args.occupationId),
-        },
-        cred.token,
-        { retries: 0, timeoutMs: 30_000 },
-      );
+      const useCredit = (remoteId: string) =>
+        paccoCallApi(
+          "POST",
+          "/individual_labor_space/reservation_credits/use",
+          {
+            methodology_type: "in_person",
+            reservation_id: Number(remoteId),
+            occupation_id: Number(args.occupationId),
+          },
+          cred.token,
+          { retries: 0, timeoutMs: 30_000 },
+        );
+      let remoteId = booking.bookingId;
+      let r = await useCredit(remoteId);
+      // Zip keep-one expired recovery (once): credit use failed
+      // 404/410/expired/not-found/cancelled and the local row knows
+      // its session — refresh the session token if numeric, rebook
+      // the exact same session, retry credit once with the new id.
+      if (
+        (r.status < 200 || r.status >= 300) &&
+        booking.examSession &&
+        (r.status === 404 ||
+          r.status === 410 ||
+          /expired|not found|canceled|cancelled/i.test(
+            paccBookingMessage(r.data),
+          ))
+      ) {
+        let sessionId = booking.examSession;
+        if (/^\d+$/.test(sessionId)) {
+          const sess = await paccoCallApi(
+            "GET",
+            `/individual_labor_space/exam_sessions/${encodeURIComponent(sessionId)}`,
+            null,
+            cred.token,
+            { retries: 0, timeoutMs: 20_000 },
+          );
+          const fresh =
+            paccIdStr(paccObj(sess.data)?.id) ??
+            paccIdStr(paccObj(paccObj(sess.data)?.exam_session)?.id);
+          if (fresh) sessionId = fresh;
+        }
+        const rebook = await paccoCallApi(
+          "POST",
+          "/individual_labor_space/exam_reservations",
+          {
+            exam_session_id: sessionId,
+            language_code: booking.examLanguage || "en",
+            methodology: "in_person",
+            credential_id: booking.credentialId,
+            occupation_id: Number(args.occupationId),
+          },
+          cred.token,
+          { retries: 0, timeoutMs: 20_000 },
+        );
+        const newId = paccoReservationIdFromShape(rebook.data);
+        if (rebook.status >= 200 && rebook.status < 300 && newId) {
+          remoteId = newId;
+          await db
+            .update(schema.examBookings)
+            .set({ bookingId: newId, paymentStatus: "pending" })
+            .where(eq(schema.examBookings.id, booking.id));
+          booking.bookingId = newId;
+          r = await useCredit(remoteId);
+        }
+      }
       if (r.status < 200 || r.status >= 300) {
         paccoLogApiFailure("paccoRescheduleApplyCredit", r);
         throw new Error(
@@ -12826,13 +12888,23 @@ export const Actions = {
           ? ` Qiwa assigned centre ${d.testCenterName} in ${d.testCenterCity} — that is NOT the chosen city ${chosenCity}. The credit is already used; check the slip in My Bookings and contact Qiwa support if this centre is not acceptable.`
           : ` Centre verified after credit: ${d.testCenterName}${d.testCenterAddress ? `, ${d.testCenterAddress}` : ""}, ${d.testCenterCity}.`
         : " Qiwa still did not name the centre after credit — check the exam slip in My Bookings for the official centre before travelling.";
+      // PACC balance is the credit truth (zip's local decrement /
+      // credits_left is not mirrored): re-read after use.
+      const balanceAfter = await paccoReservationCredits(
+        cred.token,
+        args.occupationId,
+      );
+      const creditNote =
+        balanceAfter.credits !== null
+          ? ` Reservation credits left on Qiwa: ${balanceAfter.credits}.`
+          : "";
       return {
         ok: true as const,
         paidVerified,
         booking: await paccoBookingPublic(db, row),
         note: paidVerified
-          ? `Credit applied and Qiwa confirms the booking is paid.${centreNote} The exam slip can be downloaded from My Bookings.`
-          : `Qiwa accepted the credit, but payment is not confirmed paid yet.${centreNote} Use Check payment in My Bookings in a minute — do not pay by card until you have checked, to avoid paying twice.`,
+          ? `Credit applied and Qiwa confirms the booking is paid.${centreNote}${creditNote} The exam slip can be downloaded from My Bookings.`
+          : `Qiwa accepted the credit, but payment is not confirmed paid yet.${centreNote}${creditNote} Use Check payment in My Bookings in a minute — do not pay by card until you have checked, to avoid paying twice.`,
       };
     },
   }),

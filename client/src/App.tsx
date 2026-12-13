@@ -69,6 +69,7 @@ import {
   bookingFilterCounts,
   centreDisplayName,
   CREDIT_CENTRE_UNKNOWN_LABEL,
+  creditContextFor,
   draftAge,
   filterBookings,
   isCreditCentreUnknown,
@@ -8698,7 +8699,26 @@ function ExamBookingView({ token }: { token: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resolveKey]);
 
-  const creditContext = Boolean(rebookMode) || useCredit;
+  // Credit balance is read for the selected credential (zip
+  // checkCredit) — it, not the in-memory rebook flags, is the
+  // source of truth for credit context after a redeploy/re-login.
+  const creditsQuery = useQuery({
+    queryKey: ["pacco-reschedule-credits", token, credentialId, occupation?.id],
+    queryFn: () =>
+      api.paccoRescheduleCredits({
+        token,
+        credentialId: credentialId as number,
+        occupationId: occupation?.id,
+      }),
+    enabled: credentialId !== null,
+  });
+  const creditsAvailable = creditsQuery.data?.credits ?? null;
+  const creditContext = creditContextFor({
+    rebookMode: Boolean(rebookMode),
+    useCredit,
+    creditsAvailable,
+    sessions: bookingSessions,
+  });
   const selectedCreditUnknown = selectedSession
     ? isCreditCentreUnknown(selectedSession)
     : false;
@@ -8733,18 +8753,6 @@ function ExamBookingView({ token }: { token: string }) {
                         : source === "live_list"
                           ? "Qiwa session list"
                           : "not resolved";
-
-  const creditsQuery = useQuery({
-    queryKey: ["pacco-reschedule-credits", token, credentialId, occupation?.id],
-    queryFn: () =>
-      api.paccoRescheduleCredits({
-        token,
-        credentialId: credentialId as number,
-        occupationId: occupation?.id,
-      }),
-    enabled: credentialId !== null,
-  });
-  const creditsAvailable = creditsQuery.data?.credits ?? null;
 
   async function applyCredit(bookingId: number, occupationId: string) {
     setCreditBusy(bookingId);
@@ -8897,7 +8905,7 @@ function ExamBookingView({ token }: { token: string }) {
       // Reserve -> payment page: prepare/reuse the HyperPay
       // checkout and show the widget. The operator pays there;
       // slip download unlocks after the live status read says paid.
-      if (r.booking.paymentStatus === "pending" && (rebookMode || useCredit)) {
+      if (r.booking.paymentStatus === "pending" && creditContext) {
         // Reschedule rebook: apply the reservation credit instead of
         // opening the card payment page (no double payment).
         void applyCredit(
@@ -9291,7 +9299,7 @@ function ExamBookingView({ token }: { token: string }) {
             <input
               type="checkbox"
               className="h-5 w-5 accent-[#0B2A5B]"
-              checked={useCredit}
+              checked={creditContext}
               onChange={(e) => setUseCredit(e.target.checked)}
             />
             Use credit for the next Reserve (cancelled-slip rebook — no card

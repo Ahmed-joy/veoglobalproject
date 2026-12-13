@@ -750,3 +750,38 @@ reschedule-centre 7/7. Typecheck/build clean, bundle
 main-9cxy8sge.js. Changed: server/src/actions.ts,
 client/src/App.tsx, client/src/bookingBoxes.tsx,
 client/src/bookingList.ts, this doc. NOT pushed.
+
+## Reschedule system set properly (2026-12-13 22:06)
+
+Whole zip reschedule traced: (A) Reserved Exam Booking Without
+Cancel (ReservedExamBookingController: reservations list active
+filter, cities/dates/sessions, temporary_seats preview, native
+POST exam_reservations/{id}/reschedule, reschedule_pending
+confirm/revert, book-single) and (B) credit reschedule
+(ExamBookingController rescheduleCreate/checkCredit/
+rescheduleBookSingleSession/rescheduleBookAllSessions/
+rescheduleKeepOneCancelRest + reschedule/create.blade.php;
+no_cancel_create.blade.php is dead — no routes/controller).
+VEO keeps both inside Exam Booking (no separate section, per user):
+native Move booking + Confirm/Revert in My Bookings; credit
+Cancel & rebook + credit banner + stepper rebook.
+
+Live bug: after redeploy/re-login the in-memory rebookMode/
+useCredit flags were lost, so credit drafts stayed disabled
+("Not resolved") even though credit was on the account. Shared
+booking/reschedule state was the cause — not the one-page layout.
+Fix: credit context auto-detected from the PACC balance read
+(checkCredit shape) or from a credit_centre_unknown session
+itself (creditContextFor); Reserve applies credit on that
+context; server labels credit-blocked kept drafts
+credit_centre_unknown explicitly. Confirmation checkbox before
+Reserve unchanged; searching never spends credit.
+
+Zip gaps also set: apply-credit expired-reservation recovery
+once (refresh session token if numeric, rebook exact session,
+retry reservation_credits/use once) and PACC balance re-read
+after credit use (credits left in note; zip local decrement not
+mirrored). Already-paid skip stays before any credit spend.
+Native reschedule session list still shows load-balancer
+placeholders without centre (zip preview uses temporary_seats,
+which 422'd live before — not revived).
