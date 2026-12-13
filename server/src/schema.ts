@@ -333,8 +333,12 @@ export const testCenters = sqliteTable("test_centers", {
   updatedAt: ts("updated_at"),
 });
 
-// Exam sessions cached from the PACC API. `session` is the PACC
-// numeric session id (TEXT, like Pacco); `date` is ISO 'YYYY-MM-DD'.
+// Shared Pacco-style session database. `session` is the numeric Qiwa
+// session id when known (otherwise the placeholder token); `token` is
+// the encrypted placeholder/bookable token for that numeric session.
+// `date` is ISO 'YYYY-MM-DD'. Rows are learned from scanner backfill,
+// live named sessions, probe/payment reveal and real bookings, then
+// reused by every operator.
 export const examSessions = sqliteTable("exam_sessions", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   session: text("session").notNull(),
@@ -342,6 +346,7 @@ export const examSessions = sqliteTable("exam_sessions", {
   testCenterId: integer("test_center_id"),
   testCenterName: text("test_center_name"),
   occupationId: text("occupation_id"),
+  categoryId: integer("category_id"),
   city: text("city"),
   date: text("date"),
   time: text("time"),
@@ -351,18 +356,14 @@ export const examSessions = sqliteTable("exam_sessions", {
   updatedAt: ts("updated_at"),
 });
 
-// Resolved-session cache shared by Find Exam Center and Exam
-// Booking. One row per dated placeholder session for one user +
-// credential + category + city + date. `resolved` is 1 only when a
-// response actually read proved centre + time (see
-// CENTER_FINDER_PACC.md); otherwise the row stays unresolved, but
-// may still carry real partial time/seats a probe read (centre not
-// resolved — never dashes over data actually read).
-// `source` is one of "live_list" | "own_reservation" |
-// "own_booking" | "probe_reservation" | "probe_coordinates" |
-// "unresolved".
-// `resolved_at` is the last CHECK time (epoch ms),
-// not the time the data was resolved — rows older than 3h are stale.
+// Per-combo result/run cache for Find Exam Center and Exam Booking.
+// This is not the source of truth: shared learned sessions live in
+// exam_sessions/test_centers above. `resolved` is 1 only when centre
+// + time were actually proved; partial real data may still be shown.
+// `source` names the exact path: live_list, database,
+// database_coordinates, single_city_center, verified_database,
+// probe_create, probe_database, probe_coordinates, probe_payment,
+// probe_reservation, or unresolved. `resolved_at` is last check time.
 export const centerFinderSessions = sqliteTable("center_finder_sessions", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   veoUserId: integer("veo_user_id").notNull(),

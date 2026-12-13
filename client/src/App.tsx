@@ -8043,13 +8043,12 @@ function PanelShell({
 // Step order: Credential -> Occupation -> City -> Date -> Language
 // -> Test Center -> Session -> Review. For load-balancer countries
 // (Bangladesh) the dated list is placeholders; after date + language
-// the server resolves each placeholder by probe-reservation
-// (brief reservation, centre read from the reservations list,
-// released via POST /cancel immediately, cached) so Test Center
-// and Session show real data with its source. A release that
-// cannot be confirmed blocks probing for that credential until
-// cleanup. Reserve is the only booking step and is always
-// operator-confirmed. No payment is taken here.
+// the server resolves each placeholder through the shared session
+// database, scanner backfill, then brief probes (create/database/
+// payment-detail centre reveal, shared DB learning, confirmed cancel
+// release). A payment lookup creates a checkout object only; no card
+// is charged. Unconfirmed release blocks probing until cleanup.
+// Reserve is the only booking step and is operator-confirmed.
 
 type BookingOccupation = ApiResponse<
   typeof api,
@@ -8493,17 +8492,24 @@ function ExamBookingView({
       ? selectedSession
       : null;
   const sourceLabel = (source: string): string =>
-    source === "probe_reservation"
-      ? "probe reservation"
-      : source === "probe_coordinates"
-        ? "probe reservation (centre matched by location)"
-      : source === "own_reservation"
-        ? "this account's Qiwa reservation"
-        : source === "own_booking"
-          ? "VEO booking record"
-          : source === "live_list"
-            ? "Qiwa session list"
-            : "not resolved";
+    source === "probe_payment"
+      ? "probe reservation (centre from payment detail)"
+      : source === "probe_coordinates" ||
+          source === "database_coordinates"
+        ? "centre matched by location"
+        : source === "probe_create"
+          ? "probe reservation response"
+          : source === "probe_database" || source === "database"
+            ? "shared session database"
+            : source === "verified_database"
+              ? "verified session database"
+              : source === "single_city_center"
+                ? "single-centre city database"
+                : source === "probe_reservation"
+                  ? "probe reservation"
+                  : source === "live_list"
+                    ? "Qiwa session list"
+                    : "not resolved";
 
   const reserve = useMutation({
     mutationFn: async () =>
@@ -8727,7 +8733,7 @@ function ExamBookingView({
 
   return (
     <div>
-      <PageTitle sub="Live booking through Qiwa — pick a saved Qiwa account, then occupation, city, date, language, test center and session. For Bangladesh, centre/time/seats are resolved from Qiwa by brief probe reservations cancelled immediately after reading; Reserve is the only booking step. No payment is taken here.">
+      <PageTitle sub="Live booking through Qiwa — pick a saved Qiwa account, then occupation, city, date, language, test center and session. For Bangladesh, centre/time/seats come from the shared session database, scanner backfill, or brief probe reservations cancelled after reading. A payment-detail lookup may create a Qiwa checkout object to reveal the centre; no card is charged here. Reserve is the only booking step.">
         Exam Booking
       </PageTitle>
 
@@ -9060,11 +9066,13 @@ function ExamBookingView({
             {loadBalancer ? (
               <p className="mt-2 text-sm font-bold text-[var(--dim)]">
                 Qiwa publishes only placeholders for this date. VEO
-                resolves centre, time and seats with brief probe
-                reservations cancelled immediately after reading —
-                this does not book or pay. If a release cannot be
-                confirmed, you are told the reservation id and
-                probing blocks until cleanup.
+                checks its shared session database and scanner
+                backfill first, then uses brief probe reservations
+                cancelled after reading. A payment-detail lookup may
+                create a Qiwa checkout object to reveal the centre;
+                no card is charged. If release cannot be confirmed,
+                you are told the reservation id and probing blocks
+                until cleanup.
                 {resolvedAt
                   ? ` Checked ${new Date(resolvedAt).toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}.`
                   : ""}
@@ -9413,16 +9421,13 @@ function ExamBookingView({
 // Date, then "Search Exam Centers" shows one result card per search
 // under "Exam Availability Results" — Center Name / Exam Slot /
 // Exam Time / Seats. Search reads the resolved-session cache; a
-// missing/stale combo runs Fix Search, which resolves load-balancer
-// placeholders by brief probe reservations: centre read from the
-// reservations list, released via POST /cancel immediately. It
-// never books the chosen exam and never pays; a release that
-// cannot be confirmed is reported with its reservation id and
-// blocks probing until cleanup. Unresolved rows are labelled Not
-// resolved (partial real time/seats are kept, centre labelled not
-// resolved) — centre/time/seats are never invented or borrowed
-// from the public centre list, another date/city, or another
-// booking.
+// missing/stale combo runs Fix Search: shared session database,
+// scanner backfill, then brief probes (create/database/payment-detail
+// centre reveal, shared DB learning, confirmed cancel release). A
+// payment lookup creates a checkout object only; no card is charged.
+// Unconfirmed release blocks probing until cleanup. Unresolved rows
+// are labelled Not resolved; partial real data is kept and centre/
+// time/seats are never invented or borrowed by city+date guessing.
 
 type CenterFinderRow = ApiResponse<
   typeof api,
@@ -9821,11 +9826,12 @@ function CenterFinderView({
             </div>
             <p className="mt-3 text-[12px] font-bold text-[var(--dim)]">
               For Bangladesh, Qiwa publishes only session placeholders.
-              Search/Fix Search resolves centre, time and seats with
-              brief probe reservations cancelled immediately after
-              reading — it never pays, and if a release cannot be
-              confirmed you are told the reservation id and probing
-              blocks until cleanup.
+              Search/Fix Search checks the shared session database
+              and scanner backfill first, then brief probe
+              reservations cancelled after reading. A payment-detail
+              lookup may create a Qiwa checkout object to reveal the
+              centre; no card is charged. Unconfirmed release blocks
+              probing until cleanup.
             </p>
             {searchError ? (
               <div className="mt-4">
@@ -9901,17 +9907,29 @@ function CenterFinderView({
                                   ? "Centre not resolved"
                                   : "Not resolved"}
                               <span className="block text-[11px] font-bold text-[var(--dim)]">
-                                {s.source === "probe_reservation"
-                                  ? "probe reservation"
-                                  : s.source === "probe_coordinates"
-                                    ? "probe reservation (centre matched by location)"
-                                    : s.source === "own_reservation"
-                                      ? "own Qiwa reservation"
-                                      : s.source === "own_booking"
-                                        ? "VEO booking record"
-                                        : s.source === "live_list"
-                                          ? "Qiwa session list"
-                                          : "no source yet"}
+                                {s.source === "probe_payment"
+                                  ? "probe reservation (centre from payment detail)"
+                                  : s.source === "probe_coordinates" ||
+                                      s.source ===
+                                        "database_coordinates"
+                                    ? "centre matched by location"
+                                    : s.source === "probe_create"
+                                      ? "probe reservation response"
+                                      : s.source === "probe_database" ||
+                                          s.source === "database"
+                                        ? "shared session database"
+                                        : s.source ===
+                                            "verified_database"
+                                          ? "verified session database"
+                                          : s.source ===
+                                              "single_city_center"
+                                            ? "single-centre city database"
+                                            : s.source ===
+                                                "probe_reservation"
+                                              ? "probe reservation"
+                                              : s.source === "live_list"
+                                                ? "Qiwa session list"
+                                                : "no source yet"}
                               </span>
                             </td>
                             <td className="py-2 pr-3 font-semibold">
@@ -9930,9 +9948,9 @@ function CenterFinderView({
                 </div>
                 {r.loadBalancer && r.centers.length > 0 ? (
                   <p className="mt-3 text-sm font-bold text-[var(--dim)]">
-                    Centres in {r.city} (Qiwa public list):{" "}
+                    Centres in {r.city} (shared VEO database):{" "}
                     {r.centers.map((c) => c.name).join(", ")} — names
-                    only; this public list is not dated availability.
+                    only; this list is not dated availability.
                   </p>
                 ) : null}
                 {r.note ? (
@@ -9988,13 +10006,14 @@ function CenterFinderView({
                   </span>
                 </div>
                 <p className="mt-2 text-[12px] font-bold text-[var(--dim)]">
-                  Fix Search creates a brief probe reservation for
-                  each unresolved session, reads its centre from the
-                  reservations list, then cancels it immediately — it
-                  never pays. If a release cannot be confirmed, the
-                  note above gives the reservation id and probing
-                  blocks until cleanup. Sessions it could not resolve
-                  stay “Not resolved”.
+                  Fix Search checks the shared session database and
+                  scanner backfill first. For unresolved sessions it
+                  creates a brief probe reservation, reads centre
+                  from the create/database/payment detail, learns it
+                  into the shared database, then cancels the probe.
+                  A payment lookup creates a checkout object only; no
+                  card is charged. Unconfirmed release blocks probing
+                  until cleanup. Unproved sessions stay “Not resolved”.
                 </p>
               </div>
             ))}

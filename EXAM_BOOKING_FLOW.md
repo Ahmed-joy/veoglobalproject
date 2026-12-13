@@ -118,59 +118,52 @@ Qiwa account after push + redeploy, and it creates a real reservation
 on Qiwa, so it must only be done when the user actually wants a
 booking.
 
-## Probe-reservation booking update (2026-12-13, staging only)
+## Centre/session resolution rebuilt (2026-12-13, staging only)
 
 Not pushed. Step order is Credential → Occupation → City → Date →
-Language → Test Center → Session → Review.
+Language → Test Center → Session → Review. Full detail:
+`CENTER_FINDER_PACC.md`.
 
-After date + language, load-balancer placeholders are resolved via
-`paccoBookingResolveSessions`, which shares the
-`center_finder_sessions` cache and Fix Search resolver with Find
-Exam Center (see `CENTER_FINDER_PACC.md`). Fresh cached rows are
-reused; otherwise capped sequential probe reservations (max 5/run)
-resolve each exact placeholder.
+The old accumulated resolution paths were removed and rebuilt cleanly
+from the uploaded zip's live, actually-called mechanism. Removed:
+reservations-list and detail-GET centre lookup (dead/route-only
+Pacco paths), own-reservation/own-booking 1:1 city+date mapping,
+public centre-list fetch during Fix Search, per-user combo cache as a
+resolution source, broad wrapper parsing, and request-supplied centre
+fallback for load-balancer Reserve.
 
-First live probe (2026-12-13, reservation 6577569) proved the
-original copy of Pacco's `resolveAndSaveTestCenter` was dead code:
-its bare DELETE release answered 404 and the create response
-carried no `test_center`, so 0 resolved. Corrected mechanism:
-centre is read from the **reservations list** (detail GET and
-`location_link` coordinates as labelled fallbacks), partial real
-time/seats are kept with "centre not resolved", and release is
-**POST /cancel first** (Pacco's official cancel endpoint), DELETE
-only as fallback on 403/404/422, confirmed only by cancel 2xx or a
-list check showing it gone. A release that cannot be confirmed
-engages a persistent per-credential **probe block**
-(`probe_reservation_blocks`, migration 0012) refusing further
-probes until the operator cleans up ("Cancel probe reservation" /
-"I cancelled it on Qiwa" buttons, or list-gone auto-clear); a
-pre-probe guard also skips probing when the account already holds
-an unpaid reservation for the same occupation + date. Test Center
-choices are the distinct resolved centres; Session cards are
-selectable only when resolved and name their source; partial cards
-show real time/seats with "Centre not resolved"; unresolved cards
-are disabled and labelled Not resolved.
+One resolver now serves Exam Booking and Find Exam Center/Fix Search:
+dated sessions (Pacco getSessionsList params) → undated fallback →
+verified DB rows when Qiwa returns nothing → shared DB enrichment
+(exact session/token → exact booking → coordinates → guarded
+single-centre city) → bounded scanner backfill (scanByCity params) →
+safety list guard → capped sequential probes. Each probe follows
+bookSingleSession STEP 10: create centre → DB by numeric session id →
+DB exact/coords → payment-detail reveal (`POST /payments` creates a
+checkout object, `GET /payments/{id}` read; no card, no charge —
+explicit approval needed before push/live) → learn shared
+`exam_sessions`/`test_centers` (numeric `session`, placeholder
+`token`, migration 0013 adds `category_id`) → release via POST
+/cancel first, DELETE fallback, confirmed only by cancel 2xx or
+complete list-gone. A 2xx create with no parseable id now engages the
+persistent probe block as unknown-creation (the Soyful 12:29 +06 run
+exposed that hole; his account was confirmed fresh, nothing left
+behind). Unresolved notes carry sanitized diagnostics (statuses,
+key names, booleans) because Railway logs are unreachable.
 
-Reserve remains operator-confirmed and is the only booking step:
+Reserve is operator-confirmed and the only booking step: placeholder
+direct POST with the exact Pacco body, or numeric verified session →
+fresh token via `GET exam_sessions/{numericId}` then POST with the
+fresh token. Centre order matches STEP 10; checkout id from a payment
+reveal is stored on the booking; card checkout/charge is not built.
+No temp hold in load-balancer resolve/reserve.
 
-- Load-balancer: Pacco `bookSingleSession` direct POST
-  `{exam_session_id: <selected placeholder>, language_code,
-  methodology: "in_person", credential_id, occupation_id}`. No
-  temp hold, no POST retry after a lost connection.
-- Prometric/targeted non-load-balancer: existing slot-hold /
-  temporary-seat + reservation paths retained.
-- No payment/checkout is built or called. If the local booking
-  save fails, VEO rolls the remote reservation back with the same
-  cancel-first release; an unconfirmed release is reported with
-  the reservation id and a warning that an unpaid reservation may
-  remain.
-
-Mock verification: `/tmp/probe-booking-test.ts` 62/62 and
-`/tmp/center-finder-regression-test.ts` 19/19 (fake data only);
-typecheck/build clean, bundle `main-n8bc1nr2.js`. Still unproven
-live: POST /cancel on a pending probe, list `test_center` for a
-pending reservation, `location_link` in the create response — one
-careful live probe after a user-approved push settles them
-(redeploy wipes saved Qiwa logins). Leftover probe reservation
-6577569 is cleaned up with the new button in that first live
-session; do not probe that account until it is cleared.
+Mock verification: `/tmp/probe-booking-test.ts` 76/76 and
+`/tmp/center-finder-regression-test.ts` 21/21 (fake data only);
+typecheck/build clean, bundle `main-c5dqkf90.js`. Still unproven
+live: real create id/numeric parsing, payment-detail centre for a
+pending probe, POST /cancel on a pending probe, scanner/DB on real
+Bangladesh data. Leftover probe reservation 6577569 is cleaned up
+with the cleanup button in the first live session; do not probe that
+account until cleared. Redeploy wipes saved Qiwa logins and the
+learned DB (no Railway Volume yet).

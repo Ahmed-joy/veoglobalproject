@@ -181,3 +181,18 @@ styling as the rest of the agent panel (`PageTitle`, `Field`,
   with success cached, temp-hold 422 with no GET, no POST to
   `exam_reservations`). Typecheck and build clean; client bundle
   unchanged (`main-mt0abcqf.js`, server-only fix). Not pushed.
+
+## Centre/session core rebuilt (2026-12-13, staging only)
+
+Supersedes the temp-hold/assign and list-centre mechanisms above.
+Find Exam Center (tab inside Takamol Center) and Exam Booking now
+share one clean resolver rebuilt from the uploaded zip's live paths:
+dated sessions → undated fallback → verified DB rows → shared DB
+enrichment → scanner backfill → safety guard → capped sequential
+probes with payment-detail centre reveal and shared DB learning.
+Dead paths (resolveAndSaveTestCenter, buildTestCenterMap,
+reservations-list/detail centre lookup, own-reservation/own-booking
+1:1 mapping, public-list fetch) were removed. Full detail, Soyful
+branch trace, diagnostics, and safety deviations:
+`CENTER_FINDER_PACC.md`. Mock 76/76 + 21/21, typecheck/build clean,
+bundle `main-c5dqkf90.js`. Not pushed; no live calls made.

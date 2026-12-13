@@ -13,7 +13,7 @@
 // powers the Transaction Report and Bill Report.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "./sdk";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, or, sql } from "drizzle-orm";
 import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import * as schema from "./schema";
 import { runOcrImage } from "./passport-ocr";
@@ -1386,43 +1386,18 @@ async function paccoDakBoxOtp(email: string): Promise<string | null> {
 
 // ---------- exam booking flow (Pacco) ----------
 //
-// Ports Pacco's Client/ExamBookingController + ReservedExamBookingController
-// (workspace/pacco-project/app/Http/Controllers/Client/) into VEO.
-// Step order copies Pacco's create view (resources/views/client/
-// exam-bookings/create.blade.php): credential -> occupation -> city ->
-// language -> date -> session list -> confirm/reserve -> pay (on Qiwa).
+// Step order: credential -> occupation -> city -> date -> language ->
+// test center -> session -> review/reserve. Centre/session resolution
+// is rebuilt from the uploaded zip's live paths only; see the centre/
+// session resolution core below for the exact order and dead paths
+// deliberately excluded. All PACC calls are server-side with the
+// operator's own saved credential, x-tenant-name: svp-international,
+// locale=en, and no Content-Type on GET.
 //
-// PACC endpoints used (all server-side, Bearer token of the saved
-// qiwa_credentials row the operator picks; x-tenant-name:
-// svp-international, ?locale=en on every call):
-//   GET  /individual_labor_space/occupations
-//        (ExamBookingController@getOccupations, line 538)
-//   GET  /individual_labor_space/exam_sessions?category_id&city&exam_date
-//        (getCities line 690, getAvailableDates line 737, getSessions
-//        line 927 — cities and dates are derived from the sessions list)
-//   POST /individual_labor_space/exam_reservations
-//        {exam_session_id, language_code, methodology:"in_person",
-//         credential_id, occupation_id}
-//        (bookSingleSession line 1479, storeStep1 line 2458,
-//        svpReserve line 2116 — svpReserve's body has no credential_id
-//        but adds country_id:78, site_id/site_city/hold_id:null)
-//   GET  /individual_labor_space/exam_reservations/{id}
-//        (bookSingleSession step 9, line 1657)
-//   DELETE /individual_labor_space/exam_reservations/{id}
-//        (bookSingleSession DB-save rollback, line 1822)
-//   POST /individual_labor_space/exam_reservations/{id}/cancel
-//        {cancellation_reason} (cancelWithReason line 2717)
-//   POST /individual_labor_space/exam_reservations/{id}/reschedule
-//        {id, exam_session_id, language_code}
-//        (ReservedExamBookingController@reschedule line 553)
-//   GET  /individual_labor_space/payments
-//        (svpSyncPayments line 2282 — read-only payment check)
-//
-// NOT ported: svpCheckout (line 2205) — it creates a HyperPay checkout
-// (POST /individual_labor_space/payments {payment:{payment_method:"card",
-// payable_type:"Reservation", payable_id}}), which starts a real card
-// charge. VEO only checks payment status; no checkout widget, no card
-// handling, nothing is ever charged from here.
+// POST /payments is ported only as Pacco's fetchTestCenterViaPayment
+// centre reveal: it creates a payment/checkout object, then GET
+// /payments/{id} is read. VEO does not render a checkout widget, enter
+// a card, or charge anything.
 
 type PaccObj = Record<string, unknown>;
 
@@ -1507,10 +1482,13 @@ function paccBookingMessage(data: unknown): string {
 async function paccoFetchSessions(
   token: string,
   params: Record<string, string | number>,
+  opts?: { maxPages?: number; maxSessions?: number },
 ): Promise<PaccObj[]> {
   const all: PaccObj[] = [];
+  const maxPages = opts?.maxPages ?? 10;
+  const maxSessions = opts?.maxSessions ?? Number.POSITIVE_INFINITY;
   let page = 1;
-  while (page <= 10) {
+  while (page <= maxPages && all.length < maxSessions) {
     const qs = new URLSearchParams({
       ...Object.fromEntries(
         Object.entries(params).map(([k, v]) => [k, String(v)]),
@@ -1545,7 +1523,7 @@ async function paccoFetchSessions(
     if (sessions.length < 100) break;
     page++;
   }
-  return all;
+  return all.slice(0, maxSessions);
 }
 
 // ---------- Prometric (non-targeted) booking flow, from the live site ----------
@@ -2243,46 +2221,78 @@ function paccoAvailableSeats(s: PaccObj): number | null {
   );
 }
 
-// Upsert one test center by its PACC center id; returns local row id.
+// Upsert one learned test centre. Pacco matches by centre id first,
+// then by name; VEO also scopes the name match by city and never
+// invents a random centre id when Qiwa did not provide one.
 async function paccoUpsertTestCenter(
   db: Db,
   tc: PaccObj,
 ): Promise<number | null> {
   const centerId = paccIdStr(tc.test_center_id) ?? paccIdStr(tc.id);
   const name = paccStr(tc.name) ?? paccStr(tc.test_center_name);
-  if (!centerId || !name) return null;
-  const address = paccoTestCenterAddress(tc) ?? "";
-  const city =
-    paccStr(tc.city) ?? paccStr(tc.test_center_city) ?? "";
+  if (!name || !paccoValidCentreName(name)) return null;
+  const address = paccoTestCenterAddress(tc);
+  const city = paccStr(tc.city) ?? paccStr(tc.test_center_city);
   const latitude = paccNum(tc.latitude);
   const longitude = paccNum(tc.longitude);
-  const existing = await db
-    .select()
-    .from(schema.testCenters)
-    .where(eq(schema.testCenters.centerId, centerId))
-    .limit(1);
+
+  let existing: (typeof schema.testCenters.$inferSelect)[] = [];
+  if (centerId) {
+    existing = await db
+      .select()
+      .from(schema.testCenters)
+      .where(eq(schema.testCenters.centerId, centerId))
+      .limit(1);
+  }
+  if (!existing[0]) {
+    const byName = await db
+      .select()
+      .from(schema.testCenters)
+      .where(eq(schema.testCenters.name, name));
+    const match =
+      byName.find(
+        (row) =>
+          !city ||
+          !row.city ||
+          row.city.toLowerCase() === city.toLowerCase(),
+      ) ?? null;
+    if (match) existing = [match];
+  }
+
   if (existing[0]) {
+    const row = existing[0];
     await db
       .update(schema.testCenters)
-      .set({ name, address, city, latitude, longitude })
-      .where(eq(schema.testCenters.id, existing[0].id));
-    return existing[0].id;
+      .set({
+        centerId: centerId ?? row.centerId,
+        name,
+        address: address || row.address,
+        city: city || row.city,
+        latitude: latitude ?? row.latitude,
+        longitude: longitude ?? row.longitude,
+      })
+      .where(eq(schema.testCenters.id, row.id));
+    return row.id;
   }
-  await db
+
+  const inserted = await db
     .insert(schema.testCenters)
-    .values({ centerId, name, address, city, latitude, longitude });
-  const row = await db
-    .select()
-    .from(schema.testCenters)
-    .where(eq(schema.testCenters.centerId, centerId))
-    .limit(1);
-  return row[0]?.id ?? null;
+    .values({
+      centerId,
+      name,
+      address: address ?? "",
+      city: city ?? "",
+      latitude,
+      longitude,
+    })
+    .returning();
+  return inserted[0]?.id ?? null;
 }
 
-// Save one session + its center into the shared cache tables (Pacco's
-// saveTestCenterAndSessionToDatabase). `sessionId` is the bookable id
-// from the sessions list; `numericId` is the PACC numeric id when the
-// reservation response gives one (stored in the token column).
+// Save one live session into the shared Pacco-style database. The
+// numeric Qiwa session id belongs in `session`; the encrypted
+// placeholder/bookable token belongs in `token`. (The previous VEO
+// version stored those the other way round.)
 async function paccoSaveSession(
   db: Db,
   s: PaccObj,
@@ -2290,42 +2300,32 @@ async function paccoSaveSession(
   occupationPaccId: string | null,
   languageCode: string | null,
   numericId: string | null,
+  categoryId: number | null = null,
 ): Promise<void> {
-  const tc = paccoTestCenterOf(s);
-  let testCenterId: number | null = null;
-  let testCenterName: string | null = null;
-  if (tc) {
-    testCenterId = await paccoUpsertTestCenter(db, tc);
-    testCenterName = paccStr(tc.name) ?? paccStr(tc.test_center_name);
-  }
   const merged = paccoSessionTestCenter(s);
-  if (testCenterName === null) testCenterName = merged.name;
-  const city = merged.city;
-  const existing = await db
-    .select()
-    .from(schema.examSessions)
-    .where(eq(schema.examSessions.session, sessionId))
-    .limit(1);
-  const values = {
-    session: sessionId,
-    token: numericId,
-    testCenterId,
-    testCenterName: testCenterName ?? paccStr(s.test_center_name),
+  await paccoLearnCentreSession(db, {
+    numericSessionId:
+      numericId ?? (/^\d+$/.test(sessionId) ? sessionId : null),
+    placeholderToken: /^\d+$/.test(sessionId) ? null : sessionId,
+    centre: merged.name
+      ? {
+          id: merged.id,
+          name: merged.name,
+          address: merged.address,
+          city: merged.city,
+          latitude: paccNum(paccoTestCenterOf(s)?.latitude),
+          longitude: paccNum(paccoTestCenterOf(s)?.longitude),
+        }
+      : null,
+    coords: paccoCoordsFromReservationShape(s),
+    categoryId,
     occupationId: occupationPaccId,
-    city,
+    city: merged.city,
     date: paccoSessionDate(s),
     time: paccoSessionTime(s),
-    language: languageCode,
-    availableSeats: paccoAvailableSeats(s),
-  };
-  if (existing[0]) {
-    await db
-      .update(schema.examSessions)
-      .set(values)
-      .where(eq(schema.examSessions.id, existing[0].id));
-  } else {
-    await db.insert(schema.examSessions).values(values);
-  }
+    seats: paccoAvailableSeats(s),
+    languageCode,
+  });
 }
 
 type ExamBookingRow = typeof schema.examBookings.$inferSelect;
@@ -2437,32 +2437,28 @@ function paccoReservationDetails(
   reservationStatus: string;
   sessionObj: PaccObj;
 } {
-  const examSession = paccObj(full.exam_session) ?? {};
-  const tc =
-    paccObj(full.test_center) ??
-    paccObj(examSession.test_center) ??
-    paccObj(paccObj(full.reservation)?.test_center) ??
-    {};
-  const testCenterId =
-    paccIdStr(tc.test_center_id) ?? paccIdStr(tc.id) ?? null;
-  const testCenterName =
-    paccStr(tc.name) ?? paccStr(tc.test_center_name) ?? null;
-  const testCenterAddress = paccoTestCenterAddress(tc) ?? "";
-  const testCenterCity =
-    paccStr(tc.city) ?? paccStr(tc.test_center_city) ?? fallbackCity;
+  const root = paccoReservationRoot(full);
+  const examSession = paccoExamSessionFromReservationShape(full);
+  const centre = paccoCentreFromReservationShape(full);
   const startAt = paccoSessionStartAt(examSession);
   return {
-    testCenterId,
-    testCenterName,
-    testCenterAddress,
-    testCenterCity,
+    testCenterId: centre?.id ?? null,
+    testCenterName: centre?.name ?? null,
+    testCenterAddress: centre?.address ?? "",
+    testCenterCity: centre?.city ?? fallbackCity,
     startAt,
     time: paccoSessionTime(examSession),
     availableSeats: paccoAvailableSeats(examSession) ?? 0,
-    verificationCode: paccStr(examSession.verification_code),
-    paid: full.paid === true,
+    verificationCode:
+      paccStr(examSession.verification_code) ??
+      paccStr(root.verification_code),
+    paid: root.paid === true || full.paid === true,
     reservationStatus:
-      paccStr(full.reservation_status) ?? "reserved",
+      paccStr(root.reservation_status) ??
+      paccStr(root.status) ??
+      paccStr(full.reservation_status) ??
+      paccStr(full.status) ??
+      "reserved",
     sessionObj: examSession,
   };
 }
@@ -3086,62 +3082,69 @@ function paccoReservationDetails(
     return errors;
   }
 
-// ---------- probe-reservation session resolution (Pacco) ----------
+// ---------- centre/session resolution core (rebuilt from Pacco) ----------
 //
-// For a load-balancer country (Bangladesh) the dated exam_sessions
-// list is ID-only placeholders: no centre, time or seats. The proven
-// pre-booking source (Pacco code + the real reservation 6558301) is
-// a brief REAL reservation per placeholder. The first VEO version
-// copied Pacco's resolveAndSaveTestCenter, which turned out to be
-// DEAD code (zero callers): its bare DELETE release answered 404
-// live (probe reservation 6577569, 2026-12-13) and the create
-// response carried NO test_center — only the embedded exam_session
-// with time/seats — so 0 sessions resolved and the partial
-// time/seats were thrown away by the name+time gate.
+// This replaces the accumulated VEO resolution patches. The live,
+// actually-called Pacco mechanism in the uploaded zip is:
 //
-// The corrected mechanism, from Pacco's live code paths:
-//   1. POST /individual_labor_space/exam_reservations?locale=en with
-//      Bearer + x-tenant-name, body {exam_session_id, language_code,
-//      methodology: "in_person", credential_id, occupation_id}.
-//   2. Centre from the reservations LIST (GET exam_reservations
-//      ?per_page=100, match the probe reservation id, read the list
-//      item's test_center — Pacco getTestCenterBySession), then one
-//      bounded detail GET if the list item lacks it, then
-//      exam_session.location_link coordinates matched only against
-//      centres VEO itself has resolved before (the public centre
-//      list carries no lat/lng). Time/seats come from whichever
-//      response actually carried them and are kept even when the
-//      centre stays unresolved.
-//   3. Release via POST /exam_reservations/{id}/cancel
-//      {cancellation_reason} — Pacco's "Official Cancel endpoint"
-//      (ExamBookingController.php:5525-5533). DELETE is only a
-//      fallback when cancel answers 403/404/422 (Pacco :5540-5549),
-//      and unlike Pacco VEO never treats a DELETE 404 as "gone": a
-//      probe counts as released only on cancel 2xx or when a
-//      follow-up reservations-list check shows it gone/cancelled.
+//   1. getSessionsList: dated exam_sessions
+//      (category_id, city, per_page=100, country_id=78,
+//      methodology=in_person, locale=en, exam_date, page; max 200),
+//      undated category+city fallback filtered by date when the dated
+//      call is empty, then verified DB sessions when Qiwa is empty.
+//      Each live session is enriched only by getTestCenterFromDatabase:
+//      exact exam_sessions.session/token, exact exam_bookings session,
+//      coordinates, then a strictly single-centre city.
+//   2. SessionScannerController::scanByCity: undated category+city
+//      exam_sessions (per_page=100, page, locale=en, max 10 pages),
+//      learning named sessions into exam_sessions/test_centers.
+//   3. revealDateCenters/bookSingleSession: reserve the exact dated
+//      session, read create-response centre/time/seats, override from
+//      DB by numeric session id, then exact-token DB / coordinates /
+//      single-centre city, then fetchTestCenterViaPayment
+//      (POST /payments, GET /payments/{id}) when the centre is still
+//      unknown. Learned centre/session rows are saved for every user.
+//   4. bookVerifiedSession: a verified numeric DB session is booked by
+//      GET exam_sessions/{numericId} for a fresh encrypted token, then
+//      the same reservation POST.
 //
-// Safety rules VEO keeps over Pacco: probes are sequential, never
-// parallel; create/cancel/delete are never retried after a lost
-// connection (a retry could create a second reservation); a release
-// failure is surfaced with the reservation id + Qiwa's status and
-// message, never swallowed; and it engages a persistent
-// per-credential probe block (probe_reservation_blocks, migration
-// 0012) that refuses further probes until the operator cleans up or
-// a list check auto-clears it. Only the operator's own saved Qiwa
-// credential is used — no master token, no payment call.
+// Deliberately NOT used: resolveAndSaveTestCenter and buildTestCenterMap
+// (zero callers), getTestCenterBySession's reservations-list centre
+// lookup (route exists, no UI caller; bookSingleSession explicitly
+// skips the list), reservation detail GET as a centre source
+// (bookSingleSession explicitly skips it as 404 while unpaid), the
+// public availability checker's parallel master-credential probes that
+// never cancel, invented seats/centre ids, and hard-coded session fixes.
+//
+// VEO safety is part of the design, not bolted on: only the operator's
+// own credential, sequential probes capped at five, pre-probe unpaid
+// guard, cancel-first release, persistent probe block + cleanup, honest
+// Not-resolved rows, upstream status/message, and sanitized UI
+// diagnostics. POST /payments creates a Qiwa payment/checkout object so
+// its detail can be read; it does not enter a card or charge anything.
+
 const PROBE_RESERVATION_MAX_PER_RUN = 5;
 const PROBE_CANCEL_REASON = "Probe reservation released by VEO";
 
+type PaccoCentreInfo = {
+  id: string | null;
+  name: string;
+  address: string | null;
+  city: string | null;
+  latitude: number | null;
+  longitude: number | null;
+};
+
 type ProbeReservationResult = {
   resolved: boolean;
-  // Partial data actually read (time/seats) is returned even when
-  // the centre stayed unresolved — never discarded.
   session: PaccoSessionOut | null;
-  centreSource: "create" | "list" | "detail" | "coordinates" | null;
+  centreSource:
+    | "probe_create"
+    | "probe_database"
+    | "probe_coordinates"
+    | "probe_payment"
+    | null;
   reservationId: string | null;
-  // true = confirmed released (cancel 2xx or list check gone);
-  // false = release NOT confirmed (block engages);
-  // null = no reservation was created, nothing to release.
   released: boolean | null;
   releaseVia: "cancel" | "list_gone" | null;
   warning: string | null;
@@ -3150,6 +3153,7 @@ type ProbeReservationResult = {
   limitReached: boolean;
   authExpired: boolean;
   unknownCreation: boolean;
+  diagnostic: string;
 };
 
 function paccProbeLimitReached(status: number, message: string): boolean {
@@ -3161,10 +3165,21 @@ function paccProbeLimitReached(status: number, message: string): boolean {
   );
 }
 
-// Sanitized response KEY STRUCTURE for probe diagnostics: key names
-// and value TYPES only, never values — so the real nesting of Qiwa's
-// probe responses is learnable from server logs without storing any
-// candidate data.
+function paccYesNo(v: boolean): string {
+  return v ? "yes" : "no";
+}
+
+function paccShapeKeyNames(data: unknown): string {
+  if (Array.isArray(data)) return `array(${data.length})`;
+  const o = paccObj(data);
+  if (!o) return typeof data;
+  const keys = Object.keys(o)
+    .filter((k) => /^[A-Za-z0-9_]{1,60}$/.test(k))
+    .slice(0, 30);
+  return `[${keys.join(",")}]`;
+}
+
+// Sanitized key-structure logging only: key names/types, never values.
 function paccKeyStructure(data: unknown, depth = 0): string {
   if (data === null) return "null";
   if (Array.isArray(data)) {
@@ -3186,39 +3201,623 @@ function probeLog(what: string, data: unknown): void {
   console.log(`[probe] ${what} keys: ${paccKeyStructure(data)}`);
 }
 
-// One page of this account's Qiwa reservations (read-only GET).
-// Returns the raw items; callers decide what counts as usable.
+function paccoValidCentreName(name: string | null | undefined): boolean {
+  if (!name) return false;
+  return ![
+    "no name found",
+    "unknown",
+    "pending auto-reserve",
+    "n/a",
+    "test center unknown",
+    "",
+  ].includes(name.trim().toLowerCase());
+}
+
+// Exact reservation shapes Pacco's live booking/payment code reads.
+// No arbitrary wrapper walk: a candidate/profile id must never be
+// mistaken for a reservation/session id.
+function paccoReservationRoot(data: unknown): PaccObj {
+  const root = paccObj(data) ?? {};
+  return paccObj(root.reservation) ?? paccObj(root.data) ?? root;
+}
+
+function paccoReservationIdFromShape(data: unknown): string | null {
+  const root = paccObj(data) ?? {};
+  const nested = paccObj(root.data);
+  return (
+    paccIdStr(root.id) ??
+    paccIdStr(root.reservation_id) ??
+    paccIdStr(root.exam_reservation_id) ??
+    paccIdStr(nested?.id) ??
+    paccIdStr(nested?.reservation_id)
+  );
+}
+
+function paccoExamSessionFromReservationShape(data: unknown): PaccObj {
+  const root = paccObj(data) ?? {};
+  return (
+    paccObj(root.exam_session) ??
+    paccObj(paccObj(root.reservation)?.exam_session) ??
+    paccObj(paccObj(root.data)?.exam_session) ??
+    {}
+  );
+}
+
+function paccoCentreFromReservationShape(
+  data: unknown,
+): PaccoCentreInfo | null {
+  const root = paccObj(data) ?? {};
+  const reservation = paccObj(root.reservation) ?? {};
+  const nested = paccObj(root.data) ?? {};
+  const session = paccoExamSessionFromReservationShape(data);
+  const tc =
+    paccObj(session.test_center) ??
+    paccObj(root.test_center) ??
+    paccObj(reservation.test_center) ??
+    paccObj(nested.test_center) ??
+    null;
+  const name =
+    (tc ? (paccStr(tc.name) ?? paccStr(tc.test_center_name)) : null) ??
+    paccStr(session.test_center_name) ??
+    paccStr(root.test_center_name) ??
+    paccStr(reservation.test_center_name);
+  if (!paccoValidCentreName(name)) return null;
+  return {
+    id: tc
+      ? (paccIdStr(tc.test_center_id) ?? paccIdStr(tc.id))
+      : (paccIdStr(session.test_center_id) ??
+        paccIdStr(root.test_center_id)),
+    name: name!.trim(),
+    address: tc
+      ? paccoTestCenterAddress(tc)
+      : (paccStr(session.test_center_address) ??
+        paccStr(root.test_center_address)),
+    city: tc
+      ? (paccStr(tc.city) ?? paccStr(tc.test_center_city))
+      : (paccStr(session.test_center_city) ??
+        paccStr(root.test_center_city)),
+    latitude: tc ? paccNum(tc.latitude) : null,
+    longitude: tc ? paccNum(tc.longitude) : null,
+  };
+}
+
+// Pacco resolveTestCenterFromResponse: location_link q=lat,lng first,
+// then test_center latitude/longitude. No other URL guessing.
+function paccoCoordsFromReservationShape(
+  data: unknown,
+): { lat: number; lng: number } | null {
+  const root = paccObj(data) ?? {};
+  const session = paccoExamSessionFromReservationShape(data);
+  const link =
+    paccStr(session.location_link) ??
+    paccStr(root.location_link) ??
+    paccStr(paccObj(root.reservation)?.location_link);
+  if (link) {
+    const m = link.match(/q=([\d.\-]+),([\d.\-]+)/);
+    if (m) return { lat: Number(m[1]), lng: Number(m[2]) };
+  }
+  const centre = paccoCentreFromReservationShape(data);
+  if (centre?.latitude !== null && centre?.latitude !== undefined &&
+      centre.longitude !== null && centre.longitude !== undefined) {
+    return { lat: centre.latitude, lng: centre.longitude };
+  }
+  const tc =
+    paccObj(session.test_center) ?? paccObj(root.test_center) ?? null;
+  const lat = tc ? paccNum(tc.latitude) : null;
+  const lng = tc ? paccNum(tc.longitude) : null;
+  return lat !== null && lng !== null ? { lat, lng } : null;
+}
+
+function paccoProbeFieldPresence(data: unknown): {
+  centre: boolean;
+  time: boolean;
+  seats: boolean;
+} {
+  const session = paccoExamSessionFromReservationShape(data);
+  const parsed = paccoSessionToOut({ ...session, id: "diagnostic" });
+  return {
+    centre: paccoCentreFromReservationShape(data) !== null,
+    time: Boolean(parsed?.time || parsed?.startAt),
+    seats:
+      parsed?.availableSeats !== null &&
+      parsed?.availableSeats !== undefined,
+  };
+}
+
+type PaccoDbCentreMatch = {
+  centre: PaccoCentreInfo | null;
+  time: string | null;
+  seats: number | null;
+  numericSessionId: string | null;
+  placeholderToken: string | null;
+  source:
+    | "database"
+    | "database_booking"
+    | "database_coordinates"
+    | "single_city_center";
+};
+
+async function paccoCentreInfoFromDbRow(
+  db: Db,
+  name: string,
+  fallback: {
+    id?: string | null;
+    address?: string | null;
+    city?: string | null;
+    latitude?: number | null;
+    longitude?: number | null;
+  },
+): Promise<PaccoCentreInfo> {
+  const rows = await db
+    .select()
+    .from(schema.testCenters)
+    .where(eq(schema.testCenters.name, name));
+  const row =
+    rows.find(
+      (r) =>
+        !fallback.city ||
+        !r.city ||
+        r.city.toLowerCase() === fallback.city.toLowerCase(),
+    ) ?? rows[0];
+  return {
+    id: row?.centerId ?? fallback.id ?? null,
+    name,
+    address: row?.address || fallback.address || null,
+    city: row?.city || fallback.city || null,
+    latitude: row?.latitude ?? fallback.latitude ?? null,
+    longitude: row?.longitude ?? fallback.longitude ?? null,
+  };
+}
+
+// Pacco getTestCenterFromDatabase, in its exact order. A partial exact
+// session row (time/seats learned, centre still unknown) is retained
+// while the later coordinate/single-city passes run.
+async function paccoCentreFromDatabase(
+  db: Db,
+  args: {
+    sessionId: string;
+    coords?: { lat: number; lng: number } | null;
+    city?: string | null;
+    // Pacco assumes its accumulated DB is complete enough for the
+    // single-centre-city pass. A fresh VEO DB is not: after learning
+    // one Dhaka centre it would falsely call Dhaka single-centre.
+    // VEO therefore allows this pass only after a complete scanner
+    // backfill proves one distinct named centre for the city.
+    allowSingleCity?: boolean;
+  },
+): Promise<PaccoDbCentreMatch | null> {
+  let partial: PaccoDbCentreMatch | null = null;
+
+  const sessionRows = await db
+    .select()
+    .from(schema.examSessions)
+    .where(
+      or(
+        eq(schema.examSessions.session, args.sessionId),
+        eq(schema.examSessions.token, args.sessionId),
+      ),
+    );
+  for (const row of sessionRows) {
+    const numericSessionId = /^\d+$/.test(row.session)
+      ? row.session
+      : null;
+    const placeholderToken =
+      row.token && !/^\d+$/.test(row.token)
+        ? row.token
+        : !/^\d+$/.test(row.session)
+          ? row.session
+          : null;
+    if (paccoValidCentreName(row.testCenterName)) {
+      return {
+        centre: await paccoCentreInfoFromDbRow(db, row.testCenterName!, {
+          city: row.city ?? args.city ?? null,
+        }),
+        time: row.time,
+        seats:
+          row.availableSeats !== null && row.availableSeats > 0
+            ? row.availableSeats
+            : null,
+        numericSessionId,
+        placeholderToken,
+        source: "database",
+      };
+    }
+    if (!partial && (row.time || row.availableSeats !== null)) {
+      partial = {
+        centre: null,
+        time: row.time,
+        seats:
+          row.availableSeats !== null && row.availableSeats > 0
+            ? row.availableSeats
+            : null,
+        numericSessionId,
+        placeholderToken,
+        source: "database",
+      };
+    }
+  }
+
+  const bookings = await db
+    .select()
+    .from(schema.examBookings)
+    .where(eq(schema.examBookings.examSession, args.sessionId))
+    .orderBy(desc(schema.examBookings.id));
+  const booking = bookings.find((b) =>
+    paccoValidCentreName(b.testCenterName),
+  );
+  if (booking?.testCenterName) {
+    return {
+      centre: await paccoCentreInfoFromDbRow(db, booking.testCenterName, {
+        id: booking.testCenterId,
+        address: booking.testCenterAddress,
+        city: booking.testCenterCity ?? args.city ?? null,
+      }),
+      time:
+        partial?.time ??
+        (booking.examTime
+          ? paccoSessionTime({ start_at: booking.examTime })
+          : null),
+      seats:
+        partial?.seats ??
+        ((booking.availableSeats ?? 0) > 0
+          ? booking.availableSeats
+          : null),
+      numericSessionId: partial?.numericSessionId ?? null,
+      placeholderToken: partial?.placeholderToken ?? null,
+      source: "database_booking",
+    };
+  }
+
+  if (args.coords) {
+    const centres = await db.select().from(schema.testCenters);
+    const withCoords = centres.filter(
+      (c) =>
+        c.latitude !== null &&
+        c.longitude !== null &&
+        paccoValidCentreName(c.name),
+    );
+    // Pacco booking helper: exact 0.0002 box first, then nearest
+    // within 0.005 degrees.
+    let match =
+      withCoords.find(
+        (c) =>
+          Math.abs(c.latitude! - args.coords!.lat) <= 0.0002 &&
+          Math.abs(c.longitude! - args.coords!.lng) <= 0.0002,
+      ) ?? null;
+    if (!match) {
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (const c of withCoords) {
+        const d =
+          (c.latitude! - args.coords.lat) ** 2 +
+          (c.longitude! - args.coords.lng) ** 2;
+        if (d < bestDist) {
+          bestDist = d;
+          match = c;
+        }
+      }
+      if (bestDist > 0.005 ** 2) match = null;
+    }
+    if (match) {
+      return {
+        centre: {
+          id: match.centerId,
+          name: match.name,
+          address: match.address,
+          city: match.city,
+          latitude: match.latitude,
+          longitude: match.longitude,
+        },
+        time: partial?.time ?? null,
+        seats: partial?.seats ?? null,
+        numericSessionId: partial?.numericSessionId ?? null,
+        placeholderToken: partial?.placeholderToken ?? null,
+        source: "database_coordinates",
+      };
+    }
+  }
+
+  if (args.city && args.allowSingleCity) {
+    const centres = await db.select().from(schema.testCenters);
+    const cityCentres = centres.filter(
+      (c) =>
+        (c.city ?? "").trim().toLowerCase() ===
+          args.city!.trim().toLowerCase() &&
+        paccoValidCentreName(c.name),
+    );
+    const distinctNames = [
+      ...new Set(cityCentres.map((c) => c.name.trim().toLowerCase())),
+    ];
+    if (distinctNames.length === 1 && cityCentres[0]) {
+      const c = cityCentres[0];
+      return {
+        centre: {
+          id: c.centerId,
+          name: c.name,
+          address: c.address,
+          city: c.city,
+          latitude: c.latitude,
+          longitude: c.longitude,
+        },
+        time: partial?.time ?? null,
+        seats: partial?.seats ?? null,
+        numericSessionId: partial?.numericSessionId ?? null,
+        placeholderToken: partial?.placeholderToken ?? null,
+        source: "single_city_center",
+      };
+    }
+  }
+
+  return partial;
+}
+
+// Pacco saveTestCenterAndSessionToDatabase, without its random centre
+// id / invented date / hard-coded session fix. Every verified centre
+// and numeric<->placeholder mapping is shared by all VEO operators.
+async function paccoLearnCentreSession(
+  db: Db,
+  args: {
+    numericSessionId: string | null;
+    placeholderToken: string | null;
+    centre: PaccoCentreInfo | null;
+    coords?: { lat: number; lng: number } | null;
+    categoryId?: number | null;
+    occupationId?: string | null;
+    city?: string | null;
+    date?: string | null;
+    time?: string | null;
+    seats?: number | null;
+    languageCode?: string | null;
+  },
+): Promise<void> {
+  const sessionKey = args.numericSessionId ?? args.placeholderToken;
+  if (!sessionKey) return;
+  let testCenterId: number | null = null;
+  if (args.centre && paccoValidCentreName(args.centre.name)) {
+    testCenterId = await paccoUpsertTestCenter(db, {
+      id: args.centre.id,
+      name: args.centre.name,
+      address: args.centre.address,
+      city: args.centre.city ?? args.city,
+      latitude: args.centre.latitude ?? args.coords?.lat,
+      longitude: args.centre.longitude ?? args.coords?.lng,
+    });
+  }
+
+  const candidates = await db
+    .select()
+    .from(schema.examSessions)
+    .where(
+      or(
+        eq(schema.examSessions.session, sessionKey),
+        args.placeholderToken
+          ? eq(schema.examSessions.token, args.placeholderToken)
+          : eq(schema.examSessions.session, sessionKey),
+        args.placeholderToken
+          ? eq(schema.examSessions.session, args.placeholderToken)
+          : eq(schema.examSessions.session, sessionKey),
+      ),
+    );
+  const existing = candidates[0] ?? null;
+  const values = {
+    session: sessionKey,
+    token:
+      args.numericSessionId && args.placeholderToken
+        ? args.placeholderToken
+        : (existing?.token ?? null),
+    testCenterId: testCenterId ?? existing?.testCenterId ?? null,
+    testCenterName:
+      args.centre && paccoValidCentreName(args.centre.name)
+        ? args.centre.name
+        : (existing?.testCenterName ?? null),
+    occupationId: args.occupationId ?? existing?.occupationId ?? null,
+    categoryId: args.categoryId ?? existing?.categoryId ?? null,
+    city: args.centre?.city ?? args.city ?? existing?.city ?? null,
+    date: args.date ?? existing?.date ?? null,
+    time: args.time ?? existing?.time ?? null,
+    language: args.languageCode ?? existing?.language ?? null,
+    availableSeats: args.seats ?? existing?.availableSeats ?? null,
+  };
+  if (existing) {
+    await db
+      .update(schema.examSessions)
+      .set(values)
+      .where(eq(schema.examSessions.id, existing.id));
+  } else {
+    await db.insert(schema.examSessions).values(values);
+  }
+}
+
+// SessionScannerController::scanByCity, bounded exactly as Pacco:
+// undated category+city, per_page=100, page, locale=en, max 10 pages.
+// Only named sessions are learned; unnamed placeholders prove nothing.
+async function paccoScanCitySessions(
+  db: Db,
+  token: string,
+  args: CenterFinderArgs,
+): Promise<{
+  status: number;
+  pages: number;
+  found: number;
+  named: number;
+  learned: number;
+  complete: boolean;
+  distinctCentreNames: string[];
+}> {
+  let status = 0;
+  let pages = 0;
+  let found = 0;
+  let named = 0;
+  let learned = 0;
+  let complete = false;
+  const distinctCentreNames = new Set<string>();
+  for (let page = 1; page <= 10; page++) {
+    const qs = new URLSearchParams({
+      category_id: String(args.categoryId),
+      city: args.city,
+      per_page: "100",
+      page: String(page),
+      locale: "en",
+    });
+    const r = await paccoCallApi(
+      "GET",
+      `/individual_labor_space/exam_sessions?${qs.toString()}`,
+      null,
+      token,
+      { retries: 0, timeoutMs: 20_000 },
+    );
+    status = r.status;
+    if (r.status < 200 || r.status >= 300) break;
+    pages++;
+    const sessions = paccArr(paccObj(r.data)?.exam_sessions)
+      .map((s) => paccObj(s))
+      .filter((s): s is PaccObj => s !== null);
+    found += sessions.length;
+    for (const s of sessions) {
+      const sessionId = paccIdStr(s.id);
+      const centre = paccoCentreFromReservationShape(s);
+      if (!sessionId || !centre) continue;
+      named++;
+      distinctCentreNames.add(centre.name.trim().toLowerCase());
+      const tokenValue = paccStr(s.token);
+      await paccoLearnCentreSession(db, {
+        numericSessionId: /^\d+$/.test(sessionId) ? sessionId : null,
+        placeholderToken: /^\d+$/.test(sessionId)
+          ? tokenValue
+          : sessionId,
+        centre,
+        coords: paccoCoordsFromReservationShape(s),
+        categoryId: args.categoryId,
+        occupationId: args.occupationId,
+        city: centre.city ?? args.city,
+        date: paccoSessionDate(s),
+        time: paccoSessionTime(s),
+        seats: paccoAvailableSeats(s),
+        languageCode: args.languageCode ?? null,
+      });
+      learned++;
+    }
+    if (sessions.length < 100) {
+      complete = true;
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  return {
+    status,
+    pages,
+    found,
+    named,
+    learned,
+    complete,
+    distinctCentreNames: [...distinctCentreNames],
+  };
+}
+
+// Pacco getVerifiedCenters/getSessionsList DB fallback: future/date
+// verified numeric sessions for category or occupation + city. Seats
+// are never invented (Pacco's DB fallback hard-codes 10; VEO does not).
+async function paccoVerifiedDbSessions(
+  db: Db,
+  args: CenterFinderArgs,
+): Promise<CenterFinderRow[]> {
+  const rows = await db
+    .select()
+    .from(schema.examSessions)
+    .where(eq(schema.examSessions.date, args.date));
+  const out: CenterFinderRow[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (!/^\d+$/.test(row.session)) continue;
+    if (!paccoValidCentreName(row.testCenterName)) continue;
+    if (
+      row.categoryId !== args.categoryId &&
+      row.occupationId !== args.occupationId
+    ) {
+      continue;
+    }
+    if (
+      row.city &&
+      row.city.trim().toLowerCase() !== args.city.trim().toLowerCase()
+    ) {
+      continue;
+    }
+    if (seen.has(row.session)) continue;
+    seen.add(row.session);
+    const centre = await paccoCentreInfoFromDbRow(
+      db,
+      row.testCenterName!,
+      { city: row.city ?? args.city },
+    );
+    out.push({
+      sessionId: row.token ?? row.session,
+      resolved: Boolean(row.time),
+      source: "verified_database",
+      centerId: centre.id,
+      centerName: centre.name,
+      centerAddress: centre.address,
+      centerCity: centre.city ?? args.city,
+      examTime: row.time,
+      startAt: null,
+      availableSeats:
+        row.availableSeats !== null && row.availableSeats > 0
+          ? row.availableSeats
+          : null,
+      reservationId: null,
+    });
+    if (out.length >= 60) break;
+  }
+  return out;
+}
+
+type PaccoReservationsList = {
+  status: number;
+  items: PaccObj[];
+  pagesFetched: number;
+  complete: boolean;
+};
+
+// Safety-only reservations list. It is never a centre source in the
+// rebuilt flow. Pacco sends per_page=100&locale=en; VEO adds page=
+// solely so absence can be proven before a block auto-clears.
 async function paccoFetchReservationsList(
   token: string,
-): Promise<{ status: number; items: PaccObj[] }> {
-  const r = await paccoCallApi(
-    "GET",
-    "/individual_labor_space/exam_reservations?per_page=100",
-    null,
-    token,
-    { retries: 0, timeoutMs: 15_000 },
-  );
-  if (r.status < 200 || r.status >= 300) return { status: r.status, items: [] };
-  const data = paccObj(r.data) ?? {};
+): Promise<PaccoReservationsList> {
   const items: PaccObj[] = [];
-  for (const item of paccArr(data.exam_reservations ?? data.data)) {
-    const o = paccObj(item);
-    if (o) items.push(o);
+  let status = 0;
+  let pagesFetched = 0;
+  for (let page = 1; page <= 5; page++) {
+    const r = await paccoCallApi(
+      "GET",
+      `/individual_labor_space/exam_reservations?per_page=100&page=${page}`,
+      null,
+      token,
+      { retries: 0, timeoutMs: 15_000 },
+    );
+    status = r.status;
+    if (r.status < 200 || r.status >= 300) {
+      return { status, items, pagesFetched, complete: false };
+    }
+    pagesFetched++;
+    const pageItems = paccArr(paccObj(r.data)?.exam_reservations)
+      .map((item) => paccObj(item))
+      .filter((item): item is PaccObj => item !== null);
+    items.push(...pageItems);
+    if (pageItems.length < 100) {
+      return { status, items, pagesFetched, complete: true };
+    }
   }
-  return { status: r.status, items };
+  return { status, items, pagesFetched, complete: false };
 }
 
 function paccoReservationItemId(item: PaccObj): string | null {
-  return (
-    paccIdStr(item.id) ??
-    paccIdStr(item.reservation_id) ??
-    paccIdStr(paccObj(item.reservation)?.id) ??
-    null
-  );
+  return paccoReservationIdFromShape(item);
 }
 
 function paccoReservationItemGone(item: PaccObj): boolean {
+  const root = paccoReservationRoot(item);
   const status = (
+    paccStr(root.reservation_status) ??
+    paccStr(root.status) ??
     paccStr(item.reservation_status) ??
     paccStr(item.status) ??
     ""
@@ -3230,30 +3829,75 @@ function paccoReservationItemGone(item: PaccObj): boolean {
   );
 }
 
-// Is this reservation confirmed gone from the account? Only a
-// successful list read that either lacks the id or shows it
-// cancelled/withdrawn/expired proves it. A failed list read proves
-// nothing (returns false), so a block is never auto-cleared on a
-// guess.
+async function paccoReservationGoneCheck(
+  token: string,
+  reservationId: string,
+): Promise<{ gone: boolean; list: PaccoReservationsList }> {
+  const list = await paccoFetchReservationsList(token);
+  if (list.status < 200 || list.status >= 300) return { gone: false, list };
+  const item = list.items.find(
+    (i) => paccoReservationItemId(i) === reservationId,
+  );
+  if (!item) return { gone: list.complete, list };
+  return { gone: paccoReservationItemGone(item), list };
+}
+
 async function paccoReservationConfirmedGone(
   token: string,
   reservationId: string,
 ): Promise<boolean> {
-  const list = await paccoFetchReservationsList(token);
-  if (list.status < 200 || list.status >= 300) return false;
-  const item = list.items.find(
-    (i) => paccoReservationItemId(i) === reservationId,
-  );
-  if (!item) return true;
-  return paccoReservationItemGone(item);
+  return (await paccoReservationGoneCheck(token, reservationId)).gone;
 }
 
-// Release one probe reservation, Pacco's live way: POST /cancel
-// first; DELETE only as fallback when cancel answers 403/404/422.
-// Released counts ONLY on cancel 2xx or a follow-up list check
-// showing it gone/cancelled — a DELETE 2xx alone is not proof, and
-// a DELETE 404 is never treated as "gone" (that is what left
-// 6577569 behind). Nothing is retried after a lost connection.
+// Pre-probe guard: never pile a probe onto an existing unpaid live
+// reservation for the same category + date. Exact list-item fields
+// only; numeric reservation ids are coerced like PHP.
+function paccoExistingUnpaidReservation(
+  items: PaccObj[],
+  args: CenterFinderArgs,
+): string | null {
+  for (const item of items) {
+    if (paccoReservationItemGone(item)) continue;
+    const root = paccoReservationRoot(item);
+    if (root.paid === true || item.paid === true) continue;
+    const status = (
+      paccStr(root.reservation_status) ??
+      paccStr(root.status) ??
+      ""
+    ).toLowerCase();
+    if (status.includes("complet")) continue;
+    const session = paccoExamSessionFromReservationShape(item);
+    const date =
+      paccStr(session.start_date_in_tc_time_zone)?.slice(0, 10) ??
+      paccStr(session.start_date_in_browser_time_zone)?.slice(0, 10) ??
+      paccStr(session.start_at)?.slice(0, 10) ??
+      paccStr(session.test_date)?.slice(0, 10) ??
+      null;
+    if (date !== args.date) continue;
+    const categoryIds: number[] = [];
+    for (const c of paccArr(session.categories)) {
+      const id = paccNum(paccObj(c)?.id);
+      if (id !== null) categoryIds.push(id);
+    }
+    const categoryId =
+      paccNum(paccObj(session.category)?.id) ??
+      paccNum(session.category_id);
+    if (categoryId !== null) categoryIds.push(categoryId);
+    if (
+      categoryIds.length > 0 &&
+      !categoryIds.includes(args.categoryId)
+    ) {
+      continue;
+    }
+    const id = paccoReservationItemId(item);
+    if (id) return id;
+  }
+  return null;
+}
+
+// Release via Pacco's official POST /cancel first; DELETE only on
+// 403/404/422. Released means cancel 2xx or a complete list check
+// showing gone/cancelled. DELETE 404 is never assumed gone.
 async function paccoReleaseProbeReservation(
   token: string,
   reservationId: string,
@@ -3262,6 +3906,10 @@ async function paccoReleaseProbeReservation(
   released: boolean;
   via: "cancel" | "list_gone" | null;
   warning: string | null;
+  cancelStatus: number;
+  deleteStatus: number | null;
+  listStatus: number | null;
+  listComplete: boolean | null;
 }> {
   const cancel = await paccoCallApi(
     "POST",
@@ -3274,12 +3922,21 @@ async function paccoReleaseProbeReservation(
     `[probe] cancel reservation ${reservationId} -> HTTP ${cancel.status}`,
   );
   if (cancel.status >= 200 && cancel.status < 300) {
-    return { released: true, via: "cancel", warning: null };
+    return {
+      released: true,
+      via: "cancel",
+      warning: null,
+      cancelStatus: cancel.status,
+      deleteStatus: null,
+      listStatus: null,
+      listComplete: null,
+    };
   }
-  const attempts: string[] = [
+  const attempts = [
     `cancel answered HTTP ${cancel.status}: ${paccBookingMessage(cancel.data)}`,
   ];
-  if (cancel.status === 403 || cancel.status === 404 || cancel.status === 422) {
+  let deleteStatus: number | null = null;
+  if ([403, 404, 422].includes(cancel.status)) {
     const del = await paccoCallApi(
       "DELETE",
       `/individual_labor_space/exam_reservations/${encodeURIComponent(reservationId)}`,
@@ -3287,6 +3944,7 @@ async function paccoReleaseProbeReservation(
       token,
       { retries: 0, timeoutMs: 10_000 },
     );
+    deleteStatus = del.status;
     console.log(
       `[probe] delete fallback reservation ${reservationId} -> HTTP ${del.status}`,
     );
@@ -3294,120 +3952,140 @@ async function paccoReleaseProbeReservation(
       `delete answered HTTP ${del.status}: ${paccBookingMessage(del.data)}`,
     );
   }
-  if (await paccoReservationConfirmedGone(token, reservationId)) {
-    return { released: true, via: "list_gone", warning: null };
+  const goneCheck = await paccoReservationGoneCheck(token, reservationId);
+  if (goneCheck.gone) {
+    return {
+      released: true,
+      via: "list_gone",
+      warning: null,
+      cancelStatus: cancel.status,
+      deleteStatus,
+      listStatus: goneCheck.list.status,
+      listComplete: goneCheck.list.complete,
+    };
   }
   return {
     released: false,
     via: null,
+    cancelStatus: cancel.status,
+    deleteStatus,
+    listStatus: goneCheck.list.status,
+    listComplete: goneCheck.list.complete,
     warning:
       opts?.probe === false
-        ? `Warning: VEO could not confirm releasing reservation ${reservationId} ` +
-          `(${attempts.join("; ")}). An unpaid reservation may remain on this Qiwa account — check it on Qiwa before booking again.`
-        : `Warning: VEO could not confirm releasing probe reservation ${reservationId} ` +
-          `(${attempts.join("; ")}). An unpaid reservation may remain on this Qiwa account. ` +
-          `Probing is blocked for this account until it is cleaned up — use "Cancel probe reservation" below, ` +
-          `or cancel it on Qiwa and confirm here.`,
+        ? `Warning: VEO could not confirm releasing reservation ${reservationId} (${attempts.join("; ")}). An unpaid reservation may remain on this Qiwa account — check it on Qiwa before booking again.`
+        : `Warning: VEO could not confirm releasing probe reservation ${reservationId} (${attempts.join("; ")}). An unpaid reservation may remain on this Qiwa account. Probing is blocked for this account until it is cleaned up — use "Cancel probe reservation" below, or cancel it on Qiwa and confirm here.`,
   };
 }
 
-// Coordinates from exam_session.location_link: an object with
-// latitude/longitude (or lat/lng), or a maps URL carrying them
-// (q=lat,lng / @lat,lng / !3dlat!4dlng / lat=&lng=).
-function paccoLocationLinkCoords(
-  sessionObj: PaccObj,
-): { lat: number; lng: number } | null {
-  const link = sessionObj.location_link;
-  const obj = paccObj(link);
-  if (obj) {
-    const lat = paccNum(obj.latitude) ?? paccNum(obj.lat);
-    const lng = paccNum(obj.longitude) ?? paccNum(obj.lng) ?? paccNum(obj.lon);
-    if (lat !== null && lng !== null) return { lat, lng };
-    const url = paccStr(obj.url) ?? paccStr(obj.link);
-    if (url) return paccoLocationLinkCoords({ location_link: url });
-    return null;
-  }
-  const s = paccStr(link);
-  if (!s) return null;
-  const patterns = [
-    /[?&]q=(-?\d+\.\d+),(-?\d+\.\d+)/,
-    /@(-?\d+\.\d+),(-?\d+\.\d+)/,
-    /!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/,
-    /[?&]lat=(-?\d+\.\d+)&(?:lng|lon|long)=(-?\d+\.\d+)/,
-    /^(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)$/,
-  ];
-  for (const re of patterns) {
-    const m = s.match(re);
-    if (m) return { lat: Number(m[1]), lng: Number(m[2]) };
-  }
-  return null;
-}
-
-// Match coordinates against centres VEO itself has resolved before
-// (test_centers rows carrying lat/lng — the public centre list has
-// none, so these came from reservation responses VEO actually
-// read). Nearest within ~550 m; anything farther is not a match.
-async function paccoMatchCentreByCoordinates(
-  db: Db,
-  coords: { lat: number; lng: number },
+// Pacco fetchTestCenterViaPayment: POST /payments creates the payment
+// object, GET /payments/{id} reveals reservation.exam_session.
+// test_center. No card is entered and nothing is charged here.
+async function paccoFetchCentreViaPayment(
+  token: string,
+  reservationId: string,
 ): Promise<{
-  id: string | null;
-  name: string;
-  address: string | null;
-  city: string | null;
-} | null> {
-  const rows = await db.select().from(schema.testCenters);
-  let best: (typeof rows)[number] | null = null;
-  let bestDist = Number.POSITIVE_INFINITY;
-  for (const r of rows) {
-    if (r.latitude === null || r.longitude === null) continue;
-    const dLat = r.latitude - coords.lat;
-    const dLng = r.longitude - coords.lng;
-    const dist = Math.sqrt(dLat * dLat + dLng * dLng);
-    if (dist < bestDist) {
-      bestDist = dist;
-      best = r;
-    }
+  centre: PaccoCentreInfo | null;
+  numericSessionId: string | null;
+  time: string | null;
+  startAt: string | null;
+  seats: number | null;
+  coords: { lat: number; lng: number } | null;
+  checkoutId: string | null;
+  diagnostic: string;
+}> {
+  const post = await paccoCallApi(
+    "POST",
+    "/individual_labor_space/payments",
+    {
+      payment: {
+        payment_method: "card",
+        payable_type: "Reservation",
+        payable_id: /^\d+$/.test(reservationId)
+          ? Number(reservationId)
+          : reservationId,
+      },
+    },
+    token,
+    { retries: 0, timeoutMs: 25_000 },
+  );
+  probeLog(`payment create HTTP ${post.status}`, post.data);
+  const paymentId = paccIdStr(paccObj(post.data)?.id);
+  if (post.status < 200 || post.status >= 300 || !paymentId) {
+    return {
+      centre: null,
+      numericSessionId: null,
+      time: null,
+      startAt: null,
+      seats: null,
+      coords: null,
+      checkoutId: null,
+      diagnostic:
+        `payment create HTTP ${post.status}, payment id parsed ${paccYesNo(Boolean(paymentId))}, ` +
+        `payment keys ${paccShapeKeyNames(post.data)}, payment detail not checked`,
+    };
   }
-  if (!best || bestDist > 0.005) return null;
+  const detail = await paccoCallApi(
+    "GET",
+    `/individual_labor_space/payments/${encodeURIComponent(paymentId)}`,
+    null,
+    token,
+    { retries: 0, timeoutMs: 25_000 },
+  );
+  probeLog(`payment detail HTTP ${detail.status}`, detail.data);
+  const presence =
+    detail.status >= 200 && detail.status < 300
+      ? paccoProbeFieldPresence(paccObj(detail.data)?.reservation)
+      : { centre: false, time: false, seats: false };
+  const reservation = paccObj(detail.data)?.reservation;
+  const session = paccoExamSessionFromReservationShape(reservation);
+  const parsed = paccoSessionToOut({ ...session, id: "diagnostic" });
+  const postObj = paccObj(post.data) ?? {};
+  const detailObj = paccObj(detail.data) ?? {};
+  const rawCheckout =
+    paccStr(paccObj(postObj.response)?.id) ??
+    paccStr(postObj.checkout_id) ??
+    paccStr(paccObj(postObj.prepared_checkout)?.id) ??
+    paccStr(paccObj(detailObj.response)?.id) ??
+    paccStr(detailObj.checkout_id);
+  const checkoutId =
+    rawCheckout &&
+    rawCheckout.trim().length >= 20 &&
+    !/^\d+$/.test(rawCheckout.trim()) &&
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      rawCheckout.trim(),
+    )
+      ? rawCheckout.trim()
+      : null;
   return {
-    id: best.centerId,
-    name: best.name,
-    address: best.address,
-    city: best.city,
+    centre:
+      detail.status >= 200 && detail.status < 300
+        ? paccoCentreFromReservationShape(reservation)
+        : null,
+    numericSessionId:
+      paccIdStr(session.id) ??
+      paccIdStr(paccObj(reservation)?.exam_session_id),
+    time: parsed?.time ?? null,
+    startAt: parsed?.startAt ?? null,
+    seats: parsed?.availableSeats ?? null,
+    coords: paccoCoordsFromReservationShape(reservation),
+    checkoutId,
+    diagnostic:
+      `payment create HTTP ${post.status}, payment id parsed yes, ` +
+      `payment detail HTTP ${detail.status}, detail keys ${paccShapeKeyNames(detail.data)}, ` +
+      `detail centre ${paccYesNo(presence.centre)}, detail time ${paccYesNo(presence.time)}, ` +
+      `detail seats ${paccYesNo(presence.seats)}`,
   };
 }
 
-// Centre fields from any reservation-shaped object (create response,
-// list item, detail): nested test_center first, then the embedded
-// exam_session's. Null when no centre name is actually present.
-function paccoCentreFromReservationShape(obj: PaccObj): {
-  id: string | null;
-  name: string;
-  address: string | null;
-  city: string | null;
-} | null {
-  const examSession = paccObj(obj.exam_session) ?? {};
-  const tc =
-    paccObj(obj.test_center) ??
-    paccObj(examSession.test_center) ??
-    paccObj(paccObj(obj.reservation)?.test_center) ??
-    null;
-  if (!tc) return null;
-  const name = paccStr(tc.name) ?? paccStr(tc.test_center_name);
-  if (!name) return null;
-  return {
-    id: paccIdStr(tc.test_center_id) ?? paccIdStr(tc.id),
-    name,
-    address: paccoTestCenterAddress(tc),
-    city: paccStr(tc.city) ?? paccStr(tc.test_center_city),
-  };
-}
-
+// One sequential probe, following revealDateCenters/bookSingleSession
+// order, then VEO's confirmed release. The placeholder remains the
+// bookable id; numeric session id is learned into the shared DB.
 async function paccoProbeReservationSession(args: {
   db: Db;
   token: string;
   credentialId: number;
+  categoryId: number;
   occupationId: string;
   languageCode?: string | null;
   placeholder: PaccoSessionOut;
@@ -3428,107 +4106,133 @@ async function paccoProbeReservationSession(args: {
     { retries: 0, timeoutMs: 20_000 },
   );
   probeLog(`create HTTP ${post.status}`, post.data);
-  const data = paccObj(post.data) ?? {};
-  const nested = paccObj(data.data) ?? {};
-  const reservation =
-    paccObj(data.reservation) ?? paccObj(nested.reservation) ?? {};
-  const reservationId =
-    paccIdStr(data.id) ??
-    paccIdStr(data.reservation_id) ??
-    paccIdStr(reservation.id) ??
-    paccIdStr(nested.id) ??
-    paccIdStr(nested.reservation_id) ??
-    null;
-  let examSession =
-    paccObj(data.exam_session) ??
-    paccObj(reservation.exam_session) ??
-    paccObj(nested.exam_session) ??
-    {};
-
-  // Centre: create response first (a failed response may still
-  // carry test_center), then the reservations list item, then one
-  // bounded detail GET, then location_link coordinates. The proven
-  // live shape (6558301, 6577569) has NO test_center in the create
-  // response, so the list is the expected source.
-  let centre = paccoCentreFromReservationShape(data);
+  const reservationId = paccoReservationIdFromShape(post.data);
+  const createPresence = paccoProbeFieldPresence(post.data);
+  const examSession = paccoExamSessionFromReservationShape(post.data);
+  const parsedCreate = paccoSessionToOut({
+    ...examSession,
+    id: args.placeholder.id,
+  });
+  let centre = paccoCentreFromReservationShape(post.data);
   let centreSource: ProbeReservationResult["centreSource"] = centre
-    ? "create"
+    ? "probe_create"
     : null;
-  let coords = paccoLocationLinkCoords(examSession);
-  if (reservationId && !centre) {
-    const list = await paccoFetchReservationsList(args.token);
-    const item = list.items.find(
-      (i) => paccoReservationItemId(i) === reservationId,
-    );
-    if (item) {
-      probeLog("list item", item);
-      centre = paccoCentreFromReservationShape(item);
-      if (centre) centreSource = "list";
-      const itemSession = paccObj(item.exam_session);
-      if (itemSession) {
-        // Fill time/seats the create response may have lacked.
-        examSession = { ...itemSession, ...examSession };
-        coords = coords ?? paccoLocationLinkCoords(itemSession);
-      }
+  let numericSessionId =
+    paccIdStr(examSession.id) ??
+    paccIdStr(paccObj(post.data)?.exam_session_id);
+  let time = parsedCreate?.time ?? null;
+  let startAt = parsedCreate?.startAt ?? null;
+  let seats = parsedCreate?.availableSeats ?? null;
+  let coords = paccoCoordsFromReservationShape(post.data);
+
+  // Priority 1: DB by numeric session id overrides create centre.
+  let dbDiagnostic = "database numeric lookup not checked (no numeric session parsed)";
+  if (numericSessionId) {
+    const dbMatch = await paccoCentreFromDatabase(args.db, {
+      sessionId: numericSessionId,
+      city: args.city,
+    });
+    dbDiagnostic =
+      `database numeric lookup centre ${paccYesNo(Boolean(dbMatch?.centre))}, ` +
+      `time ${paccYesNo(Boolean(dbMatch?.time))}, seats ${paccYesNo(dbMatch?.seats !== null && dbMatch?.seats !== undefined)}`;
+    if (dbMatch?.centre) {
+      centre = dbMatch.centre;
+      centreSource = "probe_database";
     }
-  }
-  if (reservationId && !centre) {
-    const detail = await paccoCallApi(
-      "GET",
-      `/individual_labor_space/exam_reservations/${encodeURIComponent(reservationId)}`,
-      null,
-      args.token,
-      { retries: 0, timeoutMs: 10_000 },
-    );
-    if (detail.status >= 200 && detail.status < 300) {
-      const detailObj = paccObj(detail.data) ?? {};
-      probeLog(`detail HTTP ${detail.status}`, detail.data);
-      centre = paccoCentreFromReservationShape(detailObj);
-      if (centre) centreSource = "detail";
-      const detailSession = paccObj(detailObj.exam_session);
-      if (detailSession) {
-        examSession = { ...detailSession, ...examSession };
-        coords = coords ?? paccoLocationLinkCoords(detailSession);
-      }
-    }
-  }
-  if (!centre && coords) {
-    const matched = await paccoMatchCentreByCoordinates(args.db, coords);
-    if (matched) {
-      centre = matched;
-      centreSource = "coordinates";
-    }
+    time = time ?? dbMatch?.time ?? null;
+    seats = seats ?? dbMatch?.seats ?? null;
   }
 
-  // Merge only fields actually read. The placeholder id stays the
-  // bookable id; the embedded numeric session id is not substituted.
-  const merged: PaccObj = { ...examSession, id: args.placeholder.id };
-  if (centre) {
-    merged.test_center = {
-      id: centre.id,
-      name: centre.name,
-      address: centre.address,
-      city: centre.city ?? args.city,
-    };
+  // Priority 2: exact placeholder token / bookings / coordinates /
+  // strictly single-centre city.
+  let exactDbDiagnostic = "database exact lookup not checked (centre already read)";
+  if (!centre) {
+    const dbMatch = await paccoCentreFromDatabase(args.db, {
+      sessionId: args.placeholder.id,
+      coords,
+      city: args.city,
+    });
+    exactDbDiagnostic =
+      `database exact lookup centre ${paccYesNo(Boolean(dbMatch?.centre))}, ` +
+      `source ${dbMatch?.source ?? "none"}, time ${paccYesNo(Boolean(dbMatch?.time))}, ` +
+      `seats ${paccYesNo(dbMatch?.seats !== null && dbMatch?.seats !== undefined)}`;
+    if (dbMatch?.centre) {
+      centre = dbMatch.centre;
+      centreSource =
+        dbMatch.source === "database_coordinates"
+          ? "probe_coordinates"
+          : "probe_database";
+    }
+    time = time ?? dbMatch?.time ?? null;
+    seats = seats ?? dbMatch?.seats ?? null;
+    numericSessionId = numericSessionId ?? dbMatch?.numericSessionId ?? null;
   }
-  const parsed = paccoSessionToOut(merged);
-  const session: PaccoSessionOut | null = parsed
-    ? {
-        ...parsed,
-        date: parsed.date ?? args.date,
-        testCenterCity:
-          parsed.testCenterCity ?? (parsed.testCenterName ? args.city : null),
-        siteId: parsed.siteId ?? parsed.testCenterId,
-      }
-    : null;
-  const resolved = Boolean(
-    session?.testCenterName && (session.time || session.startAt),
-  );
+
+  // Priority 3: payment detail, only for a successful reservation.
+  let paymentDiagnostic =
+    "payment lookup not checked (centre already read or create did not succeed)";
+  if (
+    !centre &&
+    reservationId &&
+    post.status >= 200 &&
+    post.status < 300
+  ) {
+    const viaPayment = await paccoFetchCentreViaPayment(
+      args.token,
+      reservationId,
+    );
+    paymentDiagnostic = viaPayment.diagnostic;
+    if (viaPayment.centre) {
+      centre = viaPayment.centre;
+      centreSource = "probe_payment";
+    }
+    numericSessionId = numericSessionId ?? viaPayment.numericSessionId;
+    time = time ?? viaPayment.time;
+    startAt = startAt ?? viaPayment.startAt;
+    seats = seats ?? viaPayment.seats;
+    coords = coords ?? viaPayment.coords;
+  }
+
+  // Learn every verified mapping/centre for all operators, including
+  // a failed create that nevertheless carried test_center.
+  if (centre || numericSessionId || time || seats !== null) {
+    await paccoLearnCentreSession(args.db, {
+      numericSessionId,
+      placeholderToken: args.placeholder.id,
+      centre,
+      coords,
+      categoryId: args.categoryId,
+      occupationId: args.occupationId,
+      city: centre?.city ?? args.city,
+      date: args.date,
+      time,
+      seats,
+      languageCode: args.languageCode ?? null,
+    });
+  }
+
+  const session: PaccoSessionOut = {
+    id: args.placeholder.id,
+    startAt,
+    time,
+    date: args.date,
+    durationMinutes: parsedCreate?.durationMinutes ?? null,
+    durationRaw: parsedCreate?.durationRaw ?? null,
+    availableSeats: seats,
+    testCenterId: centre?.id ?? null,
+    testCenterName: centre?.name ?? null,
+    testCenterAddress: centre?.address ?? null,
+    testCenterCity: centre?.city ?? (centre ? args.city : null),
+    siteId: centre?.id ?? null,
+    startDateTime: null,
+  };
+  const resolved = Boolean(centre && (time || startAt));
   const message = paccBookingMessage(post.data);
 
   let released: boolean | null = null;
   let releaseVia: ProbeReservationResult["releaseVia"] = null;
   let warning: string | null = null;
+  let releaseDiagnostic = "cancel not attempted (no reservation id parsed)";
   if (reservationId) {
     const rel = await paccoReleaseProbeReservation(
       args.token,
@@ -3537,18 +4241,39 @@ async function paccoProbeReservationSession(args: {
     released = rel.released;
     releaseVia = rel.via;
     warning = rel.warning;
+    releaseDiagnostic =
+      `cancel HTTP ${rel.cancelStatus}, ` +
+      `delete ${rel.deleteStatus === null ? "not attempted" : `HTTP ${rel.deleteStatus}`}, ` +
+      `release list ${rel.listStatus === null ? "not checked" : `HTTP ${rel.listStatus}, complete ${paccYesNo(rel.listComplete === true)}`}, ` +
+      `release confirmed ${paccYesNo(rel.released)}${rel.via ? ` via ${rel.via}` : ""}`;
   } else if (post.status === 0) {
     released = false;
     warning =
       "Warning: Qiwa did not answer the probe reservation request, so VEO could not confirm whether a reservation was created. Probing is blocked for this account until you check it on Qiwa and confirm here.";
+  } else if (post.status >= 200 && post.status < 300) {
+    released = false;
+    warning =
+      "Warning: Qiwa answered the probe reservation request successfully but VEO could not parse a reservation id, so it could not confirm release. An unpaid reservation may remain on this Qiwa account. Probing is blocked for this account until you check it on Qiwa and confirm here.";
   }
+
+  const diagnostic =
+    `Probe diagnostics: create HTTP ${post.status}, ` +
+    `reservation id parsed ${paccYesNo(Boolean(reservationId))}, ` +
+    `create keys ${paccShapeKeyNames(post.data)}, ` +
+    `create centre ${paccYesNo(createPresence.centre)}, ` +
+    `create time ${paccYesNo(createPresence.time)}, ` +
+    `create seats ${paccYesNo(createPresence.seats)}, ` +
+    `numeric session parsed ${paccYesNo(Boolean(numericSessionId))}; ` +
+    `${dbDiagnostic}; ${exactDbDiagnostic}; ${paymentDiagnostic}; ` +
+    `coordinates present ${paccYesNo(Boolean(coords))}; ` +
+    `parsed centre ${paccYesNo(Boolean(centre))}, ` +
+    `parsed time ${paccYesNo(Boolean(time || startAt))}, ` +
+    `parsed seats ${paccYesNo(seats !== null)}; ${releaseDiagnostic}.`;
 
   return {
     resolved,
-    // Partial time/seats are kept even when the centre did not
-    // resolve — the row shows them with "centre not resolved".
     session,
-    centreSource: resolved ? centreSource : centre ? centreSource : null,
+    centreSource,
     reservationId,
     released,
     releaseVia,
@@ -3557,7 +4282,10 @@ async function paccoProbeReservationSession(args: {
     message,
     limitReached: paccProbeLimitReached(post.status, message),
     authExpired: post.status === 401 || post.status === 403,
-    unknownCreation: post.status === 0 && !reservationId,
+    unknownCreation:
+      !reservationId &&
+      (post.status === 0 || (post.status >= 200 && post.status < 300)),
+    diagnostic,
   };
 }
 
@@ -3663,38 +4391,36 @@ async function probeBlockCheck(
   };
 }
 
-// ---------- center finder: resolved-session cache ----------
+// ---------- centre/session resolver: one clean flow ----------
 //
-// Find Exam Center (inside Takamol Center) and Exam Booking share
-// this cache. A Bangladesh dated session starts as an ID-only
-// placeholder. Read-only sources are tried first (the dated list
-// itself, this account's own reservations, VEO's own bookings).
-// Still-unresolved load-balancer placeholders are then resolved by
-// probe-reservation (see paccoProbeReservationSession): one brief
-// real reservation per placeholder, centre read from the
-// reservations list, released via POST /cancel immediately. This is
-// deterministic 1:1 placeholder mapping, unlike the old random
-// temp-hold assignment. Probes are capped, cached and reused; a
-// release that cannot be confirmed engages a persistent
-// per-credential probe block. Nothing here pays, and the operator's
-// own saved credential is the only token source (never a master
-// token).
+// Exam Booking and Find Exam Center/Fix Search call this same resolver.
+// center_finder_sessions is only the per-combo result/run cache; the
+// shared source of truth is Pacco's exam_sessions/test_centers database.
 //
-// A combo is stale when its newest row is older than 3h; a manual
-// Fix Search is allowed at most once per 5 minutes per combo.
+// Flow:
+//   1. Pacco getSessionsList dated call (max 200), then undated
+//      category+city fallback filtered by date, then verified DB rows
+//      when Qiwa returns no dated sessions.
+//   2. Live centre+time rows resolve as live_list and are learned.
+//   3. DB enrichment in Pacco order: exact session/token, exact
+//      booking, coordinates, strictly single-centre city.
+//   4. Scanner backfill (scanByCity, max 10 pages) for still-unresolved
+//      load-balancer rows, then DB enrichment again.
+//   5. Sequential capped probes for remaining placeholders:
+//      create -> numeric DB -> exact DB/coords/single -> payment detail
+//      -> learn shared DB -> confirmed cancel release.
+//   6. Anything not proved centre+time stays Not resolved; real partial
+//      centre/time/seats are shown, never invented or borrowed by a
+//      1:1 city+date guess.
 
 const CENTER_FINDER_STALE_MS = 3 * 60 * 60 * 1000;
 const CENTER_FINDER_MIN_RERUN_MS = 5 * 60 * 1000;
-
-// In-memory Fix Search run guard (per user + credential + category +
-// city + date). A server restart simply clears it; the DB cache is the
-// durable record.
 const centerFinderLastRun = new Map<string, number>();
 
-// After an operator cleanup, let Fix Search run again at once for
-// this credential instead of serving the blocked run's cached rows
-// for the rest of the 5-minute guard window.
-function centerFinderClearRerunGuards(userId: number, credentialId: number) {
+function centerFinderClearRerunGuards(
+  userId: number,
+  credentialId: number,
+) {
   const prefix = `${userId}|${credentialId}|`;
   for (const key of [...centerFinderLastRun.keys()]) {
     if (key.startsWith(prefix)) centerFinderLastRun.delete(key);
@@ -3712,11 +4438,14 @@ type CenterFinderArgs = {
   languageCode?: string | null;
 };
 
-function centerFinderKey(
-  userId: number,
-  args: CenterFinderArgs,
-): string {
-  return [userId, args.credentialId, args.categoryId, args.city, args.date].join("|");
+function centerFinderKey(userId: number, args: CenterFinderArgs): string {
+  return [
+    userId,
+    args.credentialId,
+    args.categoryId,
+    args.city,
+    args.date,
+  ].join("|");
 }
 
 type CenterFinderRow = {
@@ -3772,9 +4501,6 @@ const centerFinderResultShape = z.object({
   fixSearchRan: z.boolean(),
   fixSearchSkipped: z.boolean(),
   note: z.string().nullable(),
-  // Active probe block for this credential, when probing is refused
-  // until cleanup. The UI shows the cleanup buttons wherever this
-  // appears.
   probeBlock: probeBlockShape,
 });
 
@@ -3792,196 +4518,29 @@ const centerFinderRequestShape = {
   languageCode: z.string().trim().min(1).max(20).optional(),
 };
 
-type CenterFinderOwnReservation = {
-  reservationId: string;
-  sessionId: string | null;
-  city: string;
-  date: string | null;
-  categoryIds: number[];
-  centerId: string | null;
-  centerName: string | null;
-  centerAddress: string;
-  centerCity: string;
-  examTime: string | null;
-  startAt: string | null;
-  availableSeats: number | null;
-};
-
-// Exam date of one reservations-list item, in test-centre time
-// (the placeholder list is dated that way). The *_time_zone values
-// are ISO datetimes ("2026-12-10T10:00:00") and toIsoDate only
-// understands bare dates, so slice the date part first.
-function paccoReservationItemDate(item: PaccObj): string | null {
-  const sessionObj = paccObj(item.exam_session) ?? {};
-  const dateRaw =
-    paccStr(sessionObj.start_date_in_tc_time_zone) ??
-    paccStr(sessionObj.start_date_in_browser_time_zone) ??
-    paccStr(sessionObj.start_at)?.slice(0, 10) ??
-    paccStr(sessionObj.test_date) ??
-    null;
-  const datePart = dateRaw ? dateRaw.slice(0, 10) : null;
-  return datePart ? toIsoDate(datePart) || null : null;
-}
-
-function paccoReservationItemCategoryIds(item: PaccObj): number[] {
-  const sessionObj = paccObj(item.exam_session) ?? {};
-  const categoryIds: number[] = [];
-  for (const c of paccArr(sessionObj.categories)) {
-    const o = paccObj(c);
-    const id = o ? paccNum(o.id) : null;
-    if (id !== null) categoryIds.push(id);
-  }
-  const cat = paccObj(sessionObj.category);
-  if (cat) {
-    const id = paccNum(cat.id);
-    if (id !== null) categoryIds.push(id);
-  }
-  return categoryIds;
-}
-
-// This account's own Qiwa reservations that can resolve a session:
-// only ones naming a test centre; withdrawn / cancelled / expired
-// are skipped. Derived from one reservations-list read the resolver
-// already made (the same list feeds the pre-probe guard).
-function centerFinderOwnReservationsFromItems(
-  items: PaccObj[],
-): CenterFinderOwnReservation[] {
-  const out: CenterFinderOwnReservation[] = [];
-  for (const res of items) {
-    if (paccoReservationItemGone(res)) continue;
-    const details = paccoReservationDetails(res, "");
-    if (!details.testCenterName) continue;
-    if (!details.testCenterCity) continue;
-    const sessionObj = details.sessionObj;
-    out.push({
-      reservationId:
-        paccIdStr(res.id) ?? paccIdStr(res.reservation_id) ?? "",
-      // The real session id this reservation booked.
-      sessionId: paccIdStr(sessionObj.id) ?? null,
-      city: details.testCenterCity,
-      date: paccoReservationItemDate(res),
-      categoryIds: paccoReservationItemCategoryIds(res),
-      centerId: details.testCenterId,
-      centerName: details.testCenterName,
-      centerAddress: details.testCenterAddress,
-      centerCity: details.testCenterCity,
-      // The embedded session's seat count is a snapshot taken when the
-      // seat was booked (often 0 after the booking) — it is not
-      // current availability. Only a positive count is shown.
-      examTime: details.time ?? details.startAt,
-      startAt: details.startAt,
-      availableSeats:
-        details.availableSeats > 0 ? details.availableSeats : null,
-    });
-  }
-  return out;
-}
-
-// Pre-probe guard: an unpaid, still-live reservation already on the
-// account for the same occupation category + date (a leftover probe
-// like 6577569, or the operator's own unpaid booking). Probing on
-// top of it risks piling up reservations, so probing is skipped and
-// the reservation is surfaced for cleanup instead.
-function centerFinderExistingUnpaid(
-  items: PaccObj[],
-  args: CenterFinderArgs,
-): string | null {
-  for (const item of items) {
-    if (paccoReservationItemGone(item)) continue;
-    if (item.paid === true) continue;
-    const status = (
-      paccStr(item.reservation_status) ??
-      paccStr(item.status) ??
-      ""
-    ).toLowerCase();
-    if (status.includes("complet")) continue;
-    if (paccoReservationItemDate(item) !== args.date) continue;
-    const categoryIds = paccoReservationItemCategoryIds(item);
-    if (categoryIds.length > 0 && !categoryIds.includes(args.categoryId))
-      continue;
-    const id = paccoReservationItemId(item);
-    if (id) return id;
-  }
-  return null;
-}
-
-// Centres for one city from Qiwa's PUBLIC test-centers list (no token).
-// Names/addresses only — no date-wise seats or times exist here. Each
-// centre is also upserted into the shared test_centers directory, so
-// the read path can serve the city list from cache. A failure here
-// must not fail the search; the centres list is simply empty.
-async function centerFinderFetchPublicCenters(
-  db: Db,
-  args: CenterFinderArgs,
-): Promise<CenterFinderCenter[]> {
-  const centers: CenterFinderCenter[] = [];
-  try {
-    let page = 1;
-    let total = Number.POSITIVE_INFINITY;
-    while (page <= 3 && centers.length < total) {
-      const qs = new URLSearchParams({
-        per_page: "100",
-        page: String(page),
-        city: args.city,
-      });
-      if (args.countryId != null)
-        qs.set("country_id", String(args.countryId));
-      const r = await paccoCallApi(
-        "GET",
-        `/visitor_space/test_centers?${qs.toString()}`,
-      );
-      if (r.status < 200 || r.status >= 300) break;
-      const data = paccObj(r.data) ?? {};
-      const items = paccArr(
-        data.test_centers ?? data.centers ?? data.data,
-      );
-      const pg = paccObj(data.pagination);
-      if (pg) {
-        const c = paccNum(pg.count);
-        if (c !== null) total = c;
-      }
-      for (const item of items) {
-        const tc = paccObj(item);
-        if (!tc) continue;
-        const name = paccStr(tc.name) ?? paccStr(tc.test_center_name);
-        if (!name) continue;
-        centers.push({
-          id: paccIdStr(tc.test_center_id) ?? paccIdStr(tc.id),
-          name,
-          address: paccoTestCenterAddress(tc) ?? "",
-          city:
-            paccStr(tc.city) ?? paccStr(tc.test_center_city) ?? args.city,
-        });
-        try {
-          await paccoUpsertTestCenter(db, tc);
-        } catch {
-          // Centre-directory failures must not fail the search.
-        }
-      }
-      if (items.length < 100) break;
-      page++;
-    }
-  } catch {
-    // Public list failing must not fail the search.
-  }
-  return centers;
-}
-
-// Centres for one city from the shared test_centers directory (the
-// read path — no live call).
 async function centerFinderReadCenters(
   db: Db,
   city: string,
 ): Promise<CenterFinderCenter[]> {
   const rows = await db.select().from(schema.testCenters);
-  return rows
-    .filter((c) => (c.city ?? "").toLowerCase() === city.toLowerCase())
-    .map((c) => ({
+  const seen = new Set<string>();
+  const out: CenterFinderCenter[] = [];
+  for (const c of rows) {
+    if ((c.city ?? "").trim().toLowerCase() !== city.trim().toLowerCase()) {
+      continue;
+    }
+    if (!paccoValidCentreName(c.name)) continue;
+    const key = c.name.trim().toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
       id: c.centerId,
       name: c.name,
       address: c.address ?? "",
       city: c.city ?? city,
-    }));
+    });
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name));
 }
 
 async function centerFinderReadCache(
@@ -4034,9 +4593,6 @@ async function centerFinderToResult(
     availableSeats: r.availableSeats,
     reservationId: r.reservationId,
   }));
-  // Fallback detection, like paccoBookingSessions: if every session
-  // came back a placeholder (no centre, no time), this IS a
-  // load-balancer country even when the country lookup failed.
   if (
     !loadBalancer &&
     sessions.length > 0 &&
@@ -4046,50 +4602,61 @@ async function centerFinderToResult(
   ) {
     loadBalancer = true;
   }
-  const centers = await centerFinderReadCenters(db, args.city);
-  const resolvedAt =
-    rows.reduce((m, r) => Math.max(m, r.resolvedAt ?? 0), 0) || null;
-  // Surface an active probe block on every read (auto-clearing it
-  // first when a list check proves the reservation is gone), so the
-  // cleanup buttons are wherever the warning is.
-  const probeBlock = await probeBlockCheck(db, userId, cred);
   return {
     loadBalancer,
     sessions,
-    centers,
+    centers: await centerFinderReadCenters(db, args.city),
     resolvedCount: sessions.filter((s) => s.resolved).length,
     unresolvedCount: sessions.filter((s) => !s.resolved).length,
-    resolvedAt,
+    resolvedAt:
+      rows.reduce((m, r) => Math.max(m, r.resolvedAt ?? 0), 0) || null,
     stale: opts.stale,
     fixSearchRan: opts.fixSearchRan,
     fixSearchSkipped: opts.fixSearchSkipped,
     note: opts.note,
-    probeBlock,
+    probeBlock: await probeBlockCheck(db, userId, cred),
   };
 }
 
-// The Fix Search itself: read-only GETs first, then (load-balancer
-// only) probe-reservation resolution for still-unresolved sessions.
-// A placeholder is marked resolved only from a response actually
-// read:
-//   - the dated list session itself names a centre AND a time
-//     (non-load-balancer) -> "live_list";
-//   - exactly ONE placeholder for the combo AND exactly ONE own
-//     reservation for the same city+date (and category, when Qiwa
-//     provides it) -> "own_reservation";
-//   - same 1:1 rule against VEO's own exam_bookings rows -> 
-//     "own_booking";
-//   - a fresh cached resolved row for the same placeholder is
-//     reused as-is (no new probe for the same combo);
-//   - otherwise one probe reservation for that exact placeholder
-//     -> "probe_reservation" (centre from the reservations list,
-//     released via POST /cancel immediately after reading), or
-//     "probe_coordinates" when the centre was matched by
-//     location_link coordinates. Partial time/seats a probe read
-//     are kept with the centre labelled not resolved.
-// With several placeholders sharing a date+city there is no honest
-// way to map an own reservation to a placeholder, so that pass
-// leaves them unresolved; probes resolve each placeholder directly.
+async function centerFinderApplyDatabase(
+  db: Db,
+  args: CenterFinderArgs,
+  rows: CenterFinderRow[],
+  rawById: Map<string, PaccObj>,
+  allowSingleCity = false,
+): Promise<void> {
+  for (const row of rows) {
+    if (row.resolved) continue;
+    const raw = rawById.get(row.sessionId) ?? {};
+    const match = await paccoCentreFromDatabase(db, {
+      sessionId: row.sessionId,
+      coords: paccoCoordsFromReservationShape(raw),
+      city: args.city,
+      allowSingleCity,
+    });
+    if (!match) continue;
+    if (match.centre) {
+      row.centerId = match.centre.id;
+      row.centerName = match.centre.name;
+      row.centerAddress = match.centre.address;
+      row.centerCity = match.centre.city ?? args.city;
+      row.source =
+        match.source === "database_coordinates"
+          ? "database_coordinates"
+          : match.source === "single_city_center"
+            ? "single_city_center"
+            : "database";
+    } else if (match.time || match.seats !== null) {
+      row.source = "database";
+    }
+    row.examTime = row.examTime ?? match.time;
+    row.availableSeats = row.availableSeats ?? match.seats;
+    row.resolved = Boolean(
+      row.centerName && (row.examTime || row.startAt),
+    );
+  }
+}
+
 async function centerFinderRunFixSearch(
   db: Db,
   userId: number,
@@ -4115,45 +4682,44 @@ async function centerFinderRunFixSearch(
         ? await paccoFetchCountry(token, args.countryId)
         : null;
     let loadBalancer = country?.loadBalancer === true;
-    const existingCache = await centerFinderReadCache(db, userId, args);
-    const freshCachedBySession = new Map(
-      existingCache
-        .filter(
-          (r) =>
-            r.resolved === 1 &&
-            r.centerName &&
-            (r.examTime || r.startAt) &&
-            Date.now() - (r.resolvedAt ?? 0) < CENTER_FINDER_STALE_MS,
-        )
-        .map((r) => [r.sessionId, r]),
-    );
-    // Fresh partial rows (real time/seats read by an earlier probe,
-    // centre still unresolved) carry their data over so a blocked or
-    // skipped probe pass never blanks data actually read.
-    const freshPartialBySession = new Map(
-      existingCache
-        .filter(
-          (r) =>
-            r.resolved !== 1 &&
-            (r.examTime || r.startAt || r.availableSeats !== null) &&
-            Date.now() - (r.resolvedAt ?? 0) < CENTER_FINDER_STALE_MS,
-        )
-        .map((r) => [r.sessionId, r]),
-    );
 
-    // 1. Dated sessions list (read-only GET, same params as
-    // paccoBookingSessions — no available_seats filter for
-    // load-balancer countries, or the placeholders are hidden).
-    const params: Record<string, string | number> = {
+    // 1. Pacco getSessionsList dated call.
+    const datedParams: Record<string, string | number> = {
       category_id: args.categoryId,
       city: args.city,
       exam_date: args.date,
+      methodology: "in_person",
     };
-    if (!loadBalancer) params.available_seats = "greater_than::0";
-    const list = await paccoFetchSessions(token, params);
-    const mapped = list
-      .map((s) => paccoSessionToOut(s))
-      .filter((m): m is PaccoSessionOut => m !== null);
+    if (args.countryId != null) datedParams.country_id = args.countryId;
+    let list = await paccoFetchSessions(token, datedParams, {
+      maxPages: 2,
+      maxSessions: 200,
+    });
+
+    // 2. Pacco undated fallback, filtered by date in code.
+    if (list.length === 0) {
+      const undated = await paccoFetchSessions(
+        token,
+        { category_id: args.categoryId, city: args.city },
+        { maxPages: 2, maxSessions: 200 },
+      );
+      list = undated.filter((s) => {
+        const date =
+          paccStr(s.start_date_in_browser_time_zone)?.slice(0, 10) ??
+          paccStr(s.start_date_in_tc_time_zone)?.slice(0, 10) ??
+          paccStr(s.start_at)?.slice(0, 10);
+        return date === args.date;
+      });
+    }
+
+    const rawById = new Map<string, PaccObj>();
+    const mapped: PaccoSessionOut[] = [];
+    for (const raw of list) {
+      const out = paccoSessionToOut(raw);
+      if (!out || rawById.has(out.id)) continue;
+      rawById.set(out.id, raw);
+      mapped.push(out);
+    }
     if (
       !loadBalancer &&
       mapped.length > 0 &&
@@ -4162,52 +4728,15 @@ async function centerFinderRunFixSearch(
       loadBalancer = true;
     }
 
-    // 2. This account's Qiwa reservations (one read-only list GET):
-    // feeds the own-reservation pass and the pre-probe guard. A
-    // failed list read tolerates as "no reservations" — it must not
-    // fail the whole search, rows simply stay unresolved.
-    const reservationsList = await paccoFetchReservationsList(token);
-    const ownReservations = centerFinderOwnReservationsFromItems(
-      reservationsList.items,
-    );
-    const resCandidates = ownReservations.filter(
-      (r) =>
-        r.city.toLowerCase() === args.city.toLowerCase() &&
-        r.date === args.date &&
-        (r.categoryIds.length === 0 ||
-          r.categoryIds.includes(args.categoryId)),
-    );
-
-    // 3. VEO's own bookings for this combo (local read, fallback).
-    const ownBookings = await db
-      .select()
-      .from(schema.examBookings)
-      .where(
-        and(
-          eq(schema.examBookings.veoUserId, userId),
-          eq(schema.examBookings.credentialId, cred.id),
-          eq(schema.examBookings.city, args.city),
-          eq(schema.examBookings.availableDate, args.date),
-        ),
-      );
-    const bookingCandidates = ownBookings.filter(
-      (b) =>
-        b.occupation === args.occupationId &&
-        b.testCenterName &&
-        b.testCenterName !== "No Name Found",
-    );
-
-    // 4. Public centres for the city (read-only GET, no token).
-    const centers = await centerFinderFetchPublicCenters(db, args);
-
-    // 5. Build rows.
-    const now = Date.now();
     const rows: CenterFinderRow[] = [];
     for (const m of mapped) {
       const row: CenterFinderRow = {
         sessionId: m.id,
-        resolved: false,
-        source: "unresolved",
+        resolved: Boolean(m.testCenterName && (m.time || m.startAt)),
+        source:
+          m.testCenterName && (m.time || m.startAt)
+            ? "live_list"
+            : "unresolved",
         centerId: m.testCenterId,
         centerName: m.testCenterName,
         centerAddress: m.testCenterAddress,
@@ -4217,82 +4746,69 @@ async function centerFinderRunFixSearch(
         availableSeats: m.availableSeats,
         reservationId: null,
       };
-      const cached = freshCachedBySession.get(m.id);
-      if (m.testCenterName && (m.time || m.startAt)) {
-        row.resolved = true;
-        row.source = "live_list";
-      } else if (cached) {
-        row.resolved = true;
-        row.source = cached.source;
-        row.centerId = cached.centerId;
-        row.centerName = cached.centerName;
-        row.centerAddress = cached.centerAddress;
-        row.centerCity = cached.centerCity;
-        row.examTime = cached.examTime;
-        row.startAt = cached.startAt;
-        row.availableSeats = cached.availableSeats;
-        row.reservationId = cached.reservationId;
-      } else if (mapped.length === 1 && resCandidates.length === 1) {
-        const c = resCandidates[0]!;
-        row.resolved = true;
-        row.source = "own_reservation";
-        row.centerId = c.centerId;
-        row.centerName = c.centerName;
-        row.centerAddress = c.centerAddress;
-        row.centerCity = c.centerCity;
-        row.examTime = c.examTime;
-        row.startAt = c.startAt;
-        row.availableSeats = c.availableSeats;
-        row.reservationId = c.reservationId;
-      } else if (mapped.length === 1 && bookingCandidates.length === 1) {
-        const b = bookingCandidates[0]!;
-        row.resolved = true;
-        row.source = "own_booking";
-        row.centerName = b.testCenterName;
-        row.centerAddress = b.testCenterAddress ?? "";
-        row.centerCity = b.testCenterCity ?? args.city;
-        // exam_bookings.exam_time stores the ISO start (details.startAt),
-        // so format it like a session time instead of showing raw ISO.
-        row.examTime =
-          b.examTime != null
-            ? paccoSessionTime({ start_at: b.examTime })
-            : null;
-        row.startAt = b.examTime;
-        row.availableSeats =
-          (b.availableSeats ?? 0) > 0 ? b.availableSeats : null;
-        row.reservationId = b.bookingId;
-      } else {
-        const partial = freshPartialBySession.get(m.id);
-        if (partial) {
-          row.source = partial.source;
-          row.examTime = partial.examTime;
-          row.startAt = partial.startAt;
-          row.availableSeats = partial.availableSeats;
-          row.reservationId = partial.reservationId;
-        }
-      }
       rows.push(row);
+      if (m.testCenterName) {
+        await paccoLearnCentreSession(db, {
+          numericSessionId: /^\d+$/.test(m.id) ? m.id : null,
+          placeholderToken: /^\d+$/.test(m.id) ? null : m.id,
+          centre: {
+            id: m.testCenterId,
+            name: m.testCenterName,
+            address: m.testCenterAddress,
+            city: m.testCenterCity ?? args.city,
+            latitude: null,
+            longitude: null,
+          },
+          coords: paccoCoordsFromReservationShape(rawById.get(m.id)),
+          categoryId: args.categoryId,
+          occupationId: args.occupationId,
+          city: m.testCenterCity ?? args.city,
+          date: args.date,
+          time: m.time,
+          seats: m.availableSeats,
+          languageCode: args.languageCode ?? null,
+        });
+      }
     }
 
-    // 5b. Probe-reservation resolution. Sequential and capped: at
-    // most PROBE_RESERVATION_MAX_PER_RUN probes in one run. Refused
-    // entirely while a probe block is active for this credential,
-    // and skipped when the account already holds an unpaid
-    // reservation for this occupation + date (pre-probe guard — the
-    // guard engages the block so cleanup is one button away). Stop
-    // on an auth failure, a Qiwa limit answer, an unknown-creation
-    // network failure, a release that cannot be confirmed, or two
-    // consecutive unresolved probe answers. Every stop note carries
-    // Qiwa's HTTP status and its own message text (sanitized),
-    // never a generic substitute.
-    const probeNotes: string[] = [];
+    // Qiwa empty: verified DB sessions are the Pacco fallback.
+    if (rows.length === 0) {
+      rows.push(...(await paccoVerifiedDbSessions(db, args)));
+    }
+
+    // 3. Shared DB enrichment.
+    await centerFinderApplyDatabase(db, args, rows, rawById);
+
+    // 4. Scanner backfill, then DB enrichment again.
+    let scannerDiagnostic = "scanner not checked (no unresolved load-balancer session)";
+    if (loadBalancer && rows.some((r) => !r.resolved)) {
+      const scan = await paccoScanCitySessions(db, token, args);
+      scannerDiagnostic =
+        `scanner HTTP ${scan.status}, pages ${scan.pages}, found ${scan.found}, ` +
+        `named ${scan.named}, learned ${scan.learned}, complete ${paccYesNo(scan.complete)}, ` +
+        `distinct centres ${scan.distinctCentreNames.length}`;
+      await centerFinderApplyDatabase(
+        db,
+        args,
+        rows,
+        rawById,
+        scan.complete && scan.distinctCentreNames.length === 1,
+      );
+    }
+
+    // 5. Sequential capped probes with integrated safety.
+    const notes: string[] = [];
     let probeBlock: ProbeBlockInfo | null = null;
-    if (loadBalancer && mapped.length > 0) {
+    if (loadBalancer && rows.some((r) => !r.resolved)) {
       probeBlock = await probeBlockCheck(db, userId, cred);
-      const needsProbe = rows.some((r) => !r.resolved);
-      if (needsProbe && !probeBlock) {
-        const existingUnpaidId = centerFinderExistingUnpaid(
-          reservationsList.items,
+      let safetyListDiagnostic = "safety list not checked";
+      if (!probeBlock) {
+        const safetyList = await paccoFetchReservationsList(token);
+        safetyListDiagnostic =
+          `safety list HTTP ${safetyList.status}, pages ${safetyList.pagesFetched}, ` +
+          `items ${safetyList.items.length}, complete ${paccYesNo(safetyList.complete)}`;
+        const existingUnpaidId = paccoExistingUnpaidReservation(
+          safetyList.items,
           args,
         );
         if (existingUnpaidId) {
@@ -4302,18 +4818,16 @@ async function centerFinderRunFixSearch(
             createdAt: Date.now(),
             reason: "existing_unpaid",
           };
-          probeNotes.push(
-            `Probing skipped: this Qiwa account already holds unpaid reservation ${existingUnpaidId} for this occupation on ${args.date}. ` +
-              `Clean it up below (or cancel it on Qiwa and confirm here) before probing again, so reservations do not pile up.`,
+          notes.push(
+            `Probing skipped: this Qiwa account already holds unpaid reservation ${existingUnpaidId} for this occupation on ${args.date}. Clean it up below (or cancel it on Qiwa and confirm here) before probing again, so reservations do not pile up. Diagnostics: ${scannerDiagnostic}; ${safetyListDiagnostic}.`,
           );
         }
-      }
-      if (needsProbe && probeBlock && probeBlock.reason === "release_failed") {
-        probeNotes.push(
-          `Probing is blocked for this Qiwa account: probe reservation ${probeBlock.reservationId} could not be confirmed released. ` +
-            `Clean it up below (or cancel it on Qiwa and confirm here) — read-only results above are still shown.`,
+      } else if (probeBlock.reason === "release_failed") {
+        notes.push(
+          `Probing is blocked for this Qiwa account: probe reservation ${probeBlock.reservationId} could not be confirmed released. Clean it up below (or cancel it on Qiwa and confirm here) — database/live results above are still shown. Diagnostics: ${scannerDiagnostic}.`,
         );
       }
+
       if (!probeBlock) {
         const placeholderById = new Map(mapped.map((m) => [m.id, m]));
         let probesUsed = 0;
@@ -4328,6 +4842,7 @@ async function centerFinderRunFixSearch(
             db,
             token,
             credentialId: cred.id,
+            categoryId: args.categoryId,
             occupationId: args.occupationId,
             languageCode: args.languageCode ?? "en",
             placeholder,
@@ -4335,13 +4850,15 @@ async function centerFinderRunFixSearch(
             date: args.date,
           });
           if (probe.session) {
-            // Keep whatever the probe actually read. Resolved only
-            // with centre + time; otherwise the real time/seats
-            // stay on the row with the centre not resolved.
-            row.source =
-              probe.centreSource === "coordinates"
-                ? "probe_coordinates"
-                : "probe_reservation";
+            if (
+              probe.reservationId ||
+              probe.session.testCenterName ||
+              probe.session.time ||
+              probe.session.startAt ||
+              probe.session.availableSeats !== null
+            ) {
+              row.source = probe.centreSource ?? "probe_reservation";
+            }
             if (probe.session.testCenterName) {
               row.centerId = probe.session.testCenterId;
               row.centerName = probe.session.testCenterName;
@@ -4353,21 +4870,22 @@ async function centerFinderRunFixSearch(
             row.availableSeats =
               probe.session.availableSeats ?? row.availableSeats;
           }
-          if (probe.resolved) {
-            row.resolved = true;
-            consecutiveUnresolved = 0;
-          } else {
-            consecutiveUnresolved++;
-          }
-          // Only an unconfirmed release leaves an id worth keeping:
-          // it is the operator's cleanup handle. A released probe is
-          // not a booking and is not recorded as one.
+          row.resolved = Boolean(
+            row.centerName && (row.examTime || row.startAt),
+          );
+          consecutiveUnresolved = row.resolved
+            ? 0
+            : consecutiveUnresolved + 1;
           row.reservationId =
             probe.released === false ? probe.reservationId : null;
-          if (probe.warning) probeNotes.push(probe.warning);
+
+          const diagnostic =
+            `${probe.diagnostic} Run diagnostics: ${scannerDiagnostic}; ${safetyListDiagnostic}.`;
+          if (probe.warning) {
+            notes.push(probe.warning);
+            if (!row.resolved) notes.push(diagnostic);
+          }
           if (probe.released === false) {
-            // Pile-up safety: block further probes for this
-            // credential until cleanup is confirmed.
             await probeBlockEngage(
               db,
               userId,
@@ -4382,46 +4900,44 @@ async function centerFinderRunFixSearch(
             break;
           }
           if (probe.authExpired) {
-            probeNotes.push(
-              `Qiwa answered HTTP ${probe.status}: ${probe.message} Reboot this Qiwa credential for a fresh code, then run Fix Search again.`,
+            notes.push(
+              `Qiwa answered HTTP ${probe.status}: ${probe.message} Reboot this Qiwa credential for a fresh code, then run Fix Search again. ${diagnostic}`,
             );
             break;
           }
           if (probe.limitReached) {
-            probeNotes.push(
-              `Qiwa answered HTTP ${probe.status}: ${probe.message} Fix Search stopped; sessions already resolved are kept.`,
+            notes.push(
+              `Qiwa answered HTTP ${probe.status}: ${probe.message} Fix Search stopped; sessions already resolved are kept. ${diagnostic}`,
             );
             break;
           }
-          if (!probe.resolved && consecutiveUnresolved >= 2) {
-            probeNotes.push(
-              `Qiwa answered HTTP ${probe.status}: ${probe.message} Fix Search stopped after two unresolved probe answers; unresolved sessions stay Not resolved.`,
+          if (!row.resolved && consecutiveUnresolved >= 2) {
+            notes.push(
+              `Qiwa answered HTTP ${probe.status}: ${probe.message} Fix Search stopped after two unresolved probe answers; unresolved sessions stay Not resolved. ${diagnostic}`,
             );
             break;
           }
-          if (!probe.resolved && probe.status !== 0) {
-            probeNotes.push(
-              probe.session && (probe.session.time || probe.session.startAt)
-                ? `One session's centre stayed not resolved (its real time/seats are shown) — Qiwa answered HTTP ${probe.status}: ${probe.message}`
-                : `One session stayed Not resolved — Qiwa answered HTTP ${probe.status}: ${probe.message}`,
+          if (!row.resolved && probe.status !== 0) {
+            notes.push(
+              row.centerName || row.examTime || row.startAt
+                ? `One session stayed Not resolved (real partial data is shown) — Qiwa answered HTTP ${probe.status}: ${probe.message} ${diagnostic}`
+                : `One session stayed Not resolved — Qiwa answered HTTP ${probe.status}: ${probe.message} ${diagnostic}`,
             );
           }
         }
-        const stillUnresolved = rows.some((r) => !r.resolved);
         if (
-          stillUnresolved &&
+          rows.some((r) => !r.resolved) &&
           probesUsed >= PROBE_RESERVATION_MAX_PER_RUN &&
-          !probeNotes.some((n) => n.includes("probe limit"))
+          !notes.some((n) => n.includes("probe limit"))
         ) {
-          probeNotes.push(
-            `Fix Search used its ${PROBE_RESERVATION_MAX_PER_RUN}-probe limit for this run — remaining sessions stay Not resolved and may resolve on a later run.`,
+          notes.push(
+            `Fix Search used its ${PROBE_RESERVATION_MAX_PER_RUN}-probe limit for this run — remaining sessions stay Not resolved and may resolve on a later run. Diagnostics: ${scannerDiagnostic}; ${safetyListDiagnostic}.`,
           );
         }
       }
     }
-    const probeNote = probeNotes.length > 0 ? probeNotes.join(" ") : null;
 
-    // 6. Replace the cache for this combo.
+    const now = Date.now();
     await db
       .delete(schema.centerFinderSessions)
       .where(
@@ -4458,14 +4974,14 @@ async function centerFinderRunFixSearch(
     return {
       loadBalancer,
       sessions: rows,
-      centers,
+      centers: await centerFinderReadCenters(db, args.city),
       resolvedCount: rows.filter((r) => r.resolved).length,
       unresolvedCount: rows.filter((r) => !r.resolved).length,
       resolvedAt: now,
       stale: false,
       fixSearchRan: true,
       fixSearchSkipped: false,
-      note: probeNote,
+      note: notes.length > 0 ? notes.join(" ") : null,
       probeBlock,
     };
   } finally {
@@ -9438,6 +9954,7 @@ export const Actions = {
                   null,
                   args.languageCode ?? null,
                   null,
+                  args.categoryId,
                 );
               } catch {
                 // Cache failures must not block the live list.
@@ -9479,11 +9996,15 @@ export const Actions = {
         category_id: args.categoryId,
         city: args.city,
         exam_date: args.date,
+        methodology: "in_person",
       };
-      if (!loadBalancer) {
-        sessionsParams.available_seats = "greater_than::0";
+      if (args.countryId != null) {
+        sessionsParams.country_id = args.countryId;
       }
-      const sessions = await paccoFetchSessions(token, sessionsParams);
+      const sessions = await paccoFetchSessions(token, sessionsParams, {
+        maxPages: 2,
+        maxSessions: 200,
+      });
       const out: PaccoSessionOut[] = [];
       for (const s of sessions) {
         const id = paccIdStr(s.id);
@@ -9492,7 +10013,7 @@ export const Actions = {
         // Prometric path already guards this the same way) — a
         // session that fails to save is still returned live.
         try {
-          await paccoSaveSession(db, s, id, null, null, null);
+          await paccoSaveSession(db, s, id, null, args.languageCode ?? null, null, args.categoryId);
         } catch {
           // Cache failures must not block the live list.
         }
@@ -9522,7 +10043,7 @@ export const Actions = {
 
   centerFinderFixSearch: defineAction({
     description:
-      "Fix Search for Find Exam Center: resolves the dated sessions for one occupation + city + date into centre name + time + seats and writes the result into the center_finder_sessions cache. Read-only sources first (live list, own reservations, own VEO bookings, fresh cache); for load-balancer countries each still-unresolved placeholder is resolved by Pacco's probe-reservation mechanism — a brief real reservation for that exact session, read centre/time/seats from the response (even a failed response carrying test_center), centre read from the reservations list, then released via POST /cancel immediately (DELETE only as fallback). At most 5 probes per run, sequential; stops on auth/limit/unconfirmed-release/unknown-creation or two unresolved answers, surfacing Qiwa's status and message. A release that cannot be confirmed is reported with the reservation id and blocks further probes for that credential until cleanup. It never pays. At most one run per combo per 5 minutes.",
+      "Fix Search for Find Exam Center, using the rebuilt Pacco centre/session core: dated exam_sessions (category/city/date/country/methodology, max 200), undated fallback, verified DB fallback, shared exam_sessions/test_centers enrichment, scanner backfill (max 10 pages), then sequential capped probes (create -> numeric DB -> exact DB/coordinates/single-centre city -> payment-detail reveal -> learn shared DB -> confirmed cancel release). POST /payments creates a payment/checkout object only to read centre detail; no card is entered and nothing is charged. Unresolved rows stay Not resolved with sanitized diagnostics. At most one run per combo per 5 minutes.",
     request: z.object({ ...centerFinderRequestShape }),
     response: centerFinderResultShape,
     async handler(ctx, args) {
@@ -9546,7 +10067,7 @@ export const Actions = {
 
   centerFinderSessions: defineAction({
     description:
-      "Read the cached resolved sessions for one occupation + city + date. Returns the cache when it is fresh (< 3h old); when it is missing or stale it runs one Fix Search automatically (at most once per 5 minutes per combo) and returns the fresh result. Resolving a load-balancer placeholder may create a brief probe reservation, read its centre from the reservations list, and release it via POST /cancel immediately; it never pays, and a release that cannot be confirmed is reported with the reservation id and blocks further probes until cleanup.",
+      "Read the per-combo result cache for one occupation + city + date; missing/stale results run the same rebuilt Pacco resolver as Fix Search (shared DB, scanner backfill, sequential capped probes with payment-detail centre reveal and confirmed cancel release). POST /payments creates a checkout object only to read detail; no card charge. Unconfirmed release blocks probing until cleanup.",
     request: z.object({ ...centerFinderRequestShape }),
     response: centerFinderResultShape,
     async handler(ctx, args) {
@@ -9594,7 +10115,7 @@ export const Actions = {
 
   paccoBookingResolveSessions: defineAction({
     description:
-      "Resolve the picked date's load-balancer placeholder sessions into real centre name + time + seats for Exam Booking, through the same center_finder_sessions cache and Fix Search resolver Find Exam Center uses. Fresh cached rows are reused without probing; missing/stale combos run one capped probe-reservation Fix Search (brief reservation per placeholder, centre from the reservations list, released via POST /cancel immediately, never pays; unconfirmed releases reported with the reservation id and block further probes until cleanup). Returns selectable sessions with resolved/source per row — partial real time/seats are kept with the centre not resolved; nothing is invented. This never books the operator's chosen session; paccoBookingReserve remains the only booking step.",
+      "Resolve the picked date's sessions for Exam Booking through the same rebuilt Pacco centre/session core as Find Exam Center: shared DB, scanner backfill, sequential capped probes with payment-detail centre reveal, shared DB learning and confirmed cancel release. POST /payments creates a checkout object only to read detail; no card charge. This never books the chosen session; paccoBookingReserve remains the only booking step.",
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
@@ -9939,7 +10460,7 @@ export const Actions = {
 
   paccoBookingReserve: defineAction({
     description:
-      "Operator-confirmed real booking only. Load-balancer flow follows Pacco bookSingleSession: POST /individual_labor_space/exam_reservations with the selected placeholder session id and body {exam_session_id, language_code, methodology: 'in_person', credential_id, occupation_id}; no temp hold and no GET reservation detail (PACC 404s it while unpaid). Non-targeted Prometric flow keeps the live-site slot hold + temporary reservation + reservation POST; targeted non-load-balancer keeps temporary reservation + POST. Nothing is paid here. The reservation POST is never retried after a lost connection. On failure Qiwa's status and message are surfaced. If the local save fails, VEO deletes the remote reservation and reports a failed delete with its id instead of claiming it was cancelled.",
+      "Operator-confirmed real booking only. Load-balancer flow follows Pacco bookVerifiedSession/bookSingleSession: verified numeric DB sessions first GET exam_sessions/{numericId} for a fresh token; reservation POST body is {exam_session_id, language_code, methodology:'in_person', credential_id, occupation_id}; centre order is create response -> DB by numeric session -> exact DB/coordinates/single-centre city -> POST /payments + GET payment detail when still unknown, then shared DB learning. POST /payments creates a checkout object only; no card is entered or charged here. Non-load-balancer flows keep their live-site holds. Reservation POST is never retried after a lost connection; local-save failure releases via POST /cancel first and surfaces unconfirmed release.",
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
@@ -10014,6 +10535,43 @@ export const Actions = {
       const loadBalancer = args.loadBalancer ?? country?.loadBalancer ?? false;
       let holdId: string | null = null;
       let tempExamSessionId = args.sessionId;
+      let bookableSessionId = args.sessionId;
+      const verifiedNumericSessionId =
+        loadBalancer && /^\d+$/.test(args.sessionId)
+          ? args.sessionId
+          : null;
+      if (verifiedNumericSessionId) {
+        const fresh = await paccoCallApi(
+          "GET",
+          `/individual_labor_space/exam_sessions/${encodeURIComponent(verifiedNumericSessionId)}`,
+          null,
+          token,
+          { retries: 0, timeoutMs: 20_000 },
+        );
+        if (fresh.status < 200 || fresh.status >= 300) {
+          throw new Error(
+            `This verified session is no longer available on Qiwa (HTTP ${fresh.status}): ${paccBookingMessage(fresh.data)}`,
+          );
+        }
+        const freshData = paccObj(fresh.data) ?? {};
+        const freshId =
+          paccIdStr(freshData.id) ??
+          paccIdStr(paccObj(freshData.exam_session)?.id);
+        const freshStatus = (
+          paccStr(freshData.status) ?? "scheduled"
+        ).toLowerCase();
+        if (!freshId) {
+          throw new Error(
+            "Qiwa did not return a fresh session token for this verified session.",
+          );
+        }
+        if (!["scheduled", "open", "active", ""].includes(freshStatus)) {
+          throw new Error(
+            `This verified session is no longer bookable (status: ${freshStatus}).`,
+          );
+        }
+        bookableSessionId = freshId;
+      }
 
       if (!loadBalancer && flow === "prometric") {
         holdId = await paccoCreateSlotHold(token, {
@@ -10041,7 +10599,7 @@ export const Actions = {
 
       const reserveBody = loadBalancer
         ? {
-            exam_session_id: args.sessionId,
+            exam_session_id: bookableSessionId,
             language_code: args.languageCode,
             methodology: "in_person",
             credential_id: cred.id,
@@ -10106,18 +10664,78 @@ export const Actions = {
         );
       }
 
-      // Pacco's fast path skips GET exam_reservations/{id}: PACC
-      // 404s it while pending/unpaid. Centre/time come from the
-      // POST response, falling back to the resolved session the
-      // operator selected.
-      const full = postData;
-      const details = paccoReservationDetails(full, args.city);
+      // Pacco STEP 10, rebuilt cleanly: create centre, DB by numeric
+      // session, exact DB/coordinates/single-centre city, then payment
+      // detail. No reservations-list/detail-GET centre lookup and no
+      // trusting a request-supplied centre for load-balancer bookings.
+      const details = paccoReservationDetails(postData, args.city);
       const sessionObj = details.sessionObj;
-      const numericSessionId =
-        paccIdStr(sessionObj.id) ?? paccIdStr(full.exam_session_id);
+      let numericSessionId =
+        paccIdStr(sessionObj.id) ??
+        paccIdStr(postData.exam_session_id) ??
+        verifiedNumericSessionId;
+      let centre = paccoCentreFromReservationShape(postData);
+      let coords = paccoCoordsFromReservationShape(postData);
+      let checkoutId: string | null = null;
+      let examTime = details.startAt;
+      let availableSeats =
+        details.availableSeats > 0
+          ? details.availableSeats
+          : (args.availableSeats ?? details.availableSeats);
 
-      // Save (step 13). On a DB failure, cancel the remote reservation
-      // again so Qiwa and VEO do not drift apart (bookSingleSession catch).
+      if (numericSessionId) {
+        const dbMatch = await paccoCentreFromDatabase(db, {
+          sessionId: numericSessionId,
+          city: args.city,
+        });
+        if (dbMatch?.centre) centre = dbMatch.centre;
+        if (!examTime && dbMatch?.time) {
+          examTime = dbMatch.time;
+        }
+        if (!availableSeats && dbMatch?.seats) {
+          availableSeats = dbMatch.seats;
+        }
+      }
+      if (!centre) {
+        const dbMatch = await paccoCentreFromDatabase(db, {
+          sessionId: bookableSessionId,
+          coords,
+          city: args.city,
+        });
+        if (dbMatch?.centre) centre = dbMatch.centre;
+        numericSessionId =
+          numericSessionId ?? dbMatch?.numericSessionId ?? null;
+        if (!examTime && dbMatch?.time) examTime = dbMatch.time;
+        if (!availableSeats && dbMatch?.seats) {
+          availableSeats = dbMatch.seats;
+        }
+      }
+      if (!centre) {
+        const viaPayment = await paccoFetchCentreViaPayment(
+          token,
+          remoteId,
+        );
+        centre = viaPayment.centre;
+        checkoutId = viaPayment.checkoutId;
+        numericSessionId =
+          numericSessionId ?? viaPayment.numericSessionId;
+        examTime = examTime ?? viaPayment.startAt ?? viaPayment.time;
+        if (!availableSeats && viaPayment.seats) {
+          availableSeats = viaPayment.seats;
+        }
+        coords = coords ?? viaPayment.coords;
+      }
+      if (!centre && !loadBalancer && args.testCenterName) {
+        centre = {
+          id: null,
+          name: args.testCenterName,
+          address: args.testCenterAddress ?? null,
+          city: args.testCenterCity ?? args.city,
+          latitude: null,
+          longitude: null,
+        };
+      }
+
       try {
         const inserted = await db
           .insert(schema.examBookings)
@@ -10125,28 +10743,18 @@ export const Actions = {
             veoUserId: user.id,
             credentialId: cred.id,
             bookingId: remoteId,
+            checkoutId,
             occupation: args.occupationId,
-            city: args.city,
+            city: centre?.city ?? args.city,
             availableDate: args.date,
             examLanguage: args.languageCode,
-            examSession: args.sessionId,
-            testCenterId: details.testCenterId,
-            testCenterName:
-              details.testCenterName ??
-              args.testCenterName ??
-              "No Name Found",
-            testCenterAddress:
-              details.testCenterAddress || args.testCenterAddress || "",
-            testCenterCity:
-              details.testCenterCity || args.testCenterCity || args.city,
-            examTime: details.startAt,
-            // The reservation response's session often carries no seat
-            // count (it defaults to 0 there) — prefer the count the
-            // session list showed, when the response has none.
-            availableSeats:
-              details.availableSeats > 0
-                ? details.availableSeats
-                : (args.availableSeats ?? details.availableSeats),
+            examSession: verifiedNumericSessionId ?? args.sessionId,
+            testCenterId: centre?.id ?? null,
+            testCenterName: centre?.name ?? "No Name Found",
+            testCenterAddress: centre?.address ?? "",
+            testCenterCity: centre?.city ?? args.city,
+            examTime,
+            availableSeats,
             verificationCode: details.verificationCode,
             cardId: null,
             paymentStatus: "pending",
@@ -10156,17 +10764,21 @@ export const Actions = {
           .returning();
         const booking = inserted[0];
         if (!booking) throw new Error("Could not save the booking.");
-        await paccoSaveSession(
-          db,
-          sessionObj,
-          args.sessionId,
-          args.occupationId,
-          args.languageCode,
-          numericSessionId &&
-            numericSessionId !== args.sessionId
-            ? numericSessionId
-            : null,
-        );
+        await paccoLearnCentreSession(db, {
+          numericSessionId,
+          placeholderToken: /^\d+$/.test(bookableSessionId)
+            ? null
+            : bookableSessionId,
+          centre,
+          coords,
+          categoryId: args.categoryId,
+          occupationId: args.occupationId,
+          city: centre?.city ?? args.city,
+          date: args.date,
+          time: details.time ?? paccoSessionTime({ start_at: examTime ?? "" }),
+          seats: availableSeats,
+          languageCode: args.languageCode,
+        });
         await logActivity(
           db,
           user.id,
