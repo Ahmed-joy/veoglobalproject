@@ -1,19 +1,57 @@
 // Standalone SQLite database for the VEO GLOBAL Dashboard.
 //
-// Uses Bun's built-in SQLite (`bun:sqlite`) through drizzle-orm. The file
-// lives at `./data/app.db` by default, or at `$DATABASE_PATH` when set.
+// Uses Bun's built-in SQLite (`bun:sqlite`) through drizzle-orm.
+// DB path priority (so pushes/redeploys stop wiping accounts):
+//   1. $DATABASE_PATH when set
+//   2. /data/app.db when a Railway Volume is mounted at /data (writable)
+//      — attaching the Volume alone is enough, no env var needed
+//   3. ./data/app.db (local dev; wiped on Railway redeploy without Volume)
 // On startup the `drizzle/*.sql` migrations are applied in filename order,
 // tracked in a `__migrations` table so a restart never re-runs them
 // (the raw SQL uses plain CREATE TABLE, so re-running would fail).
+// Users, sessions and saved Qiwa credentials all live in this SQLite
+// file — nothing account-related is kept only in memory.
 
 import { Database } from "bun:sqlite";
 import { drizzle, type BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
-import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
+import {
+  accessSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as schema from "./schema";
 
 export type AppDb = BunSQLiteDatabase<typeof schema>;
+
+export function isWritableDir(dir: string): boolean {
+  try {
+    if (!existsSync(dir)) return false;
+    accessSync(dir, constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveDbPath(
+  env: Record<string, string | undefined> = process.env,
+  volumeDir = "/data",
+  cwd = process.cwd(),
+  writable: (dir: string) => boolean = isWritableDir,
+): string {
+  if (env.DATABASE_PATH) return env.DATABASE_PATH;
+  if (writable(volumeDir)) return join(volumeDir, "app.db");
+  return join(cwd, "data", "app.db");
+}
+
+export function resolveDataDir(): string {
+  return dirname(resolveDbPath());
+}
 
 function resolveMigrationsDir(): string {
   const here = dirname(fileURLToPath(import.meta.url));
@@ -31,10 +69,10 @@ function resolveMigrationsDir(): string {
 }
 
 export function createDb(): AppDb {
-  const dbPath =
-    process.env.DATABASE_PATH ?? join(process.cwd(), "data", "app.db");
+  const dbPath = resolveDbPath();
   mkdirSync(dirname(dbPath), { recursive: true });
   const sqlite = new Database(dbPath);
+  sqlite.exec("PRAGMA journal_mode = WAL");
   const db = drizzle(sqlite, { schema });
 
   sqlite.exec(
@@ -64,5 +102,18 @@ export function createDb(): AppDb {
       .run(file, Date.now());
     console.log(`[db] applied migration ${file}`);
   }
+  const count = (table: string): number => {
+    try {
+      const row = sqlite
+        .query(`SELECT COUNT(*) AS n FROM ${table}`)
+        .get() as { n: number } | null;
+      return row?.n ?? 0;
+    } catch {
+      return 0;
+    }
+  };
+  console.log(
+    `[db] path=${dbPath} users=${count("users")} sessions=${count("sessions")} qiwa_credentials=${count("qiwa_credentials")}`,
+  );
   return db;
 }

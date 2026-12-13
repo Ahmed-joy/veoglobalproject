@@ -459,6 +459,7 @@ export function extractFieldsFromText(text: string): OcrResult {
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createWorker, OEM, PSM, type Worker } from "tesseract.js";
+import { resolveDataDir } from "./db";
 
 export type OcrEngineStatus =
   | { available: true }
@@ -473,7 +474,9 @@ export type OcrEngineStatus =
 // seconds) while later calls take a few seconds. Override with
 // $TESSDATA_CACHE to point the cache elsewhere.
 function tessdataCacheDir(): string {
-  return process.env.TESSDATA_CACHE ?? join(process.cwd(), "data", "tessdata");
+  // Next to the SQLite file, so a Railway Volume (/data) keeps the cache
+  // across redeploys too. $TESSDATA_CACHE still overrides.
+  return process.env.TESSDATA_CACHE ?? join(resolveDataDir(), "tessdata");
 }
 
 // One worker for the server's lifetime, created lazily on first use.
