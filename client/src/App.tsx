@@ -8767,6 +8767,27 @@ function ExamBookingView({ token }: { token: string }) {
     creditsAvailable,
     sessions: bookingSessions,
   });
+  // Reveal candidate setting (credit process): saved candidate
+  // without credit, confirmed once, auto-used for centre reveal.
+  const revealSetting = useQuery({
+    queryKey: ["pacco-reveal-candidate", token],
+    queryFn: () => api.paccoRevealCandidate({ token }),
+    enabled: creditContext,
+  });
+  const [revealSettingChecked, setRevealSettingChecked] = useState(false);
+  const saveRevealSetting = useMutation({
+    mutationFn: async (id: number | null) =>
+      await api.paccoRevealCandidate({ token, revealCredentialId: id, confirmed: true }),
+    onSuccess: (r) => {
+      setRevealSettingChecked(false);
+      if (r.revealCredentialId !== null) setRevealCredentialId(r.revealCredentialId);
+      setVerifiedNote(r.note);
+      setError(null);
+      void revealSetting.refetch();
+      autoScannedRef.current.clear();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Could not save reveal candidate."),
+  });
   const selectedCreditUnknown = selectedSession
     ? isCreditCentreUnknown(selectedSession)
     : false;
@@ -10357,6 +10378,38 @@ function ExamBookingView({ token }: { token: string }) {
             <GhostButton onClick={() => setImportOpen((v) => !v)}>
               Import verified centres
             </GhostButton>
+          </div>
+          <div className="mt-3 rounded-2xl border border-[var(--border)] bg-[var(--surface-soft)] p-4">
+            <p className="text-sm font-bold text-[var(--text)]">
+              Reveal candidate (credit process centre reveal)
+            </p>
+            <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
+              {revealSetting.data?.revealCredentialId
+                ? `Configured: ${savedCreds.find((c) => c.id === revealSetting.data?.revealCredentialId)?.name ?? savedCreds.find((c) => c.id === revealSetting.data?.revealCredentialId)?.email ?? "saved candidate"} — centre reveal runs on that candidate automatically when this account holds credit. Probes are released; no credit or card on either account.`
+                : "Qiwa refuses centre reveal on a credit account. Pick a saved candidate WITHOUT credit once — centre reveal will then run automatically on that candidate (probes released, no credit or card), and centres show here before the slip."}
+            </p>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <select
+                className={inputCls}
+                value={revealCredentialId ?? revealSetting.data?.revealCredentialId ?? ""}
+                onChange={(e) => setRevealCredentialId(Number(e.target.value))}
+              >
+                <option value="">Select candidate without credit</option>
+                {savedCreds.filter((c) => c.id !== credentialId && c.status === "Active").map((c) => (
+                  <option key={c.id} value={c.id}>{c.name ? `${c.name} — ` : ""}{c.email} ({c.status})</option>
+                ))}
+              </select>
+              <label className="flex items-center gap-2 text-sm font-bold text-[var(--text)]">
+                <input type="checkbox" className="h-5 w-5 accent-[#0B2A5B]" checked={revealSettingChecked} onChange={(e) => setRevealSettingChecked(e.target.checked)} />
+                I understand — auto reveal on this candidate
+              </label>
+              <PrimaryButton type="button" disabled={!revealSettingChecked || !(revealCredentialId ?? revealSetting.data?.revealCredentialId) || saveRevealSetting.isPending} onClick={() => saveRevealSetting.mutate((revealCredentialId ?? revealSetting.data?.revealCredentialId) as number)}>
+                {saveRevealSetting.isPending ? "Saving…" : "Save reveal candidate"}
+              </PrimaryButton>
+              {revealSetting.data?.revealCredentialId ? (
+                <GhostButton onClick={() => saveRevealSetting.mutate(null)}>Clear</GhostButton>
+              ) : null}
+            </div>
           </div>
           {importOpen ? (
             <div className="mt-3 rounded-2xl border border-[var(--border)] bg-[var(--surface-soft)] p-4">

@@ -4500,10 +4500,16 @@ async function paccoVerifiedAvailableDates(
   return [...dates].filter((d) => d >= today).sort();
 }
 
+async function paccoRevealCandidateId(db: Db, userId: number): Promise<number | null> {
+  const rows = await db.select().from(schema.settings).where(eq(schema.settings.key, `reveal_candidate:${userId}`)).limit(1);
+  const n = Number(rows[0]?.value);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
 async function paccoVerifiedMultiDateScan(
   db: Db,
   userId: number,
   cred: QiwaCredentialRow,
+  revealCred: QiwaCredentialRow | null,
   args: {
     credentialId: number;
     occupationId: string;
@@ -4542,15 +4548,35 @@ async function paccoVerifiedMultiDateScan(
   ];
   const credits = await paccoReservationCredits(token, args.occupationId);
   const creditBlocked = (credits.credits ?? 0) > 0;
+  // Credit process (zip): centre-before-slip comes from the verified
+  // DB bridge; Qiwa refuses payment reveal on the credit account.
+  // Operator-configured reveal candidate (saved candidate WITHOUT
+  // credit, confirmed once in UI) auto-runs the booking resolver
+  // probes, released, centres learned into shared DB. No credit/card.
+  let probeCred = cred;
+  let revealNote: string | null = null;
+  if (creditBlocked && revealCred && revealCred.id !== cred.id) {
+    const rc = await paccoReservationCredits(revealCred.token as string, args.occupationId);
+    if (rc.credits === 0 && !(await probeBlockCheck(db, userId, revealCred))) {
+      probeCred = revealCred;
+      revealNote = "Centre reveal ran automatically on your configured reveal candidate (no credit on that account); probe reservations were released and centres learned into the shared verified database. No credit or card was used on either account; a reveal checkout may lock that category on the reveal candidate for about 8-10 minutes.";
+    } else {
+      revealNote = rc.credits === null
+        ? "Configured reveal candidate could not be confirmed credit-free, so no reveal probe ran."
+        : rc.credits > 0
+          ? "Configured reveal candidate also holds reservation credit, so no reveal probe ran — pick a candidate without credit."
+          : "Configured reveal candidate is probe-blocked, so no reveal probe ran — clean up its held reservation first.";
+    }
+  }
   const probeBudget = {
-    remaining: creditBlocked ? 0 : PROBE_RESERVATION_MAX_PER_RUN,
+    remaining: creditBlocked && probeCred.id === cred.id ? 0 : PROBE_RESERVATION_MAX_PER_RUN,
   };
   const scannedDates: string[] = [];
   const skipped: string[] = [];
   let stoppedReason: string | null = null;
   for (const date of ordered.slice(0, VERIFIED_SCAN_MAX_DATES)) {
     const finderArgs: CenterFinderArgs = {
-      credentialId: args.credentialId,
+      credentialId: probeCred.id,
       categoryId: args.categoryId,
       occupationId: args.occupationId,
       city: args.city,
@@ -4572,7 +4598,7 @@ async function paccoVerifiedMultiDateScan(
     const drafts = await paccoDraftRowsForCombo(
       db,
       userId,
-      cred.id,
+      probeCred.id,
       date,
     );
     if (drafts.length > 0) {
@@ -4581,7 +4607,7 @@ async function paccoVerifiedMultiDateScan(
     }
     let result: z.infer<typeof centerFinderResultShape>;
     try {
-      result = await centerFinderRunFixSearch(db, userId, cred, finderArgs);
+      result = await centerFinderRunFixSearch(db, userId, probeCred, finderArgs);
     } catch (e) {
       stoppedReason =
         e instanceof Error ? e.message : "Session resolution failed.";
@@ -4635,9 +4661,10 @@ async function paccoVerifiedMultiDateScan(
       `${ordered.length - VERIFIED_SCAN_MAX_DATES} more date(s) will populate on the next scan or booking search (bounded scan).`,
     );
   }
-  if (creditBlocked) {
+  if (revealNote) parts.push(revealNote);
+  if (creditBlocked && probeCred.id === cred.id) {
     parts.push(
-      "This account holds reservation credit, so Qiwa refuses the payment lookup that reveals centres — no probe was attempted and no credit spent. Centres for the remaining dates populate from booking searches on accounts without credit, or paste a verified-centers response with Import below; learned/imported centres still show per date above.",
+      "This account holds reservation credit, so Qiwa refuses the payment lookup that reveals centres — no probe was attempted and no credit spent. Set a reveal candidate below (a saved candidate without credit, confirmed once) and centre reveal will run automatically, or paste a verified-centers response with Import; learned/imported centres still show per date above.",
     );
   } else if (stoppedReason) {
     parts.push(
@@ -13497,7 +13524,12 @@ export const Actions = {
         args.credentialId,
       );
       const db = ctx.db<typeof schema>();
-      const scan = await paccoVerifiedMultiDateScan(db, user.id, cred, args);
+      const revealId = await paccoRevealCandidateId(db, user.id);
+      let revealCred: QiwaCredentialRow | null = null;
+      if (revealId && revealId !== cred.id) {
+        try { revealCred = await paccoBookingCredential(ctx, user.id, revealId); } catch { revealCred = null; }
+      }
+      const scan = await paccoVerifiedMultiDateScan(db, user.id, cred, revealCred, args);
       return {
         centers: await paccoVerifiedCentreRows(db, args),
         singleCenterCity: await paccoSingleCenterCity(db, args.city),
@@ -13506,6 +13538,27 @@ export const Actions = {
         creditBlocked: scan.creditBlocked,
         note: scan.note,
       };
+    },
+  }),
+
+  paccoRevealCandidate: defineAction({
+    description: "Operator-configured reveal candidate for the credit-reschedule process: a saved candidate without reservation credit, chosen and confirmed once, auto-used for centre reveal probes (released, learned to shared verified DB) while the booking account holds credit. GET when revealCredentialId omitted; set/clear with confirmed:true. No secret values stored — only the credential id.",
+    request: z.object({
+      token: z.string(),
+      revealCredentialId: z.number().int().positive().nullable().optional(),
+      confirmed: z.literal(true).optional(),
+    }),
+    response: z.object({ revealCredentialId: z.number().nullable(), note: z.string() }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      if (args.revealCredentialId === undefined) {
+        return { revealCredentialId: await paccoRevealCandidateId(db, user.id), note: "Reveal candidate setting read." };
+      }
+      if (!args.confirmed) throw new Error("Confirm the reveal candidate first — its account will run centre-reveal probes automatically in the credit process (probes released, no credit or card).");
+      if (args.revealCredentialId !== null) await paccoBookingCredential(ctx, user.id, args.revealCredentialId);
+      await db.insert(schema.settings).values({ key: `reveal_candidate:${user.id}`, value: args.revealCredentialId === null ? "" : String(args.revealCredentialId) }).onConflictDoUpdate({ target: schema.settings.key, set: { value: args.revealCredentialId === null ? "" : String(args.revealCredentialId) } });
+      return { revealCredentialId: args.revealCredentialId, note: args.revealCredentialId === null ? "Reveal candidate cleared." : "Reveal candidate saved — centre reveal in the credit process will run on that candidate automatically (probes released, no credit or card)." };
     },
   }),
 
