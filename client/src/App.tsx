@@ -67,11 +67,6 @@ const TOKEN_KEY = "takamol_svp_token";
 type Bootstrap = ApiResponse<typeof api, "getBootstrap">;
 type SessionUser = Bootstrap["user"];
 type Stats = Bootstrap["stats"];
-type BookingSession = ApiResponse<
-  typeof api,
-  "paccoBookingSessions"
->["sessions"][number];
-
 const fmt = (n: number) => n.toLocaleString("en-US");
 const taka = (n: number) => `৳ ${fmt(n)}`;
 const fmtDate = (iso: string) =>
@@ -8045,12 +8040,14 @@ function PanelShell({
 
 // ---------- exam booking (Pacco flow) ----------
 //
-// Same step order as Pacco's create view (resources/views/client/
-// exam-bookings/create.blade.php): credential -> occupation -> city ->
-// language -> date -> session list -> confirm/reserve -> pay on Qiwa.
-// Every list comes live from Qiwa through the server actions; the
-// reserve call is the only thing that creates a booking, and it only
-// counts when Qiwa returns a reservation id. No payment is taken here.
+// Step order: Credential -> Occupation -> City -> Date -> Language
+// -> Test Center -> Session -> Review. For load-balancer countries
+// (Bangladesh) the dated list is placeholders; after date + language
+// the server resolves each placeholder by Pacco's probe-reservation
+// mechanism (brief reservation, read centre/time/seats, delete it
+// immediately, cached) so Test Center and Session show real data
+// with its source. Reserve is the only booking step and is always
+// operator-confirmed. No payment is taken here.
 
 type BookingOccupation = ApiResponse<
   typeof api,
@@ -8061,6 +8058,11 @@ type BookingCenter = ApiResponse<
   typeof api,
   "paccoBookingCenters"
 >["centers"][number];
+
+type ResolvedBookingSession = ApiResponse<
+  typeof api,
+  "paccoBookingResolveSessions"
+>["sessions"][number];
 
 function ExamBookingView({
   token,
@@ -8078,43 +8080,29 @@ function ExamBookingView({
   // The live site's cities carry their country_id, which the
   // available_dates call needs — kept alongside the city name.
   const [cityCountryId, setCityCountryId] = useState<number | null>(null);
-  // The test center chosen for this booking. The center comes
-  // AFTER the date is picked (user order: Credential → Occupation
-  // → City → Date → Language → Test Center → Session → Review).
-  // The names come from INSIDE the sessions for the picked date —
-  // session.test_center.name — via paccoBookingCenters, exactly as
-  // the API gives them (e.g. "Bangladesh German TTC"). The chosen
-  // center is the one on the exam slip. For a load-balancer country
-  // (Bangladesh) Qiwa assigns the center automatically after the
-  // date is picked, so the step shows the ASSIGNED center instead
-  // of a picker (see the adoption effect below).
+  // The test center chosen for this booking, after date + language.
+  // For load-balancer countries the choices are the distinct centres
+  // probe resolution actually read for that date; unresolved
+  // sessions never contribute a centre.
   const [testCenter, setTestCenter] = useState<BookingCenter | null>(null);
   const [language, setLanguage] = useState("");
   const [date, setDate] = useState("");
   const [sessionId, setSessionId] = useState("");
-  // Load balancer (Bangladesh): the sessions list holds placeholders
-  // only — the real session (time + test center) is assigned by the
-  // temporary reservation, like the live site's BookingSummary.
-  const [assignedSession, setAssignedSession] =
-    useState<BookingSession | null>(null);
-  const [assignedExpiresAt, setAssignedExpiresAt] = useState<string | null>(
-    null,
-  );
-  const [assignError, setAssignError] = useState<string | null>(null);
-  const [assignPending, setAssignPending] = useState(false);
-  // Guards the assign call so a re-render never creates a second
-  // temporary hold for the same date. The key is built from the
-  // SORTED placeholder ids: a sessions refetch (language auto-select,
-  // adopting the assigned center) can return the same ids in a
-  // different order, and the old raw-join key treated that as a new
-  // date and burned a new hold each time — that is how the 422 hold
-  // limit was hit live. The ids are still SENT to Qiwa in list
-  // order; only the guard key is sorted.
-  const assignKeyRef = useRef("");
-  // Retry nonce: a failed assign leaves the guard ref set (so a
-  // re-render never retries on its own); the Retry button bumps this
-  // so the same date can be assigned again on purpose.
-  const [assignRetry, setAssignRetry] = useState(0);
+  // Load-balancer resolution result for the picked date. Rows keep
+  // resolved/source so the UI can label Not resolved honestly and
+  // name where centre/time/seats came from.
+  const [resolvedSessions, setResolvedSessions] = useState<
+    ResolvedBookingSession[]
+  >([]);
+  const [resolveNote, setResolveNote] = useState<string | null>(null);
+  const [resolveError, setResolveError] = useState<string | null>(null);
+  const [resolvePending, setResolvePending] = useState(false);
+  const [resolvedAt, setResolvedAt] = useState<number | null>(null);
+  // Guards resolution so a re-render never probes twice for the same
+  // combo. The server cache + 5-minute guard are the durable caps;
+  // this ref only stops duplicate calls from this page.
+  const resolveKeyRef = useRef("");
+  const [resolveRetry, setResolveRetry] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [ok, setOk] = useState<string | null>(null);
   const [cancelFor, setCancelFor] = useState<number | null>(null);
@@ -8288,11 +8276,12 @@ function ExamBookingView({
     setLanguage("");
     setDate("");
     setSessionId("");
-    setAssignedSession(null);
-    setAssignedExpiresAt(null);
-    setAssignError(null);
-    setAssignRetry(0);
-    assignKeyRef.current = "";
+    setResolvedSessions([]);
+    setResolveNote(null);
+    setResolveError(null);
+    setResolvedAt(null);
+    setResolveRetry(0);
+    resolveKeyRef.current = "";
   };
 
   const pickCredential = (id: number) => {
@@ -8311,96 +8300,110 @@ function ExamBookingView({
     setOk(null);
   };
 
-  const selectedSession =
-    sessions.data?.sessions.find((s) => s.id === sessionId) ?? null;
-
-  // Load balancer: the live site shows no session cards and
-  // auto-selects the day's sessions (BookingDateAndSession:
-  // `isLoadBalancerActive && chooseSession(r)`). VEO keeps the first
-  // placeholder id as the selection key and asks the server to
-  // assign the real session once per date.
   const loadBalancer = sessions.data?.loadBalancer ?? false;
-  const lbSessionIds = loadBalancer
-    ? (sessions.data?.sessions.map((s) => s.id) ?? [])
-    : [];
-  useEffect(() => {
-    if (!loadBalancer) return;
-    const list = sessions.data?.sessions ?? [];
-    if (list.length === 0) return;
-    if (sessionId === "") setSessionId(list[0]?.id ?? "");
-  }, [loadBalancer, sessions.data, sessionId]);
+  const bookingSessions: ResolvedBookingSession[] = loadBalancer
+    ? resolvedSessions
+    : (sessions.data?.sessions ?? []).map((s) => ({
+        ...s,
+        resolved: Boolean(s.testCenterName && (s.time || s.startAt)),
+        source: s.testCenterName ? "live_list" : "unresolved",
+      }));
+  const selectedSession =
+    bookingSessions.find((s) => s.id === sessionId) ?? null;
+  const lbCenters: BookingCenter[] = [];
+  if (loadBalancer) {
+    const seen = new Set<string>();
+    for (const s of resolvedSessions) {
+      if (!s.resolved || !s.testCenterName) continue;
+      const key = s.testCenterId ?? s.testCenterName.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      lbCenters.push({
+        id: s.testCenterId,
+        name: s.testCenterName,
+        address: s.testCenterAddress,
+        city: s.testCenterCity,
+      });
+    }
+  }
+  const visibleBookingSessions =
+    loadBalancer && testCenter
+      ? bookingSessions.filter(
+          (s) =>
+            !s.resolved ||
+            s.testCenterName?.toLowerCase() ===
+              testCenter.name.toLowerCase(),
+        )
+      : bookingSessions;
 
-  const assignKey =
-    loadBalancer && date !== "" && lbSessionIds.length > 0
+  const resolveKey =
+    loadBalancer &&
+    credentialId !== null &&
+    occupation !== null &&
+    categoryId !== null &&
+    city !== "" &&
+    date !== "" &&
+    language !== ""
       ? [
           credentialId,
           categoryId,
+          occupation.id,
           city,
           date,
-          [...lbSessionIds].sort().join(","),
-          assignRetry,
+          language,
+          resolveRetry,
         ].join("|")
       : "";
   useEffect(() => {
-    if (assignKey === "" || assignKeyRef.current === assignKey) return;
-    assignKeyRef.current = assignKey;
-    setAssignedSession(null);
-    setAssignedExpiresAt(null);
-    setAssignError(null);
-    setAssignPending(true);
+    if (resolveKey === "" || resolveKeyRef.current === resolveKey) return;
+    resolveKeyRef.current = resolveKey;
+    setResolvedSessions([]);
+    setResolveNote(null);
+    setResolveError(null);
+    setResolvePending(true);
     void api
-      .paccoBookingAssignSession({
+      .paccoBookingResolveSessions({
         token,
         credentialId: credentialId as number,
         categoryId: categoryId as number,
+        occupationId: occupation?.id as string,
         city,
         date,
-        sessionIds: lbSessionIds,
-        languageCode: language === "" ? undefined : language,
+        languageCode: language,
         countryId: cityCountryId,
       })
       .then((r) => {
-        setAssignedSession(r.assignedSession);
-        setAssignedExpiresAt(r.expiredAt);
-        setAssignError(null);
+        setResolvedSessions(r.sessions);
+        setResolveNote(r.note);
+        setResolvedAt(r.resolvedAt);
+        setResolveError(null);
       })
       .catch((e) =>
-        setAssignError(
+        setResolveError(
           e instanceof Error
             ? e.message
-            : "Could not assign a session for this date.",
+            : "Could not resolve sessions for this date.",
         ),
       )
-      .finally(() => setAssignPending(false));
-    // Runs once per assignKey by design (the guard ref above).
+      .finally(() => setResolvePending(false));
+    // Runs once per resolveKey by design (the guard ref above).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [assignKey]);
+  }, [resolveKey]);
 
-  // Load balancer: there IS no center list — the placeholders carry
-  // no test_center, so waiting on the centers query left the step
-  // stuck forever (the old gate required centers.data to exist AND
-  // be empty, so a pending or errored centers query blocked the
-  // adoption even after the assign had landed). Adopt the ASSIGNED
-  // center as soon as Qiwa assigns it; the assigned center is the
-  // step's center, and the manual list is irrelevant for LB.
-  useEffect(() => {
-    if (!loadBalancer) return;
-    if (testCenter !== null) return;
-    if (!assignedSession?.testCenterName) return;
-    setTestCenter({
-      id: assignedSession.testCenterId,
-      name: assignedSession.testCenterName,
-      address: assignedSession.testCenterAddress,
-      city: assignedSession.testCenterCity,
-    });
-  }, [loadBalancer, assignedSession, testCenter]);
-
-  // The session Review + Reserve show: the ASSIGNED session for load
-  // balancer (real time + test center name), the picked session
-  // otherwise. Before the assignment lands, the load-balancer
-  // Review stays hidden — a placeholder must never be reviewed or
-  // booked.
-  const displaySession = loadBalancer ? assignedSession : selectedSession;
+  const displaySession =
+    selectedSession && (!loadBalancer || selectedSession.resolved)
+      ? selectedSession
+      : null;
+  const sourceLabel = (source: string): string =>
+    source === "probe_reservation"
+      ? "probe reservation (deleted)"
+      : source === "own_reservation"
+        ? "this account's Qiwa reservation"
+        : source === "own_booking"
+          ? "VEO booking record"
+          : source === "live_list"
+            ? "Qiwa session list"
+            : "not resolved";
 
   const reserve = useMutation({
     mutationFn: async () =>
@@ -8413,12 +8416,9 @@ function ExamBookingView({
         date,
         sessionId,
         languageCode: language,
-        // Live submit (BookingAppointment.handleCreateSession): the
-        // session's site, duration and start, plus the flow's exam id
-        // (Prometric) — the server does the slot hold + temporary
-        // reservation first for the Prometric flow. For load balancer
-        // the ASSIGNED session's fields are sent, with its id, and
-        // the server must NOT create a second temporary reservation.
+        // Load-balancer reserve posts the selected placeholder id
+        // Pacco-style on the server. Other flows keep their live-site
+        // site/duration/start fields.
         flow: sessions.data?.flow,
         examId: sessions.data?.examId ?? null,
         siteId: displaySession?.siteId ?? null,
@@ -8433,8 +8433,7 @@ function ExamBookingView({
         testCenterCity:
           displaySession?.testCenterCity ?? testCenter?.city ?? null,
         availableSeats: displaySession?.availableSeats ?? null,
-        assignedSessionId: assignedSession?.id ?? null,
-        tempAlreadyCreated: assignedSession !== null,
+        loadBalancer,
       }),
     onSuccess: (r) => {
       setOk(
@@ -8444,11 +8443,13 @@ function ExamBookingView({
       );
       setError(null);
       setSessionId("");
-      setAssignedSession(null);
-      setAssignedExpiresAt(null);
-      setAssignError(null);
-      setAssignRetry(0);
-      assignKeyRef.current = "";
+      setTestCenter(null);
+      setResolvedSessions([]);
+      setResolveNote(null);
+      setResolveError(null);
+      setResolvedAt(null);
+      setResolveRetry(0);
+      resolveKeyRef.current = "";
       refreshBookings();
     },
     onError: (e) =>
@@ -8626,7 +8627,7 @@ function ExamBookingView({
 
   return (
     <div>
-      <PageTitle sub="Live booking through Qiwa — pick a saved Qiwa account, then occupation, city, date, language, test center and session. The center you pick is the one on the exam slip — for Bangladesh Qiwa assigns it automatically after the date is picked. Nothing is booked until Qiwa returns a reservation id. No payment is taken here.">
+      <PageTitle sub="Live booking through Qiwa — pick a saved Qiwa account, then occupation, city, date, language, test center and session. For Bangladesh, centre/time/seats are resolved from Qiwa by brief probe reservations that are deleted immediately; Reserve is the only booking step. No payment is taken here.">
         Exam Booking
       </PageTitle>
 
@@ -8704,11 +8705,12 @@ function ExamBookingView({
                   setTestCenter(null);
                   setDate("");
                   setSessionId("");
-                  setAssignedSession(null);
-                  setAssignedExpiresAt(null);
-                  setAssignError(null);
-                  setAssignRetry(0);
-                  assignKeyRef.current = "";
+                  setResolvedSessions([]);
+                  setResolveNote(null);
+                  setResolveError(null);
+                  setResolvedAt(null);
+                  setResolveRetry(0);
+                  resolveKeyRef.current = "";
                 }}
                 disabled={!occupation || cities.isPending}
               >
@@ -8736,11 +8738,12 @@ function ExamBookingView({
                   // so it reloads for the new date.
                   setTestCenter(null);
                   setSessionId("");
-                  setAssignedSession(null);
-                  setAssignedExpiresAt(null);
-                  setAssignError(null);
-                  setAssignRetry(0);
-                  assignKeyRef.current = "";
+                  setResolvedSessions([]);
+                  setResolveNote(null);
+                  setResolveError(null);
+                  setResolvedAt(null);
+                  setResolveRetry(0);
+                  resolveKeyRef.current = "";
                 }}
                 disabled={!city || dates.isPending}
               >
@@ -8762,7 +8765,16 @@ function ExamBookingView({
               <select
                 className={inputCls}
                 value={language}
-                onChange={(e) => setLanguage(e.target.value)}
+                onChange={(e) => {
+                  setLanguage(e.target.value);
+                  setTestCenter(null);
+                  setSessionId("");
+                  setResolvedSessions([]);
+                  setResolveNote(null);
+                  setResolveError(null);
+                  setResolvedAt(null);
+                  resolveKeyRef.current = "";
+                }}
                 disabled={!occupation || languages.isPending}
               >
                 <option value="">
@@ -8781,50 +8793,55 @@ function ExamBookingView({
             </Field>
             <Field label="Test center*">
               {loadBalancer ? (
-                // Load balancer (Bangladesh): there is NO center list
-                // to pick from — the placeholders carry no test_center,
-                // and the center only exists on the ASSIGNED session.
-                // The old empty dropdown blocked the whole flow at
-                // this step, so the step is read-only here: the
-                // assigned center once Qiwa assigns it, the real
-                // error with a Retry button when the assign fails,
-                // never a blank step and never a fake center.
-                <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-soft)] px-3 py-2.5">
-                  {assignPending ? (
-                    <p className="text-sm font-bold text-[var(--dim)]">
-                      Qiwa assigns the test center automatically after
-                      the date is picked — assigning…
-                    </p>
-                  ) : assignedSession?.testCenterName ? (
-                    <p className="text-sm font-bold text-[var(--text)]">
-                      Assigned by Qiwa: {assignedSession.testCenterName}
-                      {assignedSession.testCenterAddress
-                        ? ` — ${assignedSession.testCenterAddress}`
-                        : ""}
-                    </p>
-                  ) : assignError ? (
-                    <div>
-                      <p className="text-sm font-bold text-red-600">
-                        {assignError}
-                      </p>
+                <div>
+                  <select
+                    className={inputCls}
+                    value={testCenter?.name ?? ""}
+                    onChange={(e) => {
+                      const picked =
+                        lbCenters.find((x) => x.name === e.target.value) ??
+                        null;
+                      setTestCenter(picked);
+                      setSessionId("");
+                    }}
+                    disabled={!date || language === "" || resolvePending || lbCenters.length === 0}
+                  >
+                    <option value="">
+                      {!date
+                        ? "Select date first"
+                        : language === ""
+                          ? "Select language first"
+                          : resolvePending
+                            ? "Resolving centres from Qiwa…"
+                            : lbCenters.length === 0
+                              ? "No resolved test centre yet"
+                              : "Select test center"}
+                    </option>
+                    {lbCenters.map((c) => (
+                      <option key={c.id ?? c.name} value={c.name}>
+                        {c.name}
+                        {c.address ? ` — ${c.address}` : ""}
+                      </option>
+                    ))}
+                  </select>
+                  {resolveError ? (
+                    <div className="mt-2">
+                      <p className="text-sm font-bold text-red-600">{resolveError}</p>
                       <button
                         type="button"
                         className="mt-2 rounded-lg border border-[#0b2a5b] px-3 py-1.5 text-xs font-extrabold text-[#0b2a5b]"
                         onClick={() => {
-                          setAssignError(null);
-                          setAssignRetry((n) => n + 1);
+                          setResolveError(null);
+                          resolveKeyRef.current = "";
+                          setResolveRetry((n) => n + 1);
                         }}
                       >
-                        Retry assigning
+                        Retry resolving
                       </button>
                     </div>
-                  ) : (
-                    <p className="text-sm font-bold text-[var(--dim)]">
-                      {!date
-                        ? "Select a date first — Qiwa assigns the test center automatically."
-                        : "Waiting for the session list — Qiwa assigns the test center automatically after the date is picked."}
-                    </p>
-                  )}
+                  ) : resolveNote ? (
+                    <p className="mt-2 text-xs font-bold text-[var(--dim)]">{resolveNote}</p>
+                  ) : null}
                 </div>
               ) : (
                 <select
@@ -8838,11 +8855,6 @@ function ExamBookingView({
                     setTestCenter(picked);
                     // The date stays — the center comes after it.
                     setSessionId("");
-                    setAssignedSession(null);
-                    setAssignedExpiresAt(null);
-                    setAssignError(null);
-                    setAssignRetry(0);
-                    assignKeyRef.current = "";
                   }}
                   disabled={!date || centers.isPending}
                 >
@@ -8917,7 +8929,7 @@ function ExamBookingView({
               {(centers.error as Error | null)?.message ??
                 centers.data?.error ??
                 centers.data?.detail ??
-                assignError ??
+                resolveError ??
                 "No centers came back from Qiwa for this date."}
             </p>
           </div>
@@ -8926,84 +8938,66 @@ function ExamBookingView({
         {sessions.data && sessions.data.sessions.length > 0 ? (
           <div className="mt-4">
             <h4 className="text-[15px] font-black text-[var(--text)]">
-              Sessions — {sessions.data.sessions.length} available on {date}
+              Sessions — {sessions.data.sessions.length} on {date}
+              {loadBalancer
+                ? ` · ${resolvedSessions.filter((x) => x.resolved).length} resolved · ${resolvedSessions.filter((x) => !x.resolved).length} not resolved`
+                : ""}
             </h4>
-            {sessions.data.loadBalancer ? (
-              // Load balancer (Bangladesh): the live site shows NO
-              // session cards here — the time and test center are
-              // assigned automatically and randomly once the date is
-              // picked. The assigned session below is the real one.
-              <div className="mt-2 rounded-xl border border-[var(--border)] bg-white p-3">
-                <p className="text-sm font-bold text-[var(--dim)]">
-                  Once you choose the test date, the time and location
-                  will be assigned automatically and randomly.
-                </p>
-                {assignPending ? (
-                  <p className="mt-2 text-sm font-semibold text-[var(--dim)]">
-                    Assigning your time and test center…
-                  </p>
-                ) : assignError ? (
-                  <p className="mt-2 text-sm font-semibold text-red-600">
-                    {assignError}
-                  </p>
-                ) : assignedSession ? (
-                  <div className="mt-2">
-                    <span className="block text-[15px] font-black text-[var(--text)]">
-                      {assignedSession.time ??
-                        assignedSession.startAt ??
-                        date}
-                    </span>
-                    <span className="mt-1 block text-sm font-bold text-[var(--dim)]">
-                      {assignedSession.testCenterName ?? "Test center"}
-                      {assignedSession.testCenterAddress
-                        ? ` — ${assignedSession.testCenterAddress}`
-                        : ""}
-                    </span>
-                    <span className="mt-1 block text-xs font-bold text-[var(--dim)]">
-                      {assignedSession.testCenterCity ?? city}
-                      {assignedSession.availableSeats === null
-                        ? ""
-                        : ` · ${assignedSession.availableSeats} seats`}
-                      {assignedExpiresAt
-                        ? ` · Hold until ${fmtDate(assignedExpiresAt)}`
-                        : ""}
-                    </span>
-                  </div>
-                ) : null}
-              </div>
-            ) : (
-              <div className="mt-2 grid gap-3 md:grid-cols-2">
-                {sessions.data.sessions.map((s) => (
-                  <button
-                    key={s.id}
-                    type="button"
-                    onClick={() => setSessionId(s.id)}
-                    className={`rounded-xl border p-3 text-left transition ${
-                      sessionId === s.id
-                        ? "border-[#0ea5e9] bg-sky-50 ring-2 ring-[#0ea5e9]/40"
-                        : "border-[var(--border)] bg-white hover:border-[#0ea5e9]"
-                    }`}
-                  >
-                    {/* Title is the time range, like the live site's
-                        ExamSessionItem — NEVER the session id hash,
-                        never the bare word "Session". */}
-                    <span className="block text-[15px] font-black text-[var(--text)]">
-                      {s.time ?? s.testCenterName ?? s.date ?? date}
-                    </span>
-                    <span className="mt-1 block text-sm font-bold text-[var(--dim)]">
-                      {s.testCenterName ?? "Test center"}
-                      {s.testCenterAddress ? ` — ${s.testCenterAddress}` : ""}
-                    </span>
-                    <span className="mt-1 block text-xs font-bold text-[var(--dim)]">
-                      {s.testCenterCity ?? city} ·{" "}
-                      {s.availableSeats === null
-                        ? "Seats: —"
-                        : `${s.availableSeats} seat${s.availableSeats === 1 ? "" : "s"} available`}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
+            {loadBalancer ? (
+              <p className="mt-2 text-sm font-bold text-[var(--dim)]">
+                Qiwa publishes only placeholders for this date. VEO
+                resolves centre, time and seats with brief probe
+                reservations that are deleted immediately — this does
+                not book or pay. If a delete fails, you are told the
+                reservation id.
+                {resolvedAt
+                  ? ` Checked ${new Date(resolvedAt).toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}.`
+                  : ""}
+              </p>
+            ) : null}
+            {resolvePending ? (
+              <p className="mt-2 text-sm font-semibold text-[var(--dim)]">
+                Resolving centre, time and seats from Qiwa…
+              </p>
+            ) : null}
+            {loadBalancer && testCenter === null && lbCenters.length > 0 ? (
+              <p className="mt-2 text-sm font-semibold text-[var(--dim)]">
+                Select a test centre above, then pick a session.
+              </p>
+            ) : null}
+            <div className="mt-2 grid gap-3 md:grid-cols-2">
+              {visibleBookingSessions.map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  disabled={!s.resolved}
+                  onClick={() => setSessionId(s.id)}
+                  className={`rounded-xl border p-3 text-left transition ${
+                    sessionId === s.id
+                      ? "border-[#0ea5e9] bg-sky-50 ring-2 ring-[#0ea5e9]/40"
+                      : "border-[var(--border)] bg-white hover:border-[#0ea5e9]"
+                  } ${!s.resolved ? "cursor-not-allowed opacity-60" : ""}`}
+                >
+                  <span className="block text-[15px] font-black text-[var(--text)]">
+                    {s.resolved ? (s.time ?? s.startAt ?? date) : "Not resolved"}
+                  </span>
+                  <span className="mt-1 block text-sm font-bold text-[var(--dim)]">
+                    {s.resolved ? (s.testCenterName ?? "—") : "—"}
+                    {s.resolved && s.testCenterAddress
+                      ? ` — ${s.testCenterAddress}`
+                      : ""}
+                  </span>
+                  <span className="mt-1 block text-xs font-bold text-[var(--dim)]">
+                    {s.resolved ? (s.testCenterCity ?? city) : "—"} ·{" "}
+                    {!s.resolved || s.availableSeats === null
+                      ? "Seats: —"
+                      : `${s.availableSeats} seat${s.availableSeats === 1 ? "" : "s"} available`}
+                    {" · Source: "}
+                    {sourceLabel(s.source)}
+                  </span>
+                </button>
+              ))}
+            </div>
           </div>
         ) : date !== "" && sessions.isError ? (
           <div className="mt-4 rounded-xl border border-red-200 bg-red-50 p-3">
@@ -9049,12 +9043,9 @@ function ExamBookingView({
                 )
                 .join(" · ")}
             </p>
-            {assignedExpiresAt ? (
-              <p className="mt-1 text-xs font-semibold text-[var(--dim)]">
-                Time and test center assigned by Qiwa — this hold ends{" "}
-                {fmtDate(assignedExpiresAt)}, confirm before then.
-              </p>
-            ) : null}
+            <p className="mt-1 text-xs font-semibold text-[var(--dim)]">
+              Centre/time/seats source: {sourceLabel(displaySession.source)}.
+            </p>
             <p className="mt-1 text-xs font-semibold text-[var(--dim)]">
               Reserving creates a real reservation on Qiwa for this Qiwa
               account. Payment is not taken here — pay on the real Qiwa
@@ -9067,7 +9058,7 @@ function ExamBookingView({
                   reserve.isPending ||
                   language === "" ||
                   (loadBalancer &&
-                    (assignPending || assignedSession === null))
+                    (resolvePending || !displaySession.resolved))
                 }
                 onClick={() => reserve.mutate()}
               >
@@ -9297,32 +9288,20 @@ function ExamBookingView({
   );
 }
 
-// ---------- find exam center (t2hub-style center finder) ----------
+// ---------- find exam center (center finder) ----------
 //
 // Finder section inside the Takamol Center page (two tabs there:
-// "Find Exam Center" / "Center List"), modeled on t2hub.app's
-// Takamol Center "Find Exam Center": Occupation -> City -> Exam Date
-// (a dropdown of available dates, never a free calendar), then
-// "Search Exam Centers" shows one result card per search under
-// "Exam Availability Results" — Center Name / Exam Slot / Exam Time
-// / Seats. Nothing here books, selects or pays — resolving a session
-// only places a temporary hold that expires on its own.
-// DATA MODEL (t2hub-style, see CENTER_FINDER_PACC.md): search reads
-// the server-side resolved-session cache (centerFinderSessions — the
-// cache auto-runs a Fix Search when the combo was never
-// searched or is older than 3h). A cached row is "resolved" only when
-// a source proved its centre + time + seats: the dated list
-// itself, this account's own Qiwa reservations, VEO's own bookings,
-// or a temporary seat hold (load-balancer only, approved 2026-12-10).
-// HONESTY: for a load-balancer country (Bangladesh) Qiwa's dated
-// sessions are ID-only placeholders with no center, time or seats —
-// Qiwa assigns them automatically after the date is picked — so an
-// unresolved row shows Slot "Auto-assigned" with dashes, never an
-// invented center, time or seats. The card also lists the centres
-// Qiwa publishes for the city (public list, names only) and a Fix
-// Search button that re-runs the resolver (at most once per
-// 5 minutes per combo). A date with no sessions shows a
-// "Not Available" row of dashes, like t2hub's empty date.
+// "Find Exam Center" / "Center List"): Occupation -> City -> Exam
+// Date, then "Search Exam Centers" shows one result card per search
+// under "Exam Availability Results" — Center Name / Exam Slot /
+// Exam Time / Seats. Search reads the resolved-session cache; a
+// missing/stale combo runs Fix Search, which resolves load-balancer
+// placeholders by brief probe reservations deleted immediately
+// after reading centre/time/seats. It never books the chosen exam
+// and never pays; a failed delete is reported with its reservation
+// id. Unresolved rows are labelled Not resolved with dashes —
+// centre/time/seats are never invented or borrowed from the public
+// centre list, another date/city, or another booking.
 
 type CenterFinderRow = ApiResponse<
   typeof api,
@@ -9504,8 +9483,7 @@ function CenterFinderView({
     try {
       // Reads the server-side resolved-session cache; when the combo
       // was never searched or is older than 3h the server auto-runs
-      // one Fix Search first (no booking, no payment — resolving
-      // may place a temporary hold that expires on its own).
+      // one capped probe-reservation Fix Search first.
       const res = await api.centerFinderSessions({
         token,
         credentialId,
@@ -9551,10 +9529,9 @@ function CenterFinderView({
     }
   };
 
-  // Manual "Fix Search": re-runs the resolver for one card's
-  // combo and replaces that card with the fresh cached result. It
-  // never books or pays — resolving a session only places a
-  // temporary hold that expires on its own in about 20 minutes.
+  // Manual "Fix Search": re-runs the resolver for one card's combo
+  // (at most once per 5 minutes server-side) and replaces that card
+  // with the fresh cached result.
   const runFixSearch = async (card: CenterFinderResult) => {
     if (fixSearchingKey !== null) return;
     setFixSearchingKey(card.key);
@@ -9608,7 +9585,7 @@ function CenterFinderView({
   return (
     <div>
       {embedded ? null : (
-        <PageTitle sub="Check which test centers have seats for an occupation, city and date — live from Qiwa. Nothing here books or pays anything.">
+        <PageTitle sub="Check which test centers have seats for an occupation, city and date — live from Qiwa. Resolving may use brief probe reservations deleted immediately; nothing here pays.">
           Find Exam Center
         </PageTitle>
       )}
@@ -9718,6 +9695,13 @@ function CenterFinderView({
                 Clear
               </button>
             </div>
+            <p className="mt-3 text-[12px] font-bold text-[var(--dim)]">
+              For Bangladesh, Qiwa publishes only session placeholders.
+              Search/Fix Search resolves centre, time and seats with
+              brief probe reservations that are deleted immediately —
+              it never pays, and if a delete fails you are told the
+              reservation id.
+            </p>
             {searchError ? (
               <div className="mt-4">
                 <FormError message={searchError} />
@@ -9743,9 +9727,10 @@ function CenterFinderView({
                 </h4>
                 {r.loadBalancer ? (
                   <p className="mt-2 text-sm font-bold text-[var(--dim)]">
-                    For Bangladesh, Qiwa assigns the center and time
-                    automatically after the date is picked — no per-center
-                    availability is published.
+                    For Bangladesh, Qiwa publishes only placeholders
+                    for this date — centre, time and seats below come
+                    only from a response VEO actually read (source
+                    shown per row).
                   </p>
                 ) : null}
                 <div className="mt-3 overflow-x-auto">
@@ -9778,11 +9763,18 @@ function CenterFinderView({
                               {s.centerName ?? "—"}
                             </td>
                             <td className="py-2 pr-3 font-semibold">
-                              {s.resolved
-                                ? "Available"
-                                : r.loadBalancer
-                                  ? "Auto-assigned"
-                                  : "Not resolved"}
+                              {s.resolved ? "Available" : "Not resolved"}
+                              <span className="block text-[11px] font-bold text-[var(--dim)]">
+                                {s.source === "probe_reservation"
+                                  ? "probe reservation (deleted)"
+                                  : s.source === "own_reservation"
+                                    ? "own Qiwa reservation"
+                                    : s.source === "own_booking"
+                                      ? "VEO booking record"
+                                      : s.source === "live_list"
+                                        ? "Qiwa session list"
+                                        : "no source yet"}
+                              </span>
                             </td>
                             <td className="py-2 pr-3 font-semibold">
                               {s.examTime ?? s.startAt ?? "—"}
@@ -9801,8 +9793,8 @@ function CenterFinderView({
                 {r.loadBalancer && r.centers.length > 0 ? (
                   <p className="mt-3 text-sm font-bold text-[var(--dim)]">
                     Centres in {r.city} (Qiwa public list):{" "}
-                    {r.centers.map((c) => c.name).join(", ")} — Qiwa
-                    assigns one automatically after the date is picked.
+                    {r.centers.map((c) => c.name).join(", ")} — names
+                    only; this public list is not dated availability.
                   </p>
                 ) : null}
                 {r.note ? (
@@ -9842,11 +9834,12 @@ function CenterFinderView({
                   </span>
                 </div>
                 <p className="mt-2 text-[12px] font-bold text-[var(--dim)]">
-                  Fix Search creates temporary holds to resolve each
-                  session&apos;s centre, time and seats — it never books
-                  or pays, and holds expire on their own in about 20
-                  minutes. Sessions it could not resolve stay
-                  “Auto-assigned”.
+                  Fix Search creates a brief probe reservation for
+                  each unresolved session, reads its centre, time and
+                  seats, then deletes it immediately — it never pays.
+                  If a delete fails, the note above gives the
+                  reservation id. Sessions it could not resolve stay
+                  “Not resolved”.
                 </p>
               </div>
             ))}

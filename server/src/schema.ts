@@ -351,14 +351,14 @@ export const examSessions = sqliteTable("exam_sessions", {
   updatedAt: ts("updated_at"),
 });
 
-// Center Finder resolved-session cache (t2hub-style). One row per
-// dated placeholder session for one user + credential + category +
-// city + date. `resolved` is 1 only when a read-only source proved the
-// centre + time + seats (see CENTER_FINDER_PACC.md); otherwise the
-// row stays unresolved, keeping only what the dated list itself gave
-// (nothing for load-balancer placeholders). `source` is one of
-// "live_list" | "own_reservation" | "own_booking" | "unresolved".
-// `resolved_at` is the last CHECK time (epoch ms, t2hub's last_run),
+// Resolved-session cache shared by Find Exam Center and Exam
+// Booking. One row per dated placeholder session for one user +
+// credential + category + city + date. `resolved` is 1 only when a
+// response actually read proved centre + time (see
+// CENTER_FINDER_PACC.md); otherwise the row stays unresolved.
+// `source` is one of "live_list" | "own_reservation" |
+// "own_booking" | "probe_reservation" | "unresolved".
+// `resolved_at` is the last CHECK time (epoch ms),
 // not the time the data was resolved — rows older than 3h are stale.
 export const centerFinderSessions = sqliteTable("center_finder_sessions", {
   id: integer("id").primaryKey({ autoIncrement: true }),

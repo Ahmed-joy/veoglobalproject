@@ -964,6 +964,7 @@ async function paccoCallApi(
   path: string,
   body: unknown = null,
   token: string | null = null,
+  options?: { retries?: number; timeoutMs?: number },
 ): Promise<PaccoApiResult> {
   // locale=en goes on with & when the path already carries a query string
   // (the occupations probe uses ?per_page=1).
@@ -985,14 +986,15 @@ async function paccoCallApi(
     status: 0,
     data: { error: "Could not reach Qiwa." },
   };
-  for (let attempt = 0; attempt < 3; attempt++) {
+  const attempts = Math.max(1, (options?.retries ?? 2) + 1);
+  for (let attempt = 0; attempt < attempts; attempt++) {
     if (attempt > 0) await new Promise((r) => setTimeout(r, 1000));
     try {
       const res = await fetch(url, {
         method,
         headers,
         body: body === null ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(PACCO_API_TIMEOUT_MS),
+        signal: AbortSignal.timeout(options?.timeoutMs ?? PACCO_API_TIMEOUT_MS),
       });
       const text = await res.text();
       let data: unknown;
@@ -1468,11 +1470,21 @@ function paccArr(v: unknown): unknown[] {
 // The old version only read errors.reservation, so a 422 like
 // {errors:{exam_session_id:[...]}} surfaced as the generic
 // "Qiwa gave no reason".
+function paccSafeUpstreamText(text: string): string {
+  return text
+    .replace(/Bearer\s+[A-Za-z0-9._~+\/-]+/gi, "Bearer [removed]")
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[email removed]")
+    .replace(/\b[A-Z]\d{8}\b/g, "[passport removed]")
+    .replace(/\+?\d[\d\s-]{9,}\d/g, "[number removed]")
+    .slice(0, 300)
+    .trim();
+}
+
 function paccBookingMessage(data: unknown): string {
   const o = paccObj(data);
   if (!o) return "Qiwa did not answer clearly. Try again.";
   const m = paccStr(o.message) ?? paccStr(o.error);
-  if (m) return m;
+  if (m) return paccSafeUpstreamText(m);
   const parts: string[] = [];
   const walk = (v: unknown): void => {
     if (typeof v === "string" && v.trim() !== "") parts.push(v.trim());
@@ -1482,9 +1494,9 @@ function paccBookingMessage(data: unknown): string {
   };
   walk(o.errors);
   const joined = parts.join(" ").trim();
-  if (joined) return joined;
+  if (joined) return paccSafeUpstreamText(joined);
   const raw = paccStr(o.raw);
-  if (raw) return raw.slice(0, 300);
+  if (raw) return paccSafeUpstreamText(raw);
   return "Qiwa gave no reason — try again.";
 }
 
@@ -1894,148 +1906,6 @@ async function paccoCreateTemporaryReservation(
       null,
     examSession: embeddedExamSession,
   };
-}
-
-// One exam session by id (live getExamSessionById, used after a
-// load-balancer temporary reservation returns the assigned id).
-// The response is the session object itself, or wrapped in
-// `exam_session` / `data`.
-async function paccoFetchExamSessionById(
-  token: string,
-  id: string,
-): Promise<PaccObj | null> {
-  const r = await paccoCallApi(
-    "GET",
-    `/individual_labor_space/exam_sessions/${encodeURIComponent(id)}`,
-    null,
-    token,
-  );
-  if (r.status < 200 || r.status >= 300) {
-    if (r.status === 401 || r.status === 403) {
-      throw new Error(
-        "This Qiwa token is expired — reboot the credential for a fresh code.",
-      );
-    }
-    throw new Error(
-      `Qiwa answered ${r.status}. ${paccBookingMessage(r.data)}`,
-    );
-  }
-  const data = paccObj(r.data) ?? {};
-  return (
-    paccObj(data.exam_session) ??
-    paccObj(data.data) ??
-    (Object.keys(data).length > 0 ? data : null)
-  );
-}
-
-// Read the session a temporary hold assigned, shared by the Exam
-// Booking assign step (paccoBookingAssignSession) and the Find Exam
-// Center temp-hold enumeration (centerFinderRunFixSearch). The read
-// is the same in both places, so it lives here once instead of being
-// duplicated — the two callers differ only in what they do with the
-// result (booking shows it in Review; the finder writes it into the
-// session cache) and in how many holds they are willing to burn.
-// Order, exactly like the live site / Pacco:
-//   1. An `exam_session` object embedded on the temp response itself
-//      — used directly when it carries real assignment data (a test
-//      centre name or a start time) and its id matches the assigned
-//      id. A bare id-only echo is NOT an assignment.
-//   2. GET exam_sessions/{id} with backoff. The assigned session can
-//      take a few seconds to become readable after the hold — the
-//      live Barishal 13 Dec case 404'd twice inside ~2s, so up to 4
-//      attempts, 2s apart (after Pacco's 1s sleep). Retry ONLY on
-//      404; any other failure (401, 422, 500) throws straight away
-//      with Qiwa's real error. A 200 that returns a bare placeholder
-//      (no centre, no time) is a miss, never the assignment.
-//   3. Re-fetch the day's list and look for the assigned id there —
-//      the detail endpoint may reject an id the list still exposes.
-//      Accept only a match with a real centre or start time.
-// Returns null when the assignment cannot be read after all that;
-// the caller decides the failure message. NEVER throws for a
-// 404-exhausted read.
-async function paccoReadAssignedSession(
-  token: string,
-  args: {
-    assignedId: string;
-    embedded: PaccObj | null;
-    listParams?: Record<string, string | number> | null;
-  },
-): Promise<{ session: PaccoSessionOut; raw: PaccObj } | null> {
-  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-  const isReal = (
-    m: PaccoSessionOut | null,
-  ): m is PaccoSessionOut =>
-    m !== null &&
-    m.id === args.assignedId &&
-    (m.testCenterName !== null || m.startAt !== null);
-  const embeddedOut = args.embedded
-    ? paccoSessionToOut(args.embedded)
-    : null;
-  if (isReal(embeddedOut)) {
-    return { session: embeddedOut, raw: args.embedded! };
-  }
-  await sleep(1000);
-  for (let attempt = 0; attempt < 4; attempt++) {
-    if (attempt > 0) await sleep(2000);
-    try {
-      const raw = await paccoFetchExamSessionById(token, args.assignedId);
-      const parsed = raw ? paccoSessionToOut(raw) : null;
-      if (isReal(parsed)) return { session: parsed, raw: raw! };
-    } catch (e) {
-      if (!(e instanceof Error) || !e.message.includes("answered 404")) {
-        throw e;
-      }
-      // 404: keep retrying inside the budget above.
-    }
-  }
-  if (args.listParams) {
-    try {
-      const listed = await paccoFetchSessions(token, args.listParams);
-      for (const s of listed) {
-        if (paccIdStr(s.id) !== args.assignedId) continue;
-        const m = paccoSessionToOut(s);
-        if (m && (m.testCenterName !== null || m.startAt !== null)) {
-          return { session: m, raw: s };
-        }
-      }
-    } catch {
-      // A failed list re-fetch must not mask the real failure.
-    }
-  }
-  return null;
-}
-
-// Load-balancer assign cache (round 3): ONE temporary hold per
-// (credential, category, city, date, placeholder set). A re-render,
-// a double submit, or re-picking the same date inside the hold
-// window must NOT burn another hold on Qiwa — the 422 hold limit is
-// real and the live flow burned one hold per date pick (and per
-// sessions refetch that reordered the placeholder ids). The key
-// sorts the ids; the POST itself still sends them in list order.
-// Entries live until the hold's expired_at (capped at 15 minutes,
-// 5 minutes when Qiwa gives no expiry). A FAILED assign is never
-// cached, so a retry can run. In-memory only: a server restart
-// simply means the next assign creates a fresh hold.
-type AssignCacheEntry = {
-  until: number;
-  assignedSession: PaccoSessionOut;
-  expiredAt: string | null;
-};
-const assignCache = new Map<string, AssignCacheEntry>();
-function assignCacheKey(
-  credentialId: number,
-  categoryId: number,
-  city: string,
-  date: string,
-  sessionIds: string[],
-): string {
-  return [
-    credentialId,
-    categoryId,
-    city,
-    date,
-    [...sessionIds].sort().join(","),
-  ].join("|");
 }
 
 // Dates the live site shows: GET /individual_labor_space/
@@ -3216,39 +3086,165 @@ function paccoReservationDetails(
     return errors;
   }
 
-// ---------- center finder: t2hub-style resolved-session cache ----------
+// ---------- probe-reservation session resolution (Pacco) ----------
 //
-// HOW t2hub DOES IT (proven from their Find Exam Center page source,
-// 2026-12-10): categories from their PACC occupations API, cities/dates
-// from Qiwa available_dates, centres from PACC sites, and sessions with
-// seats/time from THEIR OWN DB CACHE via pacc-exam-sessions. The cache
-// is filled by "Fix Search", which runs the real session matching
-// server-side against PACC with a master token.
+// Pacco's proven pre-booking mechanism for load-balancer placeholders
+// (Client/ExamBookingController::resolveAndSaveTestCenter in the
+// user's 2026-12-13 upload): POST a REAL reservation for the exact
+// placeholder session id, read centre/time/seats from the response
+// (including a failed response that still carries test_center), then
+// DELETE that reservation immediately so the seat is released.
+// VEO deliberately differs from Pacco in three safety respects:
+//   - probes run sequentially, never in a parallel pool;
+//   - the POST/DELETE are never retried after a lost connection
+//     (a retry could create a second reservation);
+//   - a DELETE failure is surfaced with the reservation id instead
+//     of swallowed, because an unpaid reservation may remain.
+// Only the operator's own saved Qiwa credential is used. No master
+// token, no payment call, and no GET exam_reservations/{id} (PACC
+// 404s that while the reservation is pending/unpaid).
+const PROBE_RESERVATION_MAX_PER_RUN = 5;
+
+type ProbeReservationResult = {
+  resolved: boolean;
+  session: PaccoSessionOut | null;
+  reservationId: string | null;
+  deleted: boolean | null;
+  warning: string | null;
+  status: number;
+  message: string;
+  limitReached: boolean;
+  authExpired: boolean;
+  unknownCreation: boolean;
+};
+
+function paccProbeLimitReached(status: number, message: string): boolean {
+  return (
+    status === 429 ||
+    /rate.?limit|too many|maximum number|exceeded the (allowed|maximum)|try again in/i.test(
+      message,
+    )
+  );
+}
+
+async function paccoProbeReservationSession(args: {
+  token: string;
+  credentialId: number;
+  occupationId: string;
+  languageCode?: string | null;
+  placeholder: PaccoSessionOut;
+  city: string;
+  date: string;
+}): Promise<ProbeReservationResult> {
+  const post = await paccoCallApi(
+    "POST",
+    "/individual_labor_space/exam_reservations",
+    {
+      exam_session_id: args.placeholder.id,
+      language_code: args.languageCode || "en",
+      methodology: "in_person",
+      credential_id: args.credentialId,
+      occupation_id: Number(args.occupationId),
+    },
+    args.token,
+    { retries: 0, timeoutMs: 20_000 },
+  );
+  const data = paccObj(post.data) ?? {};
+  const nested = paccObj(data.data) ?? {};
+  const reservation = paccObj(data.reservation) ?? paccObj(nested.reservation) ?? {};
+  const reservationId =
+    paccIdStr(data.id) ??
+    paccIdStr(data.reservation_id) ??
+    paccIdStr(reservation.id) ??
+    paccIdStr(nested.id) ??
+    paccIdStr(nested.reservation_id) ??
+    null;
+  const examSession =
+    paccObj(data.exam_session) ??
+    paccObj(reservation.exam_session) ??
+    paccObj(nested.exam_session) ??
+    {};
+  const testCenter =
+    paccObj(data.test_center) ??
+    paccObj(examSession.test_center) ??
+    paccObj(reservation.test_center) ??
+    paccObj(nested.test_center) ??
+    null;
+
+  // Merge only fields this probe response actually carried. The
+  // placeholder id stays the bookable id (Pacco and the real Qiwa
+  // reservation both POST that id); the embedded numeric session id
+  // is not substituted for it.
+  const merged: PaccObj = { ...examSession, id: args.placeholder.id };
+  if (testCenter) merged.test_center = testCenter;
+  const parsed = paccoSessionToOut(merged);
+  const session: PaccoSessionOut | null = parsed
+    ? {
+        ...parsed,
+        date: parsed.date ?? args.date,
+        testCenterCity: parsed.testCenterCity ?? (parsed.testCenterName ? args.city : null),
+        siteId: parsed.siteId ?? parsed.testCenterId,
+      }
+    : null;
+  const resolved = Boolean(
+    session?.testCenterName && (session.time || session.startAt),
+  );
+  const message = paccBookingMessage(post.data);
+
+  let deleted: boolean | null = null;
+  let warning: string | null = null;
+  if (reservationId) {
+    const del = await paccoCallApi(
+      "DELETE",
+      `/individual_labor_space/exam_reservations/${encodeURIComponent(reservationId)}`,
+      null,
+      args.token,
+      { retries: 0, timeoutMs: 10_000 },
+    );
+    deleted = del.status >= 200 && del.status < 300;
+    if (!deleted) {
+      warning =
+        `Warning: Qiwa answered HTTP ${del.status} when VEO tried to delete ` +
+        `probe reservation ${reservationId}: ${paccBookingMessage(del.data)} ` +
+        `An unpaid reservation may remain on this Qiwa account — check it on Qiwa before booking or probing again.`;
+    }
+  } else if (post.status === 0) {
+    warning =
+      "Warning: Qiwa did not answer the probe reservation request, so VEO could not confirm whether a reservation was created. Check this Qiwa account on Qiwa before booking or probing again.";
+  }
+
+  return {
+    resolved,
+    session: resolved ? session : null,
+    reservationId,
+    deleted,
+    warning,
+    status: post.status,
+    message,
+    limitReached: paccProbeLimitReached(post.status, message),
+    authExpired: post.status === 401 || post.status === 403,
+    unknownCreation: post.status === 0 && !reservationId,
+  };
+}
+
+// ---------- center finder: resolved-session cache ----------
 //
-// WHAT VEO CAN PROVE READ-ONLY (Pacco source:
-// ExamAvailabilityController::getSessions, ExamBookingController::
-// resolveAndSaveTestCenter, ReservedExamBookingController): the ONLY
-// mechanism that resolves a Bangladesh dated session into centre name
-// + time + seats is creating a REAL reservation (POST
-// exam_reservations, then reading test_center / exam_session from the
-// response — the public checker does one POST per session, in chunks
-// of 5) or a temporary seat hold (POST temporary_seats -> assigned id
-// -> GET exam_sessions/{id}). A single GET
-// exam_sessions/{hash-placeholder-id} is unproven — the hash id is
-// only ever used as a POST input, never as a GET target. VEO's Fix
-// Search therefore NEVER posts a reservation — but since 2026-12-10
-// (Shahariar: "Ha, temp hold diye resolve koro") it MAY create
-// temporary seat holds (POST temporary_seats -> assigned id -> read
-// the assigned session) to resolve load-balancer sessions, capped
-// at 5 holds per run with repeat/unreadable/hold-limit stops (see
-// centerFinderRunFixSearch step 5b and CENTER_FINDER_PACC.md).
-// Anything a hold cannot prove stays unresolved — never invented,
-// never a hardcoded seat count (Pacco's own DB fallback hardcodes
-// available_seats 10; VEO does not copy that).
+// Find Exam Center (inside Takamol Center) and Exam Booking share
+// this cache. A Bangladesh dated session starts as an ID-only
+// placeholder. Read-only sources are tried first (the dated list
+// itself, this account's own reservations, VEO's own bookings).
+// Still-unresolved load-balancer placeholders are then resolved by
+// Pacco's probe-reservation mechanism (see
+// paccoProbeReservationSession): one brief real reservation per
+// placeholder, read centre/time/seats from that response, delete it
+// immediately. This is deterministic 1:1 placeholder mapping, unlike
+// the old random temp-hold assignment. Probes are capped, cached and
+// reused; a delete failure is reported with the reservation id.
+// Nothing here pays, and the operator's own saved credential is the
+// only token source (never a master token).
 //
-// Staleness follows t2hub: a combo is stale when its newest row is
-// older than 3h (fix-search-mode's threshold); a manual Fix Search is
-// allowed at most once per 5 minutes per combo (their button rule).
+// A combo is stale when its newest row is older than 3h; a manual
+// Fix Search is allowed at most once per 5 minutes per combo.
 
 const CENTER_FINDER_STALE_MS = 3 * 60 * 60 * 1000;
 const CENTER_FINDER_MIN_RERUN_MS = 5 * 60 * 1000;
@@ -3266,6 +3262,7 @@ type CenterFinderArgs = {
   city: string;
   date: string;
   countryId?: number | null;
+  languageCode?: string | null;
 };
 
 function centerFinderKey(
@@ -3341,6 +3338,7 @@ const centerFinderRequestShape = {
     .trim()
     .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
   countryId: z.number().int().nullable().optional(),
+  languageCode: z.string().trim().min(1).max(20).optional(),
 };
 
 type CenterFinderOwnReservation = {
@@ -3420,9 +3418,7 @@ async function centerFinderFetchOwnReservations(
     out.push({
       reservationId:
         paccIdStr(res.id) ?? paccIdStr(res.reservation_id) ?? "",
-      // The real session id this reservation booked (for the
-      // temp-hold dedup seed — a hold that re-assigns this same
-      // session is a repeat, not a new resolution).
+      // The real session id this reservation booked.
       sessionId: paccIdStr(sessionObj.id) ?? null,
       city: details.testCenterCity,
       date,
@@ -3601,27 +3597,23 @@ async function centerFinderToResult(
 }
 
 // The Fix Search itself: read-only GETs first, then (load-balancer
-// only) temp-hold enumeration for still-unresolved sessions.
-// NEVER posts a reservation and NEVER pays — holds expire on their
-// own in ~20 minutes. A placeholder is marked resolved only when
-// the proof is
-// unambiguous:
+// only) probe-reservation resolution for still-unresolved sessions.
+// A placeholder is marked resolved only from a response actually
+// read:
 //   - the dated list session itself names a centre AND a time
 //     (non-load-balancer) -> "live_list";
 //   - exactly ONE placeholder for the combo AND exactly ONE own
 //     reservation for the same city+date (and category, when Qiwa
 //     provides it) -> "own_reservation";
-//   - same 1:1 rule against VEO's own exam_bookings rows (fallback
-//     when the live reservation list gives no match) -> "own_booking";
-//   - a temporary seat hold assigned a real session (load-balancer
-//     only, step 5b) -> "temp_hold": the hold's assigned session
-//     carries a real centre + time + seats, written onto the next
-//     still-unresolved placeholder row.
+//   - same 1:1 rule against VEO's own exam_bookings rows -> 
+//     "own_booking";
+//   - a fresh cached resolved row for the same placeholder is
+//     reused as-is (no new probe for the same combo);
+//   - otherwise one probe reservation for that exact placeholder
+//     -> "probe_reservation", deleted immediately after reading.
 // With several placeholders sharing a date+city there is no honest
-// way to say which reservation belongs to which placeholder, so the
-// own-reservation pass leaves them all unresolved — the temp-hold
-// pass is what resolves them (one distinct assigned session per
-// hold, capped at 5).
+// way to map an own reservation to a placeholder, so that pass
+// leaves them unresolved; probes resolve each placeholder directly.
 async function centerFinderRunFixSearch(
   db: Db,
   userId: number,
@@ -3647,6 +3639,18 @@ async function centerFinderRunFixSearch(
         ? await paccoFetchCountry(token, args.countryId)
         : null;
     let loadBalancer = country?.loadBalancer === true;
+    const existingCache = await centerFinderReadCache(db, userId, args);
+    const freshCachedBySession = new Map(
+      existingCache
+        .filter(
+          (r) =>
+            r.resolved === 1 &&
+            r.centerName &&
+            (r.examTime || r.startAt) &&
+            Date.now() - (r.resolvedAt ?? 0) < CENTER_FINDER_STALE_MS,
+        )
+        .map((r) => [r.sessionId, r]),
+    );
 
     // 1. Dated sessions list (read-only GET, same params as
     // paccoBookingSessions — no available_seats filter for
@@ -3723,9 +3727,21 @@ async function centerFinderRunFixSearch(
         availableSeats: m.availableSeats,
         reservationId: null,
       };
+      const cached = freshCachedBySession.get(m.id);
       if (m.testCenterName && (m.time || m.startAt)) {
         row.resolved = true;
         row.source = "live_list";
+      } else if (cached) {
+        row.resolved = true;
+        row.source = cached.source;
+        row.centerId = cached.centerId;
+        row.centerName = cached.centerName;
+        row.centerAddress = cached.centerAddress;
+        row.centerCity = cached.centerCity;
+        row.examTime = cached.examTime;
+        row.startAt = cached.startAt;
+        row.availableSeats = cached.availableSeats;
+        row.reservationId = cached.reservationId;
       } else if (mapped.length === 1 && resCandidates.length === 1) {
         const c = resCandidates[0]!;
         row.resolved = true;
@@ -3759,125 +3775,90 @@ async function centerFinderRunFixSearch(
       rows.push(row);
     }
 
-    // 5b. Temp-hold enumeration (approved by Shahariar 2026-12-10:
-    // "Ha, temp hold diye resolve koro"). For load-balancer countries
-    // the dated list is placeholders, so the ONLY way to learn a
-    // session's centre/time/seats before booking is the same
-    // round-trip Exam Booking uses — POST temporary_seats with the
-    // day's placeholder ids, then read the assigned session with the
-    // shared helper (paccoReadAssignedSession). Each hold reveals
-    // ONE distinct real session; it is written onto the next
-    // still-unresolved placeholder row (the assignment is random,
-    // so there is no honest 1:1 mapping — the row shows real Qiwa
-    // data for this date+city+category, never invented data).
-    // NEVER a reservation (no POST to exam_reservations anywhere in
-    // this file's finder code), NEVER a payment; holds expire on
-    // their own (~20 min). This deliberately does NOT call
-    // paccoBookingAssignSession — its idempotency cache returns the
-    // same assigned session for the same placeholder set without a
-    // new hold, which would defeat enumeration. The low-level temp
-    // POST + shared read are called directly instead.
-    // Caps (per run): at most 5 holds. Stop after 2 consecutive
-    // repeats (same assigned id again) or 2 consecutive unreadable
-    // assignments, and on Qiwa's 422 hold-limit — the run keeps the
-    // rows already resolved and says so honestly in `note`.
-    // Non-load-balancer combos skip this pass: their sessions
-    // already carry centre/time in the dated list (live_list).
-    let tempNote: string | null = null;
+    // 5b. Probe-reservation resolution (Pacco's mechanism, from the
+    // user's uploaded code). Sequential and capped: at most
+    // PROBE_RESERVATION_MAX_PER_RUN probes in one run. Stop on an
+    // auth failure, a Qiwa limit answer, an unknown-creation network
+    // failure, a DELETE failure, or two consecutive unresolved probe
+    // answers. Every stop note carries Qiwa's HTTP status and its
+    // own message text (sanitized), never a generic substitute.
+    const probeNotes: string[] = [];
     if (loadBalancer && mapped.length > 0) {
-      const placeholderIds = mapped.map((m) => m.id);
-      const unresolvedRows = () => rows.filter((r) => !r.resolved);
-      // A hold that re-assigns a session this account already
-      // booked is a repeat, not a new resolution — seed the seen
-      // set with the own reservations' session ids for this combo.
-      const seenAssigned = new Set<string>();
-      for (const c of resCandidates) {
-        if (c.sessionId) seenAssigned.add(c.sessionId);
-      }
-      let holdsUsed = 0;
-      let consecutiveRepeats = 0;
-      let consecutiveUnreadable = 0;
-      while (
-        holdsUsed < 5 &&
-        consecutiveRepeats < 2 &&
-        consecutiveUnreadable < 2 &&
-        unresolvedRows().length > 0
-      ) {
-        let temp: {
-          expiredAt: string | null;
-          examSessionId: string | null;
-          examSession: PaccObj | null;
-        };
-        try {
-          temp = await paccoCreateTemporaryReservation(token, {
-            examSessionId: placeholderIds,
-            countryId: args.countryId ?? null,
-            categoryId: args.categoryId,
-          });
-        } catch (e) {
-          const msg = e instanceof Error ? e.message : "";
-          if (/answered 422/.test(msg)) {
-            tempNote =
-              "Qiwa hold limit reached — try again after 30 minutes. Sessions already resolved this run are kept.";
-            break;
-          }
-          throw e;
-        }
-        holdsUsed++;
-        const assignedId = temp.examSessionId;
-        if (!assignedId) {
-          consecutiveUnreadable++;
-          continue;
-        }
-        if (seenAssigned.has(assignedId)) {
-          consecutiveRepeats++;
-          continue;
-        }
-        const read = await paccoReadAssignedSession(token, {
-          assignedId,
-          embedded: temp.examSession,
-          listParams: {
-            category_id: args.categoryId,
-            city: args.city,
-            exam_date: args.date,
-          },
+      const placeholderById = new Map(mapped.map((m) => [m.id, m]));
+      let probesUsed = 0;
+      let consecutiveUnresolved = 0;
+      for (const row of rows) {
+        if (row.resolved) continue;
+        if (probesUsed >= PROBE_RESERVATION_MAX_PER_RUN) break;
+        const placeholder = placeholderById.get(row.sessionId);
+        if (!placeholder) continue;
+        probesUsed++;
+        const probe = await paccoProbeReservationSession({
+          token,
+          credentialId: cred.id,
+          occupationId: args.occupationId,
+          languageCode: args.languageCode ?? "en",
+          placeholder,
+          city: args.city,
+          date: args.date,
         });
-        if (!read) {
-          consecutiveUnreadable++;
-          continue;
+        if (probe.resolved && probe.session) {
+          row.resolved = true;
+          row.source = "probe_reservation";
+          row.centerId = probe.session.testCenterId;
+          row.centerName = probe.session.testCenterName;
+          row.centerAddress = probe.session.testCenterAddress;
+          row.centerCity = probe.session.testCenterCity;
+          row.examTime = probe.session.time;
+          row.startAt = probe.session.startAt;
+          row.availableSeats = probe.session.availableSeats;
+          // Only a failed delete leaves an id worth keeping: it is
+          // the operator's handle for checking Qiwa. A deleted probe
+          // is not a booking and is not recorded as one.
+          row.reservationId = probe.deleted === false ? probe.reservationId : null;
+          consecutiveUnresolved = 0;
+        } else {
+          consecutiveUnresolved++;
+          if (probe.deleted === false) row.reservationId = probe.reservationId;
         }
-        seenAssigned.add(assignedId);
-        consecutiveRepeats = 0;
-        consecutiveUnreadable = 0;
-        const row = unresolvedRows()[0]!;
-        row.resolved = true;
-        row.source = "temp_hold";
-        row.centerId = read.session.testCenterId;
-        row.centerName = read.session.testCenterName;
-        row.centerAddress = read.session.testCenterAddress;
-        row.centerCity = read.session.testCenterCity;
-        row.examTime = read.session.time;
-        row.startAt = read.session.startAt;
-        row.availableSeats = read.session.availableSeats;
-        row.reservationId = null;
+        if (probe.warning) probeNotes.push(probe.warning);
+        if (probe.deleted === false || probe.unknownCreation) break;
+        if (probe.authExpired) {
+          probeNotes.push(
+            `Qiwa answered HTTP ${probe.status}: ${probe.message} Reboot this Qiwa credential for a fresh code, then run Fix Search again.`,
+          );
+          break;
+        }
+        if (probe.limitReached) {
+          probeNotes.push(
+            `Qiwa answered HTTP ${probe.status}: ${probe.message} Fix Search stopped; sessions already resolved are kept.`,
+          );
+          break;
+        }
+        if (!probe.resolved && consecutiveUnresolved >= 2) {
+          probeNotes.push(
+            `Qiwa answered HTTP ${probe.status}: ${probe.message} Fix Search stopped after two unresolved probe answers; unresolved sessions stay Not resolved.`,
+          );
+          break;
+        }
+        if (!probe.resolved && probe.status !== 0) {
+          probeNotes.push(
+            `One session stayed Not resolved — Qiwa answered HTTP ${probe.status}: ${probe.message}`,
+          );
+        }
       }
-      if (!tempNote && consecutiveRepeats >= 2 && unresolvedRows().length > 0) {
-        tempNote =
-          "Fix Search stopped after repeated holds returned the same session — the remaining sessions may resolve on a later run.";
-      }
-      if (!tempNote && holdsUsed >= 5 && unresolvedRows().length > 0) {
-        tempNote =
-          "Fix Search used its 5-hold limit for this run — the remaining session may resolve on a later run.";
-      }
+      const stillUnresolved = rows.some((r) => !r.resolved);
       if (
-        !tempNote &&
-        consecutiveUnreadable >= 2 &&
-        unresolvedRows().length > 0
+        stillUnresolved &&
+        probesUsed >= PROBE_RESERVATION_MAX_PER_RUN &&
+        !probeNotes.some((n) => n.includes("probe limit"))
       ) {
-        tempNote =
-          "Qiwa assigned sessions that could not be read — showing what resolved so far.";
+        probeNotes.push(
+          `Fix Search used its ${PROBE_RESERVATION_MAX_PER_RUN}-probe limit for this run — remaining sessions stay Not resolved and may resolve on a later run.`,
+        );
       }
     }
+    const probeNote = probeNotes.length > 0 ? probeNotes.join(" ") : null;
 
     // 6. Replace the cache for this combo.
     await db
@@ -3923,7 +3904,7 @@ async function centerFinderRunFixSearch(
       stale: false,
       fixSearchRan: true,
       fixSearchSkipped: false,
-      note: tempNote,
+      note: probeNote,
     };
   } finally {
     centerFinderRunning.delete(key);
@@ -8728,7 +8709,7 @@ export const Actions = {
 
   paccoBookingSessions: defineAction({
     description:
-      "Sessions for one occupation + city + date, exactly like the live site. The country's targeted flag decides the flow: non-targeted countries use the Prometric flow (GET prometric_scheduling/sites_availabilities for the day, then slots_availabilities, merged by site_id so every session carries its TEST CENTER NAME — the card title is the time range, never the session id). Targeted countries use GET /individual_labor_space/exam_sessions. LOAD-BALANCER countries (Bangladesh: targeted + load_balancer) are special — the live site shows NO session cards for them, only the alert that time and location are assigned automatically and randomly; the sessions returned are placeholders (id only) and the real session comes from paccoBookingAssignSession. For load balancer the available_seats filter is NOT sent (the live site omits it). A session with no seat count from the API reports null seats, never an invented 0.",
+      "Sessions for one occupation + city + date, exactly like the live site. The country's targeted flag decides the flow: non-targeted countries use the Prometric flow (GET prometric_scheduling/sites_availabilities for the day, then slots_availabilities, merged by site_id so every session carries its TEST CENTER NAME — the card title is the time range, never the session id). Targeted countries use GET /individual_labor_space/exam_sessions. LOAD-BALANCER countries (Bangladesh: targeted + load_balancer) are special — the live site shows NO session cards for them, only the alert that time and location are assigned automatically and randomly; the sessions returned are placeholders (id only) and the real centre/time/seats come from paccoBookingResolveSessions (probe-reservation, cached). For load balancer the available_seats filter is NOT sent (the live site omits it). A session with no seat count from the API reports null seats, never an invented 0.",
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
@@ -8743,7 +8724,7 @@ export const Actions = {
       // The chosen test center (from paccoBookingCenters): only
       // sessions at that center are listed. A load-balancer
       // placeholder (no time AND no center) passes through — its real
-      // center only comes from the assignment step. A session WITH a
+      // center only comes from probe resolution. A session WITH a
       // time but no center cannot be confirmed to be at the chosen
       // center, so it is hidden instead of shown under the wrong
       // center.
@@ -8758,8 +8739,8 @@ export const Actions = {
       // time + test center are assigned automatically and randomly by
       // the temporary reservation. The sessions returned are
       // placeholders (id only, no time / center / seats); the client
-      // must show the live alert instead of cards and run the assign
-      // step (paccoBookingAssignSession) to get the real session.
+      // resolves them through paccoBookingResolveSessions before
+      // showing selectable centre/session cards.
       loadBalancer: z.boolean(),
       sessions: z.array(
         z.object({
@@ -8793,8 +8774,8 @@ export const Actions = {
       // country (BookingDateAndSession.isLoadBalancerActive). For
       // load-balancer countries the sessions list holds placeholders
       // only — no time, no center, no seats — and the real session is
-      // assigned by the temporary reservation (see
-      // paccoBookingAssignSession).
+      // resolved by probe reservation (see
+      // paccoBookingResolveSessions).
       let loadBalancer = country?.loadBalancer === true;
 
       const sortSessions = (list: PaccoSessionOut[]): PaccoSessionOut[] =>
@@ -8958,8 +8939,8 @@ export const Actions = {
       }
       // Fallback detection: if the country lookup failed or lied and
       // every session came back as a placeholder (no time, no center),
-      // this IS a load-balancer country — the real session is only
-      // assigned by the temporary reservation. Never show a bare
+      // this IS a load-balancer country — centre/time/seats come
+      // only from probe resolution. Never show a bare
       // "Session" card for placeholders.
       if (
         !loadBalancer &&
@@ -8979,7 +8960,7 @@ export const Actions = {
 
   centerFinderFixSearch: defineAction({
     description:
-      "Fix Search for Find Exam Center (t2hub model): resolves the dated sessions for one occupation + city + date into centre name + time + seats and writes the result into the center_finder_sessions cache. Read-only GETs first (own reservations, own VEO bookings, live lists); for load-balancer countries, still-unresolved sessions are resolved by TEMPORARY seat holds (POST temporary_seats with the day's placeholder ids, then read the assigned session) — approved by Shahariar 2026-12-10. At most 5 holds per run; stops on repeats, unreadable assignments or Qiwa's 422 hold-limit. It NEVER posts a reservation and NEVER pays — holds expire on their own in ~20 minutes. At most one run per combo per 5 minutes.",
+      "Fix Search for Find Exam Center: resolves the dated sessions for one occupation + city + date into centre name + time + seats and writes the result into the center_finder_sessions cache. Read-only sources first (live list, own reservations, own VEO bookings, fresh cache); for load-balancer countries each still-unresolved placeholder is resolved by Pacco's probe-reservation mechanism — a brief real reservation for that exact session, read centre/time/seats from the response (even a failed response carrying test_center), then DELETE it immediately. At most 5 probes per run, sequential; stops on auth/limit/delete-failure/unknown-creation or two unresolved answers, surfacing Qiwa's status and message. A failed delete is reported with the reservation id because an unpaid reservation may remain. It never pays. At most one run per combo per 5 minutes.",
     request: z.object({ ...centerFinderRequestShape }),
     response: centerFinderResultShape,
     async handler(ctx, args) {
@@ -9003,7 +8984,7 @@ export const Actions = {
 
   centerFinderSessions: defineAction({
     description:
-      "Read the cached resolved sessions for one occupation + city + date (t2hub's pacc-exam-sessions read). Returns the cache when it is fresh (< 3h old); when it is missing or stale it runs one Fix Search automatically (at most once per 5 minutes per combo) and returns the fresh result. Never books, reserves or pays anything — resolving a session may place a temporary hold that expires on its own in ~20 minutes.",
+      "Read the cached resolved sessions for one occupation + city + date. Returns the cache when it is fresh (< 3h old); when it is missing or stale it runs one Fix Search automatically (at most once per 5 minutes per combo) and returns the fresh result. Resolving a load-balancer placeholder may create a brief probe reservation that is deleted immediately after reading centre/time/seats; it never pays, and a failed delete is reported with the reservation id.",
     request: z.object({ ...centerFinderRequestShape }),
     response: centerFinderResultShape,
     async handler(ctx, args) {
@@ -9049,133 +9030,128 @@ export const Actions = {
     },
   }),
 
-  paccoBookingAssignSession: defineAction({
+  paccoBookingResolveSessions: defineAction({
     description:
-      "Load-balancer assignment, exactly like the live site's BookingSummary on mount: creates the temporary reservation for the day's placeholder session ids (the live site sends the whole list as an array) and reads the ASSIGNED session id off the response, then fetches that session by id — it carries the real time and TEST CENTER NAME. Returns the assigned session plus the hold expiry. The client shows the assigned time + center in Review and passes the assigned id to paccoBookingReserve (which must NOT create a second temporary reservation).",
+      "Resolve the picked date's load-balancer placeholder sessions into real centre name + time + seats for Exam Booking, through the same center_finder_sessions cache and Fix Search resolver Find Exam Center uses. Fresh cached rows are reused without probing; missing/stale combos run one capped probe-reservation Fix Search (brief reservation per placeholder, deleted immediately, never pays; delete failures reported with the reservation id). Returns selectable sessions with resolved/source per row — unresolved rows stay Not resolved with no invented centre/time/seats. This never books the operator's chosen session; paccoBookingReserve remains the only booking step.",
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
       categoryId: z.number().int(),
+      occupationId: z.string().trim().min(1).max(50),
       city: z.string().trim().min(1).max(100),
       date: z
         .string()
         .trim()
         .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
-      sessionIds: z.array(z.string().trim().min(1)).min(1).max(50),
       languageCode: z.string().trim().min(1).max(20).optional(),
       countryId: z.number().int().nullable().optional(),
     }),
     response: z.object({
-      assignedSession: z.object({
-        id: z.string(),
-        startAt: z.string().nullable(),
-        time: z.string().nullable(),
-        date: z.string().nullable(),
-        durationMinutes: z.number().nullable(),
-        durationRaw: z.number().nullable(),
-        availableSeats: z.number().nullable(),
-        testCenterId: z.string().nullable(),
-        testCenterName: z.string().nullable(),
-        testCenterAddress: z.string().nullable(),
-        testCenterCity: z.string().nullable(),
-        siteId: z.string().nullable(),
-        startDateTime: z.string().nullable(),
-      }),
-      expiredAt: z.string().nullable(),
+      loadBalancer: z.boolean(),
+      sessions: z.array(
+        z.object({
+          id: z.string(),
+          startAt: z.string().nullable(),
+          time: z.string().nullable(),
+          date: z.string().nullable(),
+          durationMinutes: z.number().nullable(),
+          durationRaw: z.number().nullable(),
+          availableSeats: z.number().nullable(),
+          testCenterId: z.string().nullable(),
+          testCenterName: z.string().nullable(),
+          testCenterAddress: z.string().nullable(),
+          testCenterCity: z.string().nullable(),
+          siteId: z.string().nullable(),
+          startDateTime: z.string().nullable(),
+          resolved: z.boolean(),
+          source: z.string(),
+        }),
+      ),
+      resolvedCount: z.number(),
+      unresolvedCount: z.number(),
+      resolvedAt: z.number().nullable(),
+      note: z.string().nullable(),
     }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
       const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
-      const token = cred.token as string;
       const db = ctx.db<typeof schema>();
-      // Idempotency (round 3): the same date + placeholder set inside
-      // the hold window returns the SAME assigned session without a
-      // new POST to Qiwa. The client guard (sorted assign key) stops
-      // re-render duplicates; this stops double submits and
-      // re-picks from burning a second hold.
-      const cacheKey = assignCacheKey(
-        args.credentialId,
-        args.categoryId,
-        args.city,
-        args.date,
-        args.sessionIds,
-      );
-      const cached = assignCache.get(cacheKey);
-      if (cached && cached.until > Date.now()) {
-        return {
-          assignedSession: cached.assignedSession,
-          expiredAt: cached.expiredAt,
-        };
-      }
-      if (cached) assignCache.delete(cacheKey);
-      // The live site ALWAYS sends the ids as an array for load
-      // balancer (BookingAppointment.getTemporaryReservationParams:
-      // `selectedSession.map(e => e.id)` — even for a single
-      // placeholder). A plain string id here is what the live API
-      // answers with HTTP 422 "Exam engine code not found".
-      const temp = await paccoCreateTemporaryReservation(token, {
-        examSessionId: args.sessionIds,
-        countryId: args.countryId ?? null,
+      const finderArgs: CenterFinderArgs = {
+        credentialId: args.credentialId,
         categoryId: args.categoryId,
-      });
-      const assignedId = temp.examSessionId;
-      if (!assignedId) {
-        throw new Error(
-          "Qiwa created the temporary hold but did not assign a session — try another date.",
-        );
-      }
-      // Read the assigned session via the shared helper (embedded
-      // object, then GET with backoff, then list re-fetch — see
-      // paccoReadAssignedSession). A failure here is never cached,
-      // so a retry can run — and the message carries the assigned id
-      // so the next failure is diagnosable instead of a bare 404.
-      const read = await paccoReadAssignedSession(token, {
-        assignedId,
-        embedded: temp.examSession,
-        listParams: {
-          category_id: args.categoryId,
-          city: args.city,
-          exam_date: args.date,
-        },
-      });
-      if (!read) {
-        throw new Error(
-          `Qiwa assigned session ${assignedId} but its details could not be read (Qiwa answered 404) — try another date, or retry assigning.`,
-        );
-      }
-      const assigned = read.session;
-      const assignedRaw = read.raw;
-      try {
-        await paccoSaveSession(
-          db,
-          assignedRaw ?? { id: assigned.id },
-          assigned.id,
-          null,
-          args.languageCode ?? null,
-          null,
-        );
-      } catch {
-        // Cache failures must not block the assignment.
-      }
-      // Remember the assignment until the hold expires so a repeat
-      // call for the same date does not create a second hold.
-      const expiryMs = temp.expiredAt ? Date.parse(temp.expiredAt) : NaN;
-      const until = Number.isFinite(expiryMs)
-        ? Math.min(expiryMs, Date.now() + 15 * 60 * 1000)
-        : Date.now() + 5 * 60 * 1000;
-      if (until > Date.now()) {
-        if (assignCache.size > 500) {
-          for (const [k, v] of assignCache) {
-            if (v.until <= Date.now()) assignCache.delete(k);
+        occupationId: args.occupationId,
+        city: args.city,
+        date: args.date,
+        countryId: args.countryId ?? null,
+        languageCode: args.languageCode ?? "en",
+      };
+      const rows = await centerFinderReadCache(db, user.id, finderArgs);
+      const newest = rows.reduce((m, r) => Math.max(m, r.resolvedAt ?? 0), 0);
+      const fresh =
+        rows.length > 0 && Date.now() - newest < CENTER_FINDER_STALE_MS;
+      let result: z.infer<typeof centerFinderResultShape>;
+      if (fresh) {
+        result = await centerFinderToResult(db, cred, finderArgs, rows, {
+          stale: false,
+          fixSearchRan: false,
+          fixSearchSkipped: false,
+          note: null,
+        });
+      } else {
+        const key = centerFinderKey(user.id, finderArgs);
+        const lastRun = centerFinderLastRun.get(key) ?? 0;
+        if (Date.now() - lastRun < CENTER_FINDER_MIN_RERUN_MS) {
+          result = await centerFinderToResult(db, cred, finderArgs, rows, {
+            stale: rows.length > 0,
+            fixSearchRan: false,
+            fixSearchSkipped: true,
+            note: "Session resolution ran less than 5 minutes ago — showing the cached result.",
+          });
+        } else {
+          try {
+            result = await centerFinderRunFixSearch(
+              db,
+              user.id,
+              cred,
+              finderArgs,
+            );
+          } catch (e) {
+            result = await centerFinderToResult(db, cred, finderArgs, rows, {
+              stale: rows.length > 0,
+              fixSearchRan: false,
+              fixSearchSkipped: false,
+              note:
+                e instanceof Error
+                  ? e.message
+                  : "Session resolution failed — try again.",
+            });
           }
         }
-        assignCache.set(cacheKey, {
-          until,
-          assignedSession: assigned,
-          expiredAt: temp.expiredAt,
-        });
       }
-      return { assignedSession: assigned, expiredAt: temp.expiredAt };
+      return {
+        loadBalancer: result.loadBalancer,
+        sessions: result.sessions.map((r) => ({
+          id: r.sessionId,
+          startAt: r.startAt,
+          time: r.examTime,
+          date: args.date,
+          durationMinutes: null,
+          durationRaw: null,
+          availableSeats: r.availableSeats,
+          testCenterId: r.centerId,
+          testCenterName: r.centerName,
+          testCenterAddress: r.centerAddress,
+          testCenterCity: r.centerCity,
+          siteId: r.centerId,
+          startDateTime: null,
+          resolved: r.resolved,
+          source: r.source,
+        })),
+        resolvedCount: result.resolvedCount,
+        unresolvedCount: result.unresolvedCount,
+        resolvedAt: result.resolvedAt,
+        note: result.note,
+      };
     },
   }),
 
@@ -9323,7 +9299,7 @@ export const Actions = {
 
   paccoBookingReserve: defineAction({
     description:
-      "Reserves one exam session on Qiwa, exactly like the live site's BookingAppointment.handleCreateSession. Non-targeted (Prometric) flow: create a slot hold first (POST prometric_scheduling/slots_availabilities {slot_id, site_id}), then a temporary reservation (POST /individual_labor_space/temporary_seats {exam_session_id: holdId, country_id, category_id}), then POST /individual_labor_space/exam_reservations {exam_session_id: examId, occupation_id, language_code, methodology: 'in_person', site_id, site_city, hold_id, duration, start_at, country_id}. Targeted flow: the same temporary reservation + reservation POST, but exam_session_id is the selected session's id and hold_id is null (no slot hold). LOAD-BALANCER flow: the temporary reservation was already created by paccoBookingAssignSession (pass tempAlreadyCreated + the assignedSessionId) — do NOT create a second one, and the POST uses the ASSIGNED session id, never a placeholder id. methodology is sent because the API answers HTTP 400 'param is missing ... methodology' without it (Pacco's proven body sends it too); the live site derives it from the real session instead. Nothing is paid here — payment happens on Qiwa. On failure Qiwa's real error text (with its HTTP status) is surfaced, never a generic 'no reason'. Returns the saved booking; if this session was already booked for this account it returns the existing booking instead.",
+      "Operator-confirmed real booking only. Load-balancer flow follows Pacco bookSingleSession: POST /individual_labor_space/exam_reservations with the selected placeholder session id and body {exam_session_id, language_code, methodology: 'in_person', credential_id, occupation_id}; no temp hold and no GET reservation detail (PACC 404s it while unpaid). Non-targeted Prometric flow keeps the live-site slot hold + temporary reservation + reservation POST; targeted non-load-balancer keeps temporary reservation + POST. Nothing is paid here. The reservation POST is never retried after a lost connection. On failure Qiwa's status and message are surfaced. If the local save fails, VEO deletes the remote reservation and reports a failed delete with its id instead of claiming it was cancelled.",
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
@@ -9350,14 +9326,9 @@ export const Actions = {
       testCenterAddress: z.string().nullable().optional(),
       testCenterCity: z.string().nullable().optional(),
       availableSeats: z.number().nullable().optional(),
-      // Load balancer: the id of the session assigned by
-      // paccoBookingAssignSession (the real session). The POST must
-      // use this, never the placeholder id from the sessions list.
-      assignedSessionId: z.string().nullable().optional(),
-      // True when the temporary reservation was already created by
-      // paccoBookingAssignSession — creating a second one would
-      // assign a DIFFERENT random session.
-      tempAlreadyCreated: z.boolean().optional(),
+      // True for a load-balancer placeholder resolved by probe:
+      // reserve posts that exact placeholder id, Pacco-style.
+      loadBalancer: z.boolean().optional(),
     }),
     response: z.object({
       ok: z.literal(true),
@@ -9396,20 +9367,15 @@ export const Actions = {
 
       const flow = args.flow ?? "targeted";
       const countryId = args.countryId ?? null;
+      const country =
+        args.loadBalancer === undefined && countryId !== null
+          ? await paccoFetchCountry(token, countryId)
+          : null;
+      const loadBalancer = args.loadBalancer ?? country?.loadBalancer ?? false;
       let holdId: string | null = null;
-      // The bookable session id: the ASSIGNED id for load balancer,
-      // the selected session's id otherwise. A placeholder id must
-      // never reach the reservation POST — Qiwa answers 400
-      // "methodology missing" for it because it cannot derive the
-      // methodology from a placeholder.
-      const effectiveSessionId = args.assignedSessionId ?? args.sessionId;
-      // The temporary reservation holds the slot-hold id for the
-      // Prometric flow and the session id for the targeted flow.
-      let tempExamSessionId = effectiveSessionId;
+      let tempExamSessionId = args.sessionId;
 
-      // Live step 3 -> 4 (non-targeted only): hold the Prometric slot.
-      // No hold id means the seat is already gone.
-      if (flow === "prometric") {
+      if (!loadBalancer && flow === "prometric") {
         holdId = await paccoCreateSlotHold(token, {
           slotId: args.sessionId,
           siteId: args.siteId ?? null,
@@ -9422,12 +9388,10 @@ export const Actions = {
         tempExamSessionId = holdId;
       }
 
-      // Live step 4 (BookingSummary on mount): temporary reservation.
-      // Non-targeted holds the slot-hold id; targeted holds the session id.
-      // SKIPPED for load balancer when paccoBookingAssignSession
-      // already created it — a second one would assign a different
-      // random session and strand the first hold.
-      if (!args.tempAlreadyCreated) {
+      // Temporary seats belong only to the non-load-balancer live
+      // flows. Load-balancer reserve is Pacco's direct POST below;
+      // a temp hold would assign a different random session.
+      if (!loadBalancer) {
         await paccoCreateTemporaryReservation(token, {
           examSessionId: tempExamSessionId,
           countryId,
@@ -9435,35 +9399,41 @@ export const Actions = {
         });
       }
 
-      // Live step 4 confirm (handleCreateSession): the reservation POST.
-      // methodology: "in_person" is sent because the API answers HTTP
-      // 400 "param is missing or the value is empty or invalid:
-      // methodology" without it (Pacco's proven body sends the same);
-      // the live site derives it from the real session instead. No
-      // `credential_id` (that was VEO's internal row id, meaningless
-      // to PACC).
+      const reserveBody = loadBalancer
+        ? {
+            exam_session_id: args.sessionId,
+            language_code: args.languageCode,
+            methodology: "in_person",
+            credential_id: cred.id,
+            occupation_id: Number(args.occupationId),
+          }
+        : {
+            exam_session_id:
+              flow === "prometric" ? (args.examId ?? null) : args.sessionId,
+            occupation_id: Number(args.occupationId),
+            language_code: args.languageCode,
+            methodology: "in_person",
+            site_id: args.siteId ?? null,
+            site_city: args.siteCity ?? null,
+            hold_id: holdId,
+            duration: args.durationRaw ?? null,
+            start_at: args.startAt ?? null,
+            country_id: countryId,
+          };
       const post = await paccoCallApi(
         "POST",
         "/individual_labor_space/exam_reservations",
-        {
-          exam_session_id:
-            flow === "prometric"
-              ? (args.examId ?? null)
-              : effectiveSessionId,
-          occupation_id: Number(args.occupationId),
-          language_code: args.languageCode,
-          methodology: "in_person",
-          site_id: args.siteId ?? null,
-          site_city: args.siteCity ?? null,
-          hold_id: holdId,
-          duration: args.durationRaw ?? null,
-          start_at: args.startAt ?? null,
-          country_id: countryId,
-        },
+        reserveBody,
         token,
+        { retries: 0, timeoutMs: 30_000 },
       );
       const postData = paccObj(post.data) ?? {};
       const errMsg = paccBookingMessage(post.data);
+      if (post.status === 0) {
+        throw new Error(
+          "Qiwa did not answer the reservation request, so VEO could not confirm whether a booking was created. Check this Qiwa account on Qiwa before trying again.",
+        );
+      }
       // Rate limit (bookSingleSession step 6).
       if (
         post.status === 429 ||
@@ -9496,9 +9466,11 @@ export const Actions = {
         );
       }
 
-      // Full reservation (step 9) for the test-center details.
-      const full =
-        (await paccoFetchReservation(token, remoteId)) ?? postData;
+      // Pacco's fast path skips GET exam_reservations/{id}: PACC
+      // 404s it while pending/unpaid. Centre/time come from the
+      // POST response, falling back to the resolved session the
+      // operator selected.
+      const full = postData;
       const details = paccoReservationDetails(full, args.city);
       const sessionObj = details.sessionObj;
       const numericSessionId =
@@ -9538,7 +9510,8 @@ export const Actions = {
             verificationCode: details.verificationCode,
             cardId: null,
             paymentStatus: "pending",
-            amount: null,
+            amount:
+              paccNum(postData.price) ?? paccNum(postData.amount) ?? null,
           })
           .returning();
         const booking = inserted[0];
@@ -9566,14 +9539,22 @@ export const Actions = {
           booking: await paccoBookingPublic(db, booking),
         };
       } catch (e) {
-        await paccoCallApi(
+        const del = await paccoCallApi(
           "DELETE",
-          `/individual_labor_space/exam_reservations/${remoteId}`,
+          `/individual_labor_space/exam_reservations/${encodeURIComponent(remoteId)}`,
           null,
           token,
+          { retries: 0, timeoutMs: 10_000 },
         );
+        const saveError =
+          e instanceof Error ? e.message : "unknown error";
+        if (del.status >= 200 && del.status < 300) {
+          throw new Error(
+            `Could not save the booking: ${saveError}. Qiwa reservation ${remoteId} was deleted again.`,
+          );
+        }
         throw new Error(
-          `Could not save the booking: ${e instanceof Error ? e.message : "unknown error"}. The reservation on Qiwa was cancelled again.`,
+          `Could not save the booking: ${saveError}. Warning: Qiwa answered HTTP ${del.status} when VEO tried to delete reservation ${remoteId}: ${paccBookingMessage(del.data)} An unpaid reservation may remain on this Qiwa account — check it on Qiwa before booking again.`,
         );
       }
     },

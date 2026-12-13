@@ -1,10 +1,17 @@
 # Find Exam Center — VEO GLOBAL
 
+> **2026-12-13 update:** resolution now uses Pacco probe-reservation
+> (brief reservation → read centre/time/seats → immediate delete),
+> capped and cached. Sections below describing temp holds,
+> “Auto-assigned” rows or the assign-404 read are historical and
+> superseded by `CENTER_FINDER_PACC.md`.
+
 The finder lives INSIDE the Takamol Center page (two tabs), modeled
 on t2hub.app's Takamol Center "Find Exam Center" page (verified live
 2026-12-10, check-only). It checks center availability — it never
 books, selects or pays anything. Resolving a load-balancer session
-only places a temporary hold that expires on its own (~20 min).
+uses a brief probe reservation deleted immediately after reading
+centre/time/seats (see CENTER_FINDER_PACC.md).
 
 ## Where it lives (restructured 2026-12-10)
 

@@ -117,3 +117,42 @@ session → reserve → PACC reservation id) — that needs the user's own
 Qiwa account after push + redeploy, and it creates a real reservation
 on Qiwa, so it must only be done when the user actually wants a
 booking.
+
+## Probe-reservation booking update (2026-12-13, staging only)
+
+Not pushed. Step order is Credential → Occupation → City → Date →
+Language → Test Center → Session → Review.
+
+After date + language, load-balancer placeholders are resolved via
+`paccoBookingResolveSessions`, which shares the
+`center_finder_sessions` cache and Fix Search resolver with Find
+Exam Center (see `CENTER_FINDER_PACC.md`). Fresh cached rows are
+reused; otherwise capped sequential probe reservations (max 5/run)
+read centre/time/seats per exact placeholder and delete each probe
+immediately. Test Center choices are the distinct resolved centres;
+Session cards are selectable only when resolved and name their
+source; unresolved cards are disabled and labelled Not resolved.
+
+Reserve remains operator-confirmed and is the only booking step:
+
+- Load-balancer: Pacco `bookSingleSession` direct POST
+  `{exam_session_id: <selected placeholder>, language_code,
+  methodology: "in_person", credential_id, occupation_id}`. No
+  temp hold, no `GET exam_reservations/{id}` (404 while unpaid),
+  no POST retry after a lost connection.
+- Prometric/targeted non-load-balancer: existing slot-hold /
+  temporary-seat + reservation paths retained.
+- No payment/checkout is built or called. If the local booking
+  save fails, VEO deletes the remote reservation; a failed delete
+  is reported with the reservation id and a warning that an unpaid
+  reservation may remain.
+
+The old load-balancer assign step and its 404 read hardening were
+removed because probe responses carry the data directly.
+
+Mock verification: `/tmp/probe-booking-test.ts` 38/38 and
+`/tmp/center-finder-regression-test.ts` 19/19 (fake data only);
+typecheck/build clean, bundle `main-jer71hp8.js`. Live probe
+round-trip and real booking remain unproven until a push
+Shahariar approves (redeploy wipes saved Qiwa logins) and a live
+test with a saved credential.
