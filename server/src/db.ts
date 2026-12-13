@@ -25,6 +25,7 @@ import {
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as schema from "./schema";
+import { importCentreDatabase } from "./centre-database";
 
 export type AppDb = BunSQLiteDatabase<typeof schema>;
 
@@ -101,6 +102,20 @@ export function createDb(): AppDb {
       .prepare("INSERT INTO __migrations (name, applied_at) VALUES (?, ?)")
       .run(file, Date.now());
     console.log(`[db] applied migration ${file}`);
+  }
+  // Imported centre database: idempotent upsert of learned centre
+  // rows from the operator's other server, so centres show without
+  // any ID login and survive redeploys (source imported_database).
+  try {
+    const imported = importCentreDatabase(sqlite as never);
+    if (imported.centres || imported.sessions)
+      console.log(
+        `[db] imported centre database centres=${imported.centres} sessions=${imported.sessions}`,
+      );
+  } catch (e) {
+    console.log(
+      `[db] centre database import skipped: ${e instanceof Error ? e.message : "unknown"}`,
+    );
   }
   const count = (table: string): number => {
     try {

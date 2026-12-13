@@ -1109,3 +1109,13 @@ bundle `main-6zj059zk.js`. Not pushed; no live calls made.
 
 ## Reschedule Scan All (2026-12-14, staging, not pushed)
 Zip `reschedule/create.blade.php` shows **Scan All Sessions (Reveal All Centers)** after Load Sessions (`rescheduleBookAllSessions`: reserve all sessions first, parallel payment-detail centre reveal, learn DB, keep-one credit). VEO Reschedule Booking now has the same button after sessions load: `forceScanAll` bypasses only the 5-minute rerun/reveal guards; reveal runs on an auto-picked saved zero-credit candidate (credit account reveal is refused by Qiwa), probes released, caps/probe-block/rate-limit stops unchanged, centres merge into session rows (centre name/address/time/seats), preview mismatch gate before credit. No credit/card spent on scan.
+
+## Imported centre database (2026-12-14)
+Operator SQL export (exam_sessions/test_centers only) converted to
+`server/src/centre-database-import.json` (128 sessions, 27 centres,
+future 15: Dhaka/Barishal/Cumilla/Khulna/Rajshahi, categories
+159/160/161/50, dates to 2026-12-31). `importCentreDatabase`
+upserts idempotently on server start, source='imported_database',
+dedup session+date+centre, never overwrites live-learned rows.
+Centres merge into session rows (exact token/session, then
+date+city order) without any ID login; survives redeploy.

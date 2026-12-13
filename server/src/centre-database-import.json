@@ -1,0 +1,1531 @@
+{
+ "source": "imported_database",
+ "note": "Learned centre rows from operator other-server SQL export 2026-12-14, exam_sessions/test_centers only",
+ "testCenters": [
+  {
+   "centerId": "201",
+   "name": "Pabna Technical Training Centre",
+   "address": "Bangladesh",
+   "city": "Rajshahi",
+   "countryCode": "+880",
+   "latitude": "24.00790290",
+   "longitude": "89.25846707"
+  },
+  {
+   "centerId": "168",
+   "name": "Chapainawabganj Technical Training Centre",
+   "address": "Baroghoriya, Sadar, Chapainawabganj",
+   "city": "Rajshahi",
+   "countryCode": "+880",
+   "latitude": "24.60383260",
+   "longitude": "88.25323231"
+  },
+  {
+   "centerId": "107",
+   "name": "Bogura Technical Training Centre",
+   "address": "Nishindara Bogura",
+   "city": "Rajshahi",
+   "countryCode": "+880",
+   "latitude": "24.85519487",
+   "longitude": "89.35666172"
+  },
+  {
+   "centerId": "54",
+   "name": "Rajshahi Technical Training Centre",
+   "address": "Sopura,Rajshahi",
+   "city": "Rajshahi",
+   "countryCode": "+880",
+   "latitude": "24.39173617",
+   "longitude": "88.60553600"
+  },
+  {
+   "centerId": "181",
+   "name": "Narail Technical Training Centre",
+   "address": "Durgapur, Dumurtola, Narail",
+   "city": "Khulna",
+   "countryCode": "+880",
+   "latitude": "22.79107013",
+   "longitude": "89.45370555"
+  },
+  {
+   "centerId": "171",
+   "name": "Jashore Technical Training Centre",
+   "address": "Nazir Sankar pur Jashore",
+   "city": "Khulna",
+   "countryCode": "+880",
+   "latitude": "23.15676831",
+   "longitude": "89.22144196"
+  },
+  {
+   "centerId": "156",
+   "name": "Khulna Technical Training Centre",
+   "address": "Telegati, Khulna",
+   "city": "Khulna",
+   "countryCode": "+880",
+   "latitude": "22.89738677",
+   "longitude": "89.49668032"
+  },
+  {
+   "centerId": "240",
+   "name": "Patuakhali Technical Training Centre",
+   "address": "Town Kalikapur, Patuakhali sadar, Patuakhali",
+   "city": "Barishal",
+   "countryCode": "+880",
+   "latitude": "22.36332121",
+   "longitude": "90.32904971"
+  },
+  {
+   "centerId": "180",
+   "name": "Madaripur Technical Training Centre",
+   "address": "Kumartek, Charmugaria, Madaripur",
+   "city": "Barishal",
+   "countryCode": "+880",
+   "latitude": "23.17922131",
+   "longitude": "90.16597170"
+  },
+  {
+   "centerId": "166",
+   "name": "Faridpur Technical Training Centre",
+   "address": "Brahmankanda, Faridpur Sadar, Faridpur",
+   "city": "Barishal",
+   "countryCode": "+880",
+   "latitude": "23.58747320",
+   "longitude": "89.81403766"
+  },
+  {
+   "centerId": "60",
+   "name": "Barishal Technical Training Center",
+   "address": "C & B Road Barishal",
+   "city": "Barishal",
+   "countryCode": "+880",
+   "latitude": "22.70442193",
+   "longitude": "90.35361801"
+  },
+  {
+   "centerId": "223",
+   "name": "Manikganj Technical Training Center",
+   "address": "529/4, West Bandutia, Beutha, Manikganj sadar, Manikganj",
+   "city": "Dhaka",
+   "countryCode": "+880",
+   "latitude": "23.87100420",
+   "longitude": "90.00550516"
+  },
+  {
+   "centerId": "220",
+   "name": "Kishoreganj Technical Training Centre",
+   "address": "Katabaria, Kishoreganj sadar, Kishoreganj.",
+   "city": "Dhaka",
+   "countryCode": "+880",
+   "latitude": "24.47190868",
+   "longitude": "90.76790067"
+  },
+  {
+   "centerId": "218",
+   "name": "Narsingdi Technical Training Center",
+   "address": "Shibpur, Narsingdi",
+   "city": "Dhaka",
+   "countryCode": "+880",
+   "latitude": "23.98072643",
+   "longitude": "90.74194055"
+  },
+  {
+   "centerId": "102",
+   "name": "Tangail Technical Training Center",
+   "address": "Nagor Jalfai, Tangail",
+   "city": "Dhaka",
+   "countryCode": "+880",
+   "latitude": "24.24622629",
+   "longitude": "89.93566181"
+  },
+  {
+   "centerId": "45",
+   "name": "Bangladesh German TTC",
+   "address": "Mirpur -2, Dhaka 1216, Bangladesh",
+   "city": "Dhaka",
+   "countryCode": "+880",
+   "latitude": "23.80295342",
+   "longitude": "90.35932575"
+  },
+  {
+   "centerId": "17",
+   "name": "Bangladesh Korea TTC Dhaka",
+   "address": "Q9J2+8X8, Mirpur Rd, Dhaka, Bangladesh",
+   "city": "Dhaka",
+   "countryCode": "+880",
+   "latitude": "23.78080870",
+   "longitude": "90.35266021"
+  },
+  {
+   "centerId": "203",
+   "name": "Noakhali Technical Training Centre",
+   "address": "Begumganj,Noakhal",
+   "city": "Cumilla",
+   "countryCode": "+880",
+   "latitude": "22.89961234",
+   "longitude": "91.09924641"
+  },
+  {
+   "centerId": "174",
+   "name": "Brahmanbaria Technical Training Centre",
+   "address": "Bhatshala, Brahmanbaria Sadar, Brahmanbaria.",
+   "city": "Cumilla",
+   "countryCode": "+880",
+   "latitude": "23.89446300",
+   "longitude": "91.15967200"
+  },
+  {
+   "centerId": "62",
+   "name": "Cumilla Technical Training Centre",
+   "address": "Kotbari, Cumilla",
+   "city": "Cumilla",
+   "countryCode": "+880",
+   "latitude": "23.42811517",
+   "longitude": "91.13657487"
+  },
+  {
+   "centerId": "296",
+   "name": "Ramu Technical Training Centre",
+   "address": "Joarianala, Ramu, Cox's Bazar-8730",
+   "city": "Chattogram",
+   "countryCode": "+880",
+   "latitude": "21.46322034",
+   "longitude": "92.10194307"
+  },
+  {
+   "centerId": "53",
+   "name": "Bangladesh Korea TTC Chattogram",
+   "address": "Nasirabad-4209",
+   "city": "Chattogram",
+   "countryCode": "+880",
+   "latitude": "22.36967092",
+   "longitude": "91.81386693"
+  },
+  {
+   "centerId": "68",
+   "name": "Nilphamari Technical Training Center",
+   "address": "Khukhapara Rail Gunti Nilphamari Sadar Nilphamari-5300",
+   "city": "Nilphamari",
+   "countryCode": "+880",
+   "latitude": "25.92416192",
+   "longitude": "88.83839042"
+  },
+  {
+   "centerId": "71",
+   "name": "Sylhet Technical Training Center",
+   "address": "AlompurKadomtolyMoglabazarSylhet",
+   "city": "Sylhet",
+   "countryCode": "+880",
+   "latitude": "24.87525133",
+   "longitude": "91.89057381"
+  },
+  {
+   "centerId": "72",
+   "name": "Arkan Ai Amir Technical Training Centre",
+   "address": "Kawla Bazar",
+   "city": "Dhaka",
+   "countryCode": "+880",
+   "latitude": "23.84583700",
+   "longitude": "90.42058100"
+  },
+  {
+   "centerId": "10000",
+   "name": "Sariat Put Technical Training Center",
+   "address": "Sariatpur",
+   "city": "Dhaka",
+   "countryCode": "+880",
+   "latitude": "23.18117400",
+   "longitude": "90.36567400"
+  },
+  {
+   "centerId": "403",
+   "name": "Arkan Al-Taameer for professional classification - Dhaka",
+   "address": "Mohammad Ibrahim Bhuiya Tower,  Kawla Bazar Road,  Khilkhet,  Dakhin Khan, Dhaka-1229",
+   "city": "Dhaka",
+   "countryCode": "BD",
+   "latitude": "23.84583728",
+   "longitude": "90.42058060"
+  }
+ ],
+ "examSessions": [
+  {
+   "session": "2247494",
+   "token": "53oFoDHoSw--kaR2_xdC21veEaOU--LQbeVoW4moX40cWxQ2dkMw",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-05",
+   "time": "06:30"
+  },
+  {
+   "session": "2247495",
+   "token": "R0Z7RWZFkA--iXuQ9Cww1rfaKxW7--oKcIXTQZj3bjyx7kLj8fhQ",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-08",
+   "time": "03:00"
+  },
+  {
+   "session": "2247496",
+   "token": "qR5drQ9JuA--FLoOtO8wjPw3yZPC--oE0i9FtofbbyTY5JDL5lJg",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-08",
+   "time": "06:30"
+  },
+  {
+   "session": "2247500",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-10",
+   "time": "06:30"
+  },
+  {
+   "session": "2247497",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-09",
+   "time": "03:00"
+  },
+  {
+   "session": "2247501",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-11",
+   "time": "03:00"
+  },
+  {
+   "session": "2247498",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-09",
+   "time": "06:30"
+  },
+  {
+   "session": "2247499",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-10",
+   "time": "03:00"
+  },
+  {
+   "session": "2253207",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-16",
+   "time": "03:00"
+  },
+  {
+   "session": "2247503",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-12",
+   "time": "03:00"
+  },
+  {
+   "session": "2253206",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-15",
+   "time": "06:30"
+  },
+  {
+   "session": "2259309",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Narail Technical Training Centre",
+   "date": "2026-11-16",
+   "time": "04:00"
+  },
+  {
+   "session": "2253208",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-16",
+   "time": "06:30"
+  },
+  {
+   "session": "2289428",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Khulna Technical Training Centre",
+   "date": "2026-11-16",
+   "time": "08:00"
+  },
+  {
+   "session": "2253235",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-17",
+   "time": "03:00"
+  },
+  {
+   "session": "2259315",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Narail Technical Training Centre",
+   "date": "2026-11-17",
+   "time": "08:30"
+  },
+  {
+   "session": "2289429",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Khulna Technical Training Centre",
+   "date": "2026-11-17",
+   "time": "08:00"
+  },
+  {
+   "session": "2289410",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Khulna Technical Training Centre",
+   "date": "2026-11-17",
+   "time": "04:00"
+  },
+  {
+   "session": "2259314",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Narail Technical Training Centre",
+   "date": "2026-11-17",
+   "time": "04:00"
+  },
+  {
+   "session": "2253236",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-17",
+   "time": "06:30"
+  },
+  {
+   "session": "2289411",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Khulna Technical Training Centre",
+   "date": "2026-11-18",
+   "time": "04:00"
+  },
+  {
+   "session": "2253237",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-18",
+   "time": "03:00"
+  },
+  {
+   "session": "2259319",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Narail Technical Training Centre",
+   "date": "2026-11-18",
+   "time": "04:00"
+  },
+  {
+   "session": "2253248",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-18",
+   "time": "06:30"
+  },
+  {
+   "session": "2289430",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Khulna Technical Training Centre",
+   "date": "2026-11-18",
+   "time": "08:00"
+  },
+  {
+   "session": "2253252",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-19",
+   "time": "03:00"
+  },
+  {
+   "session": "2259377",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Narail Technical Training Centre",
+   "date": "2026-11-18",
+   "time": "08:30"
+  },
+  {
+   "session": "2259555",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Narail Technical Training Centre",
+   "date": "2026-11-22",
+   "time": "04:00"
+  },
+  {
+   "session": "2289412",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Khulna Technical Training Centre",
+   "date": "2026-11-22",
+   "time": "04:00"
+  },
+  {
+   "session": "2253267",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-22",
+   "time": "06:30"
+  },
+  {
+   "session": "2259387",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Narail Technical Training Centre",
+   "date": "2026-11-19",
+   "time": "04:00"
+  },
+  {
+   "session": "2253253",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-22",
+   "time": "03:00"
+  },
+  {
+   "session": "2259410",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Narail Technical Training Centre",
+   "date": "2026-11-19",
+   "time": "08:30"
+  },
+  {
+   "session": "2289431",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Khulna Technical Training Centre",
+   "date": "2026-11-22",
+   "time": "08:00"
+  },
+  {
+   "session": "2259562",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Narail Technical Training Centre",
+   "date": "2026-11-22",
+   "time": "08:30"
+  },
+  {
+   "session": "2253294",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-23",
+   "time": "03:00"
+  },
+  {
+   "session": "2289432",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Khulna Technical Training Centre",
+   "date": "2026-11-23",
+   "time": "08:00"
+  },
+  {
+   "session": "2259601",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Narail Technical Training Centre",
+   "date": "2026-11-23",
+   "time": "04:00"
+  },
+  {
+   "session": "2260150",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Narail Technical Training Centre",
+   "date": "2026-11-24",
+   "time": "04:00"
+  },
+  {
+   "session": "2289413",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Khulna Technical Training Centre",
+   "date": "2026-11-23",
+   "time": "04:00"
+  },
+  {
+   "session": "2253295",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-23",
+   "time": "06:30"
+  },
+  {
+   "session": "2259619",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Narail Technical Training Centre",
+   "date": "2026-11-23",
+   "time": "08:30"
+  },
+  {
+   "session": "2253296",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-24",
+   "time": "03:00"
+  },
+  {
+   "session": "2289414",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Khulna Technical Training Centre",
+   "date": "2026-11-24",
+   "time": "04:00"
+  },
+  {
+   "session": "2253297",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-24",
+   "time": "06:30"
+  },
+  {
+   "session": "2289433",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Khulna Technical Training Centre",
+   "date": "2026-11-24",
+   "time": "08:00"
+  },
+  {
+   "session": "2260151",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Narail Technical Training Centre",
+   "date": "2026-11-24",
+   "time": "08:30"
+  },
+  {
+   "session": "2253298",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-25",
+   "time": "03:00"
+  },
+  {
+   "session": "2260155",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Narail Technical Training Centre",
+   "date": "2026-11-25",
+   "time": "04:00"
+  },
+  {
+   "session": "2289415",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Khulna Technical Training Centre",
+   "date": "2026-11-25",
+   "time": "04:00"
+  },
+  {
+   "session": "2253312",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-25",
+   "time": "06:30"
+  },
+  {
+   "session": "2289434",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Khulna Technical Training Centre",
+   "date": "2026-11-25",
+   "time": "08:00"
+  },
+  {
+   "session": "2260160",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Narail Technical Training Centre",
+   "date": "2026-11-26",
+   "time": "04:00"
+  },
+  {
+   "session": "2260162",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Narail Technical Training Centre",
+   "date": "2026-11-26",
+   "time": "08:30"
+  },
+  {
+   "session": "2260156",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Narail Technical Training Centre",
+   "date": "2026-11-25",
+   "time": "08:30"
+  },
+  {
+   "session": "2253319",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-26",
+   "time": "03:00"
+  },
+  {
+   "session": "2253320",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-26",
+   "time": "06:30"
+  },
+  {
+   "session": "2289416",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Khulna Technical Training Centre",
+   "date": "2026-11-29",
+   "time": "04:00"
+  },
+  {
+   "session": "2260166",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Narail Technical Training Centre",
+   "date": "2026-11-29",
+   "time": "04:00"
+  },
+  {
+   "session": "2253334",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-29",
+   "time": "03:00"
+  },
+  {
+   "session": "2289435",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Khulna Technical Training Centre",
+   "date": "2026-11-29",
+   "time": "08:00"
+  },
+  {
+   "session": "2253336",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-30",
+   "time": "03:00"
+  },
+  {
+   "session": "2260167",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Narail Technical Training Centre",
+   "date": "2026-11-29",
+   "time": "08:30"
+  },
+  {
+   "session": "2260172",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Narail Technical Training Centre",
+   "date": "2026-11-30",
+   "time": "08:30"
+  },
+  {
+   "session": "2253337",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-30",
+   "time": "06:30"
+  },
+  {
+   "session": "2289417",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Khulna Technical Training Centre",
+   "date": "2026-11-30",
+   "time": "04:00"
+  },
+  {
+   "session": "2260171",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Narail Technical Training Centre",
+   "date": "2026-11-30",
+   "time": "04:00"
+  },
+  {
+   "session": "2289436",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Khulna Technical Training Centre",
+   "date": "2026-11-30",
+   "time": "08:00"
+  },
+  {
+   "session": "53oFoDHoSw--kaR2_xdC21veEaOU--LQbeVoW4moX40cWxQ2dkMw",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-05",
+   "time": "12:30 PM"
+  },
+  {
+   "session": "qR5drQ9JuA--FLoOtO8wjPw3yZPC--oE0i9FtofbbyTY5JDL5lJg",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-11-08",
+   "time": "09:00 AM"
+  },
+  {
+   "session": "2247441",
+   "token": "UHQxmBtOCw--Xf_WBoEEZL_hWQU1--xEEk1cn25544CjCJbIpxOg",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Noakhali Technical Training Centre",
+   "date": "2026-11-22",
+   "time": "04:30"
+  },
+  {
+   "session": "2255664",
+   "token": "hI3NewMsfg--7uzk-dIFqFHYoyJ_--mZP_ZPwquBkwQtYeN3TuyQ",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Brahmanbaria Technical Training Centre",
+   "date": "2026-11-22",
+   "time": "02:00 PM"
+  },
+  {
+   "session": "2255662",
+   "token": "BPSpi0qXPQ--swEiheUq9dDl-aW9--l155MkxhZK8y-0-6h0-wPA",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Brahmanbaria Technical Training Centre",
+   "date": "2026-11-22",
+   "time": "04:00"
+  },
+  {
+   "session": "2247444",
+   "token": "D-qFLARd-g--ZYYrRxpTeLIOh6w1--Ulp7UzoDooI8Am31AfxvAQ",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Noakhali Technical Training Centre",
+   "date": "2026-11-22",
+   "time": "07:00"
+  },
+  {
+   "session": "2246032",
+   "token": "LFuNo6NJ0A--fZl0kDcTy4xORZcX--ZHIEeOh6DDTlhyPwyJyt_w",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Cumilla Technical Training Centre",
+   "date": "2026-11-23",
+   "time": "06:30"
+  },
+  {
+   "session": "2246018",
+   "token": "2AjIG-43lA--lof_qMpGoe4oQ5s3--z1jdiq_Fxry2Ht-tCFTQXg",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Cumilla Technical Training Centre",
+   "date": "2026-11-23",
+   "time": "04:00"
+  },
+  {
+   "session": "2255666",
+   "token": "CzYXMUoOlg--VNyGlfTn9GPcgzYN--ba17O2olKAFqhJzqVWQxGg",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Brahmanbaria Technical Training Centre",
+   "date": "2026-11-23",
+   "time": "04:00"
+  },
+  {
+   "session": "2247447",
+   "token": "T3Y4krUz5w--FqqCClBC38qusu6y--5Qmj94_WeK00Hv_LxZk1AA",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Noakhali Technical Training Centre",
+   "date": "2026-11-23",
+   "time": "04:30"
+  },
+  {
+   "session": "2247448",
+   "token": "3DFYgu0UYg--0MI0phRxcNlx9HzR--Hc6YaCFlRRwVxHv2D86_aw",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Noakhali Technical Training Centre",
+   "date": "2026-11-23",
+   "time": "07:00"
+  },
+  {
+   "session": "2255668",
+   "token": "0LNM5ZgmOg--gROZzAkbEDJow7iU--KhQB6-uX-AeU--znPA2WVQ",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Brahmanbaria Technical Training Centre",
+   "date": "2026-11-23",
+   "time": "08:00"
+  },
+  {
+   "session": "2255672",
+   "token": "NmEYZaUdCQ--mfV6qAVgEGUoLb6V--B9mKLpmChbRCGs8gv5v3dQ",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Brahmanbaria Technical Training Centre",
+   "date": "2026-11-24",
+   "time": "08:00"
+  },
+  {
+   "session": "2246057",
+   "token": "bzF2c8VmXw--c5NZ0fpm2dMwU9WF--21j5k_KoGj5bZY67JH8mzQ",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Cumilla Technical Training Centre",
+   "date": "2026-11-24",
+   "time": "04:00"
+  },
+  {
+   "session": "2255670",
+   "token": "F-pGvjhQGg--Q3JLWe4U2JbX4vye--_WYhT9_M_BC-nrFN3OYPLg",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Brahmanbaria Technical Training Centre",
+   "date": "2026-11-24",
+   "time": "04:00"
+  },
+  {
+   "session": "2247455",
+   "token": "AsSGZPathA--RP_mLhL1TSn2belt--inGNJffQPHqYOV0XoI-dmQ",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Noakhali Technical Training Centre",
+   "date": "2026-11-24",
+   "time": "07:00"
+  },
+  {
+   "session": "2247453",
+   "token": "oAtKEU7QsA--IhijevBjpTvXRXDs--GWL3CRueW2Jxf4tytAB0XQ",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Noakhali Technical Training Centre",
+   "date": "2026-11-24",
+   "time": "04:30"
+  },
+  {
+   "session": "2246067",
+   "token": "INWtBbSGxg--bN_ybaL8b-jd-s8W--1w7aaHfyWGTZ6U9MTYJDoQ",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Cumilla Technical Training Centre",
+   "date": "2026-11-24",
+   "time": "06:30"
+  },
+  {
+   "session": "2247459",
+   "token": "mByx75Jnfg--UnoY4yjdFbL1SWPB--XckKvT421VyPrj4vWUxq1Q",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Noakhali Technical Training Centre",
+   "date": "2026-11-25",
+   "time": "04:30"
+  },
+  {
+   "session": "2246077",
+   "token": "-8GrMZ1wDg--222laEDcrGqXXoRy--_mTC0OOohVICFud6Q2vgDA",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Cumilla Technical Training Centre",
+   "date": "2026-11-25",
+   "time": "04:00"
+  },
+  {
+   "session": "2255674",
+   "token": "l38Bw0P35Q--UgEJmd9IqPbeqgjd--rjwqGwVpTG7RgvAr-k0XCw",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Brahmanbaria Technical Training Centre",
+   "date": "2026-11-25",
+   "time": "04:00"
+  },
+  {
+   "session": "2247462",
+   "token": "G2PyAgQOnA--u8pBy7GZKwENqu1L---90AnC_qj9bX-UmKhTRgLg",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Noakhali Technical Training Centre",
+   "date": "2026-11-25",
+   "time": "07:00"
+  },
+  {
+   "session": "2246078",
+   "token": "_0AT2X2TEQ--zdMBsvay93Bb9ima--NG8E3V_4YzycO67wvhfkVw",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Cumilla Technical Training Centre",
+   "date": "2026-11-25",
+   "time": "06:30"
+  },
+  {
+   "session": "2247465",
+   "token": "-fTRPU4K6A--hAZGyCbhLCAUIeTb--q_JZ730xnqRL-IVmkALfZg",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Noakhali Technical Training Centre",
+   "date": "2026-11-26",
+   "time": "04:30"
+  },
+  {
+   "session": "2246092",
+   "token": "67B77bCPjA--wpPs61FQqYc-EdCI--TDsK1iq9xdsb-twqKLqN2w",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Cumilla Technical Training Centre",
+   "date": "2026-11-26",
+   "time": "06:30"
+  },
+  {
+   "session": "2255676",
+   "token": "A3glqOtdVQ--OrKU6Pu3YQi5M8Ts--r3FTgtm5oQeT9WMLtcrvGw",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Brahmanbaria Technical Training Centre",
+   "date": "2026-11-25",
+   "time": "08:00"
+  },
+  {
+   "session": "2246090",
+   "token": "2fn7iV1vaA--B7LK2Fu6IAW3Wnq5--XiUZyNG6jgG6otxgd79hyw",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Cumilla Technical Training Centre",
+   "date": "2026-11-26",
+   "time": "04:00"
+  },
+  {
+   "session": "2246098",
+   "token": "YGGgVrB_WQ--CLlu61eL0KW5H8fJ--4vo7IZFyWtZUnL-WdPXcgg",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Cumilla Technical Training Centre",
+   "date": "2026-11-29",
+   "time": "04:00"
+  },
+  {
+   "session": "2255678",
+   "token": "i6c8paq75A--R5NuuRv_u1yKSSvw--ZU0Xl2MoppbfiSpy5MV-WQ",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Brahmanbaria Technical Training Centre",
+   "date": "2026-11-26",
+   "time": "04:00"
+  },
+  {
+   "session": "2255680",
+   "token": "IXjNX-VaGw--1AuEROClUla_ToiJ--cN6DCPFA8N8869hGYEji1g",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Brahmanbaria Technical Training Centre",
+   "date": "2026-11-26",
+   "time": "08:00"
+  },
+  {
+   "session": "2247468",
+   "token": "BCzFeHYxVg--vMSAeauVZt5VApB9--CvpfUG1AQ2UcwmbFco1Z9w",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Noakhali Technical Training Centre",
+   "date": "2026-11-26",
+   "time": "07:00"
+  },
+  {
+   "session": "2255682",
+   "token": "L9z1wigRHQ--BpYc4IoVuO4uFnl_--QLUP120CRplrqaJJ7XkbHA",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Brahmanbaria Technical Training Centre",
+   "date": "2026-11-29",
+   "time": "04:00"
+  },
+  {
+   "session": "2247474",
+   "token": "f_VkFMdXqw--0aAYjylxeazkz8O2--CtDd0oz-5mtv-ubKhge55A",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Noakhali Technical Training Centre",
+   "date": "2026-11-29",
+   "time": "07:00"
+  },
+  {
+   "session": "2247471",
+   "token": "P6CdpGbyxA--skaBuGBjfJC1R0Av--_3-M4kvt8g6z2AOu2HFywg",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Noakhali Technical Training Centre",
+   "date": "2026-11-29",
+   "time": "04:30"
+  },
+  {
+   "session": "2246100",
+   "token": "Odf2jH39Zw--cLmGodQv3nBhYs_U--SIdsgptXpojJ2ix8yn0lwA",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Cumilla Technical Training Centre",
+   "date": "2026-11-29",
+   "time": "06:30"
+  },
+  {
+   "session": "2246120",
+   "token": "pS_x16Bm-A--1nnm3Xy8ILHDxx6D--Gd4uZGs28SmdkH7Lqp248Q",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Cumilla Technical Training Centre",
+   "date": "2026-11-30",
+   "time": "06:30"
+  },
+  {
+   "session": "2255687",
+   "token": "Wj6yH4QxpQ--MI7e6SPVZZAf_7nR--DN_IQ61lNaLKHbCA0TfxKA",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Brahmanbaria Technical Training Centre",
+   "date": "2026-11-30",
+   "time": "04:00"
+  },
+  {
+   "session": "2255685",
+   "token": "06Nye7xbfQ--8HXDAYYox5DBgZLk--D9eicIwtL32rmrUGDy3N0Q",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Brahmanbaria Technical Training Centre",
+   "date": "2026-11-29",
+   "time": "08:00"
+  },
+  {
+   "session": "2255689",
+   "token": "7-eTZmk_Rw--LGVE7uc0SQaKJYG5--AWjyPQVdU8e6tXR4Jpyxxg",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Brahmanbaria Technical Training Centre",
+   "date": "2026-11-30",
+   "time": "08:00"
+  },
+  {
+   "session": "2247477",
+   "token": "CmxOPyP9qQ--lNlN1rDVzrK4FeSh--fEirnKrWnWXmPpJ49juX_A",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Noakhali Technical Training Centre",
+   "date": "2026-11-30",
+   "time": "04:30"
+  },
+  {
+   "session": "2246130",
+   "token": "n8FnHYvzvg--8C1GsFnMchplKgDo--XP9UHPNh37xRFBbqhID_AQ",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Cumilla Technical Training Centre",
+   "date": "2026-11-30",
+   "time": "04:00"
+  },
+  {
+   "session": "2247480",
+   "token": "P8g2SYZSDg--H5j85sNDyPiOmEKh--1hvSh1PJrXOSSft_ZI3cCQ",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Cumilla",
+   "testCenterName": "Noakhali Technical Training Centre",
+   "date": "2026-11-30",
+   "time": "07:00"
+  },
+  {
+   "session": "2393062",
+   "token": "Do9UwqMRYA--v6KtH3gR37aM8f7A--uD5ZMVvtOyzOc9VMW0_BwQ",
+   "occupationId": "2008",
+   "categoryId": 50,
+   "city": "Rajshahi",
+   "testCenterName": "Rajshahi Technical Training Centre",
+   "date": "2026-12-31",
+   "time": "04:00"
+  },
+  {
+   "session": "2360512",
+   "token": "-3-YZdY_Sw--jKtZkQjHu9VV2Pqi--k4RuFOfwO0zNpLTs6nAhVQ",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-12-31",
+   "time": "12:30 PM"
+  },
+  {
+   "session": "2368997",
+   "token": "cR1gz1xzVw--LfzGQSsB_x49VcFC--Ylg1w-i8G5c7Vc0EVbL5lA",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Dhaka",
+   "testCenterName": "Bangladesh German TTC",
+   "date": "2026-12-22",
+   "time": "02:00 PM"
+  },
+  {
+   "session": "2360591",
+   "token": "bBWlEsDriw--WF-7c9eOCA9f14j7--CBIYTpR5LQwSScnTM1E6gQ",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Barishal",
+   "testCenterName": "Faridpur Technical Training Centre",
+   "date": "2026-12-22",
+   "time": "10:00 AM"
+  },
+  {
+   "session": "2360613",
+   "token": "KY3SbvCiOg--PVGCEfdD0msNemig--eSNZz7mstGk-lsF1eO5VAg",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Barishal",
+   "testCenterName": "Faridpur Technical Training Centre",
+   "date": "2026-12-23",
+   "time": "02:30 PM"
+  },
+  {
+   "session": "2364216",
+   "token": "H1RKK1tQWg--9y4DvyyYHkKMn9Hd--zYgltpnr78SDczkID18gzw",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Barishal",
+   "testCenterName": "Madaripur Technical Training Centre",
+   "date": "2026-12-23",
+   "time": "10:00 AM"
+  },
+  {
+   "session": "2360610",
+   "token": "p8nA8sL9Mw--s_MN7UPeF0MyTNx4--eSrdyGJefDHIZhKOh3BWYA",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Barishal",
+   "testCenterName": "Faridpur Technical Training Centre",
+   "date": "2026-12-23",
+   "time": "10:00 AM"
+  },
+  {
+   "session": "2360435",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Jashore Technical Training Centre",
+   "date": "2026-12-09",
+   "time": "12:30 PM"
+  },
+  {
+   "session": "1571003",
+   "token": null,
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Rajshahi",
+   "testCenterName": "Pabna Technical Training Centre",
+   "date": "2026-06-04",
+   "time": "02:00 PM"
+  },
+  {
+   "session": "775222",
+   "token": null,
+   "occupationId": "959",
+   "categoryId": 42,
+   "city": "Dhaka",
+   "testCenterName": "Bangladesh Korea TTC Dhaka",
+   "date": "2025-09-01",
+   "time": "12:00 PM"
+  },
+  {
+   "session": "2358988",
+   "token": "t7kwUPoTfg--oqaXzMd12BCRiQz9--pTFDAqu1j7Zsq_9ovhbXTw",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Khulna",
+   "testCenterName": "Narail Technical Training Centre",
+   "date": "2026-12-29",
+   "time": "02:30 PM"
+  },
+  {
+   "session": "2401915",
+   "token": "d_Cb4MCRqg--xk11FSLt4tyhcNXb--f8IUIWJkQQ1IIrMnIsDFAQ",
+   "occupationId": "2061",
+   "categoryId": 159,
+   "city": "Dhaka",
+   "testCenterName": "Arkan Al-Taameer for professional classification - Dhaka",
+   "date": "2026-12-24",
+   "time": "03:00 PM"
+  },
+  {
+   "session": "2403164",
+   "token": "pEPIPB2V2Q--4HWGCbu_s3dPOVe7--U9KTa_HE6JV6XR0VOjxqAA",
+   "occupationId": "2077",
+   "categoryId": 161,
+   "city": "Dhaka",
+   "testCenterName": "Bangladesh German TTC",
+   "date": "2026-12-15",
+   "time": "01:30 PM"
+  },
+  {
+   "session": "2367684",
+   "token": "MnMmeGVZBg--3DZkFu6LwY7p3iHn--TGKWp6DzASpZnwNLW9xtUQ",
+   "occupationId": "2077",
+   "categoryId": 161,
+   "city": "Dhaka",
+   "testCenterName": "Arkan Al-Taameer for professional classification - Dhaka",
+   "date": "2026-12-15",
+   "time": "01:30 PM"
+  },
+  {
+   "session": "2364564",
+   "token": "PGjVHy7JSg--WFwphRDVYWhyHIJf--t0ZAVj-FbE0UKWpL1hZjCQ",
+   "occupationId": "2063",
+   "categoryId": 160,
+   "city": "Cumilla",
+   "testCenterName": "Noakhali Technical Training Centre",
+   "date": "2026-12-20",
+   "time": null
+  },
+  {
+   "session": "2370173",
+   "token": "OVfmI41-dw--56m_Fut8h5JJoAdx--59olVC4bB806QX79A1j60g",
+   "occupationId": "2063",
+   "categoryId": 160,
+   "city": "Cumilla",
+   "testCenterName": "Cumilla Technical Training Centre",
+   "date": "2026-12-20",
+   "time": null
+  },
+  {
+   "session": "2360807",
+   "token": "tkaP2NoWgA--y_vJ-y94fqy71yHk--Gni8uwpEM0FLUzGvqoPuuQ",
+   "occupationId": "2063",
+   "categoryId": 160,
+   "city": "Cumilla",
+   "testCenterName": "Brahmanbaria Technical Training Centre",
+   "date": "2026-12-20",
+   "time": null
+  },
+  {
+   "session": "2366170",
+   "token": "y9MJzDVoTw--4q0UaPaET-A_rXaR--e2Ge4m61dlDE1C6WJJVtNA",
+   "occupationId": "2063",
+   "categoryId": 160,
+   "city": "Cumilla",
+   "testCenterName": "Cumilla Technical Training Centre",
+   "date": "2026-12-15",
+   "time": "12:30 PM"
+  }
+ ]
+}
