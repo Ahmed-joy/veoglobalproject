@@ -267,3 +267,31 @@ case-insensitive (`verifiedRowMatchesSearch`). Helpers
 28/28 + 21/21; typecheck/build clean, bundle
 `main-18xaxy7j.js` (client unchanged, server-only fix). Not
 pushed; no live calls made.
+
+## Probe language code — exam-engine, auto Bengali (2026-12-13 23:57 +06)
+
+Live: Dhaka Car Driver (category 52) 28-12-2026, Exam
+Availability centre name not showing — session detail HTTP 200
+with no centre/time/seats, probe sent bare ISO `en`, create
+HTTP 422 "Exam engine code not found", probing stopped, 0
+resolved. Root cause: Find Exam Center / centre search select
+no language, and the resolver defaulted the probe to `"en"`;
+reservation create wants the category's in-person exam-engine
+code (Pacco `extractInPersonLanguages`, Bengali first), never
+bare ISO. Fix: no language picker is shown or required in
+centre search / Fix Search (booking language selection
+untouched) — before probing, the resolver auto-picks the
+Bengali in-person exam-engine code internally
+(`paccoResolveProbeLanguage`: occupation detail
+`category.exam_engine_codes`, then detail `prometric_codes`,
+then synced `occupation_languages` table; Car Driver's Bengali
+code resolves from the detail shape), falls back to other
+in-person codes, substitutes an exam code for any bare
+`en`/`bn` handed in, and keeps an already-chosen exam code.
+No exam-engine code anywhere: honest stop before probing (no
+rate limit burned), note names the reason; probe notes name
+the code sent. Helpers `pickProbeLanguageCode` /
+`isBareIsoLanguage` / `probeLanguageNote` /
+`probeLanguageNoneNote` in `server/src/centre-search.ts`;
+mock `/tmp/veo-centre-search-language-test.ts` 28/28 +
+regressions 25/25 + 28/28 + 21/21. Not pushed; no live calls.

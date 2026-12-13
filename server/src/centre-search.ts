@@ -448,3 +448,106 @@ export function verifiedRowMatchesSearch(
   const rowCity = (row.city ?? "").trim().toLowerCase();
   return rowCity === "" || rowCity === wantedCity;
 }
+
+// ---------- probe language code (exam-engine, never bare ISO) ----------
+//
+// Live 2026-12-13 23:57 +06 (Dhaka, Car Driver category 52,
+// 28-12-2026): Find Exam Center sent no language, the resolver
+// defaulted the probe to bare ISO "en", Qiwa answered HTTP 422
+// "Exam engine code not found" and centre name never showed.
+// Reservation create wants the category's in-person exam-engine
+// code (e.g. Bengali LOABB), exactly what Pacco
+// extractInPersonLanguages returns (Bengali first). Centre
+// search / Fix Search therefore resolve that code server-side
+// before probing and never send bare ISO "en"/"bn" when an
+// exam-engine code exists.
+
+export type ProbeExamLanguage = {
+  code: string;
+  languageCode: string;
+  name: string;
+};
+
+export type ProbeLanguagePick = {
+  code: string;
+  languageCode: string | null;
+  name: string | null;
+  // True when the requested value was bare ISO / missing and an
+  // exam-engine code was substituted for it.
+  substituted: boolean;
+  requested: string | null;
+};
+
+// Bare ISO language ("en", "bn", "en-us") — never a registered
+// exam-engine code. Exam codes seen live are 4-5 letters
+// (LOABB, OFFBB, CDBB).
+export function isBareIsoLanguage(value: string | null | undefined): boolean {
+  if (!value) return false;
+  return /^[a-z]{2}(-[a-z]{2})?$/i.test(value.trim());
+}
+
+// Pick the language_code a probe/reserve may send. `langs` is
+// the category's in-person exam-engine list, Bengali first
+// (Pacco extractInPersonLanguages order).
+// - Requested exam-engine code (non-ISO, e.g. from Exam
+//   Booking's language list): kept as chosen.
+// - Requested bare ISO: that language's exam code; if the
+//   category has none for it, the Bengali code; then the first
+//   other in-person code.
+// - Nothing requested (Find Exam Center / centre search have
+//   no language picker): Bengali code first, then first code.
+// - No exam-engine codes at all: null — caller must stop
+//   honestly instead of probing with bare ISO and burning
+//   Qiwa's rate limit on a certain 422.
+export function pickProbeLanguageCode(
+  langs: ProbeExamLanguage[],
+  requested: string | null | undefined,
+): ProbeLanguagePick | null {
+  const req = (requested ?? "").trim() || null;
+  if (req && !isBareIsoLanguage(req)) {
+    const known = langs.find(
+      (l) => l.code.toLowerCase() === req.toLowerCase(),
+    );
+    return {
+      code: known?.code ?? req,
+      languageCode: known?.languageCode ?? null,
+      name: known?.name ?? null,
+      substituted: false,
+      requested: req,
+    };
+  }
+  const usable = langs.filter(
+    (l) => l.code.trim() !== "" && !isBareIsoLanguage(l.code),
+  );
+  if (usable.length === 0) return null;
+  const wantedIso = req?.toLowerCase().slice(0, 2) ?? null;
+  const pick =
+    (wantedIso
+      ? usable.find((l) => l.languageCode.toLowerCase() === wantedIso)
+      : undefined) ??
+    usable.find((l) => l.languageCode.toLowerCase() === "bn") ??
+    usable[0]!;
+  return {
+    code: pick.code,
+    languageCode: pick.languageCode,
+    name: pick.name,
+    substituted: true,
+    requested: req,
+  };
+}
+
+export function probeLanguageNote(pick: ProbeLanguagePick): string {
+  const label = pick.name
+    ? `${pick.name} exam-engine code '${pick.code}'`
+    : `exam-engine code '${pick.code}'`;
+  return pick.substituted
+    ? `Probe language code sent ${pick.code} (${label}${pick.requested ? `, substituted for bare ISO '${pick.requested}'` : ", Bengali-first default — no language was selected"}; Qiwa rejects bare ISO codes with 'Exam engine code not found').`
+    : `Probe language code sent ${pick.code} (${label}).`;
+}
+
+export function probeLanguageNoneNote(
+  requested: string | null | undefined,
+): string {
+  const req = (requested ?? "").trim();
+  return `Probing stopped before it started: no in-person exam-engine code could be read for this occupation category${req ? ` (requested '${req}')` : ""}, and Qiwa rejects bare ISO language codes with HTTP 422 'Exam engine code not found', so no probe was sent and no rate limit was burned. Sessions already resolved are kept; pick the occupation in Exam Booking once so its exam languages sync, then search again.`;
+}

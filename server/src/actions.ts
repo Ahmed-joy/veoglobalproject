@@ -30,6 +30,10 @@ import {
   orderAutoRevealCandidates,
   parsePublicTestCenters,
   pickAutoRevealCandidate,
+  pickProbeLanguageCode,
+  probeLanguageNoneNote,
+  probeLanguageNote,
+  type ProbeLanguagePick,
   splitVerifiedByDate,
   toSessionCards,
   verifiedRowMatchesSearch,
@@ -3696,6 +3700,125 @@ function paccExtractInPersonLanguages(
   return paccSortExamLanguages([...byLang.values()]);
 }
 
+// Resolve the language_code a centre-reveal probe may send.
+// Find Exam Center / no-login centre search pick no language, and
+// Exam Booking's defaults fallback hands over bare ISO "en"/"bn";
+// sending either to reservation create answers HTTP 422 "Exam
+// engine code not found" and the centre name never shows (live
+// 2026-12-13 23:57 +06, Dhaka Car Driver category 52: probe sent
+// "en", 422, probing stopped, 0 resolved). So before probing,
+// read the category's in-person exam-engine codes from the
+// occupation detail payload (category.exam_engine_codes through
+// paccExtractInPersonLanguages, Bengali first — Car Driver's
+// Bengali code resolves from exactly this shape), then the
+// detail's prometric_codes, then the synced occupation_languages
+// table. Returns null when no exam-engine code exists anywhere:
+// the caller stops honestly instead of probing with bare ISO.
+async function paccoResolveProbeLanguage(
+  db: Db,
+  token: string,
+  args: {
+    categoryId: number;
+    occupationId: string;
+    languageCode?: string | null;
+  },
+): Promise<ProbeLanguagePick | null> {
+  const requested = args.languageCode ?? null;
+  // An exam-engine code was already chosen (Exam Booking language
+  // list) — keep it, no extra Qiwa call.
+  const direct = pickProbeLanguageCode([], requested);
+  if (direct) return direct;
+  let langs: PaccExamLanguage[] = [];
+  try {
+    const r = await paccoCallApi(
+      "GET",
+      `/individual_labor_space/occupations/${encodeURIComponent(args.occupationId)}`,
+      null,
+      token,
+      { retries: 0, timeoutMs: 20_000 },
+    );
+    if (r.status >= 200 && r.status < 300) {
+      const data = paccObj(r.data) ?? {};
+      const occ = paccObj(data.occupation) ?? paccObj(data.data) ?? data;
+      const cat = paccObj(occ?.category);
+      langs = paccExtractInPersonLanguages(
+        cat?.exam_engine_codes,
+        paccStr(cat?.exam_engine),
+      );
+      if (langs.length === 0) {
+        // Live-site prometric_codes fallback (same order as
+        // paccoBookingLanguages): in-person entries, one per
+        // language, Bengali first.
+        const byLang = new Map<string, PaccExamLanguage>();
+        for (const c of paccArr(cat?.prometric_codes)) {
+          const o = paccObj(c);
+          if (!o) continue;
+          const methodology = paccStr(o.methodology)?.toLowerCase();
+          if (methodology && methodology !== "in_person") continue;
+          const code = paccStr(o.code);
+          const languageCode = paccStr(o.language_code)?.toLowerCase();
+          if (!code || !languageCode || byLang.has(languageCode)) continue;
+          byLang.set(languageCode, {
+            code,
+            languageCode,
+            name:
+              paccStr(o.english_name) ??
+              paccStr(o.arabic_name) ??
+              languageCode.toUpperCase(),
+          });
+        }
+        langs = paccSortExamLanguages([...byLang.values()]);
+      }
+      // Keep the synced table fresh for later searches, like the
+      // occupations sync does (best effort only).
+      if (langs.length > 0) {
+        try {
+          await db
+            .delete(schema.occupationLanguages)
+            .where(
+              eq(schema.occupationLanguages.categoryId, args.categoryId),
+            );
+          await db.insert(schema.occupationLanguages).values(
+            langs.map((l) => ({
+              categoryId: args.categoryId,
+              prometricCode: l.code,
+              languageName: l.name,
+              languageCode: l.languageCode,
+              isActive: 1,
+              updatedAt: new Date(),
+            })),
+          );
+        } catch {
+          // Language sync must never block centre resolution.
+        }
+      }
+    }
+  } catch {
+    // Fall through to the synced table below.
+  }
+  if (langs.length === 0) {
+    const rows = await db
+      .select()
+      .from(schema.occupationLanguages)
+      .where(
+        and(
+          eq(schema.occupationLanguages.categoryId, args.categoryId),
+          eq(schema.occupationLanguages.isActive, 1),
+        ),
+      );
+    langs = paccSortExamLanguages(
+      rows
+        .map((r) => ({
+          code: r.prometricCode ?? "",
+          languageCode: (r.languageCode ?? "").toLowerCase(),
+          name: r.languageName ?? "",
+        }))
+        .filter((l) => l.code && l.languageCode && l.name),
+    );
+  }
+  return pickProbeLanguageCode(langs, requested);
+}
+
 function paccYesNo(v: boolean): string {
   return v ? "yes" : "no";
 }
@@ -4605,7 +4728,7 @@ async function paccoVerifiedMultiDateScan(
       city: args.city,
       date,
       countryId: args.countryId ?? null,
-      languageCode: args.languageCode ?? "en",
+      languageCode: args.languageCode ?? null,
       keepProbeDrafts: false,
       probeBudget,
     };
@@ -6491,11 +6614,32 @@ async function centerFinderRunFixSearch(
         // (Find Exam Center). Sequential reserve->payment->reserve
         // hit Qiwa's pending-transaction 422 live on 2026-12-13.
         const placeholderById = new Map(mapped.map((m) => [m.id, m]));
+        // Exam-engine language code, never bare ISO: Find Exam
+        // Center / centre search select no language and the old
+        // default sent "en", which Qiwa rejects with HTTP 422
+        // "Exam engine code not found" (live 2026-12-13 23:57
+        // +06, Car Driver/Dhaka — centre name never showed).
+        // Resolve the category's in-person code (Bengali first)
+        // before probing; no code anywhere = honest stop, no
+        // probe sent.
+        const probeLanguage = await paccoResolveProbeLanguage(db, token, {
+          categoryId: args.categoryId,
+          occupationId: args.occupationId,
+          languageCode: args.languageCode ?? null,
+        });
+        if (!probeLanguage) {
+          notes.push(probeLanguageNoneNote(args.languageCode));
+        }
         const probeCap = Math.min(
           PROBE_RESERVATION_MAX_PER_RUN,
           Math.max(0, args.probeBudget?.remaining ?? PROBE_RESERVATION_MAX_PER_RUN),
         );
-        const targets = rows.filter(needsProbe).slice(0, probeCap);
+        const targets = probeLanguage
+          ? rows.filter(needsProbe).slice(0, probeCap)
+          : [];
+        if (probeLanguage && targets.length > 0) {
+          notes.push(probeLanguageNote(probeLanguage));
+        }
         const probesUsed = targets.length;
         if (args.probeBudget) args.probeBudget.remaining -= probesUsed;
         const states: { row: CenterFinderRow; state: ProbeState }[] = [];
@@ -6508,7 +6652,7 @@ async function centerFinderRunFixSearch(
             credentialId: cred.id,
             categoryId: args.categoryId,
             occupationId: args.occupationId,
-            languageCode: args.languageCode ?? "en",
+            languageCode: probeLanguage!.code,
             placeholder: placeholderById.get(row.sessionId)!,
             city: args.city,
             date: args.date,
@@ -6535,7 +6679,7 @@ async function centerFinderRunFixSearch(
             examCodeStop = true;
             stopNote =
               `Qiwa answered HTTP ${state.postStatus}: ${msg} ` +
-              `Qiwa has no exam code '${args.languageCode ?? "en"}' for this occupation in the selected language, so no session can be probed or booked in it — probing stopped instead of repeating the same failure. Pick another exam language above and search again; if every language answers this, Qiwa has not registered an in-person exam code for this occupation category. Sessions already resolved are kept.`;
+              `Qiwa has no exam code '${probeLanguage!.code}' for this occupation in the selected language, so no session can be probed or booked in it — probing stopped instead of repeating the same failure. Pick another exam language above and search again; if every language answers this, Qiwa has not registered an in-person exam code for this occupation category. Sessions already resolved are kept.`;
             break;
           }
           if (paccProbeLimitReached(state.postStatus, msg)) {
@@ -12218,7 +12362,7 @@ export const Actions = {
         city: args.city,
         date: args.date,
         countryId: args.countryId ?? null,
-        languageCode: args.languageCode ?? "en",
+        languageCode: args.languageCode ?? null,
         keepProbeDrafts: true,
       };
       const rows = await centerFinderReadCache(db, user.id, finderArgs);
@@ -13941,7 +14085,7 @@ export const Actions = {
         city: args.city,
         date: args.date,
         countryId: args.countryId ?? null,
-        languageCode: args.languageCode ?? "en",
+        languageCode: args.languageCode ?? null,
         keepProbeDrafts: false,
         probeBudget: { remaining: PROBE_RESERVATION_MAX_PER_RUN },
       };
