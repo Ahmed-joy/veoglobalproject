@@ -613,3 +613,40 @@ code/methodology/non_targeted/exam_engine_name, and whether
 `prometric_codes` Bengali differs). If the category genuinely
 has no in-person Bengali exam-engine code, the honest note above
 is the correct behaviour and another language must be picked.
+
+## 2026-12-13 21:29 — Reschedule credit given, centre not showing
+
+Live: cancel-slip + reservation credit worked, but the rebook
+stepper (Load and Unload Worker / Dhaka / 2026-12-28 / Bengali,
+a combo that resolved earlier the same day) showed 2 sessions,
+0 resolved, source "probe reservation", no note. Two causes, both
+fixed minimally (nothing else changed):
+
+1. Poisoned fresh cache: `paccoBookingResolveSessions` served a
+   cached run as fresh for the whole 3h stale window even when
+   every session was Not resolved, with note null — so one
+   transient probe failure (pending-checkout lock / rate limit /
+   guard) hid centres for hours with no explanation and no
+   re-probe. Unresolved cached rows now re-run the resolver,
+   still subject to the 5-minute rerun guard; inside the guard
+   the cached result carries a note saying centres are still
+   Not resolved and to search again after 5 minutes.
+2. Stale prefilled language in rebook: Cancel & rebook prefills
+   language from the cancelled booking row, which can hold an
+   older/ISO value (e.g. "bn") instead of the registered exam
+   code (e.g. LOABB) — the dropdown visually showed Bengali
+   while probes sent the stale code. The client now corrects a
+   language value that is not among the loaded exam codes to
+   the Bengali option (when the stale value looks like Bengali)
+   or the first option. Language-code selection itself was
+   verified unchanged: Bengali for Load and Unload Worker
+   selects LOABB from exam_engine_codes (Pacco mirror).
+
+Mock `/tmp/veo-reschedule-centre-test.ts` 7/7 (LOABB selection,
+re-probe despite fresh unresolved cache, both sessions resolve
+with centre, resolved cache served without probes, rerun-guard
+note, client stale-language correction). Changed:
+`server/src/actions.ts`, `client/src/App.tsx`, this doc.
+Not pushed.
+
+Typecheck/build clean, bundle `main-hv8704ze.js`.

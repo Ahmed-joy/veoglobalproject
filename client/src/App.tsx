@@ -8477,11 +8477,32 @@ function ExamBookingView({ token }: { token: string }) {
     enabled: categoryId !== null,
   });
   // Pre-select the first language so the flow keeps moving (Pacco's
-  // form requires a language before the date step).
+  // form requires a language before the date step). Also correct a
+  // prefilled value that is not one of the loaded exam codes:
+  // reschedule rebook prefills language from the cancelled booking
+  // row, which can hold an older/ISO value (e.g. "bn") instead of
+  // the registered exam code (e.g. LOABB) — the dropdown then
+  // visually shows Bengali while probes send the stale code and
+  // centres never resolve (live 2026-12-13 21:29, credit given
+  // but centre not showing). Map it to the Bengali option when the
+  // stale value looks like Bengali, else the first option.
   useEffect(() => {
     const langs = languages.data?.languages ?? [];
-    if (language === "" && langs.length > 0) {
+    if (langs.length === 0) return;
+    if (language === "") {
       setLanguage(langs[0]?.code ?? "");
+      return;
+    }
+    if (!langs.some((l) => l.code === language)) {
+      const bengali = langs.find((l) =>
+        /bengali|bangla/i.test(l.name),
+      );
+      const staleLooksBengali = /^(bn|bengali|bangla)$/i.test(
+        language.trim(),
+      );
+      setLanguage(
+        (staleLooksBengali && bengali ? bengali : langs[0])?.code ?? "",
+      );
     }
   }, [languages.data, language]);
   // Dates load after the city is picked — NOT blocked on a center

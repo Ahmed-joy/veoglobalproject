@@ -10983,8 +10983,18 @@ export const Actions = {
       const missingDrafts = rows.some(
         (r) => r.resolved && !draftSessionIds.has(r.sessionId),
       );
+      // A cached run that left sessions Not resolved must never be
+      // served as fresh for the whole 3h stale window: the usual
+      // cause is transient (pending-checkout lock, rate limit,
+      // probe guard), and serving it silently kept centres from
+      // ever coming back in reschedule rebook (live 2026-12-13
+      // 21:29, Load and Unload Worker/Dhaka/2026-12-28 — a combo
+      // that resolved earlier the same day). Unresolved rows
+      // re-run the resolver, still subject to the 5-minute rerun
+      // guard below.
+      const hasUnresolved = rows.some((r) => !r.resolved);
       let result: z.infer<typeof centerFinderResultShape>;
-      if (fresh && !missingDrafts) {
+      if (fresh && !missingDrafts && !hasUnresolved) {
         result = await centerFinderToResult(db, user.id, cred, finderArgs, rows, {
           stale: false,
           fixSearchRan: false,
@@ -11003,7 +11013,9 @@ export const Actions = {
             stale: rows.length > 0,
             fixSearchRan: false,
             fixSearchSkipped: true,
-            note: "Session resolution ran less than 5 minutes ago — showing the cached result.",
+            note: hasUnresolved
+              ? "Session resolution ran less than 5 minutes ago and centres are still Not resolved — showing the cached result. Search again after 5 minutes and VEO will probe again (a pending Qiwa checkout lock or rate limit may need that time to clear)."
+              : "Session resolution ran less than 5 minutes ago — showing the cached result.",
           });
         } else {
           try {
