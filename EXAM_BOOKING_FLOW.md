@@ -420,3 +420,27 @@ build clean, bundle `main-t8pmk0s4.js`. Changed:
 `client/src/App.tsx`, `client/src/bookingList.ts`,
 `client/src/globals.d.ts`, `server/src/actions.ts`, this doc. No
 migration, no new dependencies, blue-only. Not pushed.
+
+## Date/centre/session/review box design (2026-12-13)
+
+User direction 17:36 +06: the booking date and centre display is now
+a clean box/card design, visual only. Available dates render as
+responsive date boxes (weekday, large day number, month/year);
+test centres as centre boxes (icon, name, address, city); sessions
+as larger boxes with prominent time, Resolved/Selected/Not resolved
+state, centre/address, and city/seats/source footer; Review is a
+navy-headed summary box with label/value rows for occupation, city,
+date, time, test centre, seats, and language. Selected boxes use
+navy `#0b2a5b` with sky `#0ea5e9` accents/check marks; unresolved
+sessions remain disabled, dashed, and labelled Not resolved. Empty
+or prerequisite states use honest dashed status boxes instead of
+invented dates/centres. All state handlers, resolution diagnostics,
+source labels, buttons, payment, reschedule, and Reserve behaviour
+are unchanged.
+
+Presentational components live in `client/src/bookingBoxes.tsx` and
+are wired from `client/src/App.tsx`. Mock/render harness
+`/tmp/veo-booking-box-design-test.tsx` 24/24; regression organize
+20/20, restructure 24/24, reschedule 17/17. Typecheck/build clean,
+bundle `main-82sg1t58.js`. No migration, no new dependencies,
+blue-only/Nunito. Not pushed.

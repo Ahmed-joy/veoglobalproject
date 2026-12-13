@@ -75,6 +75,13 @@ import {
   sortBookings,
   type BookingFilter,
 } from "./bookingList";
+import {
+  BookingCentreBoxes,
+  BookingDateBoxes,
+  BookingReviewBox,
+  BookingSessionBoxes,
+  bookingDateParts,
+} from "./bookingBoxes";
 const TOKEN_KEY = "takamol_svp_token";
 
 type Bootstrap = ApiResponse<typeof api, "getBootstrap">;
@@ -9267,12 +9274,23 @@ function ExamBookingView({ token }: { token: string }) {
                 ))}
               </select>
             </Field>
-            <Field label="Date*">
-              <select
-                className={inputCls}
-                value={date}
-                onChange={(e) => {
-                  setDate(e.target.value);
+            <div className="md:col-span-2">
+              <span className="mb-2 block text-[13px] font-bold text-[var(--dim)]">
+                Date*
+              </span>
+              <BookingDateBoxes
+                dates={dates.data?.dates ?? []}
+                selectedDate={date}
+                disabled={!city || dates.isPending}
+                emptyText={
+                  !city
+                    ? "Select city first"
+                    : dates.isPending
+                      ? "Loading dates…"
+                      : "No available dates from Qiwa for this city."
+                }
+                onSelect={(nextDate) => {
+                  setDate(nextDate);
                   // The center list depends on the date — clear it
                   // so it reloads for the new date.
                   setTestCenter(null);
@@ -9284,22 +9302,8 @@ function ExamBookingView({ token }: { token: string }) {
                   setResolveRetry(0);
                   resolveKeyRef.current = "";
                 }}
-                disabled={!city || dates.isPending}
-              >
-                <option value="">
-                  {!city
-                    ? "Select city first"
-                    : dates.isPending
-                      ? "Loading dates…"
-                      : "Select date"}
-                </option>
-                {dates.data?.dates.map((d) => (
-                  <option key={d} value={d}>
-                    {d}
-                  </option>
-                ))}
-              </select>
-            </Field>
+              />
+            </div>
             <Field label="Exam language*">
               <select
                 className={inputCls}
@@ -9330,39 +9334,38 @@ function ExamBookingView({ token }: { token: string }) {
                 ))}
               </select>
             </Field>
-            <Field label="Test center*">
+            <div className="md:col-span-2">
+              <span className="mb-2 block text-[13px] font-bold text-[var(--dim)]">
+                Test center*
+              </span>
               {loadBalancer ? (
                 <div>
-                  <select
-                    className={inputCls}
-                    value={testCenter?.name ?? ""}
-                    onChange={(e) => {
-                      const picked =
-                        lbCenters.find((x) => x.name === e.target.value) ??
-                        null;
-                      setTestCenter(picked);
-                      setSessionId("");
-                    }}
-                    disabled={!date || language === "" || resolvePending || lbCenters.length === 0}
-                  >
-                    <option value="">
-                      {!date
+                  <BookingCentreBoxes
+                    centres={lbCenters}
+                    selectedName={testCenter?.name ?? ""}
+                    disabled={
+                      !date ||
+                      language === "" ||
+                      resolvePending ||
+                      lbCenters.length === 0
+                    }
+                    emptyText={
+                      !date
                         ? "Select date first"
                         : language === ""
                           ? "Select language first"
                           : resolvePending
                             ? "Resolving centres from Qiwa…"
-                            : lbCenters.length === 0
-                              ? "No resolved test centre yet"
-                              : "Select test center"}
-                    </option>
-                    {lbCenters.map((c) => (
-                      <option key={c.id ?? c.name} value={c.name}>
-                        {c.name}
-                        {c.address ? ` — ${c.address}` : ""}
-                      </option>
-                    ))}
-                  </select>
+                            : "No resolved test centre yet"
+                    }
+                    onSelect={(centre) => {
+                      const picked =
+                        lbCenters.find((x) => x.name === centre.name) ??
+                        null;
+                      setTestCenter(picked);
+                      setSessionId("");
+                    }}
+                  />
                   {resolveError ? (
                     <div className="mt-2">
                       <p className="text-sm font-bold text-red-600">{resolveError}</p>
@@ -9383,36 +9386,29 @@ function ExamBookingView({ token }: { token: string }) {
                   ) : null}
                 </div>
               ) : (
-                <select
-                  className={inputCls}
-                  value={testCenter?.name ?? ""}
-                  onChange={(e) => {
+                <BookingCentreBoxes
+                  centres={centers.data?.centers ?? []}
+                  selectedName={testCenter?.name ?? ""}
+                  disabled={!date || centers.isPending}
+                  emptyText={
+                    !date
+                      ? "Select date first"
+                      : centers.isPending
+                        ? "Loading test centers from Qiwa…"
+                        : "No test centers from Qiwa for this date."
+                  }
+                  onSelect={(centre) => {
                     const picked =
                       centers.data?.centers.find(
-                        (x) => x.name === e.target.value,
+                        (x) => x.name === centre.name,
                       ) ?? null;
                     setTestCenter(picked);
                     // The date stays — the center comes after it.
                     setSessionId("");
                   }}
-                  disabled={!date || centers.isPending}
-                >
-                  <option value="">
-                    {!date
-                      ? "Select date first"
-                      : centers.isPending
-                        ? "Loading test centers from Qiwa…"
-                        : "Select test center"}
-                  </option>
-                  {centers.data?.centers.map((c) => (
-                    <option key={c.id ?? c.name} value={c.name}>
-                      {c.name}
-                      {c.address ? ` — ${c.address}` : ""}
-                    </option>
-                  ))}
-                </select>
+                />
               )}
-            </Field>
+            </div>
                         <p className="self-end text-xs font-semibold text-[var(--dim)]">
               {languages.data?.fromDefaults
                 ? "Languages are the usual Qiwa set — the language list on the server is empty."
@@ -9521,43 +9517,15 @@ function ExamBookingView({ token }: { token: string }) {
                 Select a test centre above, then pick a session.
               </p>
             ) : null}
-            <div className="mt-2 grid gap-3 md:grid-cols-2">
-              {visibleBookingSessions.map((s) => (
-                <button
-                  key={s.id}
-                  type="button"
-                  disabled={!s.resolved}
-                  onClick={() => setSessionId(s.id)}
-                  className={`rounded-xl border p-3 text-left transition ${
-                    sessionId === s.id
-                      ? "border-[#0ea5e9] bg-sky-50 ring-2 ring-[#0ea5e9]/40"
-                      : "border-[var(--border)] bg-white hover:border-[#0ea5e9]"
-                  } ${!s.resolved ? "cursor-not-allowed opacity-60" : ""}`}
-                >
-                  <span className="block text-[15px] font-black text-[var(--text)]">
-                    {s.time ?? s.startAt ?? (s.resolved ? date : "Not resolved")}
-                  </span>
-                  <span className="mt-1 block text-sm font-bold text-[var(--dim)]">
-                    {(s.testCenterName && s.testCenterName !== "No Name Found"
-                      ? s.testCenterName
-                      : null) ??
-                      (s.time || s.startAt || s.availableSeats !== null
-                        ? "Centre not resolved"
-                        : "—")}
-                    {s.testCenterName && s.testCenterAddress
-                      ? ` — ${s.testCenterAddress}`
-                      : ""}
-                  </span>
-                  <span className="mt-1 block text-xs font-bold text-[var(--dim)]">
-                    {s.testCenterName ? (s.testCenterCity ?? city) : "—"} ·{" "}
-                    {s.availableSeats === null
-                      ? "Seats: —"
-                      : `${s.availableSeats} seat${s.availableSeats === 1 ? "" : "s"} available`}
-                    {" · Source: "}
-                    {sourceLabel(s.source)}
-                  </span>
-                </button>
-              ))}
+            <div className="mt-3">
+              <BookingSessionBoxes
+                sessions={visibleBookingSessions}
+                selectedId={sessionId}
+                city={city}
+                date={date}
+                sourceLabel={sourceLabel}
+                onSelect={setSessionId}
+              />
             </div>
           </div>
         ) : date !== "" && sessions.isError ? (
@@ -9581,52 +9549,54 @@ function ExamBookingView({ token }: { token: string }) {
         ) : null}
 
         {displaySession && occupation ? (
-          <div className="mt-4 rounded-xl bg-[var(--surface-soft)] p-4 ring-1 ring-[var(--border)]">
-            <h4 className="text-[15px] font-black text-[var(--text)]">
-              Review
-            </h4>
-            <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
-              {[
-                occupation.name,
-                city,
-                date,
-                displaySession.time ?? displaySession.startAt,
-                centreDisplayName(
+          <BookingReviewBox
+            rows={[
+              { label: "Occupation", value: occupation.name },
+              { label: "City", value: city },
+              { label: "Date", value: bookingDateParts(date).full },
+              {
+                label: "Time",
+                value:
+                  displaySession.time ?? displaySession.startAt ?? "—",
+              },
+              {
+                label: "Test centre",
+                value: centreDisplayName(
                   displaySession.testCenterName ?? testCenter?.name,
                 ),
-                displaySession.availableSeats === null
-                  ? "Seats: —"
-                  : `${displaySession.availableSeats} seats`,
-                `Language: ${languages.data?.languages.find((l) => l.code === language)?.name || language || "—"}`,
-              ]
-                .filter(
-                  (p): p is string => p !== null && p !== undefined && p !== "",
-                )
-                .join(" · ")}
-            </p>
-            <p className="mt-1 text-xs font-semibold text-[var(--dim)]">
-              Centre/time/seats source: {sourceLabel(displaySession.source)}.
-            </p>
-            <p className="mt-1 text-xs font-semibold text-[var(--dim)]">
-              Reserve / Book keeps this draft reservation on Qiwa and
-              opens the payment page. Pay by card there; once Qiwa
-              confirms payment, the exam slip downloads here.
-            </p>
-            <div className="mt-3">
-              <PrimaryButton
-                type="button"
-                disabled={
-                  reserve.isPending ||
-                  language === "" ||
-                  (loadBalancer &&
-                    (resolvePending || !displaySession.resolved))
-                }
-                onClick={() => reserve.mutate()}
-              >
-                {reserve.isPending ? "Reserving on Qiwa…" : "Reserve / Book"}
-              </PrimaryButton>
-            </div>
-          </div>
+              },
+              {
+                label: "Seats",
+                value:
+                  displaySession.availableSeats === null
+                    ? "—"
+                    : `${displaySession.availableSeats} seats`,
+              },
+              {
+                label: "Language",
+                value:
+                  languages.data?.languages.find(
+                    (l) => l.code === language,
+                  )?.name ||
+                  language ||
+                  "—",
+              },
+            ]}
+            source={sourceLabel(displaySession.source)}
+          >
+            <PrimaryButton
+              type="button"
+              disabled={
+                reserve.isPending ||
+                language === "" ||
+                (loadBalancer &&
+                  (resolvePending || !displaySession.resolved))
+              }
+              onClick={() => reserve.mutate()}
+            >
+              {reserve.isPending ? "Reserving on Qiwa…" : "Reserve / Book"}
+            </PrimaryButton>
+          </BookingReviewBox>
         ) : null}
 
         <div className="mt-3 space-y-2">
