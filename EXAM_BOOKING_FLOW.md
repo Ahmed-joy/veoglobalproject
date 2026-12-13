@@ -785,3 +785,77 @@ mirrored). Already-paid skip stays before any credit spend.
 Native reschedule session list still shows load-balancer
 placeholders without centre (zip preview uses temporary_seats,
 which 422'd live before — not revived).
+
+## Verified Test Centers — 1-Click Direct Reschedule (2026-12-13)
+
+User's live Pacco screenshot (22:24 +06): reschedule form with
+credit available shows "Verified Test Centers — 1-Click Direct
+Reschedule", count badge, cards (centre, date/time, address,
+#sessionId, Reschedule Direct). Card dates differ from the selected
+date — previously verified/learned sessions from the shared DB.
+User requirement: centre visible BEFORE the slip in reschedule.
+
+VEO mirror (Exam Booking, credit context, occupation + city
+chosen): `paccoVerifiedCenters` returns future learned
+`exam_sessions` rows with proved centre + time for the
+occupation/category + city (numeric session id, dedup newest
+learning, nearest date first, seats as last learned or null —
+never invented). Read-only: viewing creates no reservation and
+spends no credit. Empty state is honest (no verified centres yet;
+they appear after a centre resolves once). `paccoVerifiedCentersScan`
+is the operator-confirmed bounded scanner backfill
+(scanByCity, max 10 pages, named only) to populate the list;
+no reservation/payment/credit.
+
+Reschedule Direct: confirmation popup + checkbox naming centre/
+date/1 credit → `paccoBookingReserve` for that exact session
+(kept-draft adoption when a draft exists, else fresh POST; verified
+numeric session token refresh inside Reserve) → booked centre
+verified against the card (`reserveCentreCheck`; mismatch/unknown
+stops with no credit used) → `paccoRescheduleApplyCredit` once →
+slip downloads. Gone/full session: honest failure naming Qiwa's
+error, seats may have changed, no credit used, offer another
+verified centre / scan / Load Sessions.
+
+Learning writes verified + gaps fixed: resolution/probe reveal,
+scanner, fresh Reserve and credit outcome already learned via
+`paccoLearnCentreSession`; draft-adoption and proven-paid Reserve
+returns now learn too, and credit-apply learning falls back to the
+booking's numeric session id when the detail shape omits it
+(without a numeric id a row can never become a verified card).
+DB population live: any booking search that resolves a centre,
+Find Exam Center Fix Search, scanner backfill, a real booking, or
+a credit outcome teaches the shared DB for every operator — but a
+Railway redeploy without a Volume wipes it, so cards reappear only
+after centres resolve again post-deploy.
+Contract mirror (network screenshot 2026-12-13 22:26 +06): his page
+calls occupations?credential_id=…, check-credit,
+cities?credential_id=…&category…, exam-languages-from-category,
+verified-centers?category_id=159… (Load and Unload category 159),
+available-dates?credential_id=…. VEO's paccoVerifiedCenters is
+likewise keyed by categoryId (+ occupationId), city optional
+narrows, date accepted for parity but does not filter.
+
+### Verified-centers zip verification (2026-12-13 22:28 +06)
+
+Zip source found: `ExamBookingController::getVerifiedCenters`
+(php:1465, route web.php:310 `GET /verified-centers`) +
+`bookVerifiedSession` (php:1560, `POST /book-verified-session`) +
+reschedule blade `loadRescheduleVerifiedCenters` / direct click /
+stepPreview confirm. Query: future `exam_sessions`, numeric
+`session`, valid centre name, category OR occupation (occupation
+derives category), city exact case-insensitive, date filters only
+when given (blade passes '' = all future), order date asc + centre
+name asc, limit 60, dedup by session, address/city from
+`test_centers` by name, time '—' when unknown. `single_center_city`:
+exactly one distinct centre name in `test_centers` for the city.
+Population: `saveTestCenterAndSessionToDatabase` (php:393) from
+reveal/booking/scanner paths. Direct: fresh token
+`GET exam_sessions/{numeric}` → reserve exact session → preview
+(centre/date/seats) → confirm applies credit; cancel releases draft.
+VEO gaps fixed to match: singleCenterCity in both verified actions +
+banner UI, limit 60, date/name ordering, date-filter parity, time
+'—' rows kept, and the preview-confirm step (credit only from
+preview Confirm; preview Cancel releases the draft, no credit).
+Mock 27/27 + reschedule-system regression 17/17, bundle
+main-w6zy8ka6.js. Not pushed.

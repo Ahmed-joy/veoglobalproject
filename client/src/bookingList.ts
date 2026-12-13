@@ -240,3 +240,67 @@ export function reserveCentreCheck(
     return "mismatch";
   return "match";
 }
+
+// Verified Test Centers — 1-Click Direct Reschedule (user's live
+// Pacco screenshot 2026-12-13 22:24 +06): previously verified /
+// learned sessions (shared exam_sessions DB) shown with centre
+// BEFORE the slip is taken, even while reservation credit blocks
+// Qiwa's payment-detail centre reveal. Cards are real learned rows
+// only — never invented; seats may have changed since learning, so
+// the direct-reschedule confirmation says so.
+export interface VerifiedCentreCard {
+  sessionId: string;
+  centerName: string;
+  centerAddress: string | null;
+  centerCity: string | null;
+  date: string;
+  time: string;
+  availableSeats: number | null;
+  language: string | null;
+}
+
+export function verifiedCentreCards(
+  rows: VerifiedCentreCard[],
+  args: { today: string; city: string },
+): VerifiedCentreCard[] {
+  const city = args.city.trim().toLowerCase();
+  const seen = new Set<string>();
+  const out: VerifiedCentreCard[] = [];
+  for (const row of rows) {
+    if (!/^\d+$/.test(row.sessionId)) continue;
+    if (!row.centerName || row.centerName === "No Name Found") continue;
+    if (!row.date || row.date < args.today) continue;
+    if (!row.time) continue;
+    if (
+      city !== "" &&
+      row.centerCity &&
+      row.centerCity.trim().toLowerCase() !== city
+    )
+      continue;
+    if (seen.has(row.sessionId)) continue;
+    seen.add(row.sessionId);
+    out.push({
+      ...row,
+      availableSeats:
+        row.availableSeats !== null && row.availableSeats > 0
+          ? row.availableSeats
+          : null,
+    });
+  }
+  // Nearest date first, then time — the operator picks the soonest
+  // verified centre that suits the candidate.
+  return out.sort((a, b) =>
+    a.date !== b.date
+      ? a.date < b.date
+        ? -1
+        : 1
+      : a.time < b.time
+        ? -1
+        : a.time > b.time
+          ? 1
+          : 0,
+  );
+}
+
+export const VERIFIED_CENTRES_EMPTY =
+  "No verified test centres yet for this occupation and city. Verified centres appear here after a centre resolves once — a booking search on a date, or Scan verified centres below. Nothing is invented: Qiwa does not show the centre while reservation credit is available, so only centres VEO has already verified can be listed.";

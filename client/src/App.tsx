@@ -77,7 +77,10 @@ import {
   sessionSelectable,
   searchBookings,
   sortBookings,
+  verifiedCentreCards,
+  VERIFIED_CENTRES_EMPTY,
   type BookingFilter,
+  type VerifiedCentreCard,
 } from "./bookingList";
 import {
   BookingCentreBoxes,
@@ -8379,6 +8382,26 @@ function ExamBookingView({ token }: { token: string }) {
   // flow: centre is verified only after Reserve + credit.
   const [creditUnknownConfirmed, setCreditUnknownConfirmed] =
     useState(false);
+  // Verified Test Centers — 1-Click Direct Reschedule (user's live
+  // Pacco screenshot 2026-12-13 22:24 +06): centre visible BEFORE
+  // the slip, from previously verified/learned sessions.
+  const [directFor, setDirectFor] = useState<VerifiedCentreCard | null>(
+    null,
+  );
+  const [directChecked, setDirectChecked] = useState(false);
+  // Zip preview step: Reschedule Direct reserves the exact session
+  // first, shows the booked centre/date/seats, and only the preview
+  // Confirm applies the credit (cancel releases the draft).
+  const [directPreview, setDirectPreview] = useState<{
+    bookingId: number;
+    reservationId: string | null;
+    card: VerifiedCentreCard;
+    centreName: string;
+    date: string | null;
+    seats: number | null;
+  } | null>(null);
+  const [scanConfirm, setScanConfirm] = useState(false);
+  const [verifiedNote, setVerifiedNote] = useState<string | null>(null);
   // My Bookings organizing (2026-12-13): Active default so drafts and
   // cancelled history don't bury the booking that needs action.
   const [bookingFilter, setBookingFilter] =
@@ -8728,6 +8751,148 @@ function ExamBookingView({ token }: { token: string }) {
       sessionSelectable(selectedSession, creditContext))
       ? selectedSession
       : null;
+  // Verified Test Centers (read-only list; viewing spends no
+  // credit and creates no reservation).
+  const verifiedCenters = useQuery({
+    queryKey: [
+      "pacco-verified-centers",
+      token,
+      credentialId,
+      occupation?.id,
+      categoryId,
+      city,
+    ],
+    queryFn: () =>
+      api.paccoVerifiedCenters({
+        token,
+        credentialId: credentialId as number,
+        occupationId: occupation?.id as string,
+        categoryId: categoryId as number,
+        city,
+      }),
+    enabled:
+      creditContext &&
+      credentialId !== null &&
+      occupation !== null &&
+      categoryId !== null &&
+      city !== "",
+  });
+  const verifiedCards = verifiedCentreCards(
+    verifiedCenters.data?.centers ?? [],
+    {
+      today: new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Asia/Dhaka",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).format(new Date()),
+      city,
+    },
+  );
+
+  const scanVerified = useMutation({
+    mutationFn: async () =>
+      await api.paccoVerifiedCentersScan({
+        token,
+        credentialId: credentialId as number,
+        occupationId: occupation?.id as string,
+        categoryId: categoryId as number,
+        city,
+        languageCode: language === "" ? undefined : language,
+      }),
+    onSuccess: (r) => {
+      setScanConfirm(false);
+      setVerifiedNote(r.note);
+      setError(null);
+      void verifiedCenters.refetch();
+    },
+    onError: (e) => {
+      setScanConfirm(false);
+      setError(
+        e instanceof Error ? e.message : "Scan failed — try again.",
+      );
+    },
+  });
+
+  // 1-Click Direct Reschedule: operator-confirmed popup first, then
+  // reserve that exact verified session (kept-draft adoption inside
+  // paccoBookingReserve when a draft exists, else fresh POST for
+  // that session), verify the booked centre against the card, and
+  // only then apply the credit once. Credit is never spent on
+  // viewing, scanning, or a failed/gone session.
+  const directReschedule = useMutation({
+    mutationFn: async (card: VerifiedCentreCard) => {
+      const languageCode = card.language ?? language;
+      if (!languageCode)
+        throw new Error(
+          "Select an exam language above first, then Reschedule Direct.",
+        );
+      const r = await api.paccoBookingReserve({
+        token,
+        credentialId: credentialId as number,
+        occupationId: occupation?.id as string,
+        categoryId: categoryId as number,
+        city: card.centerCity ?? city,
+        date: card.date,
+        sessionId: card.sessionId,
+        languageCode,
+        testCenterName: card.centerName,
+        testCenterAddress: card.centerAddress,
+        testCenterCity: card.centerCity ?? city,
+        availableSeats: card.availableSeats,
+        loadBalancer: true,
+      });
+      return { r, card };
+    },
+    onSuccess: ({ r, card }) => {
+      setDirectFor(null);
+      setDirectChecked(false);
+      refreshBookings();
+      void verifiedCenters.refetch();
+      const check = reserveCentreCheck(
+        { centreName: card.centerName, date: card.date },
+        r.booking,
+      );
+      if (r.booking.paymentStatus === "pending" && check !== "match") {
+        setOk(null);
+        setError(
+          check === "mismatch"
+            ? `Reserved on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa assigned ${centreDisplayName(r.booking.testCenterName)} on ${r.booking.availableDate ?? "—"} — not the verified ${card.centerName} on ${card.date}. No credit was used. Check My Bookings: cancel this booking and pick another verified centre, or apply credit manually if this centre is acceptable.`
+            : `Reserved on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa did not name the centre, so VEO cannot confirm it is ${card.centerName}. No credit was used. Check My Bookings before applying credit.`,
+        );
+        return;
+      }
+      if (r.booking.paymentStatus === "pending") {
+        // Zip stepPreview: centre verified against the card; credit
+        // applies only when the operator confirms the preview.
+        setOk(null);
+        setError(null);
+        setDirectPreview({
+          bookingId: r.booking.id,
+          reservationId: r.booking.bookingId ?? null,
+          card,
+          centreName: centreDisplayName(r.booking.testCenterName),
+          date: r.booking.availableDate ?? card.date,
+          seats: r.booking.availableSeats ?? null,
+        });
+      } else if (r.booking.paymentStatus === "paid") {
+        setOk(
+          `Already booked and paid at ${centreDisplayName(r.booking.testCenterName)} (Qiwa reservation ${r.booking.bookingId ?? "—"}) — no credit was used. Download the exam slip from My Bookings below.`,
+        );
+        setError(null);
+      }
+    },
+    onError: (e) => {
+      setDirectFor(null);
+      setDirectChecked(false);
+      refreshBookings();
+      void verifiedCenters.refetch();
+      setError(
+        `${e instanceof Error ? e.message : "Direct reschedule failed."} This verified session may be full or gone — seats can change after a centre is verified. No credit was used. Pick another verified centre, Scan verified centres, or choose a date above and Load Sessions.`,
+      );
+    },
+  });
+
   const sourceLabel = (source: string): string =>
     source === "probe_payment"
       ? "probe reservation (centre from payment detail)"
@@ -9777,6 +9942,236 @@ function ExamBookingView({ token }: { token: string }) {
           <FormOk message={ok} />
         </div>
       </div>
+
+      {creditContext && occupation && city !== "" ? (
+        <div className="mb-5 rounded-2xl border border-[#0ea5e9] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-[17px] font-black text-[#0b2a5b]">
+              Verified Test Centers — 1-Click Direct Reschedule
+            </h3>
+            <span className="rounded-full bg-[#0b2a5b] px-3 py-1 text-xs font-extrabold text-white">
+              {verifiedCards.length} Verified
+            </span>
+          </div>
+          <p className="mt-1 text-sm font-semibold text-[var(--text)]">
+            Centre dekhe slip tulun — these centres were verified
+            earlier for {occupation.name} in {city}, so the centre is
+            visible before the slip even while reservation credit is
+            available. First click opens exactly that centre. Seats
+            can change after verification; if a session is full or
+            gone, no credit is used.
+          </p>
+          {verifiedCenters.data?.singleCenterCity?.isSingle ? (
+            <p className="mt-2 rounded-xl bg-[#0b2a5b] px-3 py-2 text-sm font-bold text-white">
+              {city} has a single test centre:{" "}
+              {verifiedCenters.data.singleCenterCity.name}
+              {verifiedCenters.data.singleCenterCity.address
+                ? ` · ${verifiedCenters.data.singleCenterCity.address}`
+                : ""}
+            </p>
+          ) : null}
+          {verifiedNote ? (
+            <p className="mt-2 text-xs font-bold text-[var(--dim)]">
+              {verifiedNote}
+            </p>
+          ) : null}
+          {verifiedCenters.isPending ? (
+            <p className="mt-3 text-sm font-semibold text-[var(--dim)]">
+              Loading verified test centres…
+            </p>
+          ) : verifiedCenters.isError ? (
+            <p className="mt-3 text-sm font-bold text-red-600">
+              {(verifiedCenters.error as Error | null)?.message ??
+                "Could not load verified test centres."}
+            </p>
+          ) : verifiedCards.length === 0 ? (
+            <p className="mt-3 text-sm font-semibold text-[var(--dim)]">
+              {VERIFIED_CENTRES_EMPTY}
+            </p>
+          ) : (
+            <div className="mt-3 grid gap-3 md:grid-cols-2">
+              {verifiedCards.map((card) => (
+                <div
+                  key={card.sessionId}
+                  className="rounded-2xl border border-[var(--border)] bg-[var(--surface-soft)] p-4"
+                >
+                  <p className="text-[15px] font-black text-[#0b2a5b]">
+                    {card.centerName}
+                  </p>
+                  <p className="mt-1 text-sm font-bold text-[var(--text)]">
+                    {card.date} · {card.time}
+                    {card.availableSeats !== null
+                      ? ` · ${card.availableSeats} seats (last verified)`
+                      : ""}
+                  </p>
+                  {card.centerAddress ? (
+                    <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
+                      {card.centerAddress}
+                      {card.centerCity ? `, ${card.centerCity}` : ""}
+                    </p>
+                  ) : null}
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-extrabold text-[var(--dim)]">
+                      #{card.sessionId}
+                    </span>
+                    <PrimaryButton
+                      type="button"
+                      disabled={directReschedule.isPending}
+                      onClick={() => {
+                        setDirectFor(card);
+                        setDirectChecked(false);
+                      }}
+                    >
+                      Reschedule Direct →
+                    </PrimaryButton>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="mt-3">
+            <GhostButton
+              onClick={() => setScanConfirm(true)}
+              disabled={scanVerified.isPending}
+            >
+              {scanVerified.isPending
+                ? "Scanning verified centres…"
+                : "Scan verified centres"}
+            </GhostButton>
+          </div>
+
+          {directFor ? (
+            <ListModal
+              title="Reschedule Direct to this centre?"
+              onClose={() => {
+                setDirectFor(null);
+                setDirectChecked(false);
+              }}
+            >
+              <p className="text-sm font-semibold text-[var(--text)]">
+                {directFor.centerName} · {directFor.date} ·{" "}
+                {directFor.time}
+                {directFor.centerAddress
+                  ? ` · ${directFor.centerAddress}`
+                  : ""}{" "}
+                (#{directFor.sessionId}). VEO reserves exactly this
+                verified session, checks Qiwa booked this centre, then
+                applies 1 reservation credit and the slip downloads
+                here. Seats may have changed since this centre was
+                verified — if the session is full or gone, nothing is
+                booked and no credit is used.
+              </p>
+              <label className="mt-2 flex items-center gap-2 text-sm font-bold text-[var(--text)]">
+                <input
+                  type="checkbox"
+                  className="h-5 w-5 accent-[#0B2A5B]"
+                  checked={directChecked}
+                  onChange={(e) => setDirectChecked(e.target.checked)}
+                />
+                I understand — use 1 reservation credit for{" "}
+                {directFor.centerName} on {directFor.date}
+              </label>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <PrimaryButton
+                  type="button"
+                  disabled={!directChecked || directReschedule.isPending}
+                  onClick={() => directReschedule.mutate(directFor)}
+                >
+                  {directReschedule.isPending
+                    ? "Rescheduling on Qiwa…"
+                    : "Confirm Reschedule Direct"}
+                </PrimaryButton>
+                <GhostButton
+                  onClick={() => {
+                    setDirectFor(null);
+                    setDirectChecked(false);
+                  }}
+                >
+                  Not now
+                </GhostButton>
+              </div>
+            </ListModal>
+          ) : null}
+
+          {directPreview ? (
+            <ListModal
+              title="Confirm reschedule to this centre?"
+              onClose={() => setDirectPreview(null)}
+            >
+              <p className="text-sm font-semibold text-[var(--text)]">
+                Reserved on Qiwa (reservation{" "}
+                {directPreview.reservationId ?? "—"}):{" "}
+                {directPreview.centreName} · {directPreview.date} ·{" "}
+                {directPreview.card.time}
+                {directPreview.seats !== null
+                  ? ` · ${directPreview.seats} seats`
+                  : ""}
+                . This matches the verified centre you picked. Confirm
+                to use 1 reservation credit and download the slip, or
+                cancel to release this draft with no credit used.
+              </p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <PrimaryButton
+                  type="button"
+                  disabled={creditBusy !== null}
+                  onClick={() => {
+                    const preview = directPreview;
+                    setDirectPreview(null);
+                    void applyCredit(
+                      preview.bookingId,
+                      rebookMode?.occupationId ??
+                        (occupation?.id as string),
+                    );
+                  }}
+                >
+                  {creditBusy !== null
+                    ? "Applying credit…"
+                    : "Confirm — use 1 credit"}
+                </PrimaryButton>
+                <GhostButton
+                  onClick={() => {
+                    const preview = directPreview;
+                    setDirectPreview(null);
+                    cancel.mutate({
+                      id: preview.bookingId,
+                      reason:
+                        "Reschedule Direct preview cancelled by operator",
+                    });
+                  }}
+                >
+                  Cancel draft — no credit
+                </GhostButton>
+              </div>
+            </ListModal>
+          ) : null}
+
+          {scanConfirm ? (
+            <ListModal
+              title="Scan verified centres?"
+              onClose={() => setScanConfirm(false)}
+            >
+              <p className="text-sm font-semibold text-[var(--text)]">
+                This reads Qiwa sessions for {occupation.name} in {city}{" "}
+                (bounded scan, named centres only) and learns verified
+                centres for this list. It creates no reservation, no
+                payment, and spends no credit.
+              </p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <PrimaryButton
+                  type="button"
+                  disabled={scanVerified.isPending}
+                  onClick={() => scanVerified.mutate()}
+                >
+                  {scanVerified.isPending ? "Scanning…" : "Start scan"}
+                </PrimaryButton>
+                <GhostButton onClick={() => setScanConfirm(false)}>
+                  Cancel
+                </GhostButton>
+              </div>
+            </ListModal>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
         <div className="flex flex-wrap items-center justify-between gap-2">

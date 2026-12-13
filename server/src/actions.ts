@@ -3923,7 +3923,7 @@ async function paccoCentreFromDatabase(
         centre: await paccoCentreInfoFromDbRow(db, row.testCenterName!, {
           city: row.city ?? args.city ?? null,
         }),
-        time: row.time,
+        time: row.time ?? "—",
         seats:
           row.availableSeats !== null && row.availableSeats > 0
             ? row.availableSeats
@@ -3936,7 +3936,7 @@ async function paccoCentreFromDatabase(
     if (!partial && (row.time || row.availableSeats !== null)) {
       partial = {
         centre: null,
-        time: row.time,
+        time: row.time ?? "—",
         seats:
           row.availableSeats !== null && row.availableSeats > 0
             ? row.availableSeats
@@ -4278,6 +4278,149 @@ async function paccoVerifiedDbSessions(
     if (out.length >= 60) break;
   }
   return out;
+}
+
+// Verified Test Centers — 1-Click Direct Reschedule (user's live
+// Pacco screenshot 2026-12-13 22:24 +06): future learned sessions
+// (shared exam_sessions DB) with a proved centre + time for this
+// occupation/category + city, shown BEFORE the slip is taken. This
+// is the centre-before-slip path in credit state: Qiwa refuses the
+// payment-detail reveal while credit exists, but centres verified
+// earlier (booking search resolution, scanner, real booking, credit
+// outcome) are already learned here. Read-only; viewing spends no
+// credit and creates no reservation. Seats are as last learned and
+// may have changed — the UI confirmation says so.
+function paccoDhakaToday(): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Dhaka",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+}
+
+const paccoVerifiedCentreShape = z.object({
+  sessionId: z.string(),
+  centerName: z.string(),
+  centerAddress: z.string().nullable(),
+  centerCity: z.string().nullable(),
+  date: z.string(),
+  time: z.string(),
+  availableSeats: z.number().nullable(),
+  language: z.string().nullable(),
+});
+
+// Zip getVerifiedCenters (ExamBookingController.php:1465): future
+// exam_sessions, numeric session, valid centre name, category OR
+// occupation, city exact (case-insensitive), date filters only when
+// given (reschedule blade passes '' = all future dates), order date
+// asc then centre name asc, limit 60, dedup by session, address/city
+// from test_centers by name, time '—' when unknown.
+async function paccoVerifiedCentreRows(
+  db: Db,
+  args: {
+    categoryId: number;
+    occupationId: string;
+    city?: string;
+    date?: string;
+  },
+): Promise<z.infer<typeof paccoVerifiedCentreShape>[]> {
+  const today = paccoDhakaToday();
+  const city = (args.city ?? "").trim().toLowerCase();
+  const rows = await db.select().from(schema.examSessions);
+  const out: z.infer<typeof paccoVerifiedCentreShape>[] = [];
+  const seen = new Set<string>();
+  // Newest learning first so dedup keeps the freshest row per session.
+  const sorted = [...rows].sort((a, b) => b.id - a.id);
+  for (const row of sorted) {
+    if (!/^\d+$/.test(row.session)) continue;
+    if (!paccoValidCentreName(row.testCenterName)) continue;
+    if (!row.date || row.date < today) continue;
+    if (args.date && row.date !== args.date) continue;
+    if (
+      row.categoryId !== args.categoryId &&
+      row.occupationId !== args.occupationId
+    )
+      continue;
+    if (city !== "" && row.city && row.city.trim().toLowerCase() !== city)
+      continue;
+    if (seen.has(row.session)) continue;
+    seen.add(row.session);
+    const centre = await paccoCentreInfoFromDbRow(
+      db,
+      row.testCenterName!,
+      { city: row.city ?? args.city ?? null },
+    );
+    if (
+      city !== "" &&
+      centre.city &&
+      centre.city.trim().toLowerCase() !== city
+    )
+      continue;
+    out.push({
+      sessionId: row.session,
+      centerName: centre.name,
+      centerAddress: centre.address,
+      centerCity: centre.city ?? row.city ?? args.city ?? null,
+      date: row.date,
+      time: row.time ?? "—",
+      availableSeats:
+        row.availableSeats !== null && row.availableSeats > 0
+          ? row.availableSeats
+          : null,
+      language: row.language,
+    });
+    if (out.length >= 60) break;
+  }
+  return out.sort((a, b) =>
+    a.date !== b.date
+      ? a.date < b.date
+        ? -1
+        : 1
+      : a.centerName !== b.centerName
+        ? a.centerName < b.centerName
+          ? -1
+          : 1
+        : a.time < b.time
+          ? -1
+          : a.time > b.time
+            ? 1
+            : 0,
+  );
+}
+
+
+// Zip single_center_city: exactly one distinct centre name in
+// test_centers for the city -> {is_single,name,address,city}, else
+// null. Blade shows a banner naming that centre.
+const paccoSingleCenterCityShape = z
+  .object({
+    isSingle: z.boolean(),
+    name: z.string(),
+    address: z.string(),
+    city: z.string(),
+  })
+  .nullable();
+
+async function paccoSingleCenterCity(
+  db: Db,
+  city?: string,
+): Promise<z.infer<typeof paccoSingleCenterCityShape>> {
+  const wanted = (city ?? "").trim().toLowerCase();
+  if (wanted === "") return null;
+  const rows = await db.select().from(schema.testCenters);
+  const inCity = rows.filter(
+    (r) => (r.city ?? "").trim().toLowerCase() === wanted && r.name,
+  );
+  const names = [...new Set(inCity.map((r) => r.name))];
+  if (names.length !== 1) return null;
+  const first = inCity[0]!;
+  return {
+    isSingle: true,
+    name: first.name,
+    address: first.address ?? "",
+    city: first.city ?? (city as string),
+  };
 }
 
 type PaccoReservationsList = {
@@ -11816,6 +11959,36 @@ export const Actions = {
             .set({ paymentStatus: "paid" })
             .where(eq(schema.examBookings.id, draft.id))
             .returning();
+          // Verified-centres learning: a paid adopted draft proves
+          // this session's centre — learn it for 1-Click Direct
+          // Reschedule cards.
+          if (draft.testCenterName && draft.testCenterName !== "No Name Found") {
+            await paccoLearnCentreSession(db, {
+              numericSessionId: /^\d+$/.test(args.sessionId)
+                ? args.sessionId
+                : null,
+              placeholderToken: /^\d+$/.test(args.sessionId)
+                ? null
+                : args.sessionId,
+              centre: {
+                id: draft.testCenterId,
+                name: draft.testCenterName,
+                address: draft.testCenterAddress,
+                city: draft.testCenterCity ?? args.city,
+                latitude: null,
+                longitude: null,
+              },
+              categoryId: args.categoryId,
+              occupationId: args.occupationId,
+              city: draft.testCenterCity ?? args.city,
+              date: args.date,
+              time: draft.examTime
+                ? paccoSessionTime({ start_at: draft.examTime })
+                : null,
+              seats: draft.availableSeats,
+              languageCode: args.languageCode,
+            });
+          }
           return {
             ok: true as const,
             alreadyBooked: true,
@@ -11876,6 +12049,40 @@ export const Actions = {
             .where(eq(schema.examBookings.id, draft.id))
             .returning();
           const booking = updated[0] ?? draft;
+          // Verified-centres learning (gap fix): draft adoption
+          // previously returned without learning, so a centre proved
+          // by reveal + adoption never reached the shared DB for
+          // 1-Click Direct Reschedule cards.
+          if (
+            booking.testCenterName &&
+            booking.testCenterName !== "No Name Found"
+          ) {
+            await paccoLearnCentreSession(db, {
+              numericSessionId: /^\d+$/.test(args.sessionId)
+                ? args.sessionId
+                : null,
+              placeholderToken: /^\d+$/.test(args.sessionId)
+                ? null
+                : args.sessionId,
+              centre: {
+                id: booking.testCenterId,
+                name: booking.testCenterName,
+                address: booking.testCenterAddress,
+                city: booking.testCenterCity ?? args.city,
+                latitude: null,
+                longitude: null,
+              },
+              categoryId: args.categoryId,
+              occupationId: args.occupationId,
+              city: booking.testCenterCity ?? args.city,
+              date: args.date,
+              time: booking.examTime
+                ? paccoSessionTime({ start_at: booking.examTime })
+                : null,
+              seats: booking.availableSeats,
+              languageCode: args.languageCode,
+            });
+          }
           await logActivity(
             db,
             user.id,
@@ -12633,6 +12840,89 @@ export const Actions = {
     },
   }),
 
+  paccoVerifiedCenters: defineAction({
+    description:
+      "Verified Test Centers for 1-Click Direct Reschedule: future learned sessions (shared exam_sessions DB) with proved centre + time for this occupation/category + city, nearest date first. Read-only — viewing creates no reservation and spends no credit. Empty when nothing has resolved yet for this occupation/city; centres are never invented. Seats are as last learned and may have changed.",
+    request: z.object({
+      token: z.string().min(1),
+      credentialId: z.number().int().positive(),
+      occupationId: z.string().trim().min(1).max(50),
+      // Mirrors the user's live contract (network screenshot
+      // 2026-12-13 22:26 +06): verified-centers?category_id=159&…
+      // — category_id is the key; city narrows when given; date
+      // filters only when given (zip blade passes '' so cards show
+      // all future dates, predating the selected date).
+      categoryId: z.number().int(),
+      city: z.string().trim().min(1).max(100).optional(),
+      date: z
+        .string()
+        .trim()
+        .regex(/^\d{4}-\d{2}-\d{2}$/)
+        .optional(),
+    }),
+    response: z.object({
+      centers: z.array(paccoVerifiedCentreShape),
+      singleCenterCity: paccoSingleCenterCityShape,
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      await paccoBookingCredential(ctx, user.id, args.credentialId);
+      const db = ctx.db<typeof schema>();
+      return {
+        centers: await paccoVerifiedCentreRows(db, args),
+        singleCenterCity: await paccoSingleCenterCity(db, args.city),
+      };
+    },
+  }),
+
+  paccoVerifiedCentersScan: defineAction({
+    description:
+      "Operator-confirmed bounded scanner backfill (Pacco SessionScannerController::scanByCity, max 10 pages of 100, named sessions only) to populate Verified Test Centers for this occupation/category + city, then returns the verified list. Read-only against Qiwa: no reservation, no payment, no credit spent. Caps unchanged from the resolver scanner.",
+    request: z.object({
+      token: z.string().min(1),
+      credentialId: z.number().int().positive(),
+      occupationId: z.string().trim().min(1).max(50),
+      categoryId: z.number().int(),
+      city: z.string().trim().min(1).max(100),
+      languageCode: z.string().trim().min(1).max(20).optional(),
+    }),
+    response: z.object({
+      centers: z.array(paccoVerifiedCentreShape),
+      singleCenterCity: paccoSingleCenterCityShape,
+      note: z.string(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const cred = await paccoBookingCredential(
+        ctx,
+        user.id,
+        args.credentialId,
+      );
+      const db = ctx.db<typeof schema>();
+      const scan = await paccoScanCitySessions(
+        db,
+        cred.token as string,
+        {
+          credentialId: args.credentialId,
+          categoryId: args.categoryId,
+          occupationId: args.occupationId,
+          city: args.city,
+          date: paccoDhakaToday(),
+          languageCode: args.languageCode ?? null,
+        },
+      );
+      const centers = await paccoVerifiedCentreRows(db, args);
+      return {
+        centers,
+        singleCenterCity: await paccoSingleCenterCity(db, args.city),
+        note:
+          scan.status >= 200 && scan.status < 300
+            ? `Scan complete: ${scan.pages} page(s), ${scan.found} session(s) seen, ${scan.named} named a centre, ${scan.learned} learned. ${centers.length} verified centre(s) now listed for ${args.city}.`
+            : `Qiwa answered HTTP ${scan.status} to the scan, so no new centres were learned. ${centers.length} previously verified centre(s) are listed.`,
+      };
+    },
+  }),
+
   paccoRescheduleCancelSlip: defineAction({
     description:
       "Operator-confirmed cancel of a paid/active slip so it can be rebooked through Exam Booking (zip credit-reschedule path). POST exam_reservations/{id}/cancel, verified against the reservations list, VEO row marked cancelled, credit balance re-read afterwards. Never called automatically — the UI confirmation names the slip first.",
@@ -12854,7 +13144,15 @@ export const Actions = {
       if (centre) {
         const sessionObj = d?.sessionObj ?? {};
         await paccoLearnCentreSession(db, {
-          numericSessionId: paccIdStr(sessionObj.id),
+          // Fall back to the booking's own numeric session id: the
+          // detail shape does not always carry sessionObj.id, and
+          // without a numeric id the learned row can never appear
+          // as a Verified Test Centers card.
+          numericSessionId:
+            paccIdStr(sessionObj.id) ??
+            (booking.examSession && /^\d+$/.test(booking.examSession)
+              ? booking.examSession
+              : null),
           placeholderToken:
             booking.examSession && !/^\d+$/.test(booking.examSession)
               ? booking.examSession
