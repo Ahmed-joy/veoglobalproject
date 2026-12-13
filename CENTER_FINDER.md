@@ -215,3 +215,28 @@ nothing invented. The login-based Fix Search below is unchanged.
 Helpers in `server/src/centre-search.ts`; mock
 `/tmp/veo-centre-search-test.ts` 21/21; bundle `main-jp1bw23b.js`.
 Not pushed.
+
+## Session-style results + reveal auto-scan (2026-12-13 23:38 +06)
+
+User: like t2hub's Takamol Center option — occupation + date +
+city gives sessions showing centre name + seats, no ID login
+for the searcher (not "go to Exam Booking"). `takamolCentreSearch`
+now returns `sessions` session cards (date, time, centre name,
+address, seats labelled "N seats · last verified" only when real
+learned seats exist, session id, source), exact-date first then
+nearby dates labelled; `exact`/`nearby` kept for compatibility.
+On an exact-date miss, if the operator configured a reveal
+candidate (saved candidate without credit, confirmed once in
+Reschedule Booking / Verified Test Centers), the search
+auto-runs the bounded multi-date scan with it — zero-credit and
+probe-block checked first, probes released, shared probe
+budget/caps unchanged, no credit/card, 5-minute per-combo
+guard — then re-reads verified rows and shows sessions;
+`autoScanRan`/`revealConfigured`/`scanNote` report what happened.
+No reveal candidate: honest note to set one once; verified/
+imported sessions still show. Public centre-list fallback kept.
+Helpers `toSessionCards` / `shouldAutoScanCentreSearch` in
+`server/src/centre-search.ts`; mock
+`/tmp/veo-centre-search-sessions-test.ts` 28/28 + centre-search
+regression 21/21; typecheck/build clean, bundle
+`main-18xaxy7j.js`. Not pushed; no live calls made.

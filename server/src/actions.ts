@@ -27,7 +27,9 @@ import {
   mergeOccupationOptions,
   mergePublicCentres,
   parsePublicTestCenters,
+  shouldAutoScanCentreSearch,
   splitVerifiedByDate,
+  toSessionCards,
 } from "./centre-search";
 
 type Db = BunSQLiteDatabase<typeof schema>;
@@ -5931,6 +5933,10 @@ async function probeBlockCheck(
 const CENTER_FINDER_STALE_MS = 3 * 60 * 60 * 1000;
 const CENTER_FINDER_MIN_RERUN_MS = 5 * 60 * 1000;
 const centerFinderLastRun = new Map<string, number>();
+// No-login centre search auto-scan guard: one reveal-candidate
+// scan per user+occupation+city+date per 5 minutes (the scan's
+// own per-date guards also apply inside).
+const centreSearchScanLastRun = new Map<string, number>();
 
 function centerFinderClearRerunGuards(
   userId: number,
@@ -11922,7 +11928,7 @@ export const Actions = {
 
   takamolCentreSearch: defineAction({
     description:
-      "No-Qiwa-login centre search for Takamol Center: verified DB sessions for occupation/category + city, exact date first then nearby future dates labelled with their own dates, plus Qiwa's public test_centers list for the city (name/address only, session not verified for the date). No credential read, no probe, booking or payment; nothing invented.",
+      "No-Qiwa-login centre search for Takamol Center, t2hub style (user 2026-12-13 23:38 +06): occupation + date + city gives session cards (date, time, centre name, address, seats as last verified, session id), exact date first, no ID login for the searcher. Reads verified DB sessions; on an exact-date miss, if the operator configured a reveal candidate (saved candidate without credit, confirmed once in Reschedule/Verified section), auto-runs the bounded multi-date scan with it (zero-credit checked, probe-block checked, probes released, shared probe budget/caps unchanged, no credit/card), then re-reads and shows sessions. Without a reveal candidate the note says to set one once; verified/imported sessions still show. Plus Qiwa public test_centers list fallback (name/address only). Seats are only real learned seats, labelled last verified; nothing invented.",
     request: z.object({
       token: z.string().min(1),
       occupationId: z.string().trim().min(1).max(50),
@@ -11931,6 +11937,13 @@ export const Actions = {
       date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/),
     }),
     response: z.object({
+      // Session cards, exact-date first (t2hub style).
+      sessions: z.array(
+        paccoVerifiedCentreShape.extend({
+          exactDate: z.boolean(),
+          seatsLabel: z.string().nullable(),
+        }),
+      ),
       exact: z.array(paccoVerifiedCentreShape),
       nearby: z.array(paccoVerifiedCentreShape),
       publicCentres: z.array(
@@ -11941,17 +11954,81 @@ export const Actions = {
         }),
       ),
       publicSource: z.enum(["public_list", "database", "none"]),
+      autoScanRan: z.boolean(),
+      revealConfigured: z.boolean(),
+      scanNote: z.string().nullable(),
       note: z.string(),
     }),
     async handler(ctx, args) {
-      await requireUser(ctx, args.token);
+      const user = await requireUser(ctx, args.token);
       const db = ctx.db<typeof schema>();
-      const rows = await paccoVerifiedCentreRows(db, {
-        categoryId: args.categoryId,
-        occupationId: args.occupationId,
-        city: args.city,
-      });
-      const { exact, nearby } = splitVerifiedByDate(rows, args.date);
+      const readRows = () =>
+        paccoVerifiedCentreRows(db, {
+          categoryId: args.categoryId,
+          occupationId: args.occupationId,
+          city: args.city,
+        });
+      let rows = await readRows();
+      let { exact, nearby } = splitVerifiedByDate(rows, args.date);
+      // Exact-date miss: auto-populate via the operator's
+      // configured reveal candidate, if any. The searcher logs
+      // in with no Qiwa ID; probes run on that candidate only,
+      // released, bounded by the scan's shared budget/caps.
+      const revealId = await paccoRevealCandidateId(db, user.id);
+      const revealConfigured = revealId !== null;
+      let autoScanRan = false;
+      let scanNote: string | null = null;
+      if (shouldAutoScanCentreSearch(exact.length, revealConfigured)) {
+        const guardKey = `${user.id}|${args.occupationId}|${args.city.trim().toLowerCase()}|${args.date}`;
+        const lastScan = centreSearchScanLastRun.get(guardKey) ?? 0;
+        if (Date.now() - lastScan < CENTER_FINDER_MIN_RERUN_MS) {
+          scanNote =
+            "Auto scan ran less than 5 minutes ago for this occupation/city/date — showing what it verified; search again after 5 minutes to scan more dates.";
+        } else {
+          centreSearchScanLastRun.set(guardKey, Date.now());
+          try {
+            const revealCred = await paccoBookingCredential(
+              ctx,
+              user.id,
+              revealId as number,
+            );
+            const rc = await paccoReservationCredits(
+              revealCred.token as string,
+              args.occupationId,
+            );
+            if (rc.credits === null) {
+              scanNote =
+                "Configured reveal candidate could not be confirmed credit-free, so no auto scan ran.";
+            } else if (rc.credits > 0) {
+              scanNote =
+                "Configured reveal candidate holds reservation credit, so no auto scan ran — set a candidate without credit in the Reschedule Booking / Verified Test Centers section.";
+            } else if (await probeBlockCheck(db, user.id, revealCred)) {
+              scanNote =
+                "Configured reveal candidate is probe-blocked, so no auto scan ran — clean up its held reservation first.";
+            } else {
+              autoScanRan = true;
+              const scan = await paccoVerifiedMultiDateScan(
+                db,
+                user.id,
+                revealCred,
+                null,
+                {
+                  credentialId: revealCred.id,
+                  occupationId: args.occupationId,
+                  categoryId: args.categoryId,
+                  city: args.city,
+                  date: args.date,
+                },
+              );
+              scanNote = scan.note;
+              rows = await readRows();
+              ({ exact, nearby } = splitVerifiedByDate(rows, args.date));
+            }
+          } catch (e) {
+            scanNote = `Auto scan could not run (${e instanceof Error ? e.message : "unknown error"}) — showing verified/imported sessions only.`;
+          }
+        }
+      }
       // Public centre list: DB rows for the city + Qiwa public
       // endpoint (no token). Graceful failure — DB only.
       const dbCentres = (await db.select().from(schema.testCenters))
@@ -11978,6 +12055,7 @@ export const Actions = {
       }
       const publicCentres = mergePublicCentres(dbCentres, publicRows);
       return {
+        sessions: toSessionCards([...exact, ...nearby], args.date),
         exact,
         nearby,
         publicCentres,
@@ -11987,12 +12065,17 @@ export const Actions = {
             : dbCentres.length > 0
               ? ("database" as const)
               : ("none" as const),
+        autoScanRan,
+        revealConfigured,
+        scanNote,
         note: centreSearchNote({
           exactCount: exact.length,
           nearbyCount: nearby.length,
           publicCount: publicCentres.length,
           date: args.date,
           city: args.city,
+          revealConfigured,
+          autoScanRan,
         }),
       };
     },

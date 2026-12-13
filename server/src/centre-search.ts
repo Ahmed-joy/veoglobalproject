@@ -195,21 +195,100 @@ export function mergePublicCentres(
   return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
+// ---------- session-style results (t2hub Takamol Center) ----------
+// User 2026-12-13 23:38 +06: like t2hub's Takamol Center
+// option — occupation + date + city gives SESSIONS showing
+// centre name + seats, no ID login for the searcher. Results
+// are session cards: date, time, centre name, address, seats
+// (only real learned seats, labelled last verified), session
+// id — exact-date sessions first, then nearby future dates
+// labelled with their own dates.
+export type CentreSessionCard = VerifiedCentreRow & {
+  exactDate: boolean;
+  // "7 seats · last verified" or null — seats are never
+  // invented; unknown/zero seats show no seat claim at all.
+  seatsLabel: string | null;
+};
+
+function sessionTimeMinutes(time: string): number {
+  const m = time.trim().match(/^(\d{1,2}):(\d{2})\s*(AM|PM)?$/i);
+  if (!m) return Number.MAX_SAFE_INTEGER;
+  let h = Number(m[1]) % 12;
+  if ((m[3] ?? "").toUpperCase() === "PM") h += 12;
+  return h * 60 + Number(m[2]);
+}
+
+export function toSessionCards(
+  rows: VerifiedCentreRow[],
+  date: string,
+): CentreSessionCard[] {
+  return rows
+    .map((r) => {
+      const seats =
+        r.availableSeats !== null && r.availableSeats > 0
+          ? r.availableSeats
+          : null;
+      return {
+        ...r,
+        availableSeats: seats,
+        exactDate: r.date === date,
+        seatsLabel:
+          seats !== null ? `${seats} seats · last verified` : null,
+      };
+    })
+    .sort((a, b) =>
+      a.exactDate !== b.exactDate
+        ? a.exactDate
+          ? -1
+          : 1
+        : a.date !== b.date
+          ? a.date < b.date
+            ? -1
+            : 1
+          : sessionTimeMinutes(a.time) !== sessionTimeMinutes(b.time)
+            ? sessionTimeMinutes(a.time) - sessionTimeMinutes(b.time)
+            : a.centerName.localeCompare(b.centerName),
+    );
+}
+
+// On an exact-date miss, centre search auto-populates only
+// when the operator has configured a reveal candidate (saved
+// candidate without credit, confirmed once in the
+// Reschedule/Verified section). The searcher still logs in
+// with no Qiwa ID; probes run on that candidate, released,
+// caps unchanged, no credit/card.
+export function shouldAutoScanCentreSearch(
+  exactCount: number,
+  revealConfigured: boolean,
+): boolean {
+  return exactCount === 0 && revealConfigured;
+}
+
 export function centreSearchNote(args: {
   exactCount: number;
   nearbyCount: number;
   publicCount: number;
   date: string;
   city: string;
+  revealConfigured?: boolean;
+  autoScanRan?: boolean;
 }): string {
+  let base: string;
   if (args.exactCount > 0) {
-    return `${args.exactCount} verified centre session(s) for ${args.date} in ${args.city} — verified earlier by a booking/reschedule search, no Qiwa login used. Seats are as last verified and may have changed.`;
+    base = `${args.exactCount} verified centre session(s) for ${args.date} in ${args.city} — verified earlier by a booking/reschedule search, no Qiwa login used. Seats are as last verified and may have changed.`;
+  } else if (args.nearbyCount > 0) {
+    base = `No verified centre yet for ${args.date} in ${args.city}. Nearby verified dates are shown below with their own dates. Centres appear here after a booking/reschedule search verifies them; nothing is invented and no Qiwa login was used.`;
+  } else if (args.publicCount > 0) {
+    base = `No verified centre yet for this occupation in ${args.city} on ${args.date}. The centre list below is Qiwa's public centre list for ${args.city} — names/addresses only, session not verified for this date. Verified centres appear after a booking/reschedule search verifies them.`;
+  } else {
+    base = `No verified centre yet for this occupation in ${args.city} on ${args.date}, and Qiwa's public centre list did not answer. Centres appear here after a booking/reschedule search verifies them; nothing is invented.`;
   }
-  if (args.nearbyCount > 0) {
-    return `No verified centre yet for ${args.date} in ${args.city}. Nearby verified dates are shown below with their own dates. Centres appear here after a booking/reschedule search verifies them; nothing is invented and no Qiwa login was used.`;
+  if (args.exactCount === 0 && args.autoScanRan) {
+    base +=
+      " Auto scan ran on the configured reveal candidate (probes released, no credit or card) and the sessions above are what it verified.";
+  } else if (args.exactCount === 0 && args.revealConfigured === false) {
+    base +=
+      " Set a reveal candidate once in the Reschedule Booking / Verified Test Centers section (a saved candidate without credit) and centre search will auto-populate sessions like this; verified/imported sessions still show without it.";
   }
-  if (args.publicCount > 0) {
-    return `No verified centre yet for this occupation in ${args.city} on ${args.date}. The centre list below is Qiwa's public centre list for ${args.city} — names/addresses only, session not verified for this date. Verified centres appear after a booking/reschedule search verifies them.`;
-  }
-  return `No verified centre yet for this occupation in ${args.city} on ${args.date}, and Qiwa's public centre list did not answer. Centres appear here after a booking/reschedule search verifies them; nothing is invented.`;
+  return base;
 }

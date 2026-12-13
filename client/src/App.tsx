@@ -11840,7 +11840,7 @@ function NoLoginCentreSearch({ token }: { token: string }) {
   };
 
   const centreCard = (
-    c: ApiResponse<typeof api, "takamolCentreSearch">["exact"][number],
+    c: ApiResponse<typeof api, "takamolCentreSearch">["sessions"][number],
     badge: string,
   ) => (
     <article
@@ -11857,7 +11857,7 @@ function NoLoginCentreSearch({ token }: { token: string }) {
       </div>
       <p className="mt-1 text-sm font-bold text-[var(--dim)]">
         {formatFinderDate(c.date)} · {c.time}
-        {c.availableSeats !== null ? ` · ${c.availableSeats} seats` : ""}
+        {c.seatsLabel ? ` · ${c.seatsLabel}` : ""}
         {c.language ? ` · ${c.language}` : ""}
       </p>
       {c.centerAddress ? (
@@ -11932,7 +11932,9 @@ function NoLoginCentreSearch({ token }: { token: string }) {
           onClick={() => void search()}
           disabled={!canSearch}
         >
-          {busy ? "Searching centres…" : "Search Centre"}
+          {busy
+            ? "Searching sessions… auto scan cholte pare, ektu wait koro"
+            : "Search Centre"}
         </PrimaryButton>
       </div>
       {error ? (
@@ -11949,19 +11951,24 @@ function NoLoginCentreSearch({ token }: { token: string }) {
           <p className="mt-2 text-sm font-bold text-[var(--dim)]">
             {result.note}
           </p>
-          {result.exact.length > 0 ? (
-            <div className="mt-3 grid gap-3 md:grid-cols-2">
-              {result.exact.map((c) => centreCard(c, "Verified — this date"))}
-            </div>
+          {result.scanNote ? (
+            <p className="mt-1 text-[13px] font-semibold text-[var(--dim)]">
+              {result.scanNote}
+            </p>
           ) : null}
-          {result.nearby.length > 0 ? (
+          {result.sessions.length > 0 ? (
             <>
               <h5 className="mt-4 text-sm font-black text-[var(--text)]">
-                Nearby verified dates
+                Sessions — centre name + seats (exact date first)
               </h5>
               <div className="mt-2 grid gap-3 md:grid-cols-2">
-                {result.nearby.map((c) =>
-                  centreCard(c, `Verified — ${c.date}`),
+                {result.sessions.map((c) =>
+                  centreCard(
+                    c,
+                    c.exactDate
+                      ? "Verified — this date"
+                      : `Verified — ${c.date}`,
+                  ),
                 )}
               </div>
             </>
