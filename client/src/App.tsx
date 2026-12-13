@@ -238,6 +238,8 @@ function StatusPill({ status }: { status: string }) {
     ready: "bg-sky-100 text-sky-700",
     processing: "bg-sky-100 text-sky-700",
     pending: "bg-sky-100 text-sky-700",
+    paid: "bg-green-100 text-green-700",
+    draft: "bg-slate-200 text-slate-600",
     submitted: "bg-sky-100 text-sky-700",
     claimed: "bg-sky-100 text-sky-700",
     suspended: "bg-red-100 text-red-600",
@@ -8159,6 +8161,121 @@ function ProbeBlockBox({
   );
 }
 
+// HyperPay COPYandPAY payment page (Pacco client/payment/widget,
+// without its saved-card autofill: the operator types the card into
+// HyperPay's own widget; VEO never sees or stores card details).
+// After payment HyperPay redirects the browser to the form action
+// (returnUrl), where ExamBookingView checks the live payment state
+// and offers the exam slip when paid.
+function PaymentPanel({
+  bookingId,
+  checkoutId,
+  hyperpayUrl,
+  returnUrl,
+  onClose,
+  onRetryFresh,
+  onCheckStatus,
+}: {
+  bookingId: number;
+  checkoutId: string;
+  hyperpayUrl: string;
+  returnUrl: string;
+  onClose: () => void;
+  onRetryFresh: () => void;
+  onCheckStatus: () => void;
+}) {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const [widgetError, setWidgetError] = useState<string | null>(null);
+  const [widgetReady, setWidgetReady] = useState(false);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    setWidgetError(null);
+    setWidgetReady(false);
+    host.innerHTML = "";
+    const form = document.createElement("form");
+    form.action = returnUrl;
+    form.className = "paymentWidgets";
+    form.setAttribute("data-brands", "VISA MASTER AMEX");
+    host.appendChild(form);
+    let ready = false;
+    (window as unknown as { wpwlOptions?: unknown }).wpwlOptions = {
+      onReady: () => {
+        ready = true;
+        setWidgetReady(true);
+        setWidgetError(null);
+      },
+      onError: (error: { message?: string }) => {
+        if (!ready) {
+          setWidgetError(
+            `HyperPay form error: ${error?.message ?? "checkout session invalid or expired."} Get a fresh checkout below.`,
+          );
+        }
+      },
+    };
+    const script = document.createElement("script");
+    script.src = `${hyperpayUrl.replace(/\/+$/, "")}/v1/paymentWidgets.js?checkoutId=${encodeURIComponent(checkoutId)}`;
+    script.onerror = () =>
+      setWidgetError(
+        "HyperPay script could not load — check the connection or get a fresh checkout below.",
+      );
+    host.appendChild(script);
+    const watchdog = window.setTimeout(() => {
+      if (!ready) {
+        setWidgetError(
+          "HyperPay form did not load in 12 seconds (checkout may have expired). Get a fresh checkout below.",
+        );
+      }
+    }, 12000);
+    return () => {
+      window.clearTimeout(watchdog);
+      host.innerHTML = "";
+    };
+  }, [bookingId, checkoutId, hyperpayUrl, returnUrl]);
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-[#0a1f45]/70 p-4">
+      <div className="mt-8 w-full max-w-[480px] rounded-2xl bg-white p-5 shadow-[0_25px_50px_-12px_rgba(11,42,91,0.45)]">
+        <h3 className="text-[19px] font-black text-[#0b2a5b]">
+          Complete payment
+        </h3>
+        <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
+          Booking #{bookingId} — pay by card on HyperPay&apos;s secure form.
+          VEO never sees or stores your card details. After payment you
+          return here and the exam slip becomes available.
+        </p>
+        {!widgetReady && !widgetError ? (
+          <p className="mt-4 text-sm font-bold text-[var(--dim)]">
+            Loading HyperPay secure card form…
+          </p>
+        ) : null}
+        {widgetError ? (
+          <div className="mt-4 rounded-xl border border-red-200 bg-red-50 p-3">
+            <p className="text-sm font-bold text-red-700">{widgetError}</p>
+            <div className="mt-2 flex flex-wrap gap-2">
+              <PrimaryButton type="button" onClick={onRetryFresh}>
+                Get fresh checkout
+              </PrimaryButton>
+              <GhostButton onClick={onClose}>Back to bookings</GhostButton>
+            </div>
+          </div>
+        ) : null}
+        <div ref={hostRef} className="mt-3" />
+        <div className="mt-4 flex flex-wrap gap-2">
+          <GhostButton onClick={onCheckStatus}>
+            I paid — check status
+          </GhostButton>
+          <GhostButton onClick={onClose}>Pay later</GhostButton>
+        </div>
+        <p className="mt-3 text-xs font-semibold text-[var(--dim)]">
+          Secured by HyperPay · Do not close this window during payment.
+        </p>
+      </div>
+    </div>
+  );
+}
+
 function ExamBookingView({
   token,
   onGoToEntry,
@@ -8208,6 +8325,13 @@ function ExamBookingView({
   const [newSessionId, setNewSessionId] = useState("");
   const [payNote, setPayNote] = useState<Record<number, string>>({});
   const [payBusy, setPayBusy] = useState<number | null>(null);
+  const [payInitBusy, setPayInitBusy] = useState<number | null>(null);
+  const [slipBusy, setSlipBusy] = useState<number | null>(null);
+  const [paymentPanel, setPaymentPanel] = useState<{
+    bookingId: number;
+    checkoutId: string;
+    hyperpayUrl: string;
+  } | null>(null);
 
   const creds = useQuery({
     queryKey: ["pacco-credentials", token],
@@ -8545,7 +8669,7 @@ function ExamBookingView({
       setOk(
         r.alreadyBooked
           ? `This session was already booked (Qiwa reservation ${r.booking.bookingId ?? "—"}).`
-          : `Booked on Qiwa — reservation ${r.booking.bookingId ?? "—"}. Payment is still pending; pay on the real Qiwa site.`,
+          : `Booked on Qiwa — reservation ${r.booking.bookingId ?? "—"}. Opening the payment page…`,
       );
       setError(null);
       setSessionId("");
@@ -8557,6 +8681,16 @@ function ExamBookingView({
       setResolveRetry(0);
       resolveKeyRef.current = "";
       refreshBookings();
+      // Reserve -> payment page: prepare/reuse the HyperPay
+      // checkout and show the widget. The operator pays there;
+      // slip download unlocks after the live status read says paid.
+      if (r.booking.paymentStatus === "pending") {
+        void openPayment(r.booking.id);
+      } else if (r.booking.paymentStatus === "paid") {
+        setOk(
+          `Booked and already paid (Qiwa reservation ${r.booking.bookingId ?? "—"}) — download the exam slip from My Bookings below.`,
+        );
+      }
     },
     onError: (e) =>
       setError(e instanceof Error ? e.message : "Booking failed."),
@@ -8683,25 +8817,119 @@ function ExamBookingView({
       ),
   });
 
+  const paymentReturnUrl = (bookingId: number) =>
+    `${window.location.origin}/?paymentReturn=1&bookingId=${bookingId}`;
+
+  async function openPayment(bookingId: number, forceNew = false) {
+    setPayInitBusy(bookingId);
+    try {
+      const r = await api.paccoBookingPaymentInit({
+        token,
+        bookingId,
+        returnUrl: paymentReturnUrl(bookingId),
+        forceNew,
+      });
+      setPaymentPanel({
+        bookingId,
+        checkoutId: r.checkoutId,
+        hyperpayUrl: r.hyperpayUrl,
+      });
+      setError(null);
+    } catch (e) {
+      setError(
+        e instanceof Error
+          ? e.message
+          : "Could not open the payment page — use Pay now in My Bookings.",
+      );
+    } finally {
+      setPayInitBusy(null);
+    }
+  }
+
+  async function downloadSlip(bookingId: number) {
+    setSlipBusy(bookingId);
+    try {
+      const r = await api.paccoBookingTicket({ token, bookingId });
+      const bytes = Uint8Array.from(atob(r.pdfBase64), (c) =>
+        c.charCodeAt(0),
+      );
+      const url = URL.createObjectURL(
+        new Blob([bytes], { type: r.contentType }),
+      );
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = r.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+      setPayNote((m) => ({ ...m, [bookingId]: "Exam slip downloaded." }));
+    } catch (e) {
+      setPayNote((m) => ({
+        ...m,
+        [bookingId]:
+          e instanceof Error ? e.message : "Could not download the slip.",
+      }));
+    } finally {
+      setSlipBusy(null);
+    }
+  }
+
   const checkPayment = async (id: number) => {
     setPayBusy(id);
     try {
       const r = await api.paccoBookingPaymentStatus({ token, bookingId: id });
       setPayNote((m) => ({
         ...m,
-        [id]: r.found
-          ? `Payment ${r.paymentId ?? ""} — ${r.transactionStatus ?? "no status"} · reservation ${r.reservationStatus ?? "—"} · paid: ${r.paid === null ? "unknown" : r.paid ? "yes" : "no"}${r.amount !== null ? ` · amount ${r.amount}` : ""}`
-          : "No payment found on Qiwa for this reservation yet.",
+        [id]:
+          r.state === "paid"
+            ? "Payment confirmed paid — download the exam slip."
+            : r.found
+              ? `Payment ${r.state} — ${r.transactionStatus ?? "no status"} · reservation ${r.reservationStatus ?? "—"}${r.amount !== null ? ` · amount ${r.amount}` : ""}`
+              : "No payment found on Qiwa for this reservation yet — payment is still pending.",
       }));
+      if (r.state === "paid") refreshBookings();
+      return r.state;
     } catch (e) {
       setPayNote((m) => ({
         ...m,
         [id]: e instanceof Error ? e.message : "Could not check payment.",
       }));
+      return "unknown" as const;
     } finally {
       setPayBusy(null);
     }
   };
+
+  // Return from the HyperPay payment page: check the live payment
+  // state; when paid, the slip downloads and stays available in
+  // My Bookings.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("paymentReturn") !== "1") return;
+    const bookingId = Number(params.get("bookingId"));
+    window.history.replaceState(null, "", window.location.pathname);
+    if (!Number.isInteger(bookingId) || bookingId <= 0) return;
+    void (async () => {
+      const state = await checkPayment(bookingId);
+      if (state === "paid") {
+        setOk("Payment complete — downloading your exam slip.");
+        setError(null);
+        refreshBookings();
+        await downloadSlip(bookingId);
+      } else if (state === "failed") {
+        setError(
+          "Payment did not complete. Use Pay now in My Bookings to try again.",
+        );
+      } else {
+        setOk(
+          "Payment is still pending on Qiwa. Use Check payment in My Bookings in a moment — the slip unlocks once Qiwa confirms paid.",
+        );
+      }
+    })();
+    // Runs once on mount by design (return params are cleaned above).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const savedCreds = creds.data?.credentials ?? [];
   const steps = [
@@ -8733,7 +8961,7 @@ function ExamBookingView({
 
   return (
     <div>
-      <PageTitle sub="Live booking through Qiwa — pick a saved Qiwa account, then occupation, city, date, language, test center and session. For Bangladesh, centre/time/seats come from the shared session database, scanner backfill, or probe reservations kept as draft bookings with their checkout ready. A payment-detail lookup may create a Qiwa checkout object to reveal the centre; no card is charged here. Reserve keeps the chosen draft and cancels the other drafts.">
+      <PageTitle sub="Live booking through Qiwa — pick a saved Qiwa account, then occupation, city, date, language, test center and session. For Bangladesh, centre/time/seats come from the shared session database, scanner backfill, or probe reservations kept as draft bookings with their checkout ready. Reserve keeps the chosen draft, cancels the other drafts, and opens the HyperPay payment page; after payment completes the exam slip downloads here.">
         Exam Booking
       </PageTitle>
 
@@ -9173,9 +9401,9 @@ function ExamBookingView({
               Centre/time/seats source: {sourceLabel(displaySession.source)}.
             </p>
             <p className="mt-1 text-xs font-semibold text-[var(--dim)]">
-              Reserving creates a real reservation on Qiwa for this Qiwa
-              account. Payment is not taken here — pay on the real Qiwa
-              site after reserving.
+              Reserve / Book keeps this draft reservation on Qiwa and
+              opens the payment page. Pay by card there; once Qiwa
+              confirms payment, the exam slip downloads here.
             </p>
             <div className="mt-3">
               <PrimaryButton
@@ -9251,6 +9479,32 @@ function ExamBookingView({
 
                 {b.paymentStatus !== "cancelled" ? (
                   <div className="mt-2 flex flex-wrap items-center gap-2">
+                    {b.paymentStatus === "pending" ? (
+                      <PrimaryButton
+                        type="button"
+                        disabled={payInitBusy === b.id}
+                        onClick={() => void openPayment(b.id)}
+                      >
+                        {payInitBusy === b.id ? "Opening…" : "Pay now"}
+                      </PrimaryButton>
+                    ) : null}
+                    {b.paymentStatus === "paid" ? (
+                      <PrimaryButton
+                        type="button"
+                        disabled={slipBusy === b.id}
+                        onClick={() => void downloadSlip(b.id)}
+                      >
+                        {slipBusy === b.id
+                          ? "Downloading…"
+                          : "Download slip"}
+                      </PrimaryButton>
+                    ) : null}
+                    {b.paymentStatus === "draft" ? (
+                      <span className="text-xs font-bold text-[var(--dim)]">
+                        Centre-reveal draft — Reserve this session above
+                        to book it, or cancel the draft.
+                      </span>
+                    ) : null}
                     <GhostButton
                       onClick={() => void checkPayment(b.id)}
                       disabled={payBusy === b.id}
@@ -9410,6 +9664,30 @@ function ExamBookingView({
           </div>
         )}
       </div>
+
+      {paymentPanel ? (
+        <PaymentPanel
+          bookingId={paymentPanel.bookingId}
+          checkoutId={paymentPanel.checkoutId}
+          hyperpayUrl={paymentPanel.hyperpayUrl}
+          returnUrl={paymentReturnUrl(paymentPanel.bookingId)}
+          onClose={() => setPaymentPanel(null)}
+          onRetryFresh={() =>
+            void openPayment(paymentPanel.bookingId, true)
+          }
+          onCheckStatus={() => {
+            const id = paymentPanel.bookingId;
+            void (async () => {
+              const state = await checkPayment(id);
+              if (state === "paid") {
+                setPaymentPanel(null);
+                setOk("Payment complete — downloading your exam slip.");
+                await downloadSlip(id);
+              }
+            })();
+          }}
+        />
+      ) : null}
     </div>
   );
 }
@@ -10038,7 +10316,12 @@ function AgentPanel({
   onLogout: () => void;
 }) {
   const { user, stats, notices, agentMenus } = boot;
-  const [view, setView] = useState<ViewKey>("dashboard");
+  const [view, setView] = useState<ViewKey>(() =>
+    new URLSearchParams(window.location.search).get("paymentReturn") ===
+    "1"
+      ? "examBooking"
+      : "dashboard",
+  );
 
   const sections = AGENT_NAV_SECTIONS.map((section) => ({
     title: section.title,

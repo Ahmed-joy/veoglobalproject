@@ -265,3 +265,40 @@ design intends — unproven live; if the second still 422s, that
 session stays Not resolved with diagnostics and its draft remains
 adoptable). Old 76/76 + 21/21 harnesses were lost in a runtime
 restart; behaviours they covered are unchanged except probe order.
+
+## Adoption failure fix + payment/slip (2026-12-13, staging, not pushed)
+
+Live 16:07 +06 after 3b9d44cf: both sessions resolved (German
+TTC, payment detail), Reserve still failed pending-transaction
+422, so adoption did not happen. Root causes ranked: (1)
+cache/DB/scanner-resolved sessions carry the reveal source label
+but no kept draft from that search — resolution only probed
+unresolved rows and served fresh cache without creating drafts;
+(2) the pre-probe existing-unpaid guard treated VEO's own kept
+draft as a foreign unpaid reservation, blocking re-probes (and
+cleanup could cancel the draft before Reserve); (3) liveness
+false-negative silently marked the draft cancelled and fell
+through; (4) draft key mismatch (credential/user/date or numeric
+vs placeholder session id).
+
+Fix: Exam Booking resolution ensures drafts — cache/rerun guard
+bypassed when a resolved session lacks a draft, draft-ensuring
+probes for resolved-but-draftless rows, kept-draft probes always
+create the checkout (payment phase no longer skips when centre
+known), guard exempts own draft ids, Reserve tries the
+numeric<->placeholder alternate key, liveness-unknown throws an
+honest retry error without cancelling the draft or falling
+through, and the pending-422 note shows sanitized adoption
+diagnostics + remaining lock time. Migration 0014
+(`checkout_created_at`) supports checkout-age/lock-age math.
+
+Payment page + slip built per zip PaymentController/widget/
+downloadTicket (no payment-proxy, no saved-card autofill):
+Reserve -> HyperPay COPYandPAY widget with the adopted draft's
+checkout (fresh-checkout reuse <15 min, POST /payments with
+return_url otherwise, pending-recovery from GET /payments);
+operator pays in HyperPay's form; return URL triggers live
+status check (paid only on live evidence); paid -> exam slip PDF
+from `tickets/{id}/show_pdf` downloads, also via My Bookings
+Download slip. Mock 42/42 (`/tmp/veo-payment-test.ts`), bundle
+`main-eyfcskam.js`, typecheck/build clean. Not pushed.

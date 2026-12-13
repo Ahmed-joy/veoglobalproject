@@ -2350,6 +2350,10 @@ const paccoBookingShape = z.object({
   verificationCode: z.string().nullable(),
   paymentStatus: z.string(),
   amount: z.number().nullable(),
+  // True when a HyperPay checkout already exists for this booking
+  // (centre-reveal draft or payment init). The checkout id itself is
+  // only returned by paccoBookingPaymentInit, never in lists.
+  hasCheckout: z.boolean(),
   createdAt: z.string(),
 });
 
@@ -2385,7 +2389,190 @@ async function paccoBookingPublic(
     verificationCode: b.verificationCode,
     paymentStatus: b.paymentStatus,
     amount: b.amount,
+    hasCheckout: paccoValidCheckoutId(b.checkoutId),
     createdAt: b.createdAt.toISOString(),
+  };
+}
+
+// Pacco PaymentController $isValidCheckoutId: a real HyperPay
+// checkout id is a long non-numeric string, never a numeric PACC
+// payment id and never a UUID.
+function paccoValidCheckoutId(cid: string | null | undefined): boolean {
+  if (typeof cid !== "string") return false;
+  const t = cid.trim();
+  if (t.length < 20 || /^\d+$/.test(t)) return false;
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(t))
+    return false;
+  return true;
+}
+
+function paccoCheckoutIdFromShape(data: unknown): string | null {
+  const root = paccObj(data) ?? {};
+  const raw =
+    paccStr(paccObj(root.response)?.id) ??
+    paccStr(root.checkout_id) ??
+    paccStr(paccObj(root.prepared_checkout)?.id) ??
+    paccStr(paccObj(root.prepared_checkout)?.checkout_id);
+  return paccoValidCheckoutId(raw) ? (raw as string).trim() : null;
+}
+
+// Binary variant for the ticket PDF (show_pdf). No Content-Type on
+// the GET (PACC WAF 529 rule); Accept asks for PDF.
+async function paccoCallApiBinary(
+  path: string,
+  token: string,
+): Promise<{ status: number; bytes: Uint8Array; contentType: string }> {
+  const sep = path.includes("?") ? "&" : "?";
+  const url = `${QIWA_API_BASE}${path}${sep}locale=en`;
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      headers: {
+        Accept: "application/pdf",
+        "Cache-Control": "no-cache",
+        Pragma: "no-cache",
+        "User-Agent": SVP_USER_AGENT,
+        "x-tenant-name": PACCO_TENANT,
+        Authorization: `Bearer ${token}`,
+      },
+      signal: AbortSignal.timeout(30_000),
+    });
+    const buf = new Uint8Array(await res.arrayBuffer());
+    return {
+      status: res.status,
+      bytes: buf,
+      contentType: res.headers.get("content-type") ?? "",
+    };
+  } catch {
+    return { status: 0, bytes: new Uint8Array(), contentType: "" };
+  }
+}
+
+// Draft bookings kept from centre-reveal probes for one combo. These
+// are OUR unpaid reservations: the pre-probe guard must exempt them
+// (they are adoptable, not pile-up), and Exam Booking resolution
+// uses them to decide whether a resolved session still needs a
+// draft-creating probe before Reserve can adopt it.
+async function paccoDraftRowsForCombo(
+  db: Db,
+  userId: number,
+  credentialId: number,
+  date: string,
+): Promise<ExamBookingRow[]> {
+  return db
+    .select()
+    .from(schema.examBookings)
+    .where(
+      and(
+        eq(schema.examBookings.veoUserId, userId),
+        eq(schema.examBookings.credentialId, credentialId),
+        eq(schema.examBookings.paymentStatus, "draft"),
+        eq(schema.examBookings.availableDate, date),
+      ),
+    )
+    .orderBy(desc(schema.examBookings.id));
+}
+
+type PaccoPaymentState = {
+  state: "paid" | "pending" | "failed" | "unknown";
+  found: boolean;
+  paymentId: string | null;
+  amount: number | null;
+  transactionStatus: string | null;
+  reservationStatus: string | null;
+  paid: boolean | null;
+  listStatus: number;
+};
+
+// Pacco PaymentController::status, read-only: paginated GET
+// /payments (never payable_type/payable_id params — PACC WAF 529),
+// transaction_status successful/success/paid/completed means paid;
+// fallback GET exam_reservations/{id} paid/confirmed. Paid is only
+// ever claimed from a live read like this.
+async function paccoPaymentStateForBooking(
+  token: string,
+  reservationId: string,
+): Promise<PaccoPaymentState> {
+  const r = await paccoCallApi(
+    "GET",
+    "/individual_labor_space/payments?per_page=100",
+    null,
+    token,
+    { retries: 0, timeoutMs: 20_000 },
+  );
+  let found = false;
+  let paymentId: string | null = null;
+  let amount: number | null = null;
+  let transactionStatus: string | null = null;
+  let reservationStatus: string | null = null;
+  let paidFlag: boolean | null = null;
+  let state: PaccoPaymentState["state"] = "unknown";
+  if (r.status >= 200 && r.status < 300) {
+    const payments = paccArr(paccObj(r.data)?.payments);
+    for (const p of payments) {
+      const po = paccObj(p);
+      if (!po) continue;
+      const res = paccObj(po.reservation) ?? {};
+      const resId = paccIdStr(res.id) ?? paccIdStr(po.payable_id);
+      if (resId !== reservationId) continue;
+      found = true;
+      paymentId = paccIdStr(po.id);
+      amount = paccNum(po.amount);
+      transactionStatus =
+        paccStr(po.transaction_status) ?? paccStr(po.status);
+      reservationStatus = paccStr(res.reservation_status);
+      paidFlag = typeof res.paid === "boolean" ? res.paid : null;
+      const tx = (transactionStatus ?? "").toLowerCase();
+      if (["successful", "success", "paid", "completed"].includes(tx)) {
+        state = "paid";
+      } else if (
+        ["failed", "declined", "error", "cancelled", "canceled"].includes(tx)
+      ) {
+        state = "failed";
+      } else {
+        state = "pending";
+      }
+      break;
+    }
+    if (!found) state = "pending";
+  }
+  if (state !== "paid") {
+    const detail = await paccoFetchReservation(token, reservationId);
+    if (detail) {
+      const root = paccoReservationRoot(detail);
+      const rStatus = (
+        paccStr(root.reservation_status) ??
+        paccStr(root.status) ??
+        ""
+      ).toLowerCase();
+      if (reservationStatus === null) {
+        reservationStatus =
+          paccStr(root.reservation_status) ?? paccStr(root.status);
+      }
+      if (paidFlag === null && typeof root.paid === "boolean") {
+        paidFlag = root.paid;
+      }
+      if (
+        root.paid === true ||
+        ["confirmed", "paid", "completed"].includes(rStatus)
+      ) {
+        state = "paid";
+        found = true;
+      } else if (state === "unknown") {
+        state = "pending";
+      }
+    }
+  }
+  if (state === "paid") paidFlag = true;
+  return {
+    state,
+    found,
+    paymentId,
+    amount,
+    transactionStatus,
+    reservationStatus,
+    paid: paidFlag,
+    listStatus: r.status,
   };
 }
 
@@ -3867,9 +4054,15 @@ async function paccoReservationConfirmedGone(
 function paccoExistingUnpaidReservation(
   items: PaccObj[],
   args: CenterFinderArgs,
+  ownDraftIds?: Set<string>,
 ): string | null {
   for (const item of items) {
     if (paccoReservationItemGone(item)) continue;
+    // Our own kept centre-reveal drafts are adoptable reservations,
+    // not pile-up: exempt them or every re-search after an Exam
+    // Booking reveal would block probing on its own draft.
+    const itemId = paccoReservationItemId(item);
+    if (itemId && ownDraftIds?.has(itemId)) continue;
     const root = paccoReservationRoot(item);
     if (root.paid === true || item.paid === true) continue;
     const status = (
@@ -4105,6 +4298,10 @@ type ProbeState = {
     occupationId: string; languageCode?: string | null;
     placeholder: PaccoSessionOut; city: string; date: string;
     userId: number;
+    // Exam Booking keeps the probe as a draft: its checkout must be
+    // created even when the centre is already known, so Reserve can
+    // adopt + pay without a new POST hitting the pending lock.
+    keepDraft?: boolean;
   };
   postStatus: number; postData: unknown;
   reservationId: string | null;
@@ -4224,7 +4421,7 @@ async function paccoProbeCreatePhase(args: ProbeState["args"]): Promise<ProbeSta
 // PHASE 2 (parallel across probes, Pacco Http::pool): payment-detail
 // centre reveal. Creates the pending checkout; never a card/charge.
 async function paccoProbePaymentPhase(state: ProbeState): Promise<void> {
-  if (state.centre || !state.reservationId) return;
+  if ((state.centre && !state.args.keepDraft) || !state.reservationId) return;
   if (state.postStatus < 200 || state.postStatus >= 300) return;
   const viaPayment = await paccoFetchCentreViaPayment(
     state.args.token,
@@ -4233,7 +4430,7 @@ async function paccoProbePaymentPhase(state: ProbeState): Promise<void> {
   state.paymentDiagnostic = viaPayment.diagnostic;
   state.paymentCreated = viaPayment.paymentCreated;
   state.checkoutId = viaPayment.checkoutId;
-  if (viaPayment.centre) {
+  if (viaPayment.centre && !state.centre) {
     state.centre = viaPayment.centre;
     state.centreSource = "probe_payment";
   }
@@ -4325,6 +4522,7 @@ async function paccoProbeFinishPhase(
           credentialId: args.credentialId,
           bookingId: reservationId,
           checkoutId: state.checkoutId,
+          checkoutCreatedAt: state.checkoutId ? Date.now() : null,
           occupation: args.occupationId,
           city: centre?.city ?? args.city,
           availableDate: args.date,
@@ -4932,10 +5130,34 @@ async function centerFinderRunFixSearch(
       );
     }
 
-    // 5. Sequential capped probes with integrated safety.
+    // 5. Sequential capped probes with integrated safety. Exam
+    // Booking (keepProbeDrafts) also probes resolved rows that have
+    // no kept draft yet — e.g. centre learned by an earlier Find
+    // Exam Center search whose probes were cancelled, or served
+    // from cache — because Reserve can only adopt a draft; without
+    // one it falls through to a fresh POST and hits the pending
+    // checkout lock (proven live 2026-12-13 16:07).
     const notes: string[] = [];
     let probeBlock: ProbeBlockInfo | null = null;
-    if (loadBalancer && rows.some((r) => !r.resolved)) {
+    const ownDrafts = args.keepProbeDrafts
+      ? await paccoDraftRowsForCombo(db, userId, cred.id, args.date)
+      : [];
+    const ownDraftIds = new Set(
+      ownDrafts
+        .map((d) => d.bookingId)
+        .filter((id): id is string => Boolean(id)),
+    );
+    const draftSessionIds = new Set(
+      ownDrafts
+        .map((d) => d.examSession)
+        .filter((s): s is string => Boolean(s)),
+    );
+    const placeholderIds = new Set(mapped.map((m) => m.id));
+    const needsProbe = (r: CenterFinderRow) =>
+      placeholderIds.has(r.sessionId) &&
+      (!r.resolved ||
+        (args.keepProbeDrafts === true && !draftSessionIds.has(r.sessionId)));
+    if (loadBalancer && rows.some(needsProbe)) {
       probeBlock = await probeBlockCheck(db, userId, cred);
       let safetyListDiagnostic = "safety list not checked";
       if (!probeBlock) {
@@ -4946,6 +5168,7 @@ async function centerFinderRunFixSearch(
         const existingUnpaidId = paccoExistingUnpaidReservation(
           safetyList.items,
           args,
+          ownDraftIds,
         );
         if (existingUnpaidId) {
           await probeBlockEngage(db, userId, cred.id, existingUnpaidId);
@@ -4972,7 +5195,7 @@ async function centerFinderRunFixSearch(
         // hit Qiwa's pending-transaction 422 live on 2026-12-13.
         const placeholderById = new Map(mapped.map((m) => [m.id, m]));
         const targets = rows
-          .filter((r) => !r.resolved && placeholderById.has(r.sessionId))
+          .filter(needsProbe)
           .slice(0, PROBE_RESERVATION_MAX_PER_RUN);
         const probesUsed = targets.length;
         const states: { row: CenterFinderRow; state: ProbeState }[] = [];
@@ -4989,6 +5212,7 @@ async function centerFinderRunFixSearch(
             city: args.city,
             date: args.date,
             userId,
+            keepDraft: args.keepProbeDrafts === true,
           });
           states.push({ row, state });
           const msg = paccBookingMessage(state.postData);
@@ -10345,8 +10569,26 @@ export const Actions = {
       const newest = rows.reduce((m, r) => Math.max(m, r.resolvedAt ?? 0), 0);
       const fresh =
         rows.length > 0 && Date.now() - newest < CENTER_FINDER_STALE_MS;
+      // Cache-served resolution creates no drafts (e.g. centre was
+      // learned by a Find Exam Center search whose probes were
+      // cancelled). Reserve can only adopt a kept draft, so when a
+      // resolved session has none, run the resolver anyway — its
+      // draft-ensuring probes create adoptable drafts, subject to
+      // the probe block and caps inside.
+      const drafts = await paccoDraftRowsForCombo(
+        db,
+        user.id,
+        cred.id,
+        args.date,
+      );
+      const draftSessionIds = new Set(
+        drafts.map((d) => d.examSession).filter(Boolean),
+      );
+      const missingDrafts = rows.some(
+        (r) => r.resolved && !draftSessionIds.has(r.sessionId),
+      );
       let result: z.infer<typeof centerFinderResultShape>;
-      if (fresh) {
+      if (fresh && !missingDrafts) {
         result = await centerFinderToResult(db, user.id, cred, finderArgs, rows, {
           stale: false,
           fixSearchRan: false,
@@ -10356,7 +10598,11 @@ export const Actions = {
       } else {
         const key = centerFinderKey(user.id, finderArgs);
         const lastRun = centerFinderLastRun.get(key) ?? 0;
-        if (Date.now() - lastRun < CENTER_FINDER_MIN_RERUN_MS) {
+        if (
+          !missingDrafts &&
+          rows.length > 0 &&
+          Date.now() - lastRun < CENTER_FINDER_MIN_RERUN_MS
+        ) {
           result = await centerFinderToResult(db, user.id, cred, finderArgs, rows, {
             stale: rows.length > 0,
             fixSearchRan: false,
@@ -10674,14 +10920,18 @@ export const Actions = {
       const token = cred.token as string;
       const db = ctx.db<typeof schema>();
 
-      // Already booked? (Pacco bookSingleSession step 3)
+      // Already booked? (Pacco bookSingleSession step 3). Scoped to
+      // this credential + date: a placeholder token must never match
+      // a booking from another date/account.
       const existing = await db
         .select()
         .from(schema.examBookings)
         .where(
           and(
             eq(schema.examBookings.veoUserId, user.id),
+            eq(schema.examBookings.credentialId, cred.id),
             eq(schema.examBookings.examSession, args.sessionId),
+            eq(schema.examBookings.availableDate, args.date),
           ),
         )
         .orderBy(desc(schema.examBookings.id))
@@ -10704,32 +10954,86 @@ export const Actions = {
       // the category — a fresh reservation POST would answer 422
       // pending-transaction (proven live 2026-12-13). Reserve keeps
       // the draft, reuses its checkout, cancels the other drafts.
-      const draftRows = await db
-        .select()
-        .from(schema.examBookings)
-        .where(
-          and(
-            eq(schema.examBookings.veoUserId, user.id),
-            eq(schema.examBookings.credentialId, cred.id),
-            eq(schema.examBookings.examSession, args.sessionId),
-            eq(schema.examBookings.paymentStatus, "draft"),
-            eq(schema.examBookings.availableDate, args.date),
-          ),
-        )
-        .orderBy(desc(schema.examBookings.id))
-        .limit(1);
-      const draft = draftRows[0];
+      // Diagnostics ride into any failure note so the next live run
+      // identifies the exact branch (2026-12-13 16:07 adoption did
+      // not happen and the note could not say why).
+      const adoptDiag = {
+        draftFound: false,
+        draftCheckout: false,
+        otherDrafts: 0,
+        listStatus: null as number | null,
+        itemFound: false,
+        itemGone: false,
+        itemPaid: false,
+      };
+      const draftQuery = (sessionKey: string) =>
+        db
+          .select()
+          .from(schema.examBookings)
+          .where(
+            and(
+              eq(schema.examBookings.veoUserId, user.id),
+              eq(schema.examBookings.credentialId, cred.id),
+              eq(schema.examBookings.examSession, sessionKey),
+              eq(schema.examBookings.paymentStatus, "draft"),
+              eq(schema.examBookings.availableDate, args.date),
+            ),
+          )
+          .orderBy(desc(schema.examBookings.id))
+          .limit(1);
+      let draft = (await draftQuery(args.sessionId))[0];
+      if (!draft) {
+        // Session id form mismatch: draft keyed by placeholder token
+        // while the client sent the verified numeric id (or the
+        // reverse). Map through the shared exam_sessions learning.
+        const mapped = await db
+          .select()
+          .from(schema.examSessions)
+          .where(
+            /^\d+$/.test(args.sessionId)
+              ? eq(schema.examSessions.session, args.sessionId)
+              : eq(schema.examSessions.token, args.sessionId),
+          )
+          .limit(1);
+        const altKey = /^\d+$/.test(args.sessionId)
+          ? mapped[0]?.token
+          : mapped[0]?.session;
+        if (altKey && altKey !== args.sessionId) {
+          draft = (await draftQuery(altKey))[0];
+        }
+      }
+      const comboDrafts = await paccoDraftRowsForCombo(
+        db,
+        user.id,
+        cred.id,
+        args.date,
+      );
+      adoptDiag.otherDrafts = comboDrafts.filter(
+        (d) => d.id !== draft?.id,
+      ).length;
       if (draft?.bookingId) {
+        adoptDiag.draftFound = true;
+        adoptDiag.draftCheckout = paccoValidCheckoutId(draft.checkoutId);
         const list = await paccoFetchReservationsList(token);
+        adoptDiag.listStatus = list.status;
         const item = list.items.find(
           (i) => paccoReservationItemId(i) === draft.bookingId,
         );
+        adoptDiag.itemFound = item !== undefined;
+        adoptDiag.itemGone = item ? paccoReservationItemGone(item) : false;
+        adoptDiag.itemPaid =
+          item !== undefined && paccoReservationRoot(item).paid === true;
+        const listOk = list.status >= 200 && list.status < 300;
+        if (!listOk || (!item && !list.complete)) {
+          // Liveness unknown: never mark the draft cancelled and
+          // never fall through to a fresh POST (it would hit the
+          // pending lock or duplicate the reservation).
+          throw new Error(
+            `Could not confirm draft reservation ${draft.bookingId} on Qiwa (reservations list HTTP ${list.status}${item ? "" : ", draft not in the returned page"}). Nothing was booked or cancelled — try Reserve again. Reserve diagnostics: draft found yes, draft checkout present ${paccYesNo(adoptDiag.draftCheckout)}, other drafts for this date ${adoptDiag.otherDrafts}.`,
+          );
+        }
         const stillLive =
-          list.status >= 200 &&
-          list.status < 300 &&
-          item !== undefined &&
-          !paccoReservationItemGone(item) &&
-          paccoReservationRoot(item).paid !== true;
+          item !== undefined && !adoptDiag.itemGone && !adoptDiag.itemPaid;
         if (stillLive) {
           const others = await db
             .select()
@@ -10916,9 +11220,41 @@ export const Actions = {
       if (post.status < 200 || post.status >= 300) {
         paccoLogApiFailure("paccoBookingReserve", post);
         if (paccPendingTransaction(errMsg)) {
+          // Lock age estimate: newest kept-draft checkout for this
+          // combo, else the cached resolution time. Approximate —
+          // the note says "about".
+          const lockStarts = comboDrafts
+            .map((d) => d.checkoutCreatedAt)
+            .filter((t): t is number => typeof t === "number");
+          const cacheRows = await centerFinderReadCache(db, user.id, {
+            credentialId: cred.id,
+            categoryId: args.categoryId,
+            occupationId: args.occupationId,
+            city: args.city,
+            date: args.date,
+          });
+          const cacheAt = cacheRows.reduce(
+            (m, r) => Math.max(m, r.resolvedAt ?? 0),
+            0,
+          );
+          const lockStart =
+            lockStarts.length > 0
+              ? Math.max(...lockStarts)
+              : cacheAt > 0
+                ? cacheAt
+                : null;
+          const lockAgeMin =
+            lockStart !== null
+              ? Math.max(0, Math.round((Date.now() - lockStart) / 60000))
+              : null;
           throw new Error(
             `Booking failed. Qiwa answered HTTP ${post.status}: ${errMsg} ` +
-              "A payment checkout from centre reveal is still pending on this Qiwa account and locks this category for about 8-10 minutes; there is no payment-cancel endpoint. Pick a session that was revealed in this search (Reserve adopts its draft reservation), or wait for the lock to expire and try again. No booking was created.",
+              "A payment checkout from centre reveal is still pending on this Qiwa account and locks this category for about 8-10 minutes; there is no payment-cancel endpoint. " +
+              (lockAgeMin !== null
+                ? `The reveal was about ${lockAgeMin} minute(s) ago, so the lock should clear in about ${Math.max(0, 8 - lockAgeMin)}-${Math.max(0, 10 - lockAgeMin)} more minute(s). `
+                : "Wait about 8-10 minutes from the reveal for the lock to expire. ") +
+              "Search this date again (resolution now keeps an adoptable draft for revealed sessions), then Reserve adopts its draft reservation and reuses its checkout — or wait for the lock to expire and try again. No booking was created. " +
+              `Reserve diagnostics: draft found ${paccYesNo(adoptDiag.draftFound)}, draft checkout present ${paccYesNo(adoptDiag.draftCheckout)}, other drafts for this date ${adoptDiag.otherDrafts}, liveness list HTTP ${adoptDiag.listStatus ?? "not checked"}, draft in list ${paccYesNo(adoptDiag.itemFound)}, draft gone ${paccYesNo(adoptDiag.itemGone)}, draft paid ${paccYesNo(adoptDiag.itemPaid)}.`,
           );
         }
         // Surface Qiwa's REAL error text with its status — never the
@@ -11021,6 +11357,7 @@ export const Actions = {
             credentialId: cred.id,
             bookingId: remoteId,
             checkoutId,
+            checkoutCreatedAt: checkoutId ? Date.now() : null,
             occupation: args.occupationId,
             city: centre?.city ?? args.city,
             availableDate: args.date,
@@ -11422,20 +11759,20 @@ export const Actions = {
     },
   }),
 
-  paccoBookingPaymentStatus: defineAction({
+  paccoBookingPaymentInit: defineAction({
     description:
-      "Read-only payment check for one booking (GET /individual_labor_space/payments, like Pacco's svpSyncPayments). Finds the payment for this reservation and reports its status. It never starts a checkout and never charges anything — Pacco's svpCheckout (HyperPay) is deliberately not ported.",
+      "Prepare the HyperPay checkout for one pending booking so the operator can pay on the payment page (Pacco PaymentController::initiate, without its saved-card autofill or payment-proxy redirection — the operator types the card into the HyperPay widget themselves; VEO never sees or stores card details). Reuses a fresh valid checkout (<15 min, e.g. from centre reveal) because PACC rejects duplicate POST /payments while a prepared checkout is active; on POST failure falls back to the existing checkout, then to pending-recovery from GET /payments. Creates a checkout object only — no charge happens here.",
     request: z.object({
       token: tokenArg,
       bookingId: z.number().int().positive(),
+      returnUrl: z.string().trim().url().max(500),
+      forceNew: z.boolean().optional(),
     }),
     response: z.object({
-      found: z.boolean(),
-      paymentId: z.string().nullable(),
-      amount: z.number().nullable(),
-      transactionStatus: z.string().nullable(),
-      reservationStatus: z.string().nullable(),
-      paid: z.boolean().nullable(),
+      checkoutId: z.string(),
+      hyperpayUrl: z.string(),
+      reused: z.boolean(),
+      booking: paccoBookingShape,
     }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
@@ -11453,48 +11790,305 @@ export const Actions = {
       const booking = rows[0];
       if (!booking || !booking.bookingId)
         throw new Error("Booking not found.");
+      if (booking.paymentStatus === "paid")
+        throw new Error("This booking is already paid.");
+      if (booking.paymentStatus === "cancelled")
+        throw new Error("This booking is cancelled.");
+      if (booking.paymentStatus === "draft")
+        throw new Error(
+          "This is still a centre-reveal draft — Reserve it first, then pay.",
+        );
+      const cred = booking.credentialId
+        ? await paccoLoadCredential(ctx, user.id, booking.credentialId)
+        : null;
+      if (!cred || !cred.token)
+        throw new Error(
+          "The Qiwa credential for this booking is gone — reboot it first.",
+        );
+      const token = cred.token;
+      const remoteId = booking.bookingId;
+      const checkoutAgeMs =
+        booking.checkoutCreatedAt !== null
+          ? Date.now() - booking.checkoutCreatedAt
+          : Date.now() - booking.updatedAt.getTime();
+      if (
+        !args.forceNew &&
+        paccoValidCheckoutId(booking.checkoutId) &&
+        checkoutAgeMs < 15 * 60 * 1000
+      ) {
+        return {
+          checkoutId: (booking.checkoutId as string).trim(),
+          hyperpayUrl: "https://eu-prod.oppwa.com",
+          reused: true,
+          booking: await paccoBookingPublic(db, booking),
+        };
+      }
+      const post = await paccoCallApi(
+        "POST",
+        "/individual_labor_space/payments",
+        {
+          payment: {
+            payable_type: "Reservation",
+            payable_id: /^\d+$/.test(remoteId)
+              ? Number(remoteId)
+              : remoteId,
+            payment_method: "card",
+          },
+          return_url: args.returnUrl,
+        },
+        token,
+        { retries: 0, timeoutMs: 25_000 },
+      );
+      const saveCheckout = async (checkoutId: string) => {
+        const updated = await db
+          .update(schema.examBookings)
+          .set({ checkoutId, checkoutCreatedAt: Date.now() })
+          .where(eq(schema.examBookings.id, booking.id))
+          .returning();
+        return updated[0] ?? booking;
+      };
+      if (post.status >= 200 && post.status < 300) {
+        const checkoutId = paccoCheckoutIdFromShape(post.data);
+        if (!checkoutId) {
+          throw new Error(
+            "Qiwa created a payment but returned no valid HyperPay checkout id — try Pay again in a moment.",
+          );
+        }
+        const hyperpayUrl =
+          paccStr(paccObj(post.data)?.hyperpay_url)?.replace(/\/+$/, "") ??
+          "https://eu-prod.oppwa.com";
+        const saved = await saveCheckout(checkoutId);
+        return {
+          checkoutId,
+          hyperpayUrl,
+          reused: false,
+          booking: await paccoBookingPublic(db, saved),
+        };
+      }
+      // Fallback 1 (Pacco initiate): reuse the existing valid
+      // checkout — PACC rejects a duplicate POST while the prepared
+      // checkout is active, which is exactly this failure.
+      if (paccoValidCheckoutId(booking.checkoutId)) {
+        return {
+          checkoutId: (booking.checkoutId as string).trim(),
+          hyperpayUrl: "https://eu-prod.oppwa.com",
+          reused: true,
+          booking: await paccoBookingPublic(db, booking),
+        };
+      }
+      // Fallback 2 (Pacco pending-recovery): recover the active
+      // checkout for this reservation from paginated GET /payments
+      // (never payable_type/payable_id params — PACC WAF 529).
+      const list = await paccoCallApi(
+        "GET",
+        "/individual_labor_space/payments?per_page=25&page=1",
+        null,
+        token,
+        { retries: 0, timeoutMs: 15_000 },
+      );
+      if (list.status >= 200 && list.status < 300) {
+        for (const p of paccArr(paccObj(list.data)?.payments)) {
+          const po = paccObj(p);
+          if (!po) continue;
+          const resId =
+            paccIdStr(paccObj(po.reservation)?.id) ??
+            paccIdStr(po.payable_id);
+          if (resId !== remoteId) continue;
+          const cand = paccoCheckoutIdFromShape(po);
+          if (cand) {
+            const saved = await saveCheckout(cand);
+            return {
+              checkoutId: cand,
+              hyperpayUrl: "https://eu-prod.oppwa.com",
+              reused: true,
+              booking: await paccoBookingPublic(db, saved),
+            };
+          }
+        }
+      }
+      paccoLogApiFailure("paccoBookingPaymentInit", post);
+      const errMsg = paccBookingMessage(post.data);
+      throw new Error(
+        errMsg === "Qiwa gave no reason — try again."
+          ? `Could not start payment. Qiwa answered HTTP ${post.status} with no error message — try again.`
+          : `Could not start payment. Qiwa answered HTTP ${post.status}: ${errMsg}`,
+      );
+    },
+  }),
+
+  paccoBookingPaymentStatus: defineAction({
+    description:
+      "Payment check for one booking (Pacco PaymentController::status): paginated GET /individual_labor_space/payments matched by reservation, transaction_status successful/success/paid/completed means paid, fallback GET exam_reservations/{id} paid/confirmed. Marks the VEO booking paid only on that live evidence; otherwise reports pending/failed/unknown honestly. Never starts a checkout and never charges.",
+    request: z.object({
+      token: tokenArg,
+      bookingId: z.number().int().positive(),
+    }),
+    response: z.object({
+      state: z.enum(["paid", "pending", "failed", "unknown"]),
+      found: z.boolean(),
+      paymentId: z.string().nullable(),
+      amount: z.number().nullable(),
+      transactionStatus: z.string().nullable(),
+      reservationStatus: z.string().nullable(),
+      paid: z.boolean().nullable(),
+      booking: paccoBookingShape,
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.examBookings)
+        .where(
+          and(
+            eq(schema.examBookings.id, args.bookingId),
+            eq(schema.examBookings.veoUserId, user.id),
+          ),
+        )
+        .limit(1);
+      let booking = rows[0];
+      if (!booking || !booking.bookingId)
+        throw new Error("Booking not found.");
       const cred = booking.credentialId
         ? await paccoLoadCredential(ctx, user.id, booking.credentialId)
         : null;
       if (!cred || !cred.token)
         throw new Error("The Qiwa credential for this booking is gone.");
-      const r = await paccoCallApi(
-        "GET",
-        "/individual_labor_space/payments?per_page=100",
-        null,
+      const s = await paccoPaymentStateForBooking(
         cred.token,
+        booking.bookingId,
       );
-      if (r.status < 200 || r.status >= 300) {
-        if (r.status === 401 || r.status === 403)
-          throw new Error(
-            "This Qiwa token is expired — reboot the credential first.",
-          );
-        paccoLogApiFailure("paccoBookingPaymentStatus", r);
-        throw new Error(`Qiwa answered ${r.status}. Try again.`);
-      }
-      const payments = paccArr(paccObj(r.data)?.payments);
-      for (const p of payments) {
-        const po = paccObj(p);
-        if (!po) continue;
-        const res = paccObj(po.reservation) ?? {};
-        const resId = paccIdStr(res.id);
-        if (resId !== booking.bookingId) continue;
-        return {
-          found: true,
-          paymentId: paccIdStr(po.id),
-          amount: paccNum(po.amount),
-          transactionStatus: paccStr(po.transaction_status),
-          reservationStatus: paccStr(res.reservation_status),
-          paid: typeof res.paid === "boolean" ? res.paid : null,
-        };
+      if (s.listStatus === 401 || s.listStatus === 403)
+        throw new Error(
+          "This Qiwa token is expired — reboot the credential first.",
+        );
+      if (s.state === "paid" && booking.paymentStatus !== "paid") {
+        const updated = await db
+          .update(schema.examBookings)
+          .set({ paymentStatus: "paid" })
+          .where(eq(schema.examBookings.id, booking.id))
+          .returning();
+        booking = updated[0] ?? booking;
+        await logActivity(
+          db,
+          user.id,
+          "exam-booking",
+          `Payment confirmed for Qiwa reservation ${booking.bookingId}.`,
+        );
       }
       return {
-        found: false,
-        paymentId: null,
-        amount: null,
-        transactionStatus: null,
-        reservationStatus: null,
-        paid: null,
+        state: s.state,
+        found: s.found,
+        paymentId: s.paymentId,
+        amount: s.amount,
+        transactionStatus: s.transactionStatus,
+        reservationStatus: s.reservationStatus,
+        paid: s.paid,
+        booking: await paccoBookingPublic(db, booking),
+      };
+    },
+  }),
+
+  paccoBookingTicket: defineAction({
+    description:
+      "Exam slip/ticket PDF for a paid booking (Pacco downloadTicket/slipDownloaderTicket): verify paid from a live payment read, GET exam_reservations/{id} for ticket.id (fallback GET tickets?reservation_id=), then GET tickets/{ticketId}/show_pdf and return the PDF as base64 for the browser to download. Refuses honestly when payment is not confirmed paid.",
+    request: z.object({
+      token: tokenArg,
+      bookingId: z.number().int().positive(),
+    }),
+    response: z.object({
+      filename: z.string(),
+      contentType: z.string(),
+      pdfBase64: z.string(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.examBookings)
+        .where(
+          and(
+            eq(schema.examBookings.id, args.bookingId),
+            eq(schema.examBookings.veoUserId, user.id),
+          ),
+        )
+        .limit(1);
+      let booking = rows[0];
+      if (!booking || !booking.bookingId)
+        throw new Error("Booking not found.");
+      const remoteId = booking.bookingId;
+      const cred = booking.credentialId
+        ? await paccoLoadCredential(ctx, user.id, booking.credentialId)
+        : null;
+      if (!cred || !cred.token)
+        throw new Error("The Qiwa credential for this booking is gone.");
+      if (booking.paymentStatus !== "paid") {
+        const s = await paccoPaymentStateForBooking(cred.token, remoteId);
+        if (s.state === "paid") {
+          const updated = await db
+            .update(schema.examBookings)
+            .set({ paymentStatus: "paid" })
+            .where(eq(schema.examBookings.id, booking.id))
+            .returning();
+          booking = updated[0] ?? booking;
+        } else {
+          throw new Error(
+            `The exam slip is available after payment completes — current payment state: ${s.state}. Pay first, then download the slip.`,
+          );
+        }
+      }
+      const detail = await paccoFetchReservation(cred.token, remoteId);
+      if (!detail) {
+        throw new Error(
+          "Could not fetch the reservation from Qiwa to find its ticket — try again.",
+        );
+      }
+      const root = paccoReservationRoot(detail);
+      let ticketId =
+        paccIdStr(paccObj(root.ticket)?.id) ??
+        paccIdStr(root.ticket_id) ??
+        paccIdStr(paccObj(detail.ticket)?.id) ??
+        paccIdStr(detail.ticket_id);
+      if (!ticketId) {
+        const list = await paccoCallApi(
+          "GET",
+          `/individual_labor_space/tickets?reservation_id=${encodeURIComponent(remoteId)}`,
+          null,
+          cred.token,
+          { retries: 0, timeoutMs: 20_000 },
+        );
+        if (list.status >= 200 && list.status < 300) {
+          const first = paccObj(paccArr(paccObj(list.data)?.data)[0]);
+          ticketId = paccIdStr(first?.id);
+        }
+        // Pacco's last resort: the reservation id itself.
+        ticketId = ticketId ?? paccIdStr(root.id);
+      }
+      if (!ticketId) {
+        throw new Error(
+          "Qiwa returned no ticket id for this reservation yet — check again shortly after payment.",
+        );
+      }
+      const pdf = await paccoCallApiBinary(
+        `/individual_labor_space/tickets/${encodeURIComponent(ticketId)}/show_pdf`,
+        cred.token,
+      );
+      const isPdf =
+        pdf.bytes.length > 4 &&
+        pdf.bytes[0] === 0x25 && // %
+        pdf.bytes[1] === 0x50 && // P
+        pdf.bytes[2] === 0x44 && // D
+        pdf.bytes[3] === 0x46; // F
+      if (pdf.status < 200 || pdf.status >= 300 || !isPdf) {
+        throw new Error(
+          `Qiwa did not return the slip PDF (HTTP ${pdf.status}) — try again shortly.`,
+        );
+      }
+      return {
+        filename: `ticket_${remoteId}.pdf`,
+        contentType: "application/pdf",
+        pdfBase64: Buffer.from(pdf.bytes).toString("base64"),
       };
     },
   }),

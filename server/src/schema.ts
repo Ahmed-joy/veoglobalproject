@@ -421,6 +421,11 @@ export const examBookings = sqliteTable("exam_bookings", {
   ),
   bookingId: text("booking_id"),
   checkoutId: text("checkout_id"),
+  // When the HyperPay checkout was created (epoch ms). Pacco reuses a
+  // checkout only while fresh (<15 min); the pending checkout also
+  // locks the category ~8-10 min, so Reserve diagnostics use this to
+  // estimate the remaining lock. NULL for rows from before 0014.
+  checkoutCreatedAt: integer("checkout_created_at"),
   occupation: text("occupation"),
   city: text("city"),
   availableDate: text("available_date"),

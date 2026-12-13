@@ -179,3 +179,60 @@ keepOneCancelRest semantics and avoids Qiwa's pending-transaction
 422 (live-proven blocker). A stale/gone draft falls through to the
 normal reservation POST; a pending-transaction answer there is
 surfaced with 8-10 minute wait guidance and "no booking created".
+
+## Adoption fix + payment page + slip (2026-12-13, staging, not pushed)
+
+Live 16:07 +06: both sessions resolved, Reserve still hit the
+pending-transaction 422 — draft adoption did not happen. Ranked
+causes from code: (1) sessions resolved from cache/DB/scanner with
+no draft kept in that search (source label preserved, lock still
+pending); (2) the pre-probe existing-unpaid guard did not exempt
+VEO's own kept drafts, so a re-search could block probes and/or
+cleanup could cancel the draft; (3) liveness false-negative marked
+the draft cancelled locally and fell through silently; (4) draft
+key mismatch (credential/user/date, numeric vs placeholder id).
+
+Fixes: Exam Booking resolution now ensures a kept draft for every
+revealed session — fresh cache is bypassed when a resolved session
+has no draft, the 5-minute rerun guard is bypassed in that case
+(and when cache is empty), probes run for resolved-but-draftless
+rows, and kept-draft probes always create the payment checkout
+even when the centre is already known. The existing-unpaid guard
+exempts own draft ids. Reserve adoption tries the numeric<->
+placeholder alternate key via shared `exam_sessions`, never marks
+a draft cancelled on liveness-unknown (list failure/incomplete:
+honest retry error, no fallthrough POST), and the pending-422 note
+carries sanitized diagnostics (draft found, checkout present,
+other drafts, liveness list HTTP, in-list/gone/paid) plus remaining
+lock time from checkout/cache timestamps. Already-booked lookup is
+scoped to credential + date. Migration 0014 adds
+`exam_bookings.checkout_created_at`.
+
+Payment + slip (Pacco PaymentController/widget/downloadTicket,
+without its payment-proxy redirection or saved-card autofill):
+Reserve success opens the HyperPay COPYandPAY payment page
+(`paymentWidgets.js?checkoutId=...`, brands VISA MASTER AMEX,
+form action = VEO return URL). `paccoBookingPaymentInit` reuses a
+fresh valid checkout (<15 min, Pacco rule), else POSTs
+`/individual_labor_space/payments` with `return_url`; on failure
+reuses the existing checkout, then pending-recovery from
+`GET /payments?per_page=25&page=1` matched by reservation id.
+Checkout ids are validated (length >= 20, not all digits, not
+UUID). The operator types the card into HyperPay's widget; VEO
+never sees or stores card details. On return
+(`/?paymentReturn=1&bookingId=...`) Exam Booking checks live state
+via `paccoBookingPaymentStatus` (payments list, reservation-detail
+fallback; paid only on live evidence) and auto-downloads the slip
+when paid. My Bookings: Pay now (pending), Check payment,
+Download slip (paid, `GET /individual_labor_space/tickets/{id}/show_pdf`
+via server, PDF magic checked), draft rows labelled. Unpaid slip
+requests are refused honestly with the current state.
+
+Mock verification: `/tmp/veo-payment-test.ts` 42/42 (fake data,
+mocked fetch; adoption hit/miss, Reserve under lock with zero new
+reservation/payment POSTs, draft-ensuring probe, own-draft guard
+exemption, liveness-unknown, numeric<->placeholder fallback,
+checkout reuse/recovery, paid->slip, unpaid->no slip, Finder
+probe release + lock note). Typecheck/build clean, bundle
+`main-eyfcskam.js`. Not pushed; live payment step needs explicit
+approval, card entry is the operator's.
