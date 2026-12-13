@@ -2636,8 +2636,9 @@ async function paccoDraftRowsForCombo(
   userId: number,
   credentialId: number,
   date: string,
+  city?: string,
 ): Promise<ExamBookingRow[]> {
-  return db
+  const rows = await db
     .select()
     .from(schema.examBookings)
     .where(
@@ -2649,6 +2650,14 @@ async function paccoDraftRowsForCombo(
       ),
     )
     .orderBy(desc(schema.examBookings.id));
+  // A draft for another city on the same date must not block this
+  // city's scan/resolution (it previously skipped the date as
+  // "kept draft holds that date" for every city).
+  if (!city) return rows;
+  const wanted = city.trim().toLowerCase();
+  return rows.filter(
+    (r) => !r.city || r.city.trim().toLowerCase() === wanted,
+  );
 }
 
 type PaccoPaymentState = {
@@ -4505,10 +4514,17 @@ async function paccoVerifiedDbSessions(
   const seen = new Set<string>();
   for (const row of rows) {
     if (!/^\d+$/.test(row.session)) continue;
+    // Live data only, same as every other verified read: imported
+    // rows must not resurface through the Qiwa-empty fallback.
+    if (row.source === "imported_database" || row.source === "verified_import")
+      continue;
     if (!paccoValidCentreName(row.testCenterName)) continue;
     if (
-      row.categoryId !== args.categoryId &&
-      row.occupationId !== args.occupationId
+      !verifiedRowMatchesSearch(row, {
+        categoryId: args.categoryId,
+        occupationId: args.occupationId,
+        city: args.city,
+      })
     ) {
       continue;
     }
@@ -5056,6 +5072,14 @@ async function paccoVerifiedMultiDateScan(
   const skipped: string[] = [];
   let stoppedReason: string | null = null;
   for (const date of ordered.slice(0, VERIFIED_SCAN_MAX_DATES)) {
+    // Shared probe budget spent: probing more dates would run the
+    // resolver with zero probes, set their rerun guards, and count
+    // them as scanned — centre would stay unknown behind a guard.
+    if (probeBudget.remaining <= 0) {
+      stoppedReason =
+        "the shared probe budget for this scan was used — wait for the pending checkout lock (about 8-10 minutes), then Scan All Sessions once";
+      break;
+    }
     const finderArgs: CenterFinderArgs = {
       credentialId: probeCred.id,
       categoryId: args.categoryId,
@@ -5081,6 +5105,7 @@ async function paccoVerifiedMultiDateScan(
       userId,
       probeCred.id,
       date,
+      args.city,
     );
     if (drafts.length > 0) {
       skipped.push(date);
@@ -5107,6 +5132,16 @@ async function paccoVerifiedMultiDateScan(
     if (result.probeBlock) {
       stoppedReason =
         "probing is blocked for this account until the held reservation is cleaned up";
+      break;
+    }
+    if (note.includes("Centre reveal created a Qiwa payment checkout")) {
+      // The reveal itself created the pending checkout: this
+      // category is now locked ~8-10 min on the probe candidate.
+      // Record it and stop — probing the next date (or an
+      // immediate Scan All retry) only burns Qiwa 429s.
+      stoppedReason =
+        "a pending Qiwa checkout locks this category for about 8-10 minutes";
+      revealCheckoutLockUntil.set(revealLockKey(userId, probeCred.id, args.categoryId), Date.now() + 10*60*1000);
       break;
     }
     if (
@@ -6903,7 +6938,7 @@ async function centerFinderRunFixSearch(
     if (detailDiagnostic) notes.push(detailDiagnostic);
     let probeBlock: ProbeBlockInfo | null = null;
     const ownDrafts = args.keepProbeDrafts
-      ? await paccoDraftRowsForCombo(db, userId, cred.id, args.date)
+      ? await paccoDraftRowsForCombo(db, userId, cred.id, args.date, args.city)
       : [];
     const ownDraftIds = new Set(
       ownDrafts
@@ -6985,6 +7020,9 @@ async function centerFinderRunFixSearch(
         }
         const probesUsed = targets.length;
         if (args.probeBudget) args.probeBudget.remaining -= probesUsed;
+        // Refunded below for targets never attempted (create-phase
+        // stop), so a multi-date scan does not burn its whole
+        // shared budget on sessions it never probed.
         const states: { row: CenterFinderRow; state: ProbeState }[] = [];
         let stopNote: string | null = null;
         let examCodeStop = false;
@@ -7037,6 +7075,8 @@ async function centerFinderRunFixSearch(
             break; // unknown creation: finish/release what exists, block below
           }
         }
+        if (args.probeBudget && states.length < targets.length)
+          args.probeBudget.remaining += targets.length - states.length;
         // PHASE 2: parallel session-detail + payment reveals
         // (Pacco Http::pool).
         await Promise.all(
@@ -12595,9 +12635,25 @@ export const Actions = {
               scanNote = autoRevealNoneNote(
                 pick.kind === "picked" ? "unconfirmed" : pick.kind,
               );
+            } else if (
+              revealWaitMinutes(
+                revealCheckoutLockUntil.get(
+                  revealLockKey(user.id, pickedCred.id, args.categoryId),
+                ),
+                Date.now(),
+              ) > 0
+            ) {
+              // Probing inside the pending-checkout lock only
+              // burns Qiwa 429s; say the wait instead.
+              const wait = revealWaitMinutes(
+                revealCheckoutLockUntil.get(
+                  revealLockKey(user.id, pickedCred.id, args.categoryId),
+                ),
+                Date.now(),
+              );
+              scanNote = `Centre reveal candidate${pick.candidate.name ? ` (${pick.candidate.name})` : ""} er category te pending checkout lock ache — aro ~${wait} minute wait kore search dao. Probing ekhon korle Qiwa 429 dibe, tai probe kori nai.`;
             } else {
               const revealCred = pickedCred;
-              centreSearchScanLastRun.set(guardKey, Date.now());
               autoScanRan = true;
               autoRevealUsed = pick.candidate.id !== revealId;
               const scan = await paccoVerifiedMultiDateScan(
@@ -12613,6 +12669,11 @@ export const Actions = {
                   date: args.date,
                 },
               );
+              // Guard only when the scan actually probed a date;
+              // a scan that skipped everything must not block the
+              // retry for 5 minutes.
+              if (scan.scannedDates.length > 0)
+                centreSearchScanLastRun.set(guardKey, Date.now());
               const who = pick.candidate.name
                 ? ` (${pick.candidate.name})`
                 : "";
@@ -12814,6 +12875,7 @@ export const Actions = {
         user.id,
         cred.id,
         args.date,
+        args.city,
       );
       const draftSessionIds = new Set(
         drafts.map((d) => d.examSession).filter(Boolean),
@@ -13502,6 +13564,7 @@ export const Actions = {
         user.id,
         cred.id,
         args.date,
+        args.city,
       );
       adoptDiag.otherDrafts = comboDrafts.filter(
         (d) => d.id !== draft?.id,

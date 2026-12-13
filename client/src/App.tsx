@@ -10765,8 +10765,13 @@ function RescheduleBookingView({ token }: { token: string }) {
       }
       const check = reserveCentreCheck(
         { centreName: args.centreName, date: args.date }, r.booking);
-      if (check === "mismatch" && !args.creditUnknown) {
-        setError(`Reserved on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa assigned ${centreDisplayName(r.booking.testCenterName)} on ${r.booking.availableDate ?? "—"} — not the chosen ${args.centreName ?? "centre"} on ${args.date}. No credit was used. Cancel it in Exam Booking My Bookings and pick another centre.`);
+      if (check !== "match" && !args.creditUnknown) {
+        // Same gate as Exam Booking: mismatch OR Qiwa not naming
+        // the centre stops before credit — the preview must never
+        // claim "centre verified" for an unnamed centre.
+        setError(check === "mismatch"
+          ? `Reserved on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa assigned ${centreDisplayName(r.booking.testCenterName)} on ${r.booking.availableDate ?? "—"} — not the chosen ${args.centreName ?? "centre"} on ${args.date}. No credit was used. Cancel it in Exam Booking My Bookings and pick another centre.`
+          : `Reserved on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa did not name the centre, so VEO cannot confirm it is the chosen ${args.centreName ?? "centre"}. No credit was used. Cancel it in Exam Booking My Bookings, or check it there before applying credit manually.`);
         setOk(null);
         return;
       }
@@ -10873,6 +10878,7 @@ function RescheduleBookingView({ token }: { token: string }) {
                     setCity(e.target.value);
                     setCityCountryId(picked?.countryId ?? null);
                     setDate(""); setSessions([]); setSessionId("");
+                    setLoadNote(null); setCentreStatus(null); setProbeBlock(null);
                   }}>
                   <option value="">{!occupation ? "Select occupation first" : cities.isPending ? "Loading cities…" : "Select city"}</option>
                   {cities.data?.cities.map((c) => (
@@ -10882,7 +10888,7 @@ function RescheduleBookingView({ token }: { token: string }) {
               </Field>
               <Field label="Available Date*">
                 <select className={inputCls} value={date}
-                  onChange={(e) => { setDate(e.target.value); setSessions([]); setSessionId(""); }}>
+                  onChange={(e) => { setDate(e.target.value); setSessions([]); setSessionId(""); setLoadNote(null); setCentreStatus(null); setProbeBlock(null); }}>
                   <option value="">{!city ? "Select city first" : dates.isPending ? "Loading dates…" : "Select date"}</option>
                   {availableDates.map((d) => (
                     <option key={d} value={d}>{d}</option>
@@ -10890,7 +10896,7 @@ function RescheduleBookingView({ token }: { token: string }) {
                 </select>
               </Field>
               <Field label="Exam Language*">
-                <select className={inputCls} value={language} onChange={(e) => setLanguage(e.target.value)}>
+                <select className={inputCls} value={language} onChange={(e) => { setLanguage(e.target.value); setSessions([]); setSessionId(""); setLoadNote(null); setCentreStatus(null); setProbeBlock(null); }}>
                   <option value="">Select language</option>
                   {languages.data?.languages.map((l) => (
                     <option key={l.code} value={l.code}>{l.name}</option>

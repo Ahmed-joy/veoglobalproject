@@ -618,10 +618,29 @@ export function mergeVerifiedCentresOntoSessions<T extends MergeableSession>(
     source: "verified_database_date_city",
   ): T[] => {
     const remaining = candidates.filter((v) => !used.has(v.sessionId));
+    // A fallback row already showing a centre keeps that centre
+    // when it is still in the candidate set (consume it without
+    // recounting) — re-mapping in order could shuffle centres
+    // between rows on a second merge, after the operator may
+    // already have picked a row for the centre it showed.
+    const keptIds = new Set<string>();
+    const kept = rows.map((s) => {
+      if (!MERGE_FALLBACK_SOURCES.has(s.source) || !s.centerName) return s;
+      const idx = remaining.findIndex(
+        (v) =>
+          v.centerName.trim().toLowerCase() ===
+          (s.centerName as string).trim().toLowerCase(),
+      );
+      if (idx < 0) return s;
+      used.add(remaining.splice(idx, 1)[0]!.sessionId);
+      keptIds.add(s.sessionId);
+      return s;
+    });
     let next = 0;
-    return rows.map((s) => {
+    return kept.map((s) => {
       const eligible = !s.resolved || MERGE_FALLBACK_SOURCES.has(s.source);
       if (!eligible || next >= remaining.length) return s;
+      if (keptIds.has(s.sessionId)) return s;
       if (s.centerName && !MERGE_FALLBACK_SOURCES.has(s.source)) return s;
       const v = remaining[next++]!;
       used.add(v.sessionId);
@@ -978,7 +997,14 @@ export function shouldSkipCreditResolver(args: {
   const creditUnknown = args.rows.some(
     (r) => !r.resolved && r.source === "credit_centre_unknown",
   );
-  return creditUnknown && (args.hasDraft || args.forceScanAll);
+  // Empty cache must still run the resolver: skipping with no
+  // rows served zero sessions and the auto reveal never triggered
+  // (it keys off unresolved rows), so Scan All did nothing.
+  return (
+    args.rows.length > 0 &&
+    creditUnknown &&
+    (args.hasDraft || args.forceScanAll)
+  );
 }
 
 export function classifyCentreBlocker(args: {
@@ -1002,6 +1028,8 @@ export function classifyCentreBlocker(args: {
   if (note.includes("http 429") || note.includes("try again later"))
     return "rate_limited";
   if (note.includes("checkout") && note.includes("lock"))
+    return "checkout_lock";
+  if (note.includes("probe budget") || note.includes("probe limit"))
     return "checkout_lock";
   if (note.includes("less than 5 minutes")) return "guard_wait";
   if (note.includes("kept draft")) return "draft_holds_date";
