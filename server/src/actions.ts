@@ -5753,7 +5753,7 @@ export const Actions = {
 
   qiwaRealLogin: defineAction({
     description:
-      "Starts a real Qiwa login through Qiwa's own API (POST /sessions/login). That call is what sends the OTP to the email — it works for real Qiwa labor accounts, which the SVP panel API does not know. The operator's reCAPTCHA token, solved manually on VEO with Qiwa's sitekey, is sent as recaptcha_response when one was solved; without one Qiwa may demand a captcha and recaptchaRequired=true. The password is kept server-side only until the code is verified, then cleared — never stored in logs or returned to the client.",
+      "Starts a real Qiwa login through Qiwa's own API (POST /sessions/login). That call is what sends the OTP to the email — it works for real Qiwa labor accounts, which the SVP panel API does not know. No captcha token is sent (the check cannot run on VEO — Google binds Qiwa's key to Qiwa's domain); Qiwa may demand a captcha, answered as recaptchaRequired=true with a one-line error pointing to the real Qiwa site. The password is kept server-side only until the code is verified, then cleared — never stored in logs or returned to the client.",
     request: z.object({
       token: tokenArg,
       email: z.string().trim().min(1).max(200),
@@ -5945,7 +5945,7 @@ export const Actions = {
 
   qiwaRealResend: defineAction({
     description:
-      "Asks Qiwa for a new code for the pending real Qiwa login (POST /sessions/resend_otp). Only works while a login is in progress. The operator's reCAPTCHA token is sent again when one was solved on VEO — it is short-lived, so it may already be spent.",
+      "Asks Qiwa for a new code for the pending real Qiwa login (POST /sessions/resend_otp). Only works while a login is in progress. No captcha token is sent.",
     request: z.object({
       token: tokenArg,
       email: z.string().trim().min(1).max(200),
@@ -11682,6 +11682,14 @@ export const Actions = {
       token: tokenArg,
       bookingId: z.number().int().positive(),
       newSessionId: z.string().trim().min(1).max(200),
+      // The date the operator picked for the new session; the VEO
+      // row's date must move with the session (it previously kept
+      // the old date beside the new centre/time).
+      newDate: z
+        .string()
+        .trim()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD")
+        .optional(),
       languageCode: z.string().trim().min(1).max(20).optional(),
     }),
     response: z.object({
@@ -11778,19 +11786,46 @@ export const Actions = {
       const updated =
         (await paccoFetchReservation(token, reservationId)) ??
         paccObj(r.data);
+      // Date moves with the session: operator-picked date first,
+      // else the date part of Qiwa's new start_at. Centre fields
+      // only overwrite when Qiwa actually returned them — an empty
+      // detail shape must not wipe the known centre/address/seats.
+      const movedDate =
+        args.newDate ??
+        (updated
+          ? paccoReservationDetails(updated, booking.city ?? "").startAt?.slice(0, 10)
+          : undefined);
       if (updated) {
         const d = paccoReservationDetails(updated, booking.city ?? "");
         await db
           .update(schema.examBookings)
           .set({
             examSession: args.newSessionId,
+            availableDate: movedDate ?? booking.availableDate,
             examTime: d.startAt ?? booking.examTime,
             testCenterId: d.testCenterId ?? booking.testCenterId,
             testCenterName: d.testCenterName ?? booking.testCenterName,
-            testCenterAddress: d.testCenterAddress,
-            testCenterCity: d.testCenterCity,
-            availableSeats: d.availableSeats,
+            testCenterAddress:
+              d.testCenterAddress || booking.testCenterAddress,
+            testCenterCity:
+              d.testCenterName !== null
+                ? d.testCenterCity
+                : booking.testCenterCity,
+            city:
+              d.testCenterName !== null ? d.testCenterCity : booking.city,
+            availableSeats:
+              d.availableSeats > 0
+                ? d.availableSeats
+                : booking.availableSeats,
             verificationCode: d.verificationCode ?? booking.verificationCode,
+          })
+          .where(eq(schema.examBookings.id, booking.id));
+      } else if (movedDate) {
+        await db
+          .update(schema.examBookings)
+          .set({
+            examSession: args.newSessionId,
+            availableDate: movedDate,
           })
           .where(eq(schema.examBookings.id, booking.id));
       }
@@ -11917,10 +11952,16 @@ export const Actions = {
           .update(schema.examBookings)
           .set({
             examSession: pend.oldSessionId,
+            availableDate:
+              d.startAt?.slice(0, 10) ?? booking.availableDate,
             examTime: d.startAt ?? booking.examTime,
             testCenterName: d.testCenterName ?? booking.testCenterName,
-            testCenterAddress: d.testCenterAddress,
-            testCenterCity: d.testCenterCity,
+            testCenterAddress:
+              d.testCenterAddress || booking.testCenterAddress,
+            testCenterCity:
+              d.testCenterName !== null
+                ? d.testCenterCity
+                : booking.testCenterCity,
           })
           .where(eq(schema.examBookings.id, booking.id));
       }

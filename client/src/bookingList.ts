@@ -145,3 +145,42 @@ export function bookingEmptyText(
   if (filter === "cancelled") return "No cancelled bookings.";
   return "No bookings yet — reserve a session above and it will show here.";
 }
+
+// Reserve centre check (2026-12-13 re-verification): the operator
+// picks a resolved session at a named centre. Draft adoption books
+// exactly that session, so it lands at the chosen centre. But a
+// fresh load-balancer reservation POST (draft proven gone / no
+// draft) is assigned by Qiwa and can land at a DIFFERENT centre —
+// the booking row then carries Qiwa's actual centre, never the
+// chosen name. Before any automatic next step spends money (credit
+// apply / payment page), confirm the booked centre + date are the
+// chosen ones; "unknown" (Qiwa gave no centre name) also blocks the
+// automatic step so the operator checks My Bookings first.
+export type ReserveCentreCheck = "match" | "mismatch" | "unknown";
+
+export function reserveCentreCheck(
+  chosen: { centreName: string | null | undefined; date: string },
+  booked: {
+    testCenterName: string | null | undefined;
+    availableDate: string | null | undefined;
+  },
+): ReserveCentreCheck {
+  const norm = (v: string | null | undefined) =>
+    (v ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+  const chosenName = norm(chosen.centreName);
+  const bookedName = norm(booked.testCenterName);
+  if (
+    bookedName === "" ||
+    bookedName === "no name found" ||
+    bookedName === "centre name not provided by qiwa"
+  )
+    return "unknown";
+  if (chosenName !== "" && bookedName !== chosenName) return "mismatch";
+  if (
+    chosen.date !== "" &&
+    booked.availableDate &&
+    booked.availableDate !== chosen.date
+  )
+    return "mismatch";
+  return "match";
+}

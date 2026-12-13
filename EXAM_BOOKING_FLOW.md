@@ -373,3 +373,50 @@ no Takamol Entry nav/routing/menu key, finder links, shared
 credential store); organizing harness 20/20 no regression.
 Typecheck/build clean, bundle `main-p4d6z6gf.js`. No migration, no
 new dependencies, blue-only.
+
+## Login panel cleanup + reschedule/booking-data re-verification (2026-12-13)
+
+User direction 17:29 +06: the Qiwa login panel in Exam Booking no
+longer shows the optional Passport No. field (passport comes from
+the Qiwa profile after login and candidate rows read it from the
+saved credential), the standing reCAPTCHA explanation box (widget,
+loader and sitekey removed; no captcha token is sent — if Qiwa
+demands the check, the server's one-line error at that moment
+points to "Send OTP via Qiwa" on the real site), "Remember me", or
+"Forgot password? · Don't have an account? Sign up". Kept: email,
+password with eye toggle, Sign in, Send OTP via Qiwa / I already
+have the code / Open Yopmail inbox, OTP step, error messages.
+Login logic unchanged.
+
+Reschedule re-verified end to end (mock): Cancel & rebook cancels
+the paid slip (verified), credit appears, the operator chooses
+city/date/language/centre/session, Reserve adopts the kept draft
+for exactly that chosen session — so the new booking lands at the
+chosen centre/date/time, not the old one — credit applies, paid
+only on live read, slip PDF is that reservation's ticket. Native
+reschedule POSTs the chosen session id. Caveat: if the draft is
+proven gone (or none was kept) Reserve falls back to a fresh
+load-balancer POST, which Qiwa assigns and can land at a different
+centre; the booking row always records Qiwa's actual centre, and
+the client now checks booked centre/date against the chosen ones
+(`reserveCentreCheck` in `client/src/bookingList.ts`) before any
+automatic step — on mismatch or unknown centre it stops with an
+honest warning, no credit applied and no payment page opened; the
+booking stays pending in My Bookings for manual cancel/pay/credit.
+
+Fixes from the re-check: native reschedule now moves the VEO row's
+date with the session (`newDate` from the operator's pick, else
+Qiwa's new start_at date — previously the old date stayed beside
+the new centre/time) and no longer wipes centre address/city/seats
+when Qiwa's detail omits them (revert likewise). My Bookings rows
+verified: occupation name, date, centre, city, time, language and
+status per reservation; draft/pending/paid/cancelled button
+mapping; "No Name Found" never surfaces (shared DB fallback, else
+"Centre name not provided by Qiwa").
+
+Mock `/tmp/veo-login-reschedule-verify-test.ts` 33/33; regression
+reschedule 17/17, organize 20/20, restructure 24/24. Typecheck/
+build clean, bundle `main-t8pmk0s4.js`. Changed:
+`client/src/App.tsx`, `client/src/bookingList.ts`,
+`client/src/globals.d.ts`, `server/src/actions.ts`, this doc. No
+migration, no new dependencies, blue-only. Not pushed.

@@ -70,6 +70,7 @@ import {
   centreDisplayName,
   draftAge,
   filterBookings,
+  reserveCentreCheck,
   searchBookings,
   sortBookings,
   type BookingFilter,
@@ -1481,9 +1482,11 @@ function TutorialsAdmin({ token }: { token: string }) {
 // ---------- qiwa login clone (inside Exam Booking) ----------
 //
 // Clone of the real Qiwa SVP labour login flow, verified live 2026-12-05:
-// Email + Password -> real Google reCAPTCHA solved manually on VEO
-// (Qiwa's sitekey, token sent as recaptcha_response) -> 6-digit email
-// OTP -> Account Dashboard. Sign in really triggers the OTP: it calls
+// Email + Password -> 6-digit email OTP -> Account Dashboard (no
+// reCAPTCHA box on VEO — Google only allows Qiwa's key on Qiwa's own
+// domain; if Qiwa demands the check, a one-line error at that moment
+// points to "Send OTP via Qiwa" on the real site). Sign in really
+// triggers the OTP: it calls
 // Qiwa's own API (POST /sessions/login) through the server, which sends
 // the code to the email and returns a pending token kept server-side.
 // The OTP step only appears when the API says a code was sent; a wrong
@@ -1495,131 +1498,6 @@ const QIWA_STEPS = [
   "Review and confirm your information",
   "Pay for the verification",
 ];
-
-// ---------- real Google reCAPTCHA (manual solve, on VEO) ----------
-//
-// Qiwa's own login shows a Google reCAPTCHA v2 "I'm not a robot"
-// checkbox that the operator solves manually, and sends the token as
-// `recaptcha_response` with POST /sessions/login. This widget is the
-// same thing, rendered here on VEO, so the operator can solve the
-// captcha here instead of on the real Qiwa site.
-//
-// QIWA_RECAPTCHA_SITEKEY is Qiwa's own sitekey, read 2026-12-05 from
-// the rendered reCAPTCHA widget on the real Qiwa login page
-// (svp-international.qiwa.sa/auth/login?role=labor). It is NOT in
-// Qiwa's public JS bundles — there it is a server env var
-// (RECAPTCHA_KEY) passed to the widget as `recaptchaSecret` at runtime.
-//
-// Honest limit: Google binds a reCAPTCHA token to the sitekey's
-// allowed domains, and this token is generated on VEO's domain rather
-// than Qiwa's. Qiwa may still reject it — if it does, the login shows
-// the honest error and the manual OTP fallback stays available.
-const QIWA_RECAPTCHA_SITEKEY = "6Ld_AwktAAAAAKAPK-1BGolix7oeSFA7ibXEhYQy";
-
-// Loads Google's reCAPTCHA script once (explicit render mode) and
-// resolves with window.grecaptcha, or null when it cannot be loaded.
-let recaptchaScriptPromise: Promise<Grecaptcha | null> | null = null;
-function loadRecaptchaScript(): Promise<Grecaptcha | null> {
-  if (typeof window === "undefined") return Promise.resolve(null);
-  if (window.grecaptcha) return Promise.resolve(window.grecaptcha);
-  if (recaptchaScriptPromise) return recaptchaScriptPromise;
-  recaptchaScriptPromise = new Promise((resolve) => {
-    let done = false;
-    const finish = (g: Grecaptcha | null) => {
-      if (done) return;
-      done = true;
-      resolve(g);
-    };
-    const s = document.createElement("script");
-    s.id = "veo-recaptcha-script";
-    s.src = "https://www.google.com/recaptcha/api.js?render=explicit";
-    s.async = true;
-    s.defer = true;
-    s.onload = () => finish(window.grecaptcha ?? null);
-    s.onerror = () => finish(null);
-    document.head.appendChild(s);
-    // Do not hang the login forever if Google is unreachable.
-    setTimeout(() => finish(window.grecaptcha ?? null), 8000);
-  });
-  return recaptchaScriptPromise;
-}
-
-// The reCAPTCHA box for a Qiwa login form. The operator solves the
-// Google check manually here; onSolved receives the token to send as
-// recaptcha_response, onCleared runs when the token expires or the
-// check is reset. Sign in is NEVER blocked on the captcha: Google only
-// allows Qiwa's sitekey on Qiwa's own domain, so the widget fails to
-// load on VEO and the login tries without a token instead. If the
-// widget cannot load, an honest note is shown and the operator can
-// still sign in, or get the code from the real Qiwa site with the
-// always-visible buttons below the form.
-function QiwaRecaptcha({
-  onSolved,
-  onCleared,
-}: {
-  onSolved: (token: string) => void;
-  onCleared: () => void;
-}) {
-  const boxRef = useRef<HTMLDivElement | null>(null);
-  const widgetIdRef = useRef<number | null>(null);
-  const [loadFailed, setLoadFailed] = useState(false);
-
-  useEffect(() => {
-    let cancelled = false;
-    void loadRecaptchaScript().then((g) => {
-      if (cancelled) return;
-      if (!g || !boxRef.current || widgetIdRef.current !== null) {
-        if (!g) setLoadFailed(true);
-        return;
-      }
-      try {
-        widgetIdRef.current = g.render(boxRef.current, {
-          sitekey: QIWA_RECAPTCHA_SITEKEY,
-          callback: (t: string) => onSolved(t),
-          "expired-callback": () => onCleared(),
-          "error-callback": () => {
-            setLoadFailed(true);
-            onCleared();
-          },
-        });
-      } catch {
-        setLoadFailed(true);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-    // Render the widget once per mount; onSolved/onCleared only call
-    // the panels' stable setState functions.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  if (loadFailed) {
-    return (
-      <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-soft)] p-3">
-        <p className="text-sm font-bold text-[var(--accent)]">
-          The reCAPTCHA box could not load here — Google only allows
-          Qiwa&apos;s key on Qiwa&apos;s own site, so the check cannot run
-          on VEO.
-        </p>
-        <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
-          Sign in still works: it tries without the check, and if Qiwa
-          asks for it, use &ldquo;Send OTP via Qiwa&rdquo; below to solve
-          it on the real Qiwa site and get the code there.
-        </p>
-      </div>
-    );
-  }
-  return (
-    <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-soft)] p-3">
-      <div ref={boxRef} />
-      <p className="mt-2 text-sm font-semibold text-[var(--dim)]">
-        Solve the check above if it loads — the token goes with the login.
-        If it does not load, Sign in still works without it.
-      </p>
-    </div>
-  );
-}
 
 // Booking flow opened by the signed-in dashboard's Start Booking button.
 // It walks the same 4 steps as the real Qiwa site, using the signed-in
@@ -1781,12 +1659,6 @@ function QiwaLoginPanel({
   const [passportNo, setPassportNo] = useState("");
   const [bookingOpen, setBookingOpen] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
-  const [rememberMe, setRememberMe] = useState(false);
-  // Token from the real reCAPTCHA widget solved manually on VEO; sent
-  // as recaptcha_response to Qiwa's own API. Null until solved — or
-  // when the widget could not load (Google only allows Qiwa's key on
-  // Qiwa's own domain), in which case sign-in tries without a token.
-  const [captchaToken, setCaptchaToken] = useState<string | null>(null);
   const [otp, setOtp] = useState("");
   const [secondsLeft, setSecondsLeft] = useState(120);
   const [resendCooldown, setResendCooldown] = useState(0);
@@ -1838,7 +1710,6 @@ function QiwaLoginPanel({
     setEmail(prefillEmail);
     setStep("login");
     setPassword("");
-    setCaptchaToken(null);
     setError(null);
   }, [prefillEmail, prefillKey]);
 
@@ -1860,8 +1731,7 @@ function QiwaLoginPanel({
         }
         setEmail(r.email);
         setPassword("");
-        setCaptchaToken(null);
-        setPaccoLogin(true);
+            setPaccoLogin(true);
         setRealLogin(false);
         setManualOtp(false);
         setApiRejected(false);
@@ -1919,9 +1789,8 @@ function QiwaLoginPanel({
   // Real SVPI login FIRST, exactly like the main SVPI site: the same
   // id/pass the candidate signed up with on the real site
   // (qiwaRealLogin, POST /sessions/login, fe_app: "legislator") is the
-  // step that sends the OTP. The operator's reCAPTCHA token (solved
-  // manually on VEO) goes with it as recaptcha_response, exactly like
-  // Qiwa's own login page. The OTP step only appears when a code was
+  // step that sends the OTP. No captcha token is sent (the check
+  // cannot run on VEO). The OTP step only appears when a code was
   // sent. A 401 here does NOT stop the chain — a real SVPI labor account
   // is tried next through the Pacco login, then the SVP panel API. Only
   // when every path has failed is the "wrong email or password" error
@@ -1934,7 +1803,6 @@ function QiwaLoginPanel({
         token,
         email: email.trim(),
         password,
-        recaptchaToken: captchaToken ?? undefined,
       });
       if (real.otpSent) {
         setRealLogin(true);
@@ -2045,9 +1913,9 @@ function QiwaLoginPanel({
       setError("Enter the candidate's Qiwa password.");
       return;
     }
-    // Sign in is never blocked on the captcha: the widget cannot load
-    // on VEO (Google only allows Qiwa's key on Qiwa's own domain), so
-    // the login tries without a token and Qiwa answers if it wants one.
+    // Sign in tries without a captcha token (the check cannot run on
+    // VEO); if Qiwa demands it, the server's one-line error says so
+    // and "Send OTP via Qiwa" below gets the code from the real site.
     setBusy(true);
     try {
       const sent = await requestOtp();
@@ -2249,16 +2117,13 @@ function QiwaLoginPanel({
       return;
     }
     // Real Qiwa login in progress: ask Qiwa for a new code directly.
-    // The reCAPTCHA token is sent again if the operator solved the
-    // check here (it is short-lived, so it may already be spent).
     if (realLogin) {
       setBusy(true);
       try {
         const r = await api.qiwaRealResend({
           token,
           email: email.trim(),
-          recaptchaToken: captchaToken ?? undefined,
-        });
+          });
         if (!r.otpSent) {
           setError(r.message);
           return;
@@ -2296,7 +2161,6 @@ function QiwaLoginPanel({
     setPassportNo("");
     setBookingOpen(false);
     setOtp("");
-    setCaptchaToken(null);
     setError(null);
     setManualOtp(false);
     setManualUnsaved(false);
@@ -2356,39 +2220,10 @@ function QiwaLoginPanel({
               </div>
             </Field>
           </div>
-          <Field label="Passport No. (optional — shown on the dashboard)">
-            <input
-              className={inputCls}
-              value={passportNo}
-              onChange={(e) => setPassportNo(e.target.value)}
-              placeholder="e.g. A01234567"
-              autoComplete="off"
-            />
-          </Field>
-          <QiwaRecaptcha
-            onSolved={(t) => {
-              setCaptchaToken(t);
-            }}
-            onCleared={() => {
-              setCaptchaToken(null);
-            }}
-          />
-          <label className="flex cursor-pointer items-center gap-2 text-sm font-bold text-[var(--dim)]">
-            <input
-              type="checkbox"
-              checked={rememberMe}
-              onChange={(e) => setRememberMe(e.target.checked)}
-              className="h-4 w-4 accent-[#0b2a5b]"
-            />
-            Remember me
-          </label>
           <div className="flex flex-wrap items-center gap-3">
             <PrimaryButton disabled={busy}>
               {busy ? "Sending code…" : "Sign in"}
             </PrimaryButton>
-            <span className="text-sm font-bold text-[var(--dim)]">
-              Forgot password? · Don&apos;t have an account? Sign up
-            </span>
           </div>
           {/* Always visible: the operator is never stuck on this form.
               "Send OTP via Qiwa" opens the real Qiwa login for a code
@@ -8851,8 +8686,17 @@ function ExamBookingView({ token }: { token: string }) {
   });
 
   const reserve = useMutation({
-    mutationFn: async () =>
-      await api.paccoBookingReserve({
+    mutationFn: async () => {
+      // Capture the chosen centre/date at click time so onSuccess
+      // can verify Qiwa actually booked that centre before any
+      // automatic credit/payment step (a fresh load-balancer POST
+      // can be assigned a different centre by Qiwa).
+      const chosen = {
+        centreName:
+          displaySession?.testCenterName ?? testCenter?.name ?? null,
+        date,
+      };
+      const r = await api.paccoBookingReserve({
         token,
         credentialId: credentialId as number,
         occupationId: occupation?.id as string,
@@ -8879,8 +8723,10 @@ function ExamBookingView({ token }: { token: string }) {
           displaySession?.testCenterCity ?? testCenter?.city ?? null,
         availableSeats: displaySession?.availableSeats ?? null,
         loadBalancer,
-      }),
-    onSuccess: (r) => {
+      });
+      return { r, chosen };
+    },
+    onSuccess: ({ r, chosen }) => {
       setOk(
         r.alreadyBooked
           ? `This session was already booked (Qiwa reservation ${r.booking.bookingId ?? "—"}).`
@@ -8896,6 +8742,25 @@ function ExamBookingView({ token }: { token: string }) {
       setResolveRetry(0);
       resolveKeyRef.current = "";
       refreshBookings();
+      // Chosen-centre verification: draft adoption lands exactly on
+      // the chosen session/centre, but a fresh load-balancer POST
+      // can be assigned elsewhere by Qiwa. If the booked centre or
+      // date is not the chosen one (or Qiwa gave no centre name),
+      // stop here — never auto-apply the reschedule credit or open
+      // the payment page for a centre the operator did not pick.
+      // The booking stays pending in My Bookings with Qiwa's actual
+      // centre; the operator can cancel it or pay/apply credit
+      // manually after checking.
+      const centreCheck = reserveCentreCheck(chosen, r.booking);
+      if (r.booking.paymentStatus === "pending" && centreCheck !== "match") {
+        setOk(null);
+        setError(
+          centreCheck === "mismatch"
+            ? `Booked on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa assigned ${centreDisplayName(r.booking.testCenterName)} on ${r.booking.availableDate ?? "—"} — not the chosen ${chosen.centreName ?? "centre"} on ${chosen.date}. Nothing was paid and no credit was used. Check My Bookings below: cancel this booking and search again for the chosen centre, or pay/apply credit manually if this centre is acceptable.`
+            : `Booked on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa did not name the centre, so VEO cannot confirm it is the chosen ${chosen.centreName ?? "centre"}. Nothing was paid and no credit was used. Check My Bookings below before paying or applying credit.`,
+        );
+        return;
+      }
       // Reserve -> payment page: prepare/reuse the HyperPay
       // checkout and show the widget. The operator pays there;
       // slip download unlocks after the live status read says paid.
@@ -8995,6 +8860,7 @@ function ExamBookingView({ token }: { token: string }) {
         token,
         bookingId: v.id,
         newSessionId: v.sessionId,
+        newDate: newDate || undefined,
       }),
     onSuccess: () => {
       setOk(
