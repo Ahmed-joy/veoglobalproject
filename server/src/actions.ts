@@ -17,7 +17,6 @@ import { and, desc, eq, isNull, or, sql } from "drizzle-orm";
 import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import * as schema from "./schema";
 import { runOcrImage } from "./passport-ocr";
-import { tryCollectDb, COLLECT_DB_FILE } from "./collect-db";
 import {
   learnVerifiedSessions,
   parseVerifiedCentersImport,
@@ -70,19 +69,8 @@ import {
   splitVerifiedByDate,
   toSessionCards,
   verifiedRowMatchesSearch,
-  buildCollectQueue,
-  collectDatesAhead,
-  collectFreshness,
-  groupFixSearchCentres,
-  collectRunOutcome,
-  collectAvailableDateDecision,
-  collectReasonCounts,
-  sortCollectCombos,
-  isCollectDateSkippable,
-  collectLoopDelayMs,
-  collectProgress,
-  type CollectLoopOutcomeKind,
-  BANGLADESH_CITIES,
+  parseAvailableDatesItems,
+  type AvailableDatesDiag,
 } from "./centre-search";
 import {
   SVP_DEFAULT_EDUCATION,
@@ -4449,30 +4437,6 @@ async function paccoLearnCentreSession(
   } else {
     await db.insert(schema.examSessions).values(values);
   }
-  // Separate collect database (centre-collect.db next to main DB):
-  // every live-learned centre row — auto collect included — is also
-  // written there, so collected data survives a main-DB wipe when
-  // the Railway Volume (/data) is attached. Never blocks learning.
-  if (values.testCenterName) {
-    tryCollectDb((cdb) =>
-      cdb.upsertSessions([{
-        sessionId: values.session,
-        token: values.token,
-        centreName: values.testCenterName!,
-        centreAddress: args.centre?.address ?? null,
-        centreCity: values.city,
-        occupationId: values.occupationId,
-        categoryId: values.categoryId,
-        city: values.city,
-        date: values.date,
-        time: values.time,
-        language: values.language,
-        availableSeats: values.availableSeats,
-        source: values.source,
-        updatedAt: Date.now(),
-      }]),
-    );
-  }
 }
 
 // SessionScannerController::scanByCity, bounded exactly as Pacco:
@@ -4793,11 +4757,17 @@ async function paccoSingleCenterCity(
 // accounts without credit, or Import.
 const VERIFIED_SCAN_MAX_DATES = 12;
 
-async function paccoVerifiedAvailableDates(
+async function paccoVerifiedAvailableDatesDiag(
   token: string,
   args: { categoryId: number; city: string; countryId?: number | null },
-): Promise<string[]> {
+): Promise<{ dates: string[]; proven: boolean; source: string; diag: AvailableDatesDiag }> {
   const today = paccoDhakaToday();
+  // Live-site params (fetchAvailableDatesForCity): category_id,
+  // country_id, start_at_date_from, available_seats
+  // greater_than::0, status scheduled (+ per_page/page/locale=en
+  // in paccoFetchAvailableDates). No city param exists — items
+  // are filtered by test_center.city, parsed robustly (string or
+  // nested/localized object) in parseAvailableDatesItems.
   const params: Record<string, string | number> = {
     category_id: args.categoryId,
     start_at_date_from: today,
@@ -4807,39 +4777,43 @@ async function paccoVerifiedAvailableDates(
   if (args.countryId !== null && args.countryId !== undefined) {
     params.country_id = args.countryId;
   }
-  const dates = new Set<string>();
+  let diag: AvailableDatesDiag = {
+    itemsSeen: 0, cityMatched: 0, cityOther: 0, cityMissing: 0,
+    dateParsed: 0, dateUnparsed: 0, dates: [], sampleDates: [], proven: false,
+  };
   try {
     const items = await paccoFetchAvailableDates(token, params);
-    for (const item of items) {
-      const tc = paccoTestCenterOf(item);
-      const itemCity = tc
-        ? (paccStr(tc.city) ?? paccStr(tc.test_center_city))
-        : null;
-      if (
-        itemCity !== null &&
-        itemCity.trim().toLowerCase() !== args.city.trim().toLowerCase()
-      )
-        continue;
-      const d =
-        paccStr(item.start_date_in_tc_time_zone) ??
-        paccStr(item.start_at_in_tc_time_zone) ??
-        paccoSessionDate(item);
-      if (d) dates.add(d.slice(0, 10));
-    }
+    diag = parseAvailableDatesItems(items, { city: args.city, today });
+    if (diag.dates.length > 0)
+      return { dates: diag.dates, proven: diag.proven, source: "available_dates", diag };
   } catch {
-    // Fall through to the sessions-derived list below.
+    // Uncertain — fall through to the sessions-derived list,
+    // which is never treated as proven for skipping.
   }
-  if (dates.size === 0) {
+  const dates = new Set<string>(diag.dates);
+  try {
     const sessions = await paccoFetchSessions(token, {
       category_id: args.categoryId,
       city: args.city,
     });
-    for (const s of sessions) {
-      const d = paccoSessionDate(s);
-      if (d) dates.add(d);
+    for (const sess of sessions) {
+      const d = paccoSessionDate(sess);
+      if (d && d >= today) dates.add(d.slice(0, 10));
     }
-  }
-  return [...dates].filter((d) => d >= today).sort();
+  } catch { /* uncertain stays uncertain */ }
+  const sorted = [...dates].filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort();
+  return {
+    dates: sorted, proven: false,
+    source: diag.itemsSeen > 0 ? "available_dates_uncertain+sessions" : "sessions_fallback",
+    diag: { ...diag, dates: sorted, sampleDates: sorted.slice(0, 6) },
+  };
+}
+
+async function paccoVerifiedAvailableDates(
+  token: string,
+  args: { categoryId: number; city: string; countryId?: number | null },
+): Promise<string[]> {
+  return (await paccoVerifiedAvailableDatesDiag(token, args)).dates;
 }
 
 async function paccoRevealCandidateId(db: Db, userId: number): Promise<number | null> {
@@ -6943,7 +6917,7 @@ async function centerFinderRunFixSearchOnce(
       stale: false,
       fixSearchRan: false,
       fixSearchSkipped: true,
-      note: "Fix Search is already running — showing the cached result.",
+      note: "Live Search is already running — showing the cached result.",
     });
   }
   centerFinderRunning.add(key);
@@ -7364,7 +7338,7 @@ async function centerFinderRunFixSearchOnce(
           }
           if (state.postStatus === 401 || state.postStatus === 403) {
             probeAuthOrLimitStop = true;
-            stopNote = `Qiwa answered HTTP ${state.postStatus}: ${msg} Reboot this Qiwa credential for a fresh code, then run Fix Search again.`;
+            stopNote = `Qiwa answered HTTP ${state.postStatus}: ${msg} Reboot this Qiwa credential for a fresh code, then run Live Search again.`;
             break;
           }
           if (paccExamEngineCodeNotFound(state.postStatus, msg)) {
@@ -7380,7 +7354,7 @@ async function centerFinderRunFixSearchOnce(
           }
           if (paccProbeLimitReached(state.postStatus, msg)) {
             probeAuthOrLimitStop = true;
-            stopNote = `Qiwa answered HTTP ${state.postStatus}: ${msg} Fix Search stopped; sessions already resolved are kept.`;
+            stopNote = `Qiwa answered HTTP ${state.postStatus}: ${msg} Live Search stopped; sessions already resolved are kept.`;
             break;
           }
           if (
@@ -7526,7 +7500,7 @@ async function centerFinderRunFixSearchOnce(
           !notes.some((n) => n.includes("probe limit"))
         ) {
           notes.push(
-            `Fix Search used its ${probeCap}-probe limit for this run — remaining sessions stay Not resolved and may resolve on a later run. Diagnostics: ${scannerDiagnostic}; ${safetyListDiagnostic}.`,
+            `Live Search used its ${probeCap}-probe limit for this run — remaining sessions stay Not resolved and may resolve on a later run. Diagnostics: ${scannerDiagnostic}; ${safetyListDiagnostic}.`,
           );
         }
       }
@@ -7838,141 +7812,6 @@ async function centerFinderRunFixSearch(
   return retry;
 }
 
-
-// ---------- auto collect loop (2026-12-14) ----------
-// Server background loop: Start chalale queue sequentially process
-// hobe (popular occupation/Dhaka/future date priority), candidate
-// rotation (last used candidate exclude, fallback same candidate),
-// lock hole wait+next combo, today/past skip, no-session fast.
-// In-memory per user — redeploy hole loop bondho, abar Start dite
-// hobe (queue DB te thake). No booking/payment/credit.
-type CollectLoopState = {
-  running: boolean; stopRequested: boolean; startedAt: number | null;
-  processed: number; currentCombo: string | null; lastNote: string | null;
-  lastCredentialId: number | null;
-};
-const collectLoops = new Map<number, CollectLoopState>();
-function collectLoopState(userId: number): CollectLoopState {
-  let st = collectLoops.get(userId);
-  if (!st) { st = { running: false, stopRequested: false, startedAt: null, processed: 0, currentCombo: null, lastNote: null, lastCredentialId: null }; collectLoops.set(userId, st); }
-  return st;
-}
-const collectAvailableDatesCache = new Map<string, { dates: string[]; at: number }>();
-async function collectAvailableDates(cred: QiwaCredentialRow, job: { categoryId: number; city: string }): Promise<string[]> {
-  const key = `${cred.id}|${job.categoryId}|${job.city.toLowerCase()}`;
-  const hit = collectAvailableDatesCache.get(key);
-  if (hit && Date.now() - hit.at < 30 * 60000) return hit.dates;
-  try {
-    const dates = await paccoVerifiedAvailableDates(cred.token as string, { categoryId: job.categoryId, city: job.city, countryId: 78 });
-    collectAvailableDatesCache.set(key, { dates, at: Date.now() });
-    return dates;
-  } catch { return []; } // empty = unknown, resolver still runs
-}
-async function runOneCollectComboInner(db: Db, userId: number, rotateAfterCredentialId: number | null): Promise<{ ran: boolean; combo: string | null; collectedCount: number; note: string; kind: CollectLoopOutcomeKind; credentialId: number | null }> {
-  const now = Date.now(); const today = paccoDhakaToday();
-  const all = await db.select().from(schema.centreCollectQueue).where(eq(schema.centreCollectQueue.veoUserId, userId));
-  // Today/past combos skip fast (bulk).
-  for (const r of all) {
-    if ((r.status === "pending" || r.status === "failed") && isCollectDateSkippable(r.examDate, today)) {
-      await db.update(schema.centreCollectQueue).set({ status: "skipped", lastError: "today/past date skipped", updatedAt: new Date() }).where(eq(schema.centreCollectQueue.id, r.id));
-      r.status = "skipped";
-    }
-  }
-  const q = sortCollectCombos(
-    all.filter(r => (r.status === "pending" || r.status === "failed") && (!r.nextRunAt || r.nextRunAt <= now))
-      .map(r => ({ ...r, date: r.examDate })),
-    today,
-  );
-  const job = q[0];
-  if (!job) return { ran: false, combo: null, collectedCount: 0, kind: "empty", credentialId: null, note: "Collect queue khali / retry time hoi nai. Age Collect All queue banao." };
-  const combo = `${job.occupationName} · ${job.city} · ${job.examDate}`;
-  await db.update(schema.centreCollectQueue).set({ status: "running", attempts: job.attempts + 1, updatedAt: new Date() }).where(eq(schema.centreCollectQueue.id, job.id));
-  try {
-    let picked = await paccoAutoPickRevealCandidate(db, userId, { occupationId: job.occupationId, excludeCredentialId: rotateAfterCredentialId, categoryId: job.categoryId });
-    if ((picked.pick.kind !== "picked" || !picked.cred) && rotateAfterCredentialId !== null) {
-      picked = await paccoAutoPickRevealCandidate(db, userId, { occupationId: job.occupationId, excludeCredentialId: null, categoryId: job.categoryId });
-    }
-    const { pick, cred } = picked;
-    if (pick.kind !== "picked" || !cred) {
-      const locked = pick.kind === "all_locked";
-      await db.update(schema.centreCollectQueue).set({ status: "failed", lastError: locked ? "lock: candidate lock" : "no_candidate: no zero-credit candidate", nextRunAt: now + (locked ? 10 : 15) * 60000, updatedAt: new Date() }).where(eq(schema.centreCollectQueue.id, job.id));
-      if (locked) for (const r of all) if (r.id !== job.id && r.categoryId === job.categoryId && (r.status === "pending" || r.status === "failed") && (!r.nextRunAt || r.nextRunAt <= now)) await db.update(schema.centreCollectQueue).set({ nextRunAt: now + 10 * 60000, updatedAt: new Date() }).where(eq(schema.centreCollectQueue.id, r.id));
-      return { ran: true, combo, collectedCount: 0, kind: locked ? "lock" : "no_candidate", credentialId: null, note: locked ? `Collect wait: ${combo} — candidate lock, onno combo try hobe.` : "Collect hoi nai: credit chara saved candidate nai. Exam Booking e candidate Active login koro." };
-    }
-    // Available dates FIRST (read-only, cached 30m per category+city):
-    // blind near-date combos had no session and burned the queue.
-    const avail = await collectAvailableDates(cred, job);
-    const decision = collectAvailableDateDecision(job.examDate, avail);
-    if (!decision.run) {
-      const have = new Set(all.map(r => `${r.occupationId}|${r.city.toLowerCase()}|${r.examDate}`));
-      let added = 0; const ts = new Date();
-      for (const d of decision.insertDates) {
-        if (have.has(`${job.occupationId}|${job.city.toLowerCase()}|${d}`)) continue;
-        await db.insert(schema.centreCollectQueue).values({ veoUserId: userId, occupationId: job.occupationId, occupationName: job.occupationName, categoryId: job.categoryId, city: job.city, examDate: d, status: "pending", createdAt: ts, updatedAt: ts }); added++;
-      }
-      await db.update(schema.centreCollectQueue).set({ status: "skipped", collectedCount: 0, lastError: `no_available_date: available ${decision.insertDates.join(",")}`, lastCollectedAt: Date.now(), nextRunAt: null, updatedAt: new Date() }).where(eq(schema.centreCollectQueue.id, job.id));
-      return { ran: true, combo, collectedCount: 0, kind: "no_session" as CollectLoopOutcomeKind, credentialId: cred.id, note: `Collect skip: ${combo} — ei date available na, available date ${decision.insertDates.join(", ")} queue te add hoiche (${added} notun).` };
-    }
-    const res = await centerFinderRunFixSearch(db, userId, cred, { credentialId: cred.id, categoryId: job.categoryId, occupationId: job.occupationId, city: job.city, date: job.examDate, countryId: 78 });
-    const outcome = collectRunOutcome({ resolvedCount: res.resolvedCount, sessionCount: res.sessions.length, note: res.note });
-    // Record checkout lock so rotation skips this candidate+category
-    // (collect path never set it — same candidate re-probed into lock).
-    if (outcome.reason === "lock" || outcome.reason === "rate_limit" || (outcome.reason === "collected" && /checkout|locks this category/i.test(res.note ?? "")))
-      revealCheckoutLockUntil.set(revealLockKey(userId, cred.id, job.categoryId), Date.now() + 10 * 60000);
-    await db.update(schema.centreCollectQueue).set({ status: outcome.status, collectedCount: res.resolvedCount, lastError: outcome.status === "done" && res.resolvedCount > 0 ? null : `${outcome.reason}: ${(res.note ?? "centre/session nai").slice(0, 280)}`, lastCollectedAt: Date.now(), nextRunAt: outcome.retryAfterMinutes ? Date.now() + outcome.retryAfterMinutes * 60000 : null, updatedAt: new Date() }).where(eq(schema.centreCollectQueue.id, job.id));
-    const kind: CollectLoopOutcomeKind = outcome.status === "failed" ? "lock" : res.resolvedCount > 0 ? "collected" : "no_session";
-    return { ran: true, combo, collectedCount: res.resolvedCount, kind, credentialId: cred.id, note: res.resolvedCount > 0 ? `Collect done: ${combo} — ${res.resolvedCount} centre session save hoiche.` : outcome.status === "failed" ? `Collect wait: ${combo} — ${outcome.reason}, ${outcome.retryAfterMinutes} minute por retry, onno combo cholbe.` : `Collect skip: ${combo} — ${outcome.reason}, next combo.` };
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : "collect failed";
-    await db.update(schema.centreCollectQueue).set({ status: "failed", lastError: msg.slice(0, 300), nextRunAt: Date.now() + 15 * 60000, updatedAt: new Date() }).where(eq(schema.centreCollectQueue.id, job.id));
-    return { ran: true, combo, collectedCount: 0, kind: "error", credentialId: null, note: `Collect failed: ${combo} — ${msg}` };
-  }
-}
-// Mirror the collect queue into the separate centre-collect.db so
-// progress survives a main-DB wipe (Volume /data). Best-effort.
-async function mirrorCollectQueue(db: Db, userId: number): Promise<void> {
-  try {
-    const q = await db.select().from(schema.centreCollectQueue).where(eq(schema.centreCollectQueue.veoUserId, userId));
-    tryCollectDb((cdb) => cdb.mirrorQueue(q.map(r => ({
-      veoUserId: r.veoUserId, occupationId: r.occupationId, occupationName: r.occupationName,
-      categoryId: r.categoryId, city: r.city, examDate: r.examDate, status: r.status,
-      attempts: r.attempts, collectedCount: r.collectedCount, lastError: r.lastError,
-      lastCollectedAt: r.lastCollectedAt, nextRunAt: r.nextRunAt,
-      updatedAt: r.updatedAt ? r.updatedAt.getTime() : null,
-    }))));
-  } catch { /* mirror never blocks collect */ }
-}
-async function runOneCollectCombo(db: Db, userId: number, rotateAfterCredentialId: number | null) {
-  try {
-    return await runOneCollectComboInner(db, userId, rotateAfterCredentialId);
-  } finally {
-    await mirrorCollectQueue(db, userId);
-  }
-}
-function startCollectLoop(db: Db, userId: number): CollectLoopState {
-  const st = collectLoopState(userId);
-  if (st.running) return st;
-  st.running = true; st.stopRequested = false; st.startedAt = Date.now();
-  void (async () => {
-    while (!st.stopRequested) {
-      try {
-        const r = await runOneCollectCombo(db, userId, st.lastCredentialId);
-        st.currentCombo = r.combo; st.lastNote = r.note;
-        if (r.ran) st.processed++;
-        if (r.credentialId) st.lastCredentialId = r.credentialId;
-        const delay = collectLoopDelayMs(r.kind);
-        // Interruptible wait so Pause responds quickly.
-        const until = Date.now() + delay;
-        while (!st.stopRequested && Date.now() < until) await new Promise(res => setTimeout(res, Math.min(1000, until - Date.now())));
-      } catch (e) {
-        st.lastNote = e instanceof Error ? e.message : "collect loop error";
-        await new Promise(res => setTimeout(res, 30000));
-      }
-    }
-    st.running = false; st.currentCombo = null;
-  })();
-  return st;
-}
 
 export const Actions = {
   register: defineAction({
@@ -12858,7 +12697,7 @@ export const Actions = {
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
       const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
-      const today = new Date().toISOString().slice(0, 10);
+      const today = paccoDhakaToday();
       const params: Record<string, string | number> = {
         category_id: args.categoryId,
         start_at_date_from: today,
@@ -12874,31 +12713,21 @@ export const Actions = {
           cred.token as string,
           params,
         );
-        for (const item of items) {
-          const tc = paccoTestCenterOf(item);
-          const itemCity = tc
-            ? (paccStr(tc.city) ?? paccStr(tc.test_center_city))
-            : null;
-          if (itemCity !== null && itemCity !== args.city) continue;
-          if (args.testCenterName) {
+        if (args.testCenterName) {
+          for (const item of items) {
+            const tc = paccoTestCenterOf(item);
             const itemTcName = tc
               ? (paccStr(tc.name) ?? paccStr(tc.test_center_name))
               : paccStr(item.test_center_name);
-            if (
-              itemTcName &&
-              itemTcName.toLowerCase() !== args.testCenterName.toLowerCase()
-            ) {
-              continue;
-            }
+            if (itemTcName && itemTcName.toLowerCase() !== args.testCenterName.toLowerCase()) continue;
+            const one = parseAvailableDatesItems([item], { city: args.city, today });
+            for (const d of one.dates) dates.add(d);
           }
-          // The live site reads start_date_in_tc_time_zone (or
-          // start_at_in_tc_time_zone with a load balancer) off the
-          // available_dates item.
-          const d =
-            paccStr(item.start_date_in_tc_time_zone) ??
-            paccStr(item.start_at_in_tc_time_zone) ??
-            paccoSessionDate(item);
-          if (d) dates.add(d.slice(0, 10));
+        } else {
+          // Robust city/date parsing: city may
+          // be nested/localized, date ISO/datetime/DD-MM-YYYY.
+          for (const d of parseAvailableDatesItems(items, { city: args.city, today }).dates)
+            dates.add(d);
         }
       } catch {
         dates = new Set<string>();
@@ -13201,7 +13030,7 @@ export const Actions = {
 
   centerFinderFixSearch: defineAction({
     description:
-      "Fix Search for Find Exam Center, using the rebuilt Pacco centre/session core: dated exam_sessions (category/city/date/country/methodology, max 200), undated fallback, verified DB fallback, shared exam_sessions/test_centers enrichment, scanner backfill (max 10 pages), then batch probes in Pacco revealDateCenters phases (reserve all first with zero POST /payments, parallel payment-detail reveals, learn shared DB, confirmed cancel release). POST /payments creates a payment/checkout object only to read centre detail; no card is entered and nothing is charged. The checkout stays pending ~8-10 minutes and locks the category (no payment-cancel endpoint in the zip); resolved sessions are learned so repeat searches need no probe. Unresolved rows stay Not resolved with sanitized diagnostics. At most one run per combo per 5 minutes.",
+      "Live Search for Find Exam Center, using the rebuilt Pacco centre/session core: dated exam_sessions (category/city/date/country/methodology, max 200), undated fallback, verified DB fallback, shared exam_sessions/test_centers enrichment, scanner backfill (max 10 pages), then batch probes in Pacco revealDateCenters phases (reserve all first with zero POST /payments, parallel payment-detail reveals, learn shared DB, confirmed cancel release). POST /payments creates a payment/checkout object only to read centre detail; no card is entered and nothing is charged. The checkout stays pending ~8-10 minutes and locks the category (no payment-cancel endpoint in the zip); resolved sessions are learned so repeat searches need no probe. Unresolved rows stay Not resolved with sanitized diagnostics. At most one run per combo per 5 minutes.",
     request: z.object({ ...centerFinderRequestShape }),
     response: centerFinderResultShape,
     async handler(ctx, args) {
@@ -13216,7 +13045,7 @@ export const Actions = {
           stale: false,
           fixSearchRan: false,
           fixSearchSkipped: true,
-          note: "Fix Search ran less than 5 minutes ago — showing the cached result.",
+          note: "Live Search ran less than 5 minutes ago — showing the cached result.",
         });
         // Verified-DB recheck: a centre learned since the cached
         // run must not stay hidden behind an unknown row.
@@ -13443,152 +13272,9 @@ export const Actions = {
   }),
 
 
-  // t2hub-like Fix Search: instant, DB-only. Reads collected
-  // exam_sessions (live-learned centre/time/seats + updated
-  // time); NO Qiwa call, no probe, no credit. Empty = not
-  // collected yet — honest note, collect queue fills it.
-  centreFixSearch: defineAction({
-    description: "Fix Search instant from collected centre database (t2hub style): occupation+city+date -> centre/time/seats with collect freshness. DB only, no Qiwa call/probe/credit.",
-    request: z.object({ token: z.string().min(1), occupationId: z.string().trim().min(1).max(50), categoryId: z.number().int(), city: z.string().trim().min(1).max(100), date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/) }),
-    response: z.object({
-      centres: z.array(z.object({ centreName: z.string(), centreAddress: z.string().nullable(), centreCity: z.string().nullable(), updatedAt: z.number().nullable(), freshness: z.string(), stale: z.boolean(), sessions: z.array(z.object({ sessionId: z.string(), time: z.string(), availableSeats: z.number().nullable(), language: z.string().nullable() })) })),
-      collectedCount: z.number(), note: z.string(),
-    }),
-    async handler(ctx, args) {
-      await requireUser(ctx, args.token);
-      const db = ctx.db<typeof schema>();
-      // Separate collect database first (centre-collect.db): collected
-      // data shows even after a main-DB wipe. Main exam_sessions is
-      // fallback + backfill into the separate DB.
-      const separate = tryCollectDb((cdb) => cdb.readFixSearch({ categoryId: args.categoryId, occupationId: args.occupationId, city: args.city, date: args.date, today: paccoDhakaToday() })) ?? [];
-      let rows: Awaited<ReturnType<typeof paccoVerifiedCentreRows>>;
-      let upd: Map<string, number | null>;
-      let fromSeparate = separate.length > 0;
-      if (fromSeparate) {
-        rows = separate.map(r => ({ sessionId: r.sessionId, centerName: r.centreName, centerAddress: r.centreAddress, centerCity: r.centreCity ?? r.city, date: r.date!, time: r.time ?? "—", availableSeats: r.availableSeats && r.availableSeats > 0 ? r.availableSeats : null, language: r.language, source: r.source }));
-        upd = new Map(separate.map(r => [r.sessionId, r.updatedAt]));
-      } else {
-        rows = await paccoVerifiedCentreRows(db, { categoryId: args.categoryId, occupationId: args.occupationId, city: args.city, date: args.date });
-        const all = await db.select().from(schema.examSessions);
-        upd = new Map(all.map(r => [r.session, r.updatedAt ? r.updatedAt.getTime() : null]));
-        if (rows.length) tryCollectDb((cdb) => cdb.upsertSessions(rows.map(r => ({ sessionId: r.sessionId, token: null, centreName: r.centerName, centreAddress: r.centerAddress, centreCity: r.centerCity, occupationId: args.occupationId, categoryId: args.categoryId, city: r.centerCity ?? args.city, date: r.date, time: r.time === "—" ? null : r.time, language: r.language, availableSeats: r.availableSeats, source: r.source, updatedAt: upd.get(r.sessionId) ?? Date.now() }))));
-      }
-      const grouped = groupFixSearchCentres(rows.map(r => ({ sessionId: r.sessionId, centreName: r.centerName, centreAddress: r.centerAddress, centreCity: r.centerCity, date: r.date, time: r.time, availableSeats: r.availableSeats, language: r.language, updatedAt: upd.get(r.sessionId) ?? null })));
-      const now = Date.now();
-      return {
-        centres: grouped.map(g => { const f = collectFreshness(g.updatedAt, now); return { centreName: g.centreName, centreAddress: g.centreAddress, centreCity: g.centreCity, updatedAt: g.updatedAt, freshness: f.label, stale: f.stale, sessions: g.sessions.map(x => ({ sessionId: x.sessionId, time: x.time, availableSeats: x.availableSeats, language: x.language })) }; }),
-        collectedCount: rows.length,
-        note: rows.length ? `Fix Search: alada collect database (${COLLECT_DB_FILE}) theke ${rows.length} session instant asche, Qiwa call hoi nai. Booking er somoy live verify hobe.` : "Fix Search e ei occupation/city/date er centre collect kora nai ekhono. Collect queue chalao ba live Search Exam Centers dao.",
-      };
-    },
-  }),
-
-  centreCollectEnqueue: defineAction({
-    description: "Enqueue centre collect combos: all occupations x cities x next N dates (deduped, capped). Scanner queue only; no Qiwa call here.",
-    request: z.object({ token: z.string().min(1), days: z.number().int().min(1).max(60).optional(), cities: z.array(z.string().trim().min(1).max(100)).max(20).optional(), occupationId: z.string().trim().max(50).optional() }),
-    response: z.object({ queued: z.number(), total: z.number(), note: z.string() }),
-    async handler(ctx, args) {
-      const user = await requireUser(ctx, args.token);
-      const db = ctx.db<typeof schema>();
-      const cached = await db.select().from(schema.occupations);
-      const learned = await db.select().from(schema.examSessions);
-      let occupations = mergeOccupationOptions(cached.filter(r => r.paccId && r.name).map(r => ({ id: r.paccId as string, name: r.name, categoryId: r.categoryId })), learned.map(r => ({ occupationId: r.occupationId, categoryId: r.categoryId })));
-      if (args.occupationId) occupations = occupations.filter(o => o.id === args.occupationId);
-      const combos = buildCollectQueue({ occupations, cities: args.cities?.length ? args.cities : BANGLADESH_CITIES, dates: collectDatesAhead(paccoDhakaToday(), (args.days ?? 21) + 1).slice(1) });
-      const existing = await db.select().from(schema.centreCollectQueue).where(eq(schema.centreCollectQueue.veoUserId, user.id));
-      const have = new Set(existing.map(r => `${r.occupationId}|${r.city.toLowerCase()}|${r.examDate}`));
-      let queued = 0; const now = new Date();
-      for (const c of combos) {
-        if (have.has(`${c.occupationId}|${c.city.toLowerCase()}|${c.date}`)) continue;
-        await db.insert(schema.centreCollectQueue).values({ veoUserId: user.id, occupationId: c.occupationId, occupationName: c.occupationName, categoryId: c.categoryId, city: c.city, examDate: c.date, status: "pending", createdAt: now, updatedAt: now });
-        queued++;
-      }
-      await mirrorCollectQueue(db, user.id);
-      return { queued, total: combos.length, note: `Collect queue: ${queued} notun combo add hoiche (mot ${combos.length}). Scanner ekta ekta kore live collect korbe, rate limit er jonno dhire.` };
-    },
-  }),
-
-  centreCollectStatus: defineAction({
-    description: "Centre collect queue status counts + collected session count.",
-    request: z.object({ token: z.string().min(1) }),
-    response: z.object({ pending: z.number(), running: z.number(), done: z.number(), failed: z.number(), skipped: z.number(), total: z.number(), progress: z.number(), collectedSessions: z.number(), separateDbSessions: z.number(), separateDbQueue: z.number(), separateDbFile: z.string(), lastCollectedAt: z.number().nullable(), autoRunning: z.boolean(), autoProcessed: z.number(), currentCombo: z.string().nullable(), lastNote: z.string().nullable(), reasonCounts: z.record(z.string(), z.number()) }),
-    async handler(ctx, args) {
-      const user = await requireUser(ctx, args.token);
-      const db = ctx.db<typeof schema>();
-      const q = await db.select().from(schema.centreCollectQueue).where(eq(schema.centreCollectQueue.veoUserId, user.id));
-      const sessions = (await db.select().from(schema.examSessions)).filter(r => r.testCenterName && r.source !== "imported_database" && r.source !== "verified_import");
-      const count = (st: string) => q.filter(r => r.status === st).length;
-      const st = collectLoopState(user.id);
-      return { pending: count("pending"), running: count("running"), done: count("done"), failed: count("failed"), skipped: count("skipped"), total: q.length, progress: collectProgress(count("done"), count("skipped"), q.length), collectedSessions: sessions.length, separateDbSessions: tryCollectDb((cdb) => cdb.counts().sessions) ?? 0, separateDbQueue: tryCollectDb((cdb) => cdb.counts().queue) ?? 0, separateDbFile: COLLECT_DB_FILE, lastCollectedAt: q.reduce<number | null>((m, r) => r.lastCollectedAt && (!m || r.lastCollectedAt > m) ? r.lastCollectedAt : m, null), autoRunning: st.running, autoProcessed: st.processed, currentCombo: st.currentCombo, lastNote: st.lastNote, reasonCounts: collectReasonCounts(q) };
-    },
-  }),
-
-  centreCollectRunNext: defineAction({
-    description: "Run ONE collect combo (priority order): live resolver on rotated zero-credit saved candidate, learns centre/time/seats into DB. No booking/payment/credit.",
-    request: z.object({ token: z.string().min(1) }),
-    response: z.object({ ran: z.boolean(), combo: z.string().nullable(), collectedCount: z.number(), note: z.string() }),
-    async handler(ctx, args) {
-      const user = await requireUser(ctx, args.token);
-      const db = ctx.db<typeof schema>();
-      const st = collectLoopState(user.id);
-      const r = await runOneCollectCombo(db, user.id, st.lastCredentialId);
-      if (r.credentialId) st.lastCredentialId = r.credentialId;
-      st.lastNote = r.note;
-      return { ran: r.ran, combo: r.combo, collectedCount: r.collectedCount, note: r.note };
-    },
-  }),
-
-  centreCollectStart: defineAction({
-    description: "Start server background auto collect loop: queue sequentially, popular/Dhaka/future priority, candidate rotation, lock wait. No booking/payment/credit. Redeploy hole abar Start lagbe.",
-    request: z.object({ token: z.string().min(1) }),
-    response: z.object({ autoRunning: z.boolean(), note: z.string() }),
-    async handler(ctx, args) {
-      const user = await requireUser(ctx, args.token);
-      const db = ctx.db<typeof schema>();
-      const st = startCollectLoop(db, user.id);
-      return { autoRunning: st.running, note: "Auto collect start hoiche — popular occupation, Dhaka, future date age collect hobe. Pause na dile choltei thakbe." };
-    },
-  }),
-
-  centreCollectPause: defineAction({
-    description: "Pause auto collect loop after current combo/wait.",
-    request: z.object({ token: z.string().min(1) }),
-    response: z.object({ autoRunning: z.boolean(), note: z.string() }),
-    async handler(ctx, args) {
-      const user = await requireUser(ctx, args.token);
-      const st = collectLoopState(user.id);
-      st.stopRequested = true;
-      return { autoRunning: st.running, note: "Auto collect pause hocche — current combo sesh hole thambe." };
-    },
-  }),
-
-  centreCollectExport: defineAction({
-    description: "Export separate centre collect database (centre-collect.db) as JSON backup: collected sessions + queue mirror. Operator download kore rekhe dile main DB wipe holeo import kore ferot ana jabe.",
-    request: z.object({ token: z.string().min(1) }),
-    response: z.object({ filename: z.string(), json: z.string(), sessions: z.number(), queue: z.number(), note: z.string() }),
-    async handler(ctx, args) {
-      await requireUser(ctx, args.token);
-      const out = tryCollectDb((cdb) => ({ json: cdb.exportJson(), counts: cdb.counts() }));
-      if (!out) throw new Error("Collect database paowa jacche na — server log dekho.");
-      return { filename: `veo-centre-collect-backup-${paccoDhakaToday()}.json`, json: out.json, sessions: out.counts.sessions, queue: out.counts.queue, note: `Backup ready: ${out.counts.sessions} collected session, ${out.counts.queue} queue combo. File ta download kore rekhe dao.` };
-    },
-  }),
-
-  centreCollectImport: defineAction({
-    description: "Import a VEO centre collect JSON backup into the separate centre-collect.db. Only live-learned rows; imported/old database sources rejected.",
-    request: z.object({ token: z.string().min(1), json: z.string().min(2).max(20000000) }),
-    response: z.object({ sessions: z.number(), queue: z.number(), rejected: z.number(), note: z.string() }),
-    async handler(ctx, args) {
-      await requireUser(ctx, args.token);
-      const out = tryCollectDb((cdb) => cdb.importJson(args.json));
-      if (!out) throw new Error("Collect database paowa jacche na — server log dekho.");
-      return { ...out, note: `Import done: ${out.sessions} session, ${out.queue} queue combo alada collect database e save hoiche${out.rejected ? `, ${out.rejected} junk/old row reject` : ""}.` };
-    },
-  }),
-
   centerFinderSessions: defineAction({
     description:
-      "Read the per-combo result cache for one occupation + city + date; missing/stale results run the same rebuilt Pacco resolver as Fix Search (shared DB, scanner backfill, batch probes in Pacco reveal phases with payment-detail centre reveal and confirmed cancel release). POST /payments creates a checkout object only to read detail; no card charge. Unconfirmed release blocks probing until cleanup.",
+      "Read the per-combo result cache for one occupation + city + date; missing/stale results run the same rebuilt Pacco resolver as Live Search (shared DB, scanner backfill, batch probes in Pacco reveal phases with payment-detail centre reveal and confirmed cancel release). POST /payments creates a checkout object only to read detail; no card charge. Unconfirmed release blocks probing until cleanup.",
     request: z.object({ ...centerFinderRequestShape }),
     response: centerFinderResultShape,
     async handler(ctx, args) {
@@ -13616,7 +13302,7 @@ export const Actions = {
           stale: rows.length > 0,
           fixSearchRan: false,
           fixSearchSkipped: true,
-          note: "Fix Search ran less than 5 minutes ago — showing the cached result.",
+          note: "Live Search ran less than 5 minutes ago — showing the cached result.",
         });
         await paccoMergeVerifiedIntoResult(db, user.id, args, cached);
         return cached;
@@ -13632,7 +13318,7 @@ export const Actions = {
           fixSearchRan: false,
           fixSearchSkipped: false,
           note:
-            e instanceof Error ? e.message : "Fix Search failed — try again.",
+            e instanceof Error ? e.message : "Live Search failed — try again.",
         });
       }
     },

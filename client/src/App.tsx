@@ -11025,7 +11025,7 @@ export function formatFinderDate(iso: string): string {
 // User 2026-12-13 23:33 +06: occupation + city + date search
 // shows centre without any ID login. Shows verified DB sessions
 // (exact date, then nearby dates labelled) + Qiwa public centre
-// list. The login-based Fix Search below stays unchanged.
+// list. The login-based centre search below stays unchanged.
 function NoLoginCentreSearch({ token }: { token: string }) {
   const [occupationId, setOccupationId] = useState("");
   const [city, setCity] = useState("");
@@ -11041,10 +11041,6 @@ function NoLoginCentreSearch({ token }: { token: string }) {
   } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [fixResult, setFixResult] = useState<ApiResponse<typeof api, "centreFixSearch"> | null>(null);
-  const [collectNote, setCollectNote] = useState<string | null>(null);
-  const collectStatus = useQuery({ queryKey: ["centre-collect-status", token], queryFn: () => api.centreCollectStatus({ token }), staleTime: 5000, refetchInterval: (q) => (q.state.data?.autoRunning ? 5000 : false) });
-
   const options = useQuery({
     queryKey: ["takamol-centre-search-options", token],
     queryFn: () => api.takamolCentreSearchOptions({ token }),
@@ -11078,55 +11074,6 @@ function NoLoginCentreSearch({ token }: { token: string }) {
     } finally {
       setBusy(false);
     }
-  };
-
-  const fixSearch = async () => {
-    if (!canSearch || !occupation || occupation.categoryId === null) return;
-    setBusy(true); setError(null);
-    try { setFixResult(await api.centreFixSearch({ token, occupationId: occupation.id, categoryId: occupation.categoryId, city, date })); }
-    catch (e) { setError(e instanceof Error ? e.message : "Fix Search failed"); }
-    finally { setBusy(false); }
-  };
-  const collectAll = async () => {
-    setBusy(true); setError(null);
-    try { const r = await api.centreCollectEnqueue({ token, days: 14 }); setCollectNote(r.note); await collectStatus.refetch(); }
-    catch (e) { setError(e instanceof Error ? e.message : "Collect queue failed"); }
-    finally { setBusy(false); }
-  };
-  const collectStart = async () => {
-    setBusy(true); setError(null);
-    try { const r = await api.centreCollectStart({ token }); setCollectNote(r.note); await collectStatus.refetch(); }
-    catch (e) { setError(e instanceof Error ? e.message : "Collect start failed"); }
-    finally { setBusy(false); }
-  };
-  const collectPause = async () => {
-    setBusy(true); setError(null);
-    try { const r = await api.centreCollectPause({ token }); setCollectNote(r.note); await collectStatus.refetch(); }
-    catch (e) { setError(e instanceof Error ? e.message : "Collect pause failed"); }
-    finally { setBusy(false); }
-  };
-  const collectExport = async () => {
-    setBusy(true); setError(null);
-    try {
-      const r = await api.centreCollectExport({ token });
-      const url = URL.createObjectURL(new Blob([r.json], { type: "application/json" }));
-      const a = document.createElement("a"); a.href = url; a.download = r.filename; a.click();
-      URL.revokeObjectURL(url); setCollectNote(r.note);
-    } catch (e) { setError(e instanceof Error ? e.message : "Export failed"); }
-    finally { setBusy(false); }
-  };
-  const collectImport = async (file: File | null) => {
-    if (!file) return;
-    setBusy(true); setError(null);
-    try { const r = await api.centreCollectImport({ token, json: await file.text() }); setCollectNote(r.note); await collectStatus.refetch(); }
-    catch (e) { setError(e instanceof Error ? e.message : "Import failed"); }
-    finally { setBusy(false); }
-  };
-  const collectRun = async () => {
-    setBusy(true); setError(null);
-    try { const r = await api.centreCollectRunNext({ token }); setCollectNote(r.note); await collectStatus.refetch(); }
-    catch (e) { setError(e instanceof Error ? e.message : "Collect run failed"); }
-    finally { setBusy(false); }
   };
 
   const centreCard = (
@@ -11168,11 +11115,11 @@ function NoLoginCentreSearch({ token }: { token: string }) {
   return (
     <div className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
       <h3 className="text-[17px] font-black text-[var(--text)]">
-        Find Exam Center — Fix Search + Live Search
+        Find Exam Center — Live Search
       </h3>
       <p className="mt-1 text-sm font-bold text-[var(--dim)]">
-        Occupation, city ar date diye search koro — kono Qiwa ID login
-        lagbe na. Verified centre database theke centre show korbe.
+        Occupation, city ar date diye live search koro — kono Qiwa ID
+        login lagbe na.
       </p>
       <div className="mt-4 grid gap-4 md:grid-cols-3">
         <Field label="Occupation*">
@@ -11218,38 +11165,10 @@ function NoLoginCentreSearch({ token }: { token: string }) {
       </div>
       <div className="mt-4">
         <div className="flex flex-wrap gap-2">
-        <PrimaryButton type="button" onClick={() => void fixSearch()} disabled={!canSearch}>
-          {busy ? "Wait koro…" : "⚡ Fix Search (collect kora data, instant)"}
-        </PrimaryButton>
         <PrimaryButton type="button" onClick={() => void search()} disabled={!canSearch}>
-          Search Exam Centers (live)
+          {busy ? "Wait koro…" : "Search Exam Centers (live)"}
         </PrimaryButton>
-        <PrimaryButton type="button" onClick={() => void collectAll()} disabled={busy}>
-          Collect All Queue (sob occupation/city/date)
-        </PrimaryButton>
-        <PrimaryButton type="button" onClick={() => void collectRun()} disabled={busy}>
-          Collect Next (1 combo live)
-        </PrimaryButton>
-        {collectStatus.data?.autoRunning ? (
-          <PrimaryButton type="button" onClick={() => void collectPause()} disabled={busy}>
-            ⏸ Pause Auto Collect
-          </PrimaryButton>
-        ) : (
-          <PrimaryButton type="button" onClick={() => void collectStart()} disabled={busy}>
-            ▶ Start Auto Collect
-          </PrimaryButton>
-        )}
-        <PrimaryButton type="button" onClick={() => void collectExport()} disabled={busy}>
-          ⬇ Collect Backup Export
-        </PrimaryButton>
-        <label className="inline-flex cursor-pointer items-center rounded-full bg-[#0b2a5b] px-4 py-2 text-sm font-extrabold text-white">
-          ⬆ Collect Backup Import
-          <input type="file" accept="application/json,.json" className="hidden" disabled={busy} onChange={(e) => void collectImport(e.target.files?.[0] ?? null)} />
-        </label>
         </div>
-        {collectStatus.data ? <div className="mt-2"><p className="text-sm font-bold text-[var(--dim)]">Collect queue: pending {collectStatus.data.pending} · done {collectStatus.data.done} · failed {collectStatus.data.failed} · skipped {collectStatus.data.skipped} · database e centre session {collectStatus.data.collectedSessions} · alada collect DB ({collectStatus.data.separateDbFile}): {collectStatus.data.separateDbSessions} session · {collectStatus.data.separateDbQueue} queue</p><div className="mt-1 h-2 w-full overflow-hidden rounded-full bg-slate-200"><div className="h-full bg-[#0b2a5b] transition-all" style={{ width: `${collectStatus.data.progress}%` }} /></div><p className="mt-1 text-sm font-semibold text-[var(--dim)]">{collectStatus.data.autoRunning ? `Auto collect cholche · ${collectStatus.data.progress}% · processed ${collectStatus.data.autoProcessed}` : `Auto collect bondho · ${collectStatus.data.progress}%`}{collectStatus.data.currentCombo ? ` · ekhon: ${collectStatus.data.currentCombo}` : ""}</p>{collectStatus.data.lastNote ? <p className="mt-1 text-sm font-semibold text-[var(--dim)]">{collectStatus.data.lastNote}</p> : null}{collectStatus.data.reasonCounts && Object.keys(collectStatus.data.reasonCounts).length ? <p className="mt-1 text-sm font-semibold text-[var(--dim)]">Collect reason: {Object.entries(collectStatus.data.reasonCounts).map(([k,v]) => `${k} ${v}`).join(" · ")}</p> : null}</div> : null}
-        {collectNote ? <p className="mt-1 text-sm font-semibold text-[var(--dim)]">{collectNote}</p> : null}
-        {fixResult ? <div className="mt-4"><p className="text-sm font-bold text-[var(--dim)]">{fixResult.note}</p>{fixResult.centres.map(c => (<article key={c.centreName} className="mt-3 rounded-2xl border border-[var(--border)] bg-white p-4"><h4 className="text-[15px] font-black">{c.centreName}</h4><p className="text-sm font-bold text-[var(--dim)]">{c.centreAddress ?? ""}{c.centreCity ? `, ${c.centreCity}` : ""} · {c.freshness}</p>{c.sessions.map(x => <p key={x.sessionId} className="text-sm font-semibold">Session {x.time}{x.availableSeats ? ` · ${x.availableSeats} seats` : ""}{x.language ? ` · ${x.language}` : ""}</p>)}</article>))}</div> : null}
       </div>
       {error ? (
         <div className="mt-4">
@@ -11549,7 +11468,7 @@ function CenterFinderView({
       );
     } catch (e) {
       setSearchError(
-        e instanceof Error ? e.message : "Fix Search failed — try again.",
+        e instanceof Error ? e.message : "Live Search failed — try again.",
       );
     } finally {
       setFixSearchingKey(null);
@@ -11682,7 +11601,7 @@ function CenterFinderView({
             </div>
             <p className="mt-3 text-[12px] font-bold text-[var(--dim)]">
               For Bangladesh, Qiwa publishes only session placeholders.
-              Search/Fix Search checks the shared session database
+              Live Search checks the shared session database
               and scanner backfill first, then probe reservations
               (all reserved first, centres revealed in parallel,
               then cancelled). A payment-detail lookup may create a
@@ -11841,8 +11760,8 @@ function CenterFinderView({
                     className="rounded-xl bg-[#0b2a5b] px-4 py-2 text-[14px] font-extrabold text-white shadow-sm transition hover:brightness-110 disabled:opacity-50"
                   >
                     {fixSearchingKey === r.key
-                      ? "Fixing search…"
-                      : "Fix Search"}
+                      ? "Live searching…"
+                      : "Live Search Again"}
                   </button>
                   <span className="text-[13px] font-bold text-[var(--dim)]">
                     {r.resolvedCount > 0 || r.unresolvedCount > 0
@@ -11865,7 +11784,7 @@ function CenterFinderView({
                   </span>
                 </div>
                 <p className="mt-2 text-[12px] font-bold text-[var(--dim)]">
-                  Fix Search checks the shared session database and
+                  Live Search checks the shared session database and
                   scanner backfill first. For unresolved sessions it
                   reserves all unresolved sessions first, reveals
                   centres in parallel from create/database/payment

@@ -12,14 +12,9 @@ import { dirname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Actions } from "./src/actions";
 import { createDb, type AppDb } from "./src/db";
-import { tryCollectDb } from "./src/collect-db";
 import type { Ctx } from "./src/sdk";
 
 const db: AppDb = createDb();
-// Separate centre collect DB (centre-collect.db next to main DB,
-// /data on Railway Volume) — create/log counts at startup.
-tryCollectDb((cdb) => cdb.counts());
-
 const ctx: Ctx = {
   db: (() => db) as Ctx["db"],
   invalidateQueries: () => {},

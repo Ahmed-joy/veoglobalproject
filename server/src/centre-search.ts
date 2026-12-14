@@ -1864,9 +1864,84 @@ export function buildAvailableDatesParams(args: {
 function availableDatesItemCity(
   item: Record<string, unknown>,
 ): string | null {
-  return tpCentreCityFrom(item);
+  return tpCentreCityFrom(item) ?? tpNameValue(item.city);
 }
 
+// ---- available_dates date/city parsing (2026-12-14) ----
+// Params are the live-site shape (category_id,
+// country_id, start_at_date_from, available_seats greater_than::0,
+// status scheduled, locale=en; NO city param — the live site
+// filters items by test_center.city client-side). The fragile
+// parts were parsing/filtering: test_center.city may be a string
+// or a nested/localized object, and the date may be ISO,
+// a datetime, or DD-MM-YYYY / DD/MM/YYYY. A date list is only
+// PROVEN when items were seen, at least one item matched the
+// city, and at least one date parsed — empty/uncertain answers
+// is not proven evidence for a city/date combination.
+export function normalizeAvailableDateValue(v: unknown): string | null {
+  const raw = tpStr(v);
+  if (!raw) return null;
+  const iso = raw.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ].*)?$/);
+  const dmy = raw.match(/^(\d{2})[-\/](\d{2})[-\/](\d{4})(?:[T ].*)?$/);
+  const ymd = iso ? [iso[1], iso[2], iso[3]] : dmy ? [dmy[3], dmy[2], dmy[1]] : null;
+  if (!ymd) return null;
+  const [y, m, d] = ymd.map(Number) as [number, number, number];
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return null;
+  return `${ymd[0]}-${ymd[1]}-${ymd[2]}`;
+}
+export function normalizeCityName(v: string | null | undefined): string {
+  return (v ?? "").trim().toLowerCase().replace(/\s+/g, " ").replace(/\s+city$/, "");
+}
+export type AvailableDatesDiag = {
+  itemsSeen: number; cityMatched: number; cityOther: number;
+  cityMissing: number; dateParsed: number; dateUnparsed: number;
+  dates: string[]; sampleDates: string[]; proven: boolean;
+};
+export function parseAvailableDatesItems(
+  items: unknown,
+  filter: { city: string; today: string },
+): AvailableDatesDiag {
+  const list = Array.isArray(items) ? items : arr(tpObj(items)?.available_dates);
+  const wanted = normalizeCityName(filter.city);
+  const dates = new Set<string>();
+  let cityMatched = 0, cityOther = 0, cityMissing = 0, dateParsed = 0, dateUnparsed = 0, itemsSeen = 0;
+  for (const raw of list) {
+    const item = tpObj(raw);
+    if (!item) continue;
+    itemsSeen++;
+    const itemCity = availableDatesItemCity(item);
+    if (!itemCity) cityMissing++;
+    else if (normalizeCityName(itemCity) === wanted) cityMatched++;
+    else { cityOther++; continue; }
+    // City-missing items are counted but their dates are NOT
+    // trusted for this city (may belong elsewhere) — only
+    // city-matched items contribute proven dates.
+    if (!itemCity) continue;
+    const d =
+      normalizeAvailableDateValue(item.start_date_in_tc_time_zone) ??
+      normalizeAvailableDateValue(item.start_at_in_tc_time_zone) ??
+      normalizeAvailableDateValue(item.start_date_in_browser_time_zone) ??
+      normalizeAvailableDateValue(item.start_at_in_browser_time_zone) ??
+      normalizeAvailableDateValue(item.start_date) ??
+      normalizeAvailableDateValue(item.exam_date) ??
+      normalizeAvailableDateValue(item.test_date) ??
+      normalizeAvailableDateValue(item.date) ??
+      normalizeAvailableDateValue(item.start_at) ??
+      normalizeAvailableDateValue(item.startDateTime);
+    if (!d) { dateUnparsed++; continue; }
+    dateParsed++;
+    if (d >= filter.today) dates.add(d);
+  }
+  const sorted = [...dates].sort();
+  return {
+    itemsSeen, cityMatched, cityOther, cityMissing, dateParsed, dateUnparsed,
+    dates: sorted, sampleDates: sorted.slice(0, 6),
+    // Proven only with city-matched evidence. City-missing items
+    // alone are uncertain: their dates may belong to another city.
+    proven: itemsSeen > 0 && cityMatched > 0 && sorted.length > 0,
+  };
+}
 export type AvailableDatesCentreParse = {
   rows: LearnedCentreRow[];
   itemsSeen: number;
@@ -2311,191 +2386,4 @@ export function buildRescheduleOwnSystem(args: {
   for (const r of args.availableRows) opts.set(r.centerName.toLowerCase(), { name: r.centerName, address: r.centerAddress, city: r.centerCity ?? args.city, source: "available_dates" });
   const centreOptions = [...opts.values()].sort((a,b)=>a.name.localeCompare(b.name));
   return { sessions, centreOptions, note: `Reschedule own system: ${sessions.length} session(s) ${args.date} ${args.city}; ${centreOptions.length} centre option(s) live public list + available_dates. Credit chara candidate lagbe na. Session select kore Reserve preview dao; booking complete korlei credit katbe ar Qiwa centre verify hobe. Preferred centre preference matro — Qiwa load-balancer centre random assign kore; mismatch hole slip cancel kore credit ferot niye abar booking.` };
-}
-
-// ---------- t2hub-like collect + Fix Search (2026-12-14) ----------
-// User: data collect kore oder moto booking system. t2hub centre
-// finder serves a stored "Fix Search" dataset (occupation+city+
-// date -> centre/time/seats instantly); live booking then verifies
-// through the connected candidate. VEO mirror: a collect scanner
-// queue walks occupation x city x date combos slowly (rate-limit
-// safe), each run uses the existing live resolver on a zero-credit
-// saved candidate and learns centre/time/seats into exam_sessions
-// with updated time; Fix Search reads ONLY that collected DB
-// (instant, no Qiwa call, freshness labelled); live Search Exam
-// Centers / Exam Booking keep the existing resolver + preview
-// mismatch gate, so centre shows before slip from collected data
-// and is live-verified before payment/credit. Collected rows are
-// live-learned only — never seeded/imported/invented.
-export type CollectCombo = {
-  occupationId: string; occupationName: string; categoryId: number;
-  city: string; date: string;
-};
-export const COLLECT_MAX_COMBOS = 2000;
-export function buildCollectQueue(args: {
-  occupations: { id: string; name: string; categoryId: number | null }[];
-  cities: string[]; dates: string[]; cap?: number;
-}): CollectCombo[] {
-  const cap = Math.min(args.cap ?? COLLECT_MAX_COMBOS, COLLECT_MAX_COMBOS);
-  const seen = new Set<string>(); const out: CollectCombo[] = [];
-  const dates = [...new Set(args.dates)].filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort();
-  const cities = [...new Set(args.cities.map(c => c.trim()).filter(Boolean))];
-  for (const date of dates) for (const o of args.occupations) {
-    if (o.categoryId === null || !o.id) continue;
-    for (const city of cities) {
-      const key = `${o.id}|${city.toLowerCase()}|${date}`;
-      if (seen.has(key)) continue; seen.add(key);
-      out.push({ occupationId: o.id, occupationName: o.name, categoryId: o.categoryId, city, date });
-    }
-  }
-  // Priority ordering (2026-12-14 auto collect): popular
-  // occupation + Dhaka + nearest future date first, so the
-  // 2000-cap queue is useful data, not A-glazier/Barishal first.
-  return sortCollectCombos(out, dates[0] ?? "").slice(0, cap);
-}
-export function collectDatesAhead(todayIso: string, days: number): string[] {
-  const out: string[] = []; const base = new Date(`${todayIso}T00:00:00Z`);
-  if (Number.isNaN(base.getTime())) return out;
-  for (let i = 0; i < Math.max(0, Math.min(days, 60)); i++) {
-    const d = new Date(base.getTime() + i * 86400000);
-    out.push(d.toISOString().slice(0, 10));
-  }
-  return out;
-}
-export type CollectFreshness = { ageMinutes: number | null; stale: boolean; label: string };
-export const COLLECT_STALE_MS = 24 * 60 * 60 * 1000;
-export function collectFreshness(updatedAtMs: number | null, nowMs: number): CollectFreshness {
-  if (!updatedAtMs) return { ageMinutes: null, stale: true, label: "collect kora nai" };
-  const ageMinutes = Math.max(0, Math.round((nowMs - updatedAtMs) / 60000));
-  const stale = nowMs - updatedAtMs > COLLECT_STALE_MS;
-  const label = ageMinutes < 60 ? `${ageMinutes} minute age collect`
-    : ageMinutes < 1440 ? `${Math.round(ageMinutes / 60)} ghonta age collect`
-    : `${Math.round(ageMinutes / 1440)} din age collect`;
-  return { ageMinutes, stale, label: stale ? `${label} — purano, live verify lagbe` : label };
-}
-export type FixSearchSession = {
-  sessionId: string; centreName: string; centreAddress: string | null;
-  centreCity: string | null; date: string; time: string;
-  availableSeats: number | null; language: string | null; updatedAt: number | null;
-};
-export function groupFixSearchCentres(rows: FixSearchSession[]): {
-  centreName: string; centreAddress: string | null; centreCity: string | null;
-  sessions: FixSearchSession[]; updatedAt: number | null;
-}[] {
-  const by = new Map<string, FixSearchSession[]>();
-  for (const r of rows) {
-    if (!r.centreName.trim()) continue;
-    const k = r.centreName.trim().toLowerCase();
-    by.set(k, [...(by.get(k) ?? []), r]);
-  }
-  return [...by.values()].map(sessions => ({
-    centreName: sessions[0]!.centreName,
-    centreAddress: sessions.find(s => s.centreAddress)?.centreAddress ?? null,
-    centreCity: sessions.find(s => s.centreCity)?.centreCity ?? null,
-    sessions: [...sessions].sort((a, b) => a.time.localeCompare(b.time)),
-    updatedAt: sessions.reduce<number | null>((m, s) => s.updatedAt && (!m || s.updatedAt > m) ? s.updatedAt : m, null),
-  })).sort((a, b) => a.centreName.localeCompare(b.centreName));
-}
-// Booking Confirm gate: collected centre is shown before slip;
-// live-verified centre must match it (or collected unknown) before
-// payment/credit. Mismatch stops — no credit/card spent.
-export function bookingCentreGate(args: {
-  collectedCentre: string | null; liveCentre: string | null;
-}): { ok: boolean; centreShown: string | null; note: string } {
-  const norm = (s: string | null) => (s ?? "").trim().toLowerCase();
-  if (args.liveCentre && args.collectedCentre && norm(args.liveCentre) !== norm(args.collectedCentre))
-    return { ok: false, centreShown: args.collectedCentre, note: `Centre mismatch: collect kora centre ${args.collectedCentre}, live Qiwa centre ${args.liveCentre}. Payment/credit neya hobe na — abar search dao.` };
-  if (args.liveCentre)
-    return { ok: true, centreShown: args.liveCentre, note: "Centre live verify hoiche — slip er age centre dekha jacche." };
-  if (args.collectedCentre)
-    return { ok: true, centreShown: args.collectedCentre, note: "Collect kora centre dekhano hocche; booking complete e Qiwa centre verify hobe, mismatch hole credit/payment stop." };
-  return { ok: false, centreShown: null, note: "Centre collect/live konotai nai — age Fix Search collect ba live search dao." };
-}
-export type CollectReason = "collected" | "no_session" | "no_available_date" | "lock" | "rate_limit" | "credit" | "language" | "probe_block" | "auth" | "no_candidate" | "unresolved";
-export function classifyCollectReason(args: { resolvedCount: number; sessionCount?: number; note: string | null }): CollectReason {
-  if (args.resolvedCount > 0) return "collected";
-  const n = (args.note ?? "").toLowerCase();
-  if (/no_available_date|available date.*nai|date.*available na/.test(n)) return "no_available_date";
-  if (/^rate_limit:|429|rate limit|too many/.test(n)) return "rate_limit";
-  if (/^lock:|pending.*lock|checkout.*lock|pending transaction|locks this category|8-10 minute/.test(n)) return "lock";
-  if (/^credit:|reservation credit|credit.*refus|holds.*credit/.test(n)) return "credit";
-  if (/^language:|exam code|language code|no.*exam-engine|probe language/.test(n)) return "language";
-  if (/probe.*block|unpaid reservation|could not be confirmed released/.test(n)) return "probe_block";
-  if (/401|403|token is expired|auth/.test(n)) return "auth";
-  if (/credit chara.*candidate nai|no zero-credit candidate|no candidate/.test(n)) return "no_candidate";
-  if ((args.sessionCount ?? 0) === 0 || /centre\/session nai|no session|0 session/.test(n)) return "no_session";
-  return "unresolved";
-}
-export function collectRunOutcome(args: {
-  resolvedCount: number; sessionCount?: number; note: string | null;
-}): { status: "done" | "failed" | "skipped"; retryAfterMinutes: number; reason: CollectReason } {
-  const reason = classifyCollectReason(args);
-  // Collected centre wins even though the reveal note mentions the
-  // pending checkout lock/wait — old regex marked success failed.
-  if (reason === "collected" || reason === "no_session") return { status: "done", retryAfterMinutes: 0, reason };
-  if (reason === "no_available_date") return { status: "skipped", retryAfterMinutes: 0, reason };
-  if (reason === "lock" || reason === "rate_limit") return { status: "failed", retryAfterMinutes: 10, reason };
-  if (reason === "credit" || reason === "language" || reason === "probe_block" || reason === "auth" || reason === "no_candidate")
-    return { status: "failed", retryAfterMinutes: 15, reason };
-  return { status: "done", retryAfterMinutes: 0, reason };
-}
-export function collectReasonCounts(rows: { status: string; lastError: string | null; collectedCount: number }[]): Record<string, number> {
-  const out: Record<string, number> = {};
-  for (const r of rows) {
-    if (r.status !== "done" && r.status !== "failed" && r.status !== "skipped") continue;
-    const reason = r.collectedCount > 0 ? "collected" : classifyCollectReason({ resolvedCount: 0, note: r.lastError ?? (r.status === "done" ? "centre/session nai" : null) });
-    out[reason] = (out[reason] ?? 0) + 1;
-  }
-  return out;
-}
-export function collectAvailableDateDecision(jobDate: string, availableDates: string[]): { run: boolean; reason: CollectReason | null; insertDates: string[] } {
-  const dates = [...new Set(availableDates.filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d)))].sort();
-  if (!dates.length || dates.includes(jobDate)) return { run: true, reason: null, insertDates: [] };
-  return { run: false, reason: "no_available_date", insertDates: dates };
-}
-
-// ---------- auto collect loop helpers (2026-12-14) ----------
-const POPULAR_OCCUPATION_KEYWORDS = [
-  "load and unload", "car driver", "offices and facilities cleaning",
-  "administrative assistant", "electrician", "plumber", "welder",
-  "painter", "construction", "cleaner", "cleaning worker",
-  "driver", "cook", "chef", "waiter", "sales", "technician",
-  "mechanic", "carpenter", "mason", "security guard",
-];
-export function collectPriorityScore(c: CollectCombo, todayIso: string): number {
-  const name = c.occupationName.toLowerCase();
-  const popIdx = POPULAR_OCCUPATION_KEYWORDS.findIndex(k => name.includes(k));
-  let score = popIdx >= 0 ? (POPULAR_OCCUPATION_KEYWORDS.length - popIdx) * 1000 : 0;
-  if (c.city.toLowerCase() === "dhaka") score += 500;
-  const days = Math.round((Date.parse(c.date) - Date.parse(todayIso)) / 86400000);
-  // Real Qiwa sessions sit ~1-3 weeks out (live Dhaka 28-31 Dec on
-  // 14 Dec); nearest dates mostly have no session and burned the
-  // queue. Peak 7-21 days, near dates deprioritised, far dates decay.
-  if (Number.isFinite(days)) score += days < 0 ? -1000 : days < 3 ? days * 20 : days <= 21 ? 300 + (21 - days) * 5 : Math.max(0, 300 - (days - 21) * 10);
-  return score;
-}
-export function sortCollectCombos<T extends CollectCombo>(combos: T[], todayIso: string): T[] {
-  return [...combos].sort((a, b) =>
-    collectPriorityScore(b, todayIso) - collectPriorityScore(a, todayIso)
-    || a.date.localeCompare(b.date)
-    || a.occupationName.localeCompare(b.occupationName)
-    || a.city.localeCompare(b.city));
-}
-export function isCollectDateSkippable(date: string, todayIso: string): boolean {
-  return date <= todayIso; // today/past: seat pray sesh, skip fast
-}
-export type CollectLoopOutcomeKind = "collected" | "no_session" | "lock" | "no_candidate" | "empty" | "error";
-export function collectLoopDelayMs(kind: CollectLoopOutcomeKind): number {
-  switch (kind) {
-    case "collected": return 20000; // checkout lock/category cool-down, rotation helps
-    case "no_session": return 3000; // fast skip
-    case "lock": return 30000;
-    case "no_candidate": return 60000;
-    case "empty": return 60000;
-    case "error": return 30000;
-  }
-}
-export function collectProgress(done: number, skipped: number, total: number): number {
-  if (total <= 0) return 0;
-  return Math.min(100, Math.round(((done + skipped) / total) * 100));
 }

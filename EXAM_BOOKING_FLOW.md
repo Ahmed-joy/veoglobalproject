@@ -1323,56 +1323,18 @@ candidate is only the fallback reveal path, never the headline.
 ## Reschedule own system (2026-12-14 13:43)
 Login-milano reveal system bad: Reschedule Load Sessions now uses `paccoRescheduleOwnSessions` — date/city/language session cards, centre options from live public `visitor_space/test_centers` + available_dates named centres, preferred centre select (preference only, Qiwa random assign), Reserve preview, booking complete applies credit and Qiwa verifies centre; mismatch = cancel slip, credit back, rebook. No credit-charai candidate dependency/banner, no Scan All in Reschedule. Exam Booking unchanged. Mock 14/14, bundle main-drrea79x.js. Not pushed.
 
-## t2hub-like collect + Fix Search + booking (2026-12-14)
-User: data collect kore oder moto booking system. t2hub finder =
-stored Fix Search dataset; booking = connected candidate live
-verify. VEO mirror (staging, mock only, not pushed yet):
-- Collect queue `centre_collect_queue` (migration 0018):
-  `centreCollectEnqueue` builds all occupation x city x next-N-date
-  combos (deduped, capped 2000, nearest date first);
-  `centreCollectRunNext` runs ONE combo per call through the
-  existing live resolver on an auto-picked zero-credit saved
-  candidate (probes released, no booking/payment/credit), learns
-  centre/time/seats into `exam_sessions` with updated time;
-  lock/rate-limit -> failed + 15-min retry. `centreCollectStatus`
-  counts pending/running/done/failed + collected sessions.
-  Collect is slow by design (Qiwa rate limit / checkout lock);
-  all occupations/centres fill over repeated runs, not one burst.
-- Fix Search `centreFixSearch`: DB-only instant occupation+city+
-  date -> grouped centre -> sessions (time/seats/language) with
-  collect freshness label (stale >24h flagged, live verify needed).
-  No Qiwa call. Empty = not collected yet, honest note.
-- Live Search Exam Centers: existing `takamolCentreSearch` /
-  Exam Booking resolver unchanged (connected candidate, probe+
-  payment reveal, centre learned back into collect DB).
-- Booking Search > Select centre/session > Confirm: existing
-  stepper + Reserve preview + payment/credit unchanged; collected
-  centre merges into sessions before slip (verified DB merge),
-  preview mismatch/unknown gate stops before payment/credit
-  (`bookingCentreGate` pure helper documents the rule).
-- Reschedule own system untouched. Collected data is live-learned
-  only — never seeded/imported/invented; imported sources excluded.
+## Collect system removed (2026-12-14)
 
-## Auto collect loop (2026-12-14)
-Live queue 2000, manual Collect Next 1 combo, first combo
-A glazier/Barishal 0 centre — tai server background loop:
-`centreCollectStart`/`centreCollectPause`, status e autoRunning/
-processed/currentCombo/lastNote/skipped/total/progress. Loop
-sequentially queue process kore priority order e (popular
-occupation Load/Car Driver/Cleaning/Admin + Dhaka + nearest
-future date first; existing queue o sort hoy, notun enqueue
-today skip kore future date theke), candidate rotation (last
-used exclude, ekta candidate thakle fallback same), lock hole
-job retry + next combo, today/past bulk skipped, no-session
-fast (3s), collected 20s cool-down, no-candidate/empty 60s wait.
-Client Start/Pause button + progress bar + 5s polling while
-running. Loop in-memory per user — redeploy hole abar Start
-lagbe, queue/collected data DB te thake (Volume /data lagbe
-persistence er jonno). No booking/payment/credit. Mock tests
-centre-collect + centre-booking-order. Not pushed yet.
-
-## Separate centre collect database (2026-12-14)
-User: "sob collect kore akta alada database banai rakhba". Collected centre data now also lives in its own SQLite file `centre-collect.db` next to the main DB (`/data/centre-collect.db` when the Railway Volume is mounted at /data; override `$CENTRE_COLLECT_DB_PATH`), implemented in `server/src/collect-db.ts`. Tables: `collected_sessions` (live-learned centre/time/seats; `imported_database`/`verified_import` sources refused), `collect_queue` (mirror of the main collect queue), `collect_meta`. Every live-learned centre row (auto collect included, via `paccoLearnCentreSession`) is written there best-effort; enqueue/run mirror the queue. Fix Search reads the separate DB first, main `exam_sessions` only as fallback/backfill. Status shows separate-DB session/queue counts. Operator JSON backup: Export downloads `veo-centre-collect-backup-<date>.json`, Import restores it (junk/old-source rows rejected) — so collected data survives a main-DB wipe with the Volume, and can be restored from backup even without it.
-
-## Collect 0-centre audit fix (2026-12-14, staging, not pushed)
-Live auto collect done 58 / failed 9 / database centre 0. Root causes: queue was blind occupation x city x next-14-days with nearest-date priority (real sessions sit ~1-3 weeks out), so combos mostly had no session; collect path never recorded the pending-checkout lock, so the same candidate+category was re-probed into lock/429; collectRunOutcome regex treated any lock/wait note as failed even when centre was collected. Fix: available_dates read first (cached 30m per category+city), non-available date skipped and real available dates enqueued; priority peaks 7-21 days, enqueue window 21 days; lock recorded for rotation, same-category combos deferred on all_locked; reason classification (collected/no_session/no_available_date/lock/rate_limit/credit/language/probe_block/auth/no_candidate/unresolved) stored in lastError and shown as reasonCounts in collect status. Collected wins over checkout-lock note.
+User direction: data collect kore kaj hobe na, collect system
+remove kore dao. Removed from staging (not pushed by this change):
+Collect Queue / Collect All / Collect Next, Auto Collect loop,
+instant collected-data Fix Search (`centreFixSearch`,
+`centreCollect*` actions), separate collect database
+(`centre-collect.db`, `server/src/collect-db.ts`, backup
+export/import), collect helpers in `centre-search.ts`, and the
+`centre_collect_queue` schema (migration
+`0019_drop_centre_collect_queue.sql` drops the table created by
+0018). Kept: Exam Booking, Reschedule own system, Takamol Center
+live Search Exam Centers (`takamolCentreSearch` + login-based
+centre search resolver), booking/payment/credit core, and the
+shared available_dates parser used by booking/reschedule dates.
