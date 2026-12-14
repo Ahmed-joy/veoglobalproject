@@ -4811,6 +4811,46 @@ async function paccoRevealCandidateId(db: Db, userId: number): Promise<number | 
   const n = Number(rows[0]?.value);
   return Number.isInteger(n) && n > 0 ? n : null;
 }
+// Admin-chosen Qiwa accounts that every agent's Reschedule auto
+// reveal may use. Only admin-owned credentials count; agents never
+// receive their token, name or raw diagnostics.
+const SHARED_REVEAL_KEY = "shared_reveal_accounts";
+const sharedRevealBusy = new Set<number>();
+async function paccoSharedRevealCreds(db: Db): Promise<QiwaCredentialRow[]> {
+  const row = (await db.select().from(schema.settings).where(eq(schema.settings.key, SHARED_REVEAL_KEY)).limit(1))[0];
+  const ids = new Set(String(row?.value ?? "").split(",").map(Number).filter((n) => n > 0));
+  if (ids.size === 0) return [];
+  const admins = new Set((await db.select().from(schema.users)).filter((u) => u.role === "admin").map((u) => u.id));
+  return (await db.select().from(schema.qiwaCredentials)).filter((c) => ids.has(c.id) && c.userId !== null && admins.has(c.userId));
+}
+
+async function paccoPickSharedReveal(
+  db: Db,
+  args: { occupationId: string; categoryId: number; excludeCredentialId: number },
+): Promise<QiwaCredentialRow | null> {
+  const creds = await paccoSharedRevealCreds(db);
+  const byId = new Map(creds.map((c) => [c.id, c]));
+  const ordered = orderRescheduleRevealCandidates(
+    creds.map((c) => ({ id: c.id, name: c.name, status: c.status, hasToken: Boolean(c.token) })),
+    null,
+    args.excludeCredentialId,
+  );
+  const pick = await pickAutoRevealCandidateRotating(ordered, async (c) => {
+    const cred = byId.get(c.id)!;
+    // One probe run per account at a time, and none inside its lock.
+    const wait = sharedRevealBusy.has(c.id)
+      ? 1
+      : revealWaitMinutes(revealCheckoutLockUntil.get(revealLockKey(cred.userId as number, c.id, args.categoryId)), Date.now());
+    if (wait > 0) return { credits: 0, blocked: false, lockedWaitMinutes: wait };
+    const rc = await paccoReservationCredits(cred.token as string, args.occupationId);
+    return {
+      credits: rc.credits,
+      blocked: rc.credits === 0 ? Boolean(await probeBlockCheck(db, cred.userId as number, cred)) : false,
+    };
+  });
+  return pick.kind === "picked" ? (byId.get(pick.candidate.id) ?? null) : null;
+}
+
 // Auto-pick a reveal candidate for centre reveal: configured
 // candidate preferred, otherwise ANY saved Active candidate of this
 // operator with zero reservation credit (balance checks bounded,
@@ -15476,9 +15516,37 @@ export const Actions = {
     },
   }),
 
+  adminRevealAccounts: defineAction({
+    description:
+      "Admin: choose which of the admin's own saved Qiwa accounts agents' Reschedule auto reveal may use. GET when credentialId is omitted.",
+    request: z.object({
+      token: tokenArg,
+      credentialId: z.number().int().positive().optional(),
+      enabled: z.boolean().optional(),
+    }),
+    response: z.object({ credentialIds: z.array(z.number()) }),
+    async handler(ctx, args) {
+      const user = await requireAdmin(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const ids = new Set((await paccoSharedRevealCreds(db)).map((c) => c.id));
+      if (args.credentialId !== undefined && args.enabled !== undefined) {
+        if (args.enabled) {
+          await paccoBookingCredential(ctx, user.id, args.credentialId);
+          ids.add(args.credentialId);
+        } else {
+          ids.delete(args.credentialId);
+        }
+        const value = [...ids].join(",");
+        await db.insert(schema.settings).values({ key: SHARED_REVEAL_KEY, value }).onConflictDoUpdate({ target: schema.settings.key, set: { value } });
+        await logActivity(db, user.id, "reveal-account", `Reveal account ${args.credentialId} ${args.enabled ? "enabled" : "disabled"}.`);
+      }
+      return { credentialIds: [...ids] };
+    },
+  }),
+
   paccoRescheduleAutoReveal: defineAction({
     description:
-      "Reschedule centre auto reveal: runs the Exam Booking centre resolver for the selected date on an auto-picked saved candidate without reservation credit (the credit candidate is excluded). Probe reservations are released; a payment checkout object may be created on the reveal candidate; no credit or card is used. Once per combo per 5 minutes.",
+      "Reschedule centre auto reveal for the selected date. Centres already learned for every session are returned without probing. Otherwise the Exam Booking centre resolver runs on an admin Reveal Account, or else on the operator's own saved candidate without reservation credit. Probe reservations are released; a payment checkout object may be created on the reveal account; no credit or card is used.",
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
@@ -15488,6 +15556,7 @@ export const Actions = {
       date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/),
       languageCode: z.string().trim().min(1).max(20),
       countryId: z.number().int().nullable().optional(),
+      sessionCount: z.number().int().min(1).max(200),
     }),
     response: z.object({
       centres: z.array(z.object({ sessionId: z.string().nullable(), name: z.string(), address: z.string().nullable(), time: z.string().nullable() })),
@@ -15497,48 +15566,79 @@ export const Actions = {
       const user = await requireUser(ctx, args.token);
       const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
       const db = ctx.db<typeof schema>();
-      const guardKey = [user.id, cred.id, args.categoryId, args.city.trim().toLowerCase(), args.date, args.languageCode].join("|");
-      const last = rescheduleAutoRevealLast.get(guardKey);
-      if (last && Date.now() - last.at < CENTER_FINDER_MIN_RERUN_MS) {
-        return { centres: last.centres, note: last.note };
-      }
-      const { pick, cred: revealCred } = await paccoAutoPickRevealCandidate(db, user.id, {
-        occupationId: args.occupationId,
-        excludeCredentialId: cred.id,
-        categoryId: args.categoryId,
-      });
-      if (pick.kind !== "picked" || !revealCred) {
+      const saved = await paccoVerifiedMergeRows(db, args);
+      if (saved.length >= args.sessionCount) {
         return {
-          centres: [],
-          note: rescheduleAutoRevealNoneNote(pick.kind === "picked" ? "unconfirmed" : pick.kind, pick.locked),
+          centres: saved.map((v) => ({ sessionId: v.sessionId, name: v.centerName, address: v.centerAddress ?? null, time: v.time === "—" ? null : v.time })),
+          note: "Age save kora reveal theke dekhano holo — notun probe hoy nai. Ekhonkar Qiwa confirmation na.",
         };
       }
+      const comboKey = [args.categoryId, args.city.trim().toLowerCase(), args.date, args.languageCode].join("|");
+      const sharedKey = `shared|${comboKey}`;
+      const ownKey = `${user.id}|${cred.id}|${comboKey}`;
+      for (const key of [sharedKey, ownKey]) {
+        const last = rescheduleAutoRevealLast.get(key);
+        if (last && Date.now() - last.at < CENTER_FINDER_MIN_RERUN_MS) {
+          return { centres: last.centres, note: last.note };
+        }
+      }
+      const sharedCred = await paccoPickSharedReveal(db, {
+        occupationId: args.occupationId,
+        categoryId: args.categoryId,
+        excludeCredentialId: cred.id,
+      });
+      let revealCred = sharedCred;
+      let who = "Reveal Account";
+      if (!revealCred) {
+        const { pick, cred: ownCred } = await paccoAutoPickRevealCandidate(db, user.id, {
+          occupationId: args.occupationId,
+          excludeCredentialId: cred.id,
+          categoryId: args.categoryId,
+        });
+        if (pick.kind !== "picked" || !ownCred) {
+          const shared = (await paccoSharedRevealCreds(db)).length;
+          return {
+            centres: [],
+            note: shared > 0
+              ? "Admin er Reveal Account ekhon use kora jacche na (lock, token expired, credit ba probe block) — kichukkhon por abar try koro, na hole admin ke janao."
+              : rescheduleAutoRevealNoneNote(pick.kind === "picked" ? "unconfirmed" : pick.kind, pick.locked),
+          };
+        }
+        revealCred = ownCred;
+        who = `Reveal candidate${pick.candidate.name ? ` (${pick.candidate.name})` : ""}`;
+      }
+      const key = sharedCred ? sharedKey : ownKey;
       // Claim the combo before probing so a second request cannot
       // start another reveal while this one runs.
-      rescheduleAutoRevealLast.set(guardKey, { at: Date.now(), centres: [], note: "Centre reveal ran less than 5 minutes ago and has no result yet — try again shortly." });
-      const result = await centerFinderRunFixSearch(
-        db,
-        user.id,
-        revealCred,
-        alignedRevealFinderArgs({
-          revealCredentialId: revealCred.id,
-          categoryId: args.categoryId,
-          occupationId: args.occupationId,
-          city: args.city,
-          date: args.date,
-          countryId: args.countryId ?? null,
-          languageCode: args.languageCode,
-        }),
-      );
-      const revealNote = result.note ?? "";
-      if (revealNote.includes("payment checkout") || /HTTP 429\b/.test(revealNote) || isPendingCheckoutLockNote(revealNote)) {
-        revealCheckoutLockUntil.set(revealLockKey(user.id, revealCred.id, args.categoryId), Date.now() + 10 * 60 * 1000);
+      rescheduleAutoRevealLast.set(key, { at: Date.now(), centres: [], note: "Ei date er centre reveal cholche ba matro cholechilo — ektu por abar Load Sessions dao." });
+      if (sharedCred) sharedRevealBusy.add(sharedCred.id);
+      try {
+        const result = await centerFinderRunFixSearch(
+          db,
+          revealCred.userId as number,
+          revealCred,
+          alignedRevealFinderArgs({
+            revealCredentialId: revealCred.id,
+            categoryId: args.categoryId,
+            occupationId: args.occupationId,
+            city: args.city,
+            date: args.date,
+            countryId: args.countryId ?? null,
+            languageCode: args.languageCode,
+          }),
+        );
+        const revealNote = result.note ?? "";
+        if (revealNote.includes("payment checkout") || /HTTP 429\b/.test(revealNote) || isPendingCheckoutLockNote(revealNote)) {
+          revealCheckoutLockUntil.set(revealLockKey(revealCred.userId as number, revealCred.id, args.categoryId), Date.now() + 10 * 60 * 1000);
+        }
+        const centres = revealedCentres(result.sessions);
+        // A shared account's raw diagnostics stay with its owner.
+        const note = `${who}: ${centres.length} centre(s) from ${result.sessions.length} session(s) on ${args.date}.${sharedCred ? (centres.length === 0 ? " Qiwa ekhon centre er naam dey nai — 10 min por abar try koro." : "") : ` ${revealNote}`}`.trim();
+        rescheduleAutoRevealLast.set(key, { at: Date.now(), centres, note });
+        return { centres, note };
+      } finally {
+        if (sharedCred) sharedRevealBusy.delete(sharedCred.id);
       }
-      const centres = revealedCentres(result.sessions);
-      const who = pick.candidate.name ? ` (${pick.candidate.name})` : "";
-      const note = `Reveal candidate${who}: ${centres.length} centre(s) from ${result.sessions.length} session(s) on ${args.date}. ${revealNote}`.trim();
-      rescheduleAutoRevealLast.set(guardKey, { at: Date.now(), centres, note });
-      return { centres, note };
     },
   }),
 

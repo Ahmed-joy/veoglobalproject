@@ -810,6 +810,45 @@ function NoticesPage({ token }: { token: string }) {
 
 type CenterRow = ApiResponse<typeof api, "listCenters">["centers"][number];
 
+function RevealAccountsCard({ token }: { token: string }) {
+  const queryClient = useQueryClient();
+  const creds = useQuery({
+    queryKey: ["pacco-credentials", token],
+    queryFn: () => api.paccoQiwaList({ token }),
+  });
+  const chosen = useQuery({
+    queryKey: ["reveal-accounts", token],
+    queryFn: () => api.adminRevealAccounts({ token }),
+  });
+  const toggle = useMutation({
+    mutationFn: async (v: { credentialId: number; enabled: boolean }) =>
+      await api.adminRevealAccounts({ token, ...v }),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["reveal-accounts"] }),
+  });
+  const list = creds.data?.credentials ?? [];
+  const ids = chosen.data?.credentialIds ?? [];
+  return (
+    <div className="mb-4 rounded-2xl border border-[var(--border)] bg-white p-4">
+      <h3 className="text-[15px] font-black text-[#0b2a5b]">Reveal Account</h3>
+      <p className="mt-1 text-xs font-semibold text-[var(--dim)]">
+        Tick kora account diye shob agent er Reschedule e centre reveal cholbe. Credit chara account dao. Reveal e oi account e temporary reservation ar payment checkout toiri hoy (card charge hoy na). Token expire hole My Exam Booking e OTP diye abar login koro.
+      </p>
+      {list.length === 0 ? (
+        <p className="mt-2 text-sm font-bold">Age My Exam Booking e Qiwa account login koro, tarpor ekhane tick dao.</p>
+      ) : (
+        list.map((c) => (
+          <label key={c.id} className="mt-2 flex items-center gap-2 text-sm font-bold">
+            <input type="checkbox" className="h-5 w-5 accent-[#0B2A5B]" checked={ids.includes(c.id)} disabled={toggle.isPending}
+              onChange={(e) => toggle.mutate({ credentialId: c.id, enabled: e.target.checked })} />
+            {c.name || `Account ${c.id}`} ({c.status})
+          </label>
+        ))
+      )}
+      {toggle.error instanceof Error ? <FormError message={toggle.error.message} /> : null}
+    </div>
+  );
+}
+
 function CentersView({
   token,
   manage,
@@ -890,6 +929,7 @@ function CentersView({
       >
         {manage ? "Manage Centers" : "Takamol Center"}
       </PageTitle>
+      {manage ? <RevealAccountsCard token={token} /> : null}
       <div className="mb-5 flex gap-2">
         <button
           type="button"
@@ -10712,7 +10752,7 @@ function RescheduleBookingView({ token }: { token: string }) {
   const comboRef = useRef(comboKey);
   comboRef.current = comboKey;
   const autoReveal = useMutation({
-    mutationFn: async (_key: string) => await api.paccoRescheduleAutoReveal({ token, credentialId: credentialId as number, occupationId: occupation?.id as string, categoryId: categoryId as number, city, date, languageCode: language, countryId: cityCountryId }),
+    mutationFn: async (_key: string) => await api.paccoRescheduleAutoReveal({ token, credentialId: credentialId as number, occupationId: occupation?.id as string, categoryId: categoryId as number, city, date, languageCode: language, countryId: cityCountryId, sessionCount: Math.max(sessions.length, 1) }),
   });
   const loadedFor = useRef("");
   const revealedFor = useRef("");
