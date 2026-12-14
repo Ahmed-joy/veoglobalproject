@@ -1319,3 +1319,6 @@ booking complete korar age centre name dey nai; next step Scan
 All fresh session diye, na ashle booking complete korlei centre
 verify hobe, credit tokhoni katbe. Missing zero-credit
 candidate is only the fallback reveal path, never the headline.
+
+## Reschedule own system (2026-12-14 13:43)
+Login-milano reveal system bad: Reschedule Load Sessions now uses `paccoRescheduleOwnSessions` — date/city/language session cards, centre options from live public `visitor_space/test_centers` + available_dates named centres, preferred centre select (preference only, Qiwa random assign), Reserve preview, booking complete applies credit and Qiwa verifies centre; mismatch = cancel slip, credit back, rebook. No credit-charai candidate dependency/banner, no Scan All in Reschedule. Exam Booking unchanged. Mock 14/14, bundle main-drrea79x.js. Not pushed.

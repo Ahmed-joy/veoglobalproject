@@ -1140,7 +1140,15 @@ export function shouldSkipCreditResolver(args: {
   rows: { resolved: boolean; source: string }[];
   hasDraft: boolean;
   forceScanAll: boolean;
+  // Current balance when the caller read it. A zero-credit booking
+  // credential must NEVER be credit-skipped: Qiwa accepts its card
+  // payment reveal, so the zip booking order (probe reserve all ->
+  // payment reveal -> centre merge) runs on this credential itself,
+  // even if cached rows still say credit_centre_unknown from when
+  // credit existed. Unknown (null/undefined) keeps the old skip.
+  knownCredits?: number | null;
 }): boolean {
+  if (args.knownCredits === 0) return false;
   const creditUnknown = args.rows.some(
     (r) => !r.resolved && r.source === "credit_centre_unknown",
   );
@@ -1226,12 +1234,36 @@ export function isSeatReservationExpired(
   );
 }
 
+// Pending payment-checkout lock, as Qiwa words it (HTTP 422
+// "already a transaction with pending status") and as VEO's own
+// diagnostics word it ("payment checkout ... pending ... locks
+// this category for about 8-10 minutes"). One detector for the
+// retry gate, the post-probe gate and the banner classifier, so
+// they can never disagree about whether the lock is present.
+export function isPendingCheckoutLockNote(
+  note: string | null | undefined,
+): boolean {
+  const n = note ?? "";
+  return (
+    /already a transaction with pending status|pending transaction/i.test(n) ||
+    (/pending/i.test(n) && /checkout/i.test(n) && /lock/i.test(n))
+  );
+}
+
 export function shouldRetryExpiredSeat(args: {
   note?: string | null;
   attempt: number;
 }): boolean {
   if (args.attempt > 0) return false;
   const note = args.note ?? "";
+  // Never re-probe into a pending checkout lock (live 2026-12-14
+  // 13:46 +06: expired placeholders + HTTP 422 pending transaction
+  // — an immediate whole-resolver retry only burns Qiwa's rate
+  // limit against a category locked for ~8-10 minutes). Same for
+  // auth/rate-limit stops: the lock note already tells the
+  // operator to wait, so the retry must not contradict it.
+  if (isPendingCheckoutLockNote(note)) return false;
+  if (/HTTP (401|403|429)\b/.test(note)) return false;
   return (
     /HTTP 422\b/.test(note) &&
     /seat reservation has expired|select a session again/i.test(note)
@@ -1256,6 +1288,9 @@ export function classifyCentreBlocker(args: {
       return "candidate_unconfirmed";
   }
   const note = (args.note ?? "").toLowerCase();
+  // Pending-transaction 422 is the checkout lock even when the
+  // note never says the word "checkout" (raw Qiwa wording).
+  if (isPendingCheckoutLockNote(args.note)) return "checkout_lock";
   if (note.includes("http 429") || note.includes("try again later"))
     return "rate_limited";
   if (note.includes("checkout") && note.includes("lock"))
@@ -1279,6 +1314,12 @@ export function centreStatusLine(args: {
   // missing). A learned centre must never banner as the
   // credit-charai-candidate error.
   namedCentreCount?: number;
+  // The pending checkout lock is on the operator's OWN booking
+  // credential (Exam Booking probe answered HTTP 422 pending
+  // transaction), not on a reschedule reveal candidate. The
+  // banner must say so honestly instead of blaming reveal
+  // candidates the operator never used.
+  ownCheckoutLock?: boolean;
 }): { state: string; message: string; nextStep: string; waitMinutes: number } {
   const wait = Math.max(0, args.waitMinutes ?? 0);
   if (args.totalCount > 0 && args.resolvedCount >= args.totalCount) {
@@ -1344,6 +1385,15 @@ export function centreStatusLine(args: {
         waitMinutes: 0,
       };
     case "checkout_lock":
+      if (args.ownCheckoutLock) {
+        return {
+          state: args.blocker,
+          message:
+            "Centre ashe nai: ei Qiwa account ei category te pending payment checkout lock ache (Qiwa HTTP 422 pending transaction). Payment-cancel endpoint nai, tai lock nije sesh howa porjonto probe hobe na.",
+          nextStep: `Aro ~${wait || 10} minute (motamuti 8-10 minute) wait kore Load Sessions / Scan All Sessions ekbar dao — lock sesh hole zip order e probe + payment reveal diye centre ashbe. Bar bar click korle rate limit barbe.`,
+          waitMinutes: wait || 10,
+        };
+      }
       return {
         state: args.blocker,
         message: `Centre ashe nai: sob reveal candidate${args.lockedCandidateNames ? ` (${args.lockedCandidateNames})` : who} er category te pending checkout lock ache.`,
@@ -1983,14 +2033,69 @@ export function isAuthOrLimitStop(
 // while placeholder rows are still unresolved, and never after
 // an auth/limit stop. It spends no credit and creates no
 // payment; the hold expires on its own.
+//
+// Order regression fix (live 2026-12-14 13:46 +06, Dhaka 31 Dec,
+// 2 sessions 0 resolved): the whole-list hold ran BEFORE the
+// probe in Exam Booking, consumed/expired the placeholder ids,
+// and the probe then answered HTTP 422 pending-transaction. The
+// zip booking order is sessions -> probe reserve ALL -> payment
+// reveal -> centre merge, so the hold is now post-probe only,
+// and disabled entirely in Exam Booking (keepProbeDrafts): kept
+// draft reservations must never be expired by a summary hold.
+// Non-booking resolver runs (Find Exam Center, probes released)
+// keep it as a post-probe fallback, never into a pending lock
+// or a probe block.
 export function shouldRunTemporaryHold(args: {
   unresolvedPlaceholderCount: number;
   alreadyRan: boolean;
   stopped: boolean;
+  phase?: "pre_probe" | "post_probe";
+  keepProbeDrafts?: boolean;
+  pendingLock?: boolean;
+  probeBlocked?: boolean;
 }): boolean {
+  if (args.phase === "pre_probe") return false;
+  if (args.keepProbeDrafts === true) return false;
+  if (args.pendingLock === true || args.probeBlocked === true) return false;
   return (
     args.unresolvedPlaceholderCount > 0 && !args.alreadyRan && !args.stopped
   );
+}
+
+// Post-probe centre paths (available_dates read-only learn, then
+// the whole-list hold fallback above) run only AFTER the zip
+// probe/payment/merge order, only while rows are still
+// unresolved, and never into a pending checkout lock or an
+// auth/rate-limit stop — extra calls there only burn the limit
+// and delay the honest lock-wait diagnostic.
+export function shouldRunPostProbeCentrePaths(args: {
+  loadBalancer: boolean;
+  unresolvedCount: number;
+  pendingLock: boolean;
+  authOrLimitStop: boolean;
+}): boolean {
+  return (
+    args.loadBalancer &&
+    args.unresolvedCount > 0 &&
+    !args.pendingLock &&
+    !args.authOrLimitStop
+  );
+}
+
+// Per-probe temporary-seat preview: a fallback AFTER the payment
+// reveal (zip order), for centre-unknown probes — chiefly the
+// credit-blocked case where no card payment could be created.
+// When the payment reveal already created the pending checkout,
+// no extra hold is placed against that lock.
+export function shouldRunTemporaryPreview(args: {
+  centreKnown: boolean;
+  hasReservation: boolean;
+  paymentCreated: boolean;
+  creditBlocked: boolean;
+}): boolean {
+  if (args.centreKnown || !args.hasReservation) return false;
+  if (args.paymentCreated && !args.creditBlocked) return false;
+  return true;
 }
 
 export type TemporaryHoldAssigned = {
@@ -2159,4 +2264,51 @@ export function creditCentreRevealPlan(
       ? "no reservation credit — card payment reveal like Exam Booking"
       : "credit balance unconfirmed — card payment reveal attempted like Exam Booking; a credit-block answer falls back to non-consuming reads",
   };
+}
+
+// ---------- reschedule own system (2026-12-14 13:43) ----------
+// User: login-milano sob bad, tomar moto system. Simple own
+// logic, no reveal candidate / credit-charai dependency:
+// sessions are date+city+language cards; centre OPTIONS come
+// from live public test_centers for the city plus any centre
+// named by available_dates for the date. Operator picks a
+// session (and optionally a preferred centre), Reserve opens
+// preview, booking complete applies credit (credit tokhoni
+// katbe) and Qiwa then verifies the real centre. Qiwa assigns
+// load-balancer centre randomly, so a preferred centre is a
+// preference, never a promise; mismatch after credit is
+// handled honestly by cancel-slip -> credit back -> rebook.
+export type RescheduleOwnSession = {
+  id: string; date: string; city: string; languageCode: string;
+  time: string | null; availableSeats: number | null;
+  centreName: string | null; centreAddress: string | null;
+  centreSource: "available_dates" | "session" | null;
+};
+export type RescheduleCentreOption = {
+  name: string; address: string | null; city: string | null;
+  source: "public_list" | "available_dates";
+};
+export function buildRescheduleOwnSystem(args: {
+  sessions: { id: string; time?: string | null; availableSeats?: number | null; testCenterName?: string | null; testCenterAddress?: string | null }[];
+  publicCentres: PublicCentre[];
+  availableRows: LearnedCentreRow[];
+  date: string; city: string; languageCode: string;
+}): { sessions: RescheduleOwnSession[]; centreOptions: RescheduleCentreOption[]; note: string } {
+  const bySession = new Map(args.availableRows.map(r => [r.sessionId, r]));
+  const sessions = args.sessions.map(s => {
+    const a = bySession.get(s.id);
+    return {
+      id: s.id, date: args.date, city: args.city, languageCode: args.languageCode,
+      time: s.time ?? a?.time ?? null,
+      availableSeats: s.availableSeats ?? a?.availableSeats ?? null,
+      centreName: s.testCenterName ?? a?.centerName ?? null,
+      centreAddress: s.testCenterAddress ?? a?.centerAddress ?? null,
+      centreSource: s.testCenterName ? "session" as const : a ? "available_dates" as const : null,
+    };
+  });
+  const opts = new Map<string, RescheduleCentreOption>();
+  for (const c of args.publicCentres) opts.set(c.name.toLowerCase(), { name: c.name, address: c.address, city: c.city, source: "public_list" });
+  for (const r of args.availableRows) opts.set(r.centerName.toLowerCase(), { name: r.centerName, address: r.centerAddress, city: r.centerCity ?? args.city, source: "available_dates" });
+  const centreOptions = [...opts.values()].sort((a,b)=>a.name.localeCompare(b.name));
+  return { sessions, centreOptions, note: `Reschedule own system: ${sessions.length} session(s) ${args.date} ${args.city}; ${centreOptions.length} centre option(s) live public list + available_dates. Credit chara candidate lagbe na. Session select kore Reserve preview dao; booking complete korlei credit katbe ar Qiwa centre verify hobe. Preferred centre preference matro — Qiwa load-balancer centre random assign kore; mismatch hole slip cancel kore credit ferot niye abar booking.` };
 }
