@@ -802,10 +802,16 @@ export function mergeVerifiedCentresOntoSessions<T extends MergeableSession>(
 // only while something is still unresolved. Normal Exam Booking
 // resolution without credit never probes another candidate.
 export function shouldAutoRevealOnLoadSessions(args: {
-  sessions: { resolved: boolean; source: string }[];
+  sessions: {
+    resolved: boolean;
+    source: string;
+    centerName?: string | null;
+  }[];
   credits: number | null;
 }): boolean {
-  const unresolved = args.sessions.some((s) => !s.resolved);
+  const unresolved = args.sessions.some(
+    (s) => !s.resolved && !s.centerName,
+  );
   if (!unresolved) return false;
   const creditUnknown = args.sessions.some(
     (s) => !s.resolved && s.source === "credit_centre_unknown",
@@ -1235,6 +1241,11 @@ export function centreStatusLine(args: {
   waitMinutes?: number;
   revealCandidateName?: string | null;
   lockedCandidateNames?: string | null;
+  // Session rows already carrying a centre name (e.g. learned
+  // from available_dates) even when not fully resolved (time
+  // missing). A learned centre must never banner as the
+  // credit-charai-candidate error.
+  namedCentreCount?: number;
 }): { state: string; message: string; nextStep: string; waitMinutes: number } {
   const wait = Math.max(0, args.waitMinutes ?? 0);
   if (args.totalCount > 0 && args.resolvedCount >= args.totalCount) {
@@ -1251,6 +1262,15 @@ export function centreStatusLine(args: {
       message: `Centre shown for ${args.resolvedCount} of ${args.totalCount} session(s)${args.revealCandidateName ? ` (reveal candidate: ${args.revealCandidateName})` : ""}.`,
       nextStep:
         "Centre wala session select kore Reserve — preview centre dao; baki gula Scan All diye pore ashbe.",
+      waitMinutes: wait,
+    };
+  }
+  if ((args.namedCentreCount ?? 0) > 0) {
+    return {
+      state: "centre_partial",
+      message: `Centre shown for ${args.namedCentreCount} of ${args.totalCount} session(s) — live Qiwa data.`,
+      nextStep:
+        "Centre wala session select kore Reserve — preview centre dao; credit chara candidate lagbe na.",
       waitMinutes: wait,
     };
   }
@@ -1404,19 +1424,96 @@ export function sanitizedResponseKeys(data: unknown, cap = 40): string[] {
   return out;
 }
 
+// Name/city values arrive as a plain string or a localized /
+// nested object ({name}, {title}, {en}, {city:{name}}, ...).
+// Live available_dates 2026-12-14: item keys were only
+// [start_date_in_tc_time_zone, test_center, test_center.city] —
+// test_center carried city and NO name field, so 0 named. Parse
+// every name-bearing shape Qiwa/Pacco use so a name, when sent
+// in any of them, is never dropped; a city-only test_center
+// stays honestly unnamed (counted in diagnostics).
+function tpNameValue(v: unknown): string | null {
+  const direct = tpStr(v);
+  if (direct) return direct;
+  const o = tpObj(v);
+  if (!o) return null;
+  return (
+    tpStr(o.name) ??
+    tpStr(o.title) ??
+    tpStr(o.label) ??
+    tpStr(o.display_name) ??
+    tpStr(o.en) ??
+    tpStr(o.name_en) ??
+    tpNameValue(o.data) ??
+    tpNameValue(o.attributes)
+  );
+}
+
+function tpCentreObject(
+  holder: Record<string, unknown> | null,
+): Record<string, unknown> | null {
+  if (!holder) return null;
+  const raw =
+    holder.test_center ??
+    holder.test_centre ??
+    holder.centre ??
+    holder.center ??
+    holder.site;
+  const obj = tpObj(raw);
+  if (!obj) return null;
+  // Nested wrappers: {test_center:{test_center:{name}}},
+  // {test_center:{data:{name}}}, {test_center:{attributes:{...}}}
+  return (
+    tpObj(obj.test_center) ??
+    tpObj(obj.test_centre) ??
+    tpObj(obj.centre) ??
+    tpObj(obj.center) ??
+    tpObj(obj.data) ??
+    tpObj(obj.attributes) ??
+    obj
+  );
+}
+
+export function tpCentreCityFrom(
+  holder: Record<string, unknown> | null,
+): string | null {
+  if (!holder) return null;
+  const tc = tpCentreObject(holder);
+  return (
+    (tc
+      ? (tpNameValue(tc.city) ??
+        tpNameValue(tc.test_center_city) ??
+        tpStr(tc.city_name))
+      : null) ??
+    tpNameValue(holder.test_center_city) ??
+    tpNameValue(holder.site_city) ??
+    tpStr(holder.city_name)
+  );
+}
+
 function tpCentreFrom(
   holder: Record<string, unknown> | null,
 ): TemporaryPreviewCentre | null {
   if (!holder) return null;
-  const tc =
-    tpObj(holder.test_center) ??
-    tpObj(holder.test_centre) ??
-    tpObj(holder.centre) ??
-    tpObj(holder.center) ??
-    tpObj(holder.site);
+  const rawCentre =
+    holder.test_center ??
+    holder.test_centre ??
+    holder.centre ??
+    holder.center ??
+    holder.site;
+  const tc = tpCentreObject(holder);
   const name =
+    tpStr(rawCentre) ??
     (tc
-      ? (tpStr(tc.name) ?? tpStr(tc.test_center_name) ?? tpStr(tc.centre_name))
+      ? (tpNameValue(tc.name) ??
+        tpStr(tc.test_center_name) ??
+        tpStr(tc.test_centre_name) ??
+        tpStr(tc.centre_name) ??
+        tpStr(tc.center_name) ??
+        tpStr(tc.site_name) ??
+        tpStr(tc.title) ??
+        tpStr(tc.label) ??
+        tpStr(tc.display_name))
       : null) ??
     tpStr(holder.test_center_name) ??
     tpStr(holder.test_centre_name) ??
@@ -1438,14 +1535,12 @@ function tpCentreFrom(
         ? (tpStr(addressObj.formatted_address) ??
           tpStr(addressObj.formattedAddress) ??
           tpStr(addressObj.address_line) ??
-          tpStr(addressObj.locality))
+          tpStr(addressObj.locality) ??
+          tpNameValue(addressObj.name))
         : null) ??
       tpStr(holder.test_center_address) ??
       tpStr(holder.site_address),
-    city:
-      (tc ? (tpStr(tc.city) ?? tpStr(tc.test_center_city)) : null) ??
-      tpStr(holder.test_center_city) ??
-      tpStr(holder.site_city),
+    city: tpCentreCityFrom(holder),
     latitude: tc
       ? (tpNum(tc.latitude) ?? tpNum(tc.lat))
       : (tpNum(holder.latitude) ?? tpNum(holder.lat)),
@@ -1645,6 +1740,8 @@ export function learnedSessionTime(
     fromValue(explicit) ??
     fromValue(tpStr(s.start_at_in_tc_time_zone)) ??
     fromValue(tpStr(s.start_at_in_browser_time_zone)) ??
+    fromValue(tpStr(s.start_date_in_tc_time_zone)) ??
+    fromValue(tpStr(s.start_date_in_browser_time_zone)) ??
     fromValue(tpStr(s.start_at)) ??
     fromValue(tpStr(s.startDateTime))
   );
@@ -1685,17 +1782,7 @@ export function buildAvailableDatesParams(args: {
 function availableDatesItemCity(
   item: Record<string, unknown>,
 ): string | null {
-  const tc =
-    tpObj(item.test_center) ??
-    tpObj(item.test_centre) ??
-    tpObj(item.centre) ??
-    tpObj(item.center) ??
-    tpObj(item.site);
-  return (
-    (tc ? (tpStr(tc.city) ?? tpStr(tc.test_center_city)) : null) ??
-    tpStr(item.test_center_city) ??
-    tpStr(item.site_city)
-  );
+  return tpCentreCityFrom(item);
 }
 
 export type AvailableDatesCentreParse = {
@@ -1709,6 +1796,12 @@ export type AvailableDatesCentreParse = {
   // Named rows whose item carried no city (kept, matching the
   // centres-for-date action; counted so diagnostics stay honest).
   cityUnconfirmed: number;
+  // For-date/city items carrying a test_center value at all, and
+  // those whose test_center named no centre (live shape:
+  // test_center:{city} only) — diagnostics distinguish
+  // "Qiwa sent no name" from "parser dropped a name".
+  testCenterPresent: number;
+  cityOnly: number;
   // Sanitized key paths of a representative item, only when no
   // named centre was found — names only, never values.
   keys: string[];
@@ -1740,6 +1833,8 @@ export function parseAvailableDatesCentres(
   let forDateCity = 0;
   let namedTotal = 0;
   let cityUnconfirmed = 0;
+  let testCenterPresent = 0;
+  let cityOnly = 0;
   let representative: Record<string, unknown> | null = null;
   let firstItem: Record<string, unknown> | null = null;
   list.forEach((raw, index) => {
@@ -1751,8 +1846,22 @@ export function parseAvailableDatesCentres(
     if (itemCity && itemCity.trim().toLowerCase() !== wantedCity) return;
     forDateCity++;
     representative = representative ?? item;
+    const hasTestCenter =
+      item.test_center !== undefined && item.test_center !== null
+        ? true
+        : item.test_centre !== undefined && item.test_centre !== null
+          ? true
+          : item.centre !== undefined && item.centre !== null
+            ? true
+            : item.center !== undefined && item.center !== null
+              ? true
+              : item.site !== undefined && item.site !== null;
+    if (hasTestCenter) testCenterPresent++;
     const centre = tpCentreFrom(item);
-    if (!centre || !isValidLearnedCentreName(centre.name)) return;
+    if (!centre || !isValidLearnedCentreName(centre.name)) {
+      if (hasTestCenter) cityOnly++;
+      return;
+    }
     namedTotal++;
     if (rows.length >= cap) return;
     const tokenRaw = tpStr(item.token);
@@ -1789,6 +1898,8 @@ export function parseAvailableDatesCentres(
     named: rows.length,
     namedTotal,
     cityUnconfirmed,
+    testCenterPresent,
+    cityOnly,
     keys:
       rows.length === 0
         ? sanitizedResponseKeys(representative ?? firstItem ?? {})
@@ -1975,4 +2086,45 @@ export function mergeLearnedCentresOntoSessions<T extends MergeableSession>(
     exactSource: source,
     dateCitySource: `${source}_date_city`,
   });
+}
+
+// Credit-safe centre reveal plan (2026-12-14, user: credit
+// thakleo block kore na emon logic). Zip research: every
+// payment_method in the Pacco zip is "card" — there is no
+// reservation_credit/credit payment variant; credit is spent
+// only via POST reservation_credits/use, after which the
+// reservation detail names the centre. Qiwa refuses card
+// payment creation while credit exists (HTTP 400, live
+// 2026-12-13/14), so when the balance is KNOWN > 0 the card
+// POST is skipped entirely — no 400, no checkout lock, no
+// credit spent on Load Sessions. Centre then comes from
+// non-consuming reads only (existing payment detail,
+// reservation detail/list, ticket list, available_dates,
+// temporary hold, learned DB). Credit is applied only at
+// the operator's explicit preview Confirm; preview Cancel
+// releases the draft with no credit used, and a centre
+// mismatch stops before credit (cancel + re-credit path is
+// the existing cancel-slip flow, never auto-spend).
+export type CreditCentreRevealPlan = {
+  skipCardPaymentCreate: boolean;
+  creditBlocked: boolean;
+  note: string;
+};
+export function creditCentreRevealPlan(
+  knownCredits: number | null | undefined,
+): CreditCentreRevealPlan {
+  if (knownCredits !== null && knownCredits !== undefined && knownCredits > 0) {
+    return {
+      skipCardPaymentCreate: true,
+      creditBlocked: true,
+      note: "card payment create skipped (reservation credit present — Qiwa refuses it with HTTP 400); centre read from existing payment/reservation/ticket only, no credit spent; credit applies only at preview Confirm",
+    };
+  }
+  return {
+    skipCardPaymentCreate: false,
+    creditBlocked: false,
+    note: knownCredits === 0
+      ? "no reservation credit — card payment reveal like Exam Booking"
+      : "credit balance unconfirmed — card payment reveal attempted like Exam Booking; a credit-block answer falls back to non-consuming reads",
+  };
 }

@@ -1284,3 +1284,23 @@ name centres for load-balancer Dhaka dates; whole-list hold is the
 real summary shape but assigned detail previously carried no
 centre, so it depends on the response embedding test_center/coords
 — diagnostics now print sanitized keys either way.
+
+## available_dates centre parsing (2026-12-14 13:29 live)
+Live: 111 items, 2 for 2026-12-29 Dhaka, 0 named, item keys
+[start_date_in_tc_time_zone, test_center, test_center.city] —
+that item's test_center carried city only, no name field.
+Parser now handles test_center as string, {name}, {name,city:{name}},
+nested test_center/data/attributes wrappers, localized name
+objects, title/label/display_name/test_center_name; city as
+string or {name}. Diagnostics count test_center present vs
+city-only (no centre name sent). Time also read from
+start_date_in_tc_time_zone datetime. Banner: rows already
+carrying a centre name never show the credit-charai-candidate
+error; auto-reveal skips when every row is named. Mock
+/tmp/veo-available-dates-centre-test.ts 23/23. Not pushed.
+
+## Booking vs Reschedule centre call compare (2026-12-14 13:31 +06, staging, not pushed)
+Exam Booking and Reschedule Booking both call `paccoBookingResolveSessions` with identical client params (credentialId, categoryId, occupationId, city, date, languageCode exam-engine code, countryId; Reschedule adds only forceScanAll). Server resolver `centerFinderRunFixSearch` is shared: dated exam_sessions {category_id, city, exam_date, methodology in_person, country_id, per_page 100, locale en} → DB/scanner/session-detail → available_dates {category_id, country_id, start_at_date_from, available_seats greater_than::0, status scheduled, per_page 1000, locale en} → whole-list temporary_seats?locale=en {exam_session_id[], category_id, country_id} → probe POST exam_reservations?locale=en {exam_session_id, language_code, methodology in_person, credential_id, occupation_id} → temp preview → POST payments?locale=en {payment:{payment_method card, payable_type Reservation, payable_id}} → GET payments/{id}?locale=en centre merge. Only real difference: Booking probe credential has no credit so payment reveal succeeds and drafts kept; Reschedule credit credential payment reveal is refused by Qiwa (HTTP 400 credit exists), so reveal reruns exact resolver on auto-picked zero-credit candidate, drafts released. Locale en added to sessions/available_dates/probe-create/session-detail/tickets calls to match zip/live shapes. Mock 14/14, bundle main-0gwzgqsq.js.
+
+## Credit-safe centre reveal (2026-12-14)
+Zip research: every `payment_method` in Pacco is `card`; no reservation_credit/credit payment variant exists. Credit is spent only via `POST reservation_credits/use`, after which reservation detail names the centre. Logic added: when credit balance is known > 0, VEO skips the card `POST /payments` Qiwa refuses (HTTP 400) and reads centre from existing payment/reservation/ticket + available_dates/temporary hold/learned DB only — no credit spent on Load Sessions, no checkout lock created. Credit applies only at operator preview Confirm; preview Cancel releases draft, mismatch stops before credit. Balance unknown/zero keeps Exam Booking card reveal with credit-block fallback reads.

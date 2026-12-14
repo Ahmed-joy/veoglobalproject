@@ -25,6 +25,7 @@ import {
   alignedRevealFinderArgs,
   autoRevealNoneNote,
   centreStatusLine,
+  creditCentreRevealPlan,
   classifyCentreBlocker,
   revealWaitMinutes,
   scanDateOrder,
@@ -1582,6 +1583,7 @@ async function paccoFetchSessions(
       ),
       per_page: "100",
       page: String(page),
+      locale: "en",
     }).toString();
     const r = await paccoCallApi(
       "GET",
@@ -2059,6 +2061,7 @@ async function paccoFetchAvailableDates(
       ),
       per_page: "1000",
       page: String(page),
+      locale: "en",
     }).toString();
     const r = await paccoCallApi(
       "GET",
@@ -5502,6 +5505,7 @@ async function paccoReleaseProbeReservation(
 async function paccoFetchCentreViaPayment(
   token: string,
   reservationId: string,
+  opts?: { knownCredits?: number | null },
 ): Promise<{
   centre: PaccoCentreInfo | null;
   numericSessionId: string | null;
@@ -5597,7 +5601,14 @@ async function paccoFetchCentreViaPayment(
     };
   };
 
-  const post = await paccoCallApi(
+  // Credit-safe logic (2026-12-14): known credit > 0 skips the
+  // card payment POST Qiwa would refuse (HTTP 400) — centre is
+  // read from existing payment/reservation/ticket only and
+  // credit is spent only at operator preview Confirm.
+  const revealPlan = creditCentreRevealPlan(opts?.knownCredits);
+  const post = revealPlan.skipCardPaymentCreate
+    ? null
+    : await paccoCallApi(
     "POST",
     "/individual_labor_space/payments?locale=en",
     {
@@ -5612,9 +5623,9 @@ async function paccoFetchCentreViaPayment(
     token,
     { retries: 0, timeoutMs: 25_000 },
   );
-  probeLog(`payment create HTTP ${post.status}`, post.data);
-  const paymentId = paccIdStr(paccObj(post.data)?.id);
-  if (post.status >= 200 && post.status < 300 && paymentId) {
+  if (post) probeLog(`payment create HTTP ${post.status}`, post.data);
+  const paymentId = post ? paccIdStr(paccObj(post.data)?.id) : null;
+  if (post && post.status >= 200 && post.status < 300 && paymentId) {
     const { out, diag } = await readPaymentDetail(paymentId, [post.data]);
     return {
       ...out,
@@ -5632,10 +5643,11 @@ async function paccoFetchCentreViaPayment(
   // this reservation (pending transaction from an earlier reveal, a
   // duplicate create, credit-covered reservation) still reveals the
   // centre through its detail. Never payable params (WAF 529).
-  const errText = paccBookingMessage(post.data);
-  let diag =
-    `payment create HTTP ${post.status}, payment id parsed ${paccYesNo(Boolean(paymentId))}, ` +
-    `payment keys ${paccShapeKeyNames(post.data)}, payment error: ${errText}`;
+  const errText = post ? paccBookingMessage(post.data) : "";
+  let diag = post
+    ? `payment create HTTP ${post.status}, payment id parsed ${paccYesNo(Boolean(paymentId))}, ` +
+      `payment keys ${paccShapeKeyNames(post.data)}, payment error: ${errText}`
+    : revealPlan.note;
   const list = await paccoCallApi(
     "GET",
     "/individual_labor_space/payments?per_page=25&page=1",
@@ -5690,7 +5702,7 @@ async function paccoFetchCentreViaPayment(
   // getTestCenterBySession shapes carry test_center) and the ticket
   // list (slipDownloaderTicket). Neither spends the credit; credit
   // is only ever applied to the operator's chosen Reserve.
-  const creditBlocked = paccCreditBlockedPayment(errText);
+  const creditBlocked = revealPlan.creditBlocked || paccCreditBlockedPayment(errText);
   let readSource: RevealOut["readSource"] = null;
   if (creditBlocked && !recovered?.centre) {
     const resList = await paccoFetchReservationsList(token);
@@ -5724,7 +5736,7 @@ async function paccoFetchCentreViaPayment(
   if (creditBlocked && !recovered?.centre) {
     const tickets = await paccoCallApi(
       "GET",
-      `/individual_labor_space/tickets?reservation_id=${encodeURIComponent(reservationId)}`,
+      `/individual_labor_space/tickets?reservation_id=${encodeURIComponent(reservationId)}&locale=en`,
       null,
       token,
       { retries: 0, timeoutMs: 15_000 },
@@ -5803,7 +5815,7 @@ async function paccoFetchSessionDetailCentre(
 }> {
   const r = await paccoCallApi(
     "GET",
-    `/individual_labor_space/exam_sessions/${encodeURIComponent(sessionId)}`,
+    `/individual_labor_space/exam_sessions/${encodeURIComponent(sessionId)}?locale=en`,
     null,
     token,
     { retries: 0, timeoutMs: 20_000 },
@@ -6016,6 +6028,7 @@ type ProbeState = {
     // created even when the centre is already known, so Reserve can
     // adopt + pay without a new POST hitting the pending lock.
     keepDraft?: boolean;
+    knownCredits?: number | null;
   };
   postStatus: number; postData: unknown;
   reservationId: string | null;
@@ -6037,7 +6050,7 @@ type ProbeState = {
 async function paccoProbeCreatePhase(args: ProbeState["args"]): Promise<ProbeState> {
   const post = await paccoCallApi(
     "POST",
-    "/individual_labor_space/exam_reservations",
+    "/individual_labor_space/exam_reservations?locale=en",
     {
       exam_session_id: args.placeholder.id,
       language_code: args.languageCode || "en",
@@ -6277,6 +6290,7 @@ async function paccoProbePaymentPhase(state: ProbeState): Promise<void> {
   const viaPayment = await paccoFetchCentreViaPayment(
     state.args.token,
     state.reservationId,
+    { knownCredits: state.args.knownCredits ?? null },
   );
   state.paymentDiagnostic = viaPayment.diagnostic;
   state.paymentCreated = viaPayment.paymentCreated;
@@ -7184,7 +7198,7 @@ async function centerFinderRunFixSearch(
         newPathNotes.push(
           `available_dates centre read (same credential, read-only, no credit/payment): ` +
             `${parsed.itemsSeen} item(s), ${parsed.forDateCity} for ${args.date} in ${args.city}, ` +
-            `${parsed.namedTotal} named centre(s)` +
+            `${parsed.namedTotal} named centre(s), test_center present on ${parsed.testCenterPresent}, city-only (no centre name sent) ${parsed.cityOnly}` +
             (parsed.cityUnconfirmed > 0
               ? ` (${parsed.cityUnconfirmed} city-unconfirmed)`
               : "") +
@@ -7440,6 +7454,9 @@ async function centerFinderRunFixSearch(
         // Refunded below for targets never attempted (create-phase
         // stop), so a multi-date scan does not burn its whole
         // shared budget on sessions it never probed.
+        const knownCredits = targets.length > 0
+          ? (await paccoReservationCredits(token, args.occupationId)).credits
+          : null;
         const states: { row: CenterFinderRow; state: ProbeState }[] = [];
         let stopNote: string | null = null;
         let examCodeStop = false;
@@ -7456,6 +7473,7 @@ async function centerFinderRunFixSearch(
             date: args.date,
             userId,
             keepDraft: args.keepProbeDrafts === true,
+            knownCredits,
           });
           states.push({ row, state });
           const msg = paccBookingMessage(state.postData);
@@ -13549,6 +13567,8 @@ export const Actions = {
         resolvedAt: result.resolvedAt,
         note: result.note,
         centreStatus: centreStatusLine({
+          namedCentreCount: result.sessions.filter((r) => r.centerName)
+            .length,
           resolvedCount: result.resolvedCount,
           totalCount: result.sessions.length,
           blocker: centreBlocker,
@@ -14432,6 +14452,7 @@ export const Actions = {
         const viaPayment = await paccoFetchCentreViaPayment(
           token,
           remoteId,
+          { knownCredits: (await paccoReservationCredits(token, args.occupationId)).credits },
         );
         centre = viaPayment.centre;
         checkoutId = viaPayment.checkoutId;
