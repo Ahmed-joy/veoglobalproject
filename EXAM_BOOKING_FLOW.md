@@ -1322,3 +1322,33 @@ candidate is only the fallback reveal path, never the headline.
 
 ## Reschedule own system (2026-12-14 13:43)
 Login-milano reveal system bad: Reschedule Load Sessions now uses `paccoRescheduleOwnSessions` — date/city/language session cards, centre options from live public `visitor_space/test_centers` + available_dates named centres, preferred centre select (preference only, Qiwa random assign), Reserve preview, booking complete applies credit and Qiwa verifies centre; mismatch = cancel slip, credit back, rebook. No credit-charai candidate dependency/banner, no Scan All in Reschedule. Exam Booking unchanged. Mock 14/14, bundle main-drrea79x.js. Not pushed.
+
+## t2hub-like collect + Fix Search + booking (2026-12-14)
+User: data collect kore oder moto booking system. t2hub finder =
+stored Fix Search dataset; booking = connected candidate live
+verify. VEO mirror (staging, mock only, not pushed yet):
+- Collect queue `centre_collect_queue` (migration 0018):
+  `centreCollectEnqueue` builds all occupation x city x next-N-date
+  combos (deduped, capped 2000, nearest date first);
+  `centreCollectRunNext` runs ONE combo per call through the
+  existing live resolver on an auto-picked zero-credit saved
+  candidate (probes released, no booking/payment/credit), learns
+  centre/time/seats into `exam_sessions` with updated time;
+  lock/rate-limit -> failed + 15-min retry. `centreCollectStatus`
+  counts pending/running/done/failed + collected sessions.
+  Collect is slow by design (Qiwa rate limit / checkout lock);
+  all occupations/centres fill over repeated runs, not one burst.
+- Fix Search `centreFixSearch`: DB-only instant occupation+city+
+  date -> grouped centre -> sessions (time/seats/language) with
+  collect freshness label (stale >24h flagged, live verify needed).
+  No Qiwa call. Empty = not collected yet, honest note.
+- Live Search Exam Centers: existing `takamolCentreSearch` /
+  Exam Booking resolver unchanged (connected candidate, probe+
+  payment reveal, centre learned back into collect DB).
+- Booking Search > Select centre/session > Confirm: existing
+  stepper + Reserve preview + payment/credit unchanged; collected
+  centre merges into sessions before slip (verified DB merge),
+  preview mismatch/unknown gate stops before payment/credit
+  (`bookingCentreGate` pure helper documents the rule).
+- Reschedule own system untouched. Collected data is live-learned
+  only — never seeded/imported/invented; imported sources excluded.

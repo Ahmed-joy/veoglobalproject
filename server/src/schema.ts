@@ -473,3 +473,24 @@ export const reschedulePending = sqliteTable("reschedule_pending", {
   createdAt: ts("created_at"),
   updatedAt: ts("updated_at"),
 });
+
+// t2hub-like centre collect queue (migration 0018): scanner
+// combos occupation x city x date; status pending|running|
+// done|failed. Collected centre/time/seats land in exam_sessions.
+export const centreCollectQueue = sqliteTable("centre_collect_queue", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  veoUserId: integer("veo_user_id").notNull(),
+  occupationId: text("occupation_id").notNull(),
+  occupationName: text("occupation_name").notNull(),
+  categoryId: integer("category_id").notNull(),
+  city: text("city").notNull(),
+  examDate: text("exam_date").notNull(),
+  status: text("status").notNull().default("pending"),
+  attempts: integer("attempts").notNull().default(0),
+  collectedCount: integer("collected_count").notNull().default(0),
+  lastError: text("last_error"),
+  lastCollectedAt: integer("last_collected_at"),
+  nextRunAt: integer("next_run_at"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }),
+});

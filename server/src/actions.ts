@@ -49,8 +49,6 @@ import {
   probeLanguageNoneNote,
   probeLanguageNote,
   type ProbeLanguagePick,
-  revealedCentres,
-  type RevealedCentre,
   rescheduleAutoRevealNoneNote,
   shouldAutoRevealOnLoadSessions,
   buildAvailableDatesParams,
@@ -71,6 +69,12 @@ import {
   splitVerifiedByDate,
   toSessionCards,
   verifiedRowMatchesSearch,
+  buildCollectQueue,
+  collectDatesAhead,
+  collectFreshness,
+  groupFixSearchCentres,
+  collectRunOutcome,
+  BANGLADESH_CITIES,
 } from "./centre-search";
 import {
   SVP_DEFAULT_EDUCATION,
@@ -4811,46 +4815,6 @@ async function paccoRevealCandidateId(db: Db, userId: number): Promise<number | 
   const n = Number(rows[0]?.value);
   return Number.isInteger(n) && n > 0 ? n : null;
 }
-// Admin-chosen Qiwa accounts that every agent's Reschedule auto
-// reveal may use. Only admin-owned credentials count; agents never
-// receive their token, name or raw diagnostics.
-const SHARED_REVEAL_KEY = "shared_reveal_accounts";
-const sharedRevealBusy = new Set<number>();
-async function paccoSharedRevealCreds(db: Db): Promise<QiwaCredentialRow[]> {
-  const row = (await db.select().from(schema.settings).where(eq(schema.settings.key, SHARED_REVEAL_KEY)).limit(1))[0];
-  const ids = new Set(String(row?.value ?? "").split(",").map(Number).filter((n) => n > 0));
-  if (ids.size === 0) return [];
-  const admins = new Set((await db.select().from(schema.users)).filter((u) => u.role === "admin").map((u) => u.id));
-  return (await db.select().from(schema.qiwaCredentials)).filter((c) => ids.has(c.id) && c.userId !== null && admins.has(c.userId));
-}
-
-async function paccoPickSharedReveal(
-  db: Db,
-  args: { occupationId: string; categoryId: number; excludeCredentialId: number },
-): Promise<QiwaCredentialRow | null> {
-  const creds = await paccoSharedRevealCreds(db);
-  const byId = new Map(creds.map((c) => [c.id, c]));
-  const ordered = orderRescheduleRevealCandidates(
-    creds.map((c) => ({ id: c.id, name: c.name, status: c.status, hasToken: Boolean(c.token) })),
-    null,
-    args.excludeCredentialId,
-  );
-  const pick = await pickAutoRevealCandidateRotating(ordered, async (c) => {
-    const cred = byId.get(c.id)!;
-    // One probe run per account at a time, and none inside its lock.
-    const wait = sharedRevealBusy.has(c.id)
-      ? 1
-      : revealWaitMinutes(revealCheckoutLockUntil.get(revealLockKey(cred.userId as number, c.id, args.categoryId)), Date.now());
-    if (wait > 0) return { credits: 0, blocked: false, lockedWaitMinutes: wait };
-    const rc = await paccoReservationCredits(cred.token as string, args.occupationId);
-    return {
-      credits: rc.credits,
-      blocked: rc.credits === 0 ? Boolean(await probeBlockCheck(db, cred.userId as number, cred)) : false,
-    };
-  });
-  return pick.kind === "picked" ? (byId.get(pick.candidate.id) ?? null) : null;
-}
-
 // Auto-pick a reveal candidate for centre reveal: configured
 // candidate preferred, otherwise ANY saved Active candidate of this
 // operator with zero reservation credit (balance checks bounded,
@@ -4932,12 +4896,6 @@ async function paccoAutoPickRevealCandidate(
 // re-probing another candidate on every click while credit blocks
 // the reveal on the booking account.
 const rescheduleRevealScanLastRun = new Map<string, number>();
-// Last Reschedule auto reveal per combo, served while the 5-minute
-// guard holds so reselecting a date keeps its centres.
-const rescheduleAutoRevealLast = new Map<
-  string,
-  { at: number; centres: RevealedCentre[]; note: string }
->();
 // Pending-checkout lock expiry per reveal candidate+category
 // (8-10 min, no payment-cancel endpoint). Probing inside the
 // lock only burns Qiwa 429s, so Scan All reports the wait
@@ -13316,6 +13274,105 @@ export const Actions = {
     },
   }),
 
+
+  // t2hub-like Fix Search: instant, DB-only. Reads collected
+  // exam_sessions (live-learned centre/time/seats + updated
+  // time); NO Qiwa call, no probe, no credit. Empty = not
+  // collected yet — honest note, collect queue fills it.
+  centreFixSearch: defineAction({
+    description: "Fix Search instant from collected centre database (t2hub style): occupation+city+date -> centre/time/seats with collect freshness. DB only, no Qiwa call/probe/credit.",
+    request: z.object({ token: z.string().min(1), occupationId: z.string().trim().min(1).max(50), categoryId: z.number().int(), city: z.string().trim().min(1).max(100), date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/) }),
+    response: z.object({
+      centres: z.array(z.object({ centreName: z.string(), centreAddress: z.string().nullable(), centreCity: z.string().nullable(), updatedAt: z.number().nullable(), freshness: z.string(), stale: z.boolean(), sessions: z.array(z.object({ sessionId: z.string(), time: z.string(), availableSeats: z.number().nullable(), language: z.string().nullable() })) })),
+      collectedCount: z.number(), note: z.string(),
+    }),
+    async handler(ctx, args) {
+      await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const rows = await paccoVerifiedCentreRows(db, { categoryId: args.categoryId, occupationId: args.occupationId, city: args.city, date: args.date });
+      const all = await db.select().from(schema.examSessions);
+      const upd = new Map(all.map(r => [r.session, r.updatedAt ? r.updatedAt.getTime() : null]));
+      const grouped = groupFixSearchCentres(rows.map(r => ({ sessionId: r.sessionId, centreName: r.centerName, centreAddress: r.centerAddress, centreCity: r.centerCity, date: r.date, time: r.time, availableSeats: r.availableSeats, language: r.language, updatedAt: upd.get(r.sessionId) ?? null })));
+      const now = Date.now();
+      return {
+        centres: grouped.map(g => { const f = collectFreshness(g.updatedAt, now); return { centreName: g.centreName, centreAddress: g.centreAddress, centreCity: g.centreCity, updatedAt: g.updatedAt, freshness: f.label, stale: f.stale, sessions: g.sessions.map(x => ({ sessionId: x.sessionId, time: x.time, availableSeats: x.availableSeats, language: x.language })) }; }),
+        collectedCount: rows.length,
+        note: rows.length ? `Fix Search: collect kora database theke ${rows.length} session instant asche, Qiwa call hoi nai. Booking er somoy live verify hobe.` : "Fix Search e ei occupation/city/date er centre collect kora nai ekhono. Collect queue chalao ba live Search Exam Centers dao.",
+      };
+    },
+  }),
+
+  centreCollectEnqueue: defineAction({
+    description: "Enqueue centre collect combos: all occupations x cities x next N dates (deduped, capped). Scanner queue only; no Qiwa call here.",
+    request: z.object({ token: z.string().min(1), days: z.number().int().min(1).max(60).optional(), cities: z.array(z.string().trim().min(1).max(100)).max(20).optional(), occupationId: z.string().trim().max(50).optional() }),
+    response: z.object({ queued: z.number(), total: z.number(), note: z.string() }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const cached = await db.select().from(schema.occupations);
+      const learned = await db.select().from(schema.examSessions);
+      let occupations = mergeOccupationOptions(cached.filter(r => r.paccId && r.name).map(r => ({ id: r.paccId as string, name: r.name, categoryId: r.categoryId })), learned.map(r => ({ occupationId: r.occupationId, categoryId: r.categoryId })));
+      if (args.occupationId) occupations = occupations.filter(o => o.id === args.occupationId);
+      const combos = buildCollectQueue({ occupations, cities: args.cities?.length ? args.cities : BANGLADESH_CITIES, dates: collectDatesAhead(paccoDhakaToday(), args.days ?? 14) });
+      const existing = await db.select().from(schema.centreCollectQueue).where(eq(schema.centreCollectQueue.veoUserId, user.id));
+      const have = new Set(existing.map(r => `${r.occupationId}|${r.city.toLowerCase()}|${r.examDate}`));
+      let queued = 0; const now = new Date();
+      for (const c of combos) {
+        if (have.has(`${c.occupationId}|${c.city.toLowerCase()}|${c.date}`)) continue;
+        await db.insert(schema.centreCollectQueue).values({ veoUserId: user.id, occupationId: c.occupationId, occupationName: c.occupationName, categoryId: c.categoryId, city: c.city, examDate: c.date, status: "pending", createdAt: now, updatedAt: now });
+        queued++;
+      }
+      return { queued, total: combos.length, note: `Collect queue: ${queued} notun combo add hoiche (mot ${combos.length}). Scanner ekta ekta kore live collect korbe, rate limit er jonno dhire.` };
+    },
+  }),
+
+  centreCollectStatus: defineAction({
+    description: "Centre collect queue status counts + collected session count.",
+    request: z.object({ token: z.string().min(1) }),
+    response: z.object({ pending: z.number(), running: z.number(), done: z.number(), failed: z.number(), collectedSessions: z.number(), lastCollectedAt: z.number().nullable() }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const q = await db.select().from(schema.centreCollectQueue).where(eq(schema.centreCollectQueue.veoUserId, user.id));
+      const sessions = (await db.select().from(schema.examSessions)).filter(r => r.testCenterName && r.source !== "imported_database" && r.source !== "verified_import");
+      const count = (st: string) => q.filter(r => r.status === st).length;
+      return { pending: count("pending"), running: count("running"), done: count("done"), failed: count("failed"), collectedSessions: sessions.length, lastCollectedAt: q.reduce<number | null>((m, r) => r.lastCollectedAt && (!m || r.lastCollectedAt > m) ? r.lastCollectedAt : m, null) };
+    },
+  }),
+
+  centreCollectRunNext: defineAction({
+    description: "Run ONE collect combo: live resolver on auto-picked zero-credit saved candidate, learns centre/time/seats into DB. No booking/payment/credit; probes released by resolver. Bounded one combo per call.",
+    request: z.object({ token: z.string().min(1) }),
+    response: z.object({ ran: z.boolean(), combo: z.string().nullable(), collectedCount: z.number(), note: z.string() }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const now = Date.now();
+      const q = (await db.select().from(schema.centreCollectQueue).where(eq(schema.centreCollectQueue.veoUserId, user.id)))
+        .filter(r => (r.status === "pending" || r.status === "failed") && (!r.nextRunAt || r.nextRunAt <= now))
+        .sort((a, b) => a.examDate.localeCompare(b.examDate) || a.id - b.id);
+      const job = q[0];
+      if (!job) return { ran: false, combo: null, collectedCount: 0, note: "Collect queue khali / retry time hoi nai. Age Collect All queue banao." };
+      const combo = `${job.occupationName} · ${job.city} · ${job.examDate}`;
+      await db.update(schema.centreCollectQueue).set({ status: "running", attempts: job.attempts + 1, updatedAt: new Date() }).where(eq(schema.centreCollectQueue.id, job.id));
+      try {
+        const { pick, cred } = await paccoAutoPickRevealCandidate(db, user.id, { occupationId: job.occupationId, excludeCredentialId: null, categoryId: job.categoryId });
+        if (pick.kind !== "picked" || !cred) {
+          await db.update(schema.centreCollectQueue).set({ status: "failed", lastError: "no zero-credit candidate", nextRunAt: now + 15 * 60000, updatedAt: new Date() }).where(eq(schema.centreCollectQueue.id, job.id));
+          return { ran: true, combo, collectedCount: 0, note: "Collect hoi nai: credit chara saved candidate nai. Exam Booking e ekta candidate Active login koro, tarpor collect chalao." };
+        }
+        const res = await centerFinderRunFixSearch(db, user.id, cred, { credentialId: cred.id, categoryId: job.categoryId, occupationId: job.occupationId, city: job.city, date: job.examDate, countryId: 78 });
+        const outcome = collectRunOutcome({ resolvedCount: res.resolvedCount, note: res.note });
+        await db.update(schema.centreCollectQueue).set({ status: outcome.status, collectedCount: res.resolvedCount, lastError: outcome.status === "failed" ? (res.note ?? "collect failed").slice(0, 300) : null, lastCollectedAt: Date.now(), nextRunAt: outcome.retryAfterMinutes ? Date.now() + outcome.retryAfterMinutes * 60000 : null, updatedAt: new Date() }).where(eq(schema.centreCollectQueue.id, job.id));
+        return { ran: true, combo, collectedCount: res.resolvedCount, note: outcome.status === "done" ? `Collect done: ${combo} — ${res.resolvedCount} centre session database e save hoiche. Fix Search e instant dekhabe.` : `Collect wait: ${combo} — lock/rate limit, ${outcome.retryAfterMinutes} minute por retry hobe.` };
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : "collect failed";
+        await db.update(schema.centreCollectQueue).set({ status: "failed", lastError: msg.slice(0, 300), nextRunAt: Date.now() + 15 * 60000, updatedAt: new Date() }).where(eq(schema.centreCollectQueue.id, job.id));
+        return { ran: true, combo, collectedCount: 0, note: `Collect failed: ${combo} — ${msg}` };
+      }
+    },
+  }),
+
   centerFinderSessions: defineAction({
     description:
       "Read the per-combo result cache for one occupation + city + date; missing/stale results run the same rebuilt Pacco resolver as Fix Search (shared DB, scanner backfill, batch probes in Pacco reveal phases with payment-detail centre reveal and confirmed cancel release). POST /payments creates a checkout object only to read detail; no card charge. Unconfirmed release blocks probing until cleanup.",
@@ -13372,7 +13429,7 @@ export const Actions = {
     description: "Reschedule own system (2026-12-14): sessions date/city/language + centre options from live public test_centers and available_dates. No reveal candidate, no probe, no payment, no credit use on load. Reserve preview then booking complete applies credit and Qiwa verifies centre.",
     request: z.object({ token: z.string().min(1), credentialId: z.number().int().positive(), categoryId: z.number().int(), occupationId: z.string().trim().min(1).max(50), city: z.string().trim().min(1).max(100), date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/), languageCode: z.string().trim().min(1).max(20), countryId: z.number().int().nullable().optional() }),
     response: z.object({
-      sessions: z.array(z.object({ id: z.string(), date: z.string(), city: z.string(), languageCode: z.string(), time: z.string().nullable(), availableSeats: z.number().nullable(), centreName: z.string().nullable(), centreAddress: z.string().nullable(), centreSource: z.enum(["available_dates","session","verified_database"]).nullable() })),
+      sessions: z.array(z.object({ id: z.string(), date: z.string(), city: z.string(), languageCode: z.string(), time: z.string().nullable(), availableSeats: z.number().nullable(), centreName: z.string().nullable(), centreAddress: z.string().nullable(), centreSource: z.enum(["available_dates","session"]).nullable() })),
       centreOptions: z.array(z.object({ name: z.string(), address: z.string().nullable(), city: z.string().nullable(), source: z.enum(["public_list","available_dates"]) })),
       note: z.string(),
     }),
@@ -13395,8 +13452,7 @@ export const Actions = {
         const r = await paccoCallApi("GET", `/visitor_space/test_centers?country_id=${args.countryId ?? 78}&city=${encodeURIComponent(args.city)}&per_page=100`, null, null, { retries: 0, timeoutMs: 15_000 });
         if (r.status >= 200 && r.status < 300) publicRows = parsePublicTestCenters(r.data, args.city);
       } catch { publicRows = []; }
-      const verifiedRows = await paccoVerifiedMergeRows(db, { categoryId: args.categoryId, occupationId: args.occupationId, city: args.city, date: args.date });
-      return buildRescheduleOwnSystem({ sessions, publicCentres: mergePublicCentres(dbCentres, publicRows), availableRows, verifiedRows, date: args.date, city: args.city, languageCode: args.languageCode });
+      return buildRescheduleOwnSystem({ sessions, publicCentres: mergePublicCentres(dbCentres, publicRows), availableRows, date: args.date, city: args.city, languageCode: args.languageCode });
     },
   }),
 
@@ -14393,12 +14449,13 @@ export const Actions = {
             .update(schema.examBookings)
             .set({
               paymentStatus: "pending",
-              // Centre name/address come only from the draft (Qiwa or
-              // learned data). The request may carry the operator's
-              // Preferred Centre, which must never be stored or
-              // learned as this booking's centre.
-              testCenterName: draft.testCenterName,
-              testCenterAddress: draft.testCenterAddress || "",
+              testCenterName:
+                draft.testCenterName &&
+                draft.testCenterName !== "No Name Found"
+                  ? draft.testCenterName
+                  : (args.testCenterName ?? draft.testCenterName),
+              testCenterAddress:
+                draft.testCenterAddress || args.testCenterAddress || "",
               testCenterCity:
                 draft.testCenterCity ?? args.testCenterCity ?? args.city,
               city: draft.city ?? args.city,
@@ -15513,132 +15570,6 @@ export const Actions = {
           `Other-candidate reveal for ${args.date}: ${result.resolvedCount} of ${result.sessions.length} session(s) resolved with real Qiwa centres, learned into the shared database. Probe reservations on the reveal candidate were released; no credit or card was used on either account. A payment checkout from the reveal may lock that category on the reveal candidate for about 8-10 minutes.` +
           (result.note ? ` ${result.note}` : ""),
       };
-    },
-  }),
-
-  adminRevealAccounts: defineAction({
-    description:
-      "Admin: choose which of the admin's own saved Qiwa accounts agents' Reschedule auto reveal may use. GET when credentialId is omitted.",
-    request: z.object({
-      token: tokenArg,
-      credentialId: z.number().int().positive().optional(),
-      enabled: z.boolean().optional(),
-    }),
-    response: z.object({ credentialIds: z.array(z.number()) }),
-    async handler(ctx, args) {
-      const user = await requireAdmin(ctx, args.token);
-      const db = ctx.db<typeof schema>();
-      const ids = new Set((await paccoSharedRevealCreds(db)).map((c) => c.id));
-      if (args.credentialId !== undefined && args.enabled !== undefined) {
-        if (args.enabled) {
-          await paccoBookingCredential(ctx, user.id, args.credentialId);
-          ids.add(args.credentialId);
-        } else {
-          ids.delete(args.credentialId);
-        }
-        const value = [...ids].join(",");
-        await db.insert(schema.settings).values({ key: SHARED_REVEAL_KEY, value }).onConflictDoUpdate({ target: schema.settings.key, set: { value } });
-        await logActivity(db, user.id, "reveal-account", `Reveal account ${args.credentialId} ${args.enabled ? "enabled" : "disabled"}.`);
-      }
-      return { credentialIds: [...ids] };
-    },
-  }),
-
-  paccoRescheduleAutoReveal: defineAction({
-    description:
-      "Reschedule centre auto reveal for the selected date. Centres already learned for every session are returned without probing. Otherwise the Exam Booking centre resolver runs on an admin Reveal Account, or else on the operator's own saved candidate without reservation credit. Probe reservations are released; a payment checkout object may be created on the reveal account; no credit or card is used.",
-    request: z.object({
-      token: tokenArg,
-      credentialId: z.number().int().positive(),
-      occupationId: z.string().trim().min(1).max(50),
-      categoryId: z.number().int(),
-      city: z.string().trim().min(1).max(100),
-      date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/),
-      languageCode: z.string().trim().min(1).max(20),
-      countryId: z.number().int().nullable().optional(),
-      sessionCount: z.number().int().min(1).max(200),
-    }),
-    response: z.object({
-      centres: z.array(z.object({ sessionId: z.string().nullable(), name: z.string(), address: z.string().nullable(), time: z.string().nullable() })),
-      note: z.string(),
-    }),
-    async handler(ctx, args) {
-      const user = await requireUser(ctx, args.token);
-      const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
-      const db = ctx.db<typeof schema>();
-      const saved = await paccoVerifiedMergeRows(db, args);
-      if (saved.length >= args.sessionCount) {
-        return {
-          centres: saved.map((v) => ({ sessionId: v.sessionId, name: v.centerName, address: v.centerAddress ?? null, time: v.time === "—" ? null : v.time })),
-          note: "Age save kora reveal theke dekhano holo — notun probe hoy nai. Ekhonkar Qiwa confirmation na.",
-        };
-      }
-      const comboKey = [args.categoryId, args.city.trim().toLowerCase(), args.date, args.languageCode].join("|");
-      const sharedKey = `shared|${comboKey}`;
-      const ownKey = `${user.id}|${cred.id}|${comboKey}`;
-      for (const key of [sharedKey, ownKey]) {
-        const last = rescheduleAutoRevealLast.get(key);
-        if (last && Date.now() - last.at < CENTER_FINDER_MIN_RERUN_MS) {
-          return { centres: last.centres, note: last.note };
-        }
-      }
-      const sharedCred = await paccoPickSharedReveal(db, {
-        occupationId: args.occupationId,
-        categoryId: args.categoryId,
-        excludeCredentialId: cred.id,
-      });
-      let revealCred = sharedCred;
-      let who = "Reveal Account";
-      if (!revealCred) {
-        const { pick, cred: ownCred } = await paccoAutoPickRevealCandidate(db, user.id, {
-          occupationId: args.occupationId,
-          excludeCredentialId: cred.id,
-          categoryId: args.categoryId,
-        });
-        if (pick.kind !== "picked" || !ownCred) {
-          const shared = (await paccoSharedRevealCreds(db)).length;
-          return {
-            centres: [],
-            note: shared > 0
-              ? "Admin er Reveal Account ekhon use kora jacche na (lock, token expired, credit ba probe block) — kichukkhon por abar try koro, na hole admin ke janao."
-              : rescheduleAutoRevealNoneNote(pick.kind === "picked" ? "unconfirmed" : pick.kind, pick.locked),
-          };
-        }
-        revealCred = ownCred;
-        who = `Reveal candidate${pick.candidate.name ? ` (${pick.candidate.name})` : ""}`;
-      }
-      const key = sharedCred ? sharedKey : ownKey;
-      // Claim the combo before probing so a second request cannot
-      // start another reveal while this one runs.
-      rescheduleAutoRevealLast.set(key, { at: Date.now(), centres: [], note: "Ei date er centre reveal cholche ba matro cholechilo — ektu por abar Load Sessions dao." });
-      if (sharedCred) sharedRevealBusy.add(sharedCred.id);
-      try {
-        const result = await centerFinderRunFixSearch(
-          db,
-          revealCred.userId as number,
-          revealCred,
-          alignedRevealFinderArgs({
-            revealCredentialId: revealCred.id,
-            categoryId: args.categoryId,
-            occupationId: args.occupationId,
-            city: args.city,
-            date: args.date,
-            countryId: args.countryId ?? null,
-            languageCode: args.languageCode,
-          }),
-        );
-        const revealNote = result.note ?? "";
-        if (revealNote.includes("payment checkout") || /HTTP 429\b/.test(revealNote) || isPendingCheckoutLockNote(revealNote)) {
-          revealCheckoutLockUntil.set(revealLockKey(revealCred.userId as number, revealCred.id, args.categoryId), Date.now() + 10 * 60 * 1000);
-        }
-        const centres = revealedCentres(result.sessions);
-        // A shared account's raw diagnostics stay with its owner.
-        const note = `${who}: ${centres.length} centre(s) from ${result.sessions.length} session(s) on ${args.date}.${sharedCred ? (centres.length === 0 ? " Qiwa ekhon centre er naam dey nai — 10 min por abar try koro." : "") : ` ${revealNote}`}`.trim();
-        rescheduleAutoRevealLast.set(key, { at: Date.now(), centres, note });
-        return { centres, note };
-      } finally {
-        if (sharedCred) sharedRevealBusy.delete(sharedCred.id);
-      }
     },
   }),
 

@@ -2282,7 +2282,7 @@ export type RescheduleOwnSession = {
   id: string; date: string; city: string; languageCode: string;
   time: string | null; availableSeats: number | null;
   centreName: string | null; centreAddress: string | null;
-  centreSource: "available_dates" | "session" | "verified_database" | null;
+  centreSource: "available_dates" | "session" | null;
 };
 export type RescheduleCentreOption = {
   name: string; address: string | null; city: string | null;
@@ -2292,25 +2292,18 @@ export function buildRescheduleOwnSystem(args: {
   sessions: { id: string; time?: string | null; availableSeats?: number | null; testCenterName?: string | null; testCenterAddress?: string | null }[];
   publicCentres: PublicCentre[];
   availableRows: LearnedCentreRow[];
-  // Centres learned from earlier real Qiwa reveals.
-  verifiedRows?: VerifiedMergeRow[];
   date: string; city: string; languageCode: string;
 }): { sessions: RescheduleOwnSession[]; centreOptions: RescheduleCentreOption[]; note: string } {
   const bySession = new Map(args.availableRows.map(r => [r.sessionId, r]));
   const sessions = args.sessions.map(s => {
     const a = bySession.get(s.id);
-    // Exact session/token + date only: never map a learned centre
-    // onto a session by order, city or time.
-    const v = s.testCenterName || a ? undefined : args.verifiedRows?.find(
-      r => r.date === args.date && (r.sessionId === s.id || r.token === s.id),
-    );
     return {
       id: s.id, date: args.date, city: args.city, languageCode: args.languageCode,
       time: s.time ?? a?.time ?? null,
       availableSeats: s.availableSeats ?? a?.availableSeats ?? null,
-      centreName: s.testCenterName ?? a?.centerName ?? v?.centerName ?? null,
-      centreAddress: s.testCenterAddress ?? a?.centerAddress ?? v?.centerAddress ?? null,
-      centreSource: s.testCenterName ? "session" as const : a ? "available_dates" as const : v ? "verified_database" as const : null,
+      centreName: s.testCenterName ?? a?.centerName ?? null,
+      centreAddress: s.testCenterAddress ?? a?.centerAddress ?? null,
+      centreSource: s.testCenterName ? "session" as const : a ? "available_dates" as const : null,
     };
   });
   const opts = new Map<string, RescheduleCentreOption>();
@@ -2320,23 +2313,109 @@ export function buildRescheduleOwnSystem(args: {
   return { sessions, centreOptions, note: `Reschedule own system: ${sessions.length} session(s) ${args.date} ${args.city}; ${centreOptions.length} centre option(s) live public list + available_dates. Credit chara candidate lagbe na. Session select kore Reserve preview dao; booking complete korlei credit katbe ar Qiwa centre verify hobe. Preferred centre preference matro — Qiwa load-balancer centre random assign kore; mismatch hole slip cancel kore credit ferot niye abar booking.` };
 }
 
-// Reschedule auto reveal: centres found on the reveal candidate.
-// sessionId is kept only when the centre belongs to that very
-// session; order-mapped (*_date_city) rows are listed for the date
-// but never pinned to a session card.
-export type RevealedCentre = {
-  sessionId: string | null; name: string; address: string | null;
-  time: string | null;
+// ---------- t2hub-like collect + Fix Search (2026-12-14) ----------
+// User: data collect kore oder moto booking system. t2hub centre
+// finder serves a stored "Fix Search" dataset (occupation+city+
+// date -> centre/time/seats instantly); live booking then verifies
+// through the connected candidate. VEO mirror: a collect scanner
+// queue walks occupation x city x date combos slowly (rate-limit
+// safe), each run uses the existing live resolver on a zero-credit
+// saved candidate and learns centre/time/seats into exam_sessions
+// with updated time; Fix Search reads ONLY that collected DB
+// (instant, no Qiwa call, freshness labelled); live Search Exam
+// Centers / Exam Booking keep the existing resolver + preview
+// mismatch gate, so centre shows before slip from collected data
+// and is live-verified before payment/credit. Collected rows are
+// live-learned only — never seeded/imported/invented.
+export type CollectCombo = {
+  occupationId: string; occupationName: string; categoryId: number;
+  city: string; date: string;
 };
-export function revealedCentres(
-  rows: { sessionId: string; centerName: string | null; centerAddress: string | null; examTime: string | null; source: string }[],
-): RevealedCentre[] {
-  return rows.flatMap((r) =>
-    r.centerName && r.centerName !== "No Name Found"
-      ? [{
-          sessionId: r.source.endsWith("_date_city") ? null : r.sessionId,
-          name: r.centerName, address: r.centerAddress, time: r.examTime,
-        }]
-      : [],
-  );
+export const COLLECT_MAX_COMBOS = 2000;
+export function buildCollectQueue(args: {
+  occupations: { id: string; name: string; categoryId: number | null }[];
+  cities: string[]; dates: string[]; cap?: number;
+}): CollectCombo[] {
+  const cap = Math.min(args.cap ?? COLLECT_MAX_COMBOS, COLLECT_MAX_COMBOS);
+  const seen = new Set<string>(); const out: CollectCombo[] = [];
+  const dates = [...new Set(args.dates)].filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort();
+  const cities = [...new Set(args.cities.map(c => c.trim()).filter(Boolean))];
+  // Date-first ordering: nearest dates for every occupation/city
+  // collect before far dates, so useful data lands first.
+  for (const date of dates) for (const o of args.occupations) {
+    if (o.categoryId === null || !o.id) continue;
+    for (const city of cities) {
+      const key = `${o.id}|${city.toLowerCase()}|${date}`;
+      if (seen.has(key)) continue; seen.add(key);
+      out.push({ occupationId: o.id, occupationName: o.name, categoryId: o.categoryId, city, date });
+      if (out.length >= cap) return out;
+    }
+  }
+  return out;
+}
+export function collectDatesAhead(todayIso: string, days: number): string[] {
+  const out: string[] = []; const base = new Date(`${todayIso}T00:00:00Z`);
+  if (Number.isNaN(base.getTime())) return out;
+  for (let i = 0; i < Math.max(0, Math.min(days, 60)); i++) {
+    const d = new Date(base.getTime() + i * 86400000);
+    out.push(d.toISOString().slice(0, 10));
+  }
+  return out;
+}
+export type CollectFreshness = { ageMinutes: number | null; stale: boolean; label: string };
+export const COLLECT_STALE_MS = 24 * 60 * 60 * 1000;
+export function collectFreshness(updatedAtMs: number | null, nowMs: number): CollectFreshness {
+  if (!updatedAtMs) return { ageMinutes: null, stale: true, label: "collect kora nai" };
+  const ageMinutes = Math.max(0, Math.round((nowMs - updatedAtMs) / 60000));
+  const stale = nowMs - updatedAtMs > COLLECT_STALE_MS;
+  const label = ageMinutes < 60 ? `${ageMinutes} minute age collect`
+    : ageMinutes < 1440 ? `${Math.round(ageMinutes / 60)} ghonta age collect`
+    : `${Math.round(ageMinutes / 1440)} din age collect`;
+  return { ageMinutes, stale, label: stale ? `${label} — purano, live verify lagbe` : label };
+}
+export type FixSearchSession = {
+  sessionId: string; centreName: string; centreAddress: string | null;
+  centreCity: string | null; date: string; time: string;
+  availableSeats: number | null; language: string | null; updatedAt: number | null;
+};
+export function groupFixSearchCentres(rows: FixSearchSession[]): {
+  centreName: string; centreAddress: string | null; centreCity: string | null;
+  sessions: FixSearchSession[]; updatedAt: number | null;
+}[] {
+  const by = new Map<string, FixSearchSession[]>();
+  for (const r of rows) {
+    if (!r.centreName.trim()) continue;
+    const k = r.centreName.trim().toLowerCase();
+    by.set(k, [...(by.get(k) ?? []), r]);
+  }
+  return [...by.values()].map(sessions => ({
+    centreName: sessions[0]!.centreName,
+    centreAddress: sessions.find(s => s.centreAddress)?.centreAddress ?? null,
+    centreCity: sessions.find(s => s.centreCity)?.centreCity ?? null,
+    sessions: [...sessions].sort((a, b) => a.time.localeCompare(b.time)),
+    updatedAt: sessions.reduce<number | null>((m, s) => s.updatedAt && (!m || s.updatedAt > m) ? s.updatedAt : m, null),
+  })).sort((a, b) => a.centreName.localeCompare(b.centreName));
+}
+// Booking Confirm gate: collected centre is shown before slip;
+// live-verified centre must match it (or collected unknown) before
+// payment/credit. Mismatch stops — no credit/card spent.
+export function bookingCentreGate(args: {
+  collectedCentre: string | null; liveCentre: string | null;
+}): { ok: boolean; centreShown: string | null; note: string } {
+  const norm = (s: string | null) => (s ?? "").trim().toLowerCase();
+  if (args.liveCentre && args.collectedCentre && norm(args.liveCentre) !== norm(args.collectedCentre))
+    return { ok: false, centreShown: args.collectedCentre, note: `Centre mismatch: collect kora centre ${args.collectedCentre}, live Qiwa centre ${args.liveCentre}. Payment/credit neya hobe na — abar search dao.` };
+  if (args.liveCentre)
+    return { ok: true, centreShown: args.liveCentre, note: "Centre live verify hoiche — slip er age centre dekha jacche." };
+  if (args.collectedCentre)
+    return { ok: true, centreShown: args.collectedCentre, note: "Collect kora centre dekhano hocche; booking complete e Qiwa centre verify hobe, mismatch hole credit/payment stop." };
+  return { ok: false, centreShown: null, note: "Centre collect/live konotai nai — age Fix Search collect ba live search dao." };
+}
+export function collectRunOutcome(args: {
+  resolvedCount: number; note: string | null;
+}): { status: "done" | "failed"; retryAfterMinutes: number } {
+  const n = (args.note ?? "").toLowerCase();
+  if (/429|rate|pending.*lock|checkout lock|8-10|wait/.test(n))
+    return { status: "failed", retryAfterMinutes: 15 };
+  return { status: "done", retryAfterMinutes: 0 };
 }

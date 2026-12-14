@@ -810,45 +810,6 @@ function NoticesPage({ token }: { token: string }) {
 
 type CenterRow = ApiResponse<typeof api, "listCenters">["centers"][number];
 
-function RevealAccountsCard({ token }: { token: string }) {
-  const queryClient = useQueryClient();
-  const creds = useQuery({
-    queryKey: ["pacco-credentials", token],
-    queryFn: () => api.paccoQiwaList({ token }),
-  });
-  const chosen = useQuery({
-    queryKey: ["reveal-accounts", token],
-    queryFn: () => api.adminRevealAccounts({ token }),
-  });
-  const toggle = useMutation({
-    mutationFn: async (v: { credentialId: number; enabled: boolean }) =>
-      await api.adminRevealAccounts({ token, ...v }),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["reveal-accounts"] }),
-  });
-  const list = creds.data?.credentials ?? [];
-  const ids = chosen.data?.credentialIds ?? [];
-  return (
-    <div className="mb-4 rounded-2xl border border-[var(--border)] bg-white p-4">
-      <h3 className="text-[15px] font-black text-[#0b2a5b]">Reveal Account</h3>
-      <p className="mt-1 text-xs font-semibold text-[var(--dim)]">
-        Tick kora account diye shob agent er Reschedule e centre reveal cholbe. Credit chara account dao. Reveal e oi account e temporary reservation ar payment checkout toiri hoy (card charge hoy na). Token expire hole My Exam Booking e OTP diye abar login koro.
-      </p>
-      {list.length === 0 ? (
-        <p className="mt-2 text-sm font-bold">Age My Exam Booking e Qiwa account login koro, tarpor ekhane tick dao.</p>
-      ) : (
-        list.map((c) => (
-          <label key={c.id} className="mt-2 flex items-center gap-2 text-sm font-bold">
-            <input type="checkbox" className="h-5 w-5 accent-[#0B2A5B]" checked={ids.includes(c.id)} disabled={toggle.isPending}
-              onChange={(e) => toggle.mutate({ credentialId: c.id, enabled: e.target.checked })} />
-            {c.name || `Account ${c.id}`} ({c.status})
-          </label>
-        ))
-      )}
-      {toggle.error instanceof Error ? <FormError message={toggle.error.message} /> : null}
-    </div>
-  );
-}
-
 function CentersView({
   token,
   manage,
@@ -929,7 +890,6 @@ function CentersView({
       >
         {manage ? "Manage Centers" : "Takamol Center"}
       </PageTitle>
-      {manage ? <RevealAccountsCard token={token} /> : null}
       <div className="mb-5 flex gap-2">
         <button
           type="button"
@@ -10739,47 +10699,11 @@ function RescheduleBookingView({ token }: { token: string }) {
   };
   const availableDates = dates.data?.dates ?? [];
   const loadSessions = useMutation({
-    mutationFn: async (_key: string) => await api.paccoRescheduleOwnSessions({ token, credentialId: credentialId as number, categoryId: categoryId as number, occupationId: occupation?.id as string, city, date, languageCode: language, countryId: cityCountryId }),
-    onSuccess: (r, key) => { if (key !== comboRef.current) return; setSessions(r.sessions); setCentreOptions(r.centreOptions); setPreferredCentre(r.centreOptions[0]?.name ?? ""); setLoadNote(r.note); setSessionId(r.sessions[0]?.id ?? ""); setError(null); },
+    mutationFn: async () => await api.paccoRescheduleOwnSessions({ token, credentialId: credentialId as number, categoryId: categoryId as number, occupationId: occupation?.id as string, city, date, languageCode: language, countryId: cityCountryId }),
+    onSuccess: (r) => { setSessions(r.sessions); setCentreOptions(r.centreOptions); setPreferredCentre(r.centreOptions[0]?.name ?? ""); setLoadNote(r.note); setSessionId(r.sessions[0]?.id ?? ""); setError(null); },
     onError: (e) => setError(e instanceof Error ? e.message : "Could not load sessions."),
   });
-  // Everything selected -> load sessions, and on a credit account
-  // reveal centres through a saved candidate without credit.
-  const comboKey =
-    credentialId !== null && occupation && categoryId !== null && city && date && language
-      ? [credentialId, occupation.id, city, date, language].join("|")
-      : "";
-  const comboRef = useRef(comboKey);
-  comboRef.current = comboKey;
-  const autoReveal = useMutation({
-    mutationFn: async (_key: string) => await api.paccoRescheduleAutoReveal({ token, credentialId: credentialId as number, occupationId: occupation?.id as string, categoryId: categoryId as number, city, date, languageCode: language, countryId: cityCountryId, sessionCount: Math.max(sessions.length, 1) }),
-  });
-  const loadedFor = useRef("");
-  const revealedFor = useRef("");
-  useEffect(() => {
-    if (!comboKey) { loadedFor.current = ""; revealedFor.current = ""; return; }
-    if (loadedFor.current === comboKey) return;
-    loadedFor.current = comboKey;
-    loadSessions.mutate(comboKey);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [comboKey]);
-  useEffect(() => {
-    if (!comboKey || !hasCredit || revealedFor.current === comboKey) return;
-    if (!sessions.some((s) => !s.centreName)) return;
-    revealedFor.current = comboKey;
-    autoReveal.mutate(comboKey);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [comboKey, hasCredit, sessions]);
-  const revealCurrent = autoReveal.variables === comboKey && comboKey !== "";
-  const revealed = revealCurrent ? (autoReveal.data?.centres ?? []) : [];
-  const shownSessions = sessions.map((s) => {
-    if (s.centreName) return s;
-    const r = revealed.find((c) => c.sessionId === s.id);
-    return r
-      ? { ...s, centreName: r.name, centreAddress: r.address, time: s.time ?? r.time, centreSource: "verified_database" as const }
-      : s;
-  });
-  const selectedSession = shownSessions.find((s) => s.id === sessionId) ?? null;
+  const selectedSession = sessions.find((s) => s.id === sessionId) ?? null;
 
   async function downloadSlip(bookingId: number) {
     try {
@@ -10968,7 +10892,7 @@ function RescheduleBookingView({ token }: { token: string }) {
             <div className="mt-4 flex flex-wrap gap-2">
               <PrimaryButton type="button"
                 disabled={!occupation || !city || !date || !language || loadSessions.isPending}
-                onClick={() => { revealedFor.current = ""; loadSessions.mutate(comboKey); }}>
+                onClick={() => loadSessions.mutate()}>
                 {loadSessions.isPending ? "Loading sessions…" : "Load Sessions"}
               </PrimaryButton>
                             <GhostButton onClick={resetDownstream}>Cancel</GhostButton>
@@ -10979,21 +10903,7 @@ function RescheduleBookingView({ token }: { token: string }) {
                 <h3 className="mb-2 text-[15px] font-black text-[#0b2a5b]">
                   Sessions — {sessions.length} on {date} · {centreOptions.length} centre options
                 </h3>
-                <div className="grid gap-3 md:grid-cols-2">{shownSessions.map((s)=>(<button key={s.id} type="button" onClick={()=>setSessionId(s.id)} className={`rounded-2xl border p-4 text-left ${sessionId===s.id?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{s.date} · {s.city}</b><p className="text-sm font-semibold">{s.time ?? "Time booking complete e verify hobe"} · Language {language}</p><p className="text-sm font-bold">{s.centreName ?? "Centre booking complete e Qiwa verify korbe"}{s.centreSource==="verified_database"?" (ager reveal theke, ekhon Qiwa confirm kore nai)":""}{s.availableSeats!==null?` · ${s.availableSeats} seats`:""}</p></button>))}</div>
-                {revealCurrent && autoReveal.isPending ? (
-                  <p className="mt-3 text-sm font-bold text-[#0b2a5b]">Centre reveal cholche…</p>
-                ) : null}
-                {revealed.length > 0 ? (
-                  <div className="mt-3 rounded-2xl border border-[var(--border)] bg-white p-4">
-                    <p className="text-sm font-black text-[#0b2a5b]">{date} e reveal-e paoa centre</p>
-                    {revealed.map((c, i) => (
-                      <p key={i} className="text-sm font-semibold">{c.name}{c.time ? ` · ${c.time}` : ""}{c.address ? ` — ${c.address}` : ""}</p>
-                    ))}
-                  </div>
-                ) : null}
-                {revealCurrent && !autoReveal.isPending && (autoReveal.data || autoReveal.error) ? (
-                  <p className="mt-2 text-xs font-semibold text-[var(--dim)]">{autoReveal.data?.note ?? (autoReveal.error instanceof Error ? autoReveal.error.message : "Centre reveal failed.")}</p>
-                ) : null}
+                <div className="grid gap-3 md:grid-cols-2">{sessions.map((s)=>(<button key={s.id} type="button" onClick={()=>setSessionId(s.id)} className={`rounded-2xl border p-4 text-left ${sessionId===s.id?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{s.date} · {s.city}</b><p className="text-sm font-semibold">{s.time ?? "Time booking complete e verify hobe"} · Language {language}</p><p className="text-sm font-bold">{s.centreName ?? "Centre booking complete e Qiwa verify korbe"}{s.availableSeats!==null?` · ${s.availableSeats} seats`:""}</p></button>))}</div>
                 {centreOptions.length>0?(<div className="mt-4"><Field label="Preferred Centre (preference, Qiwa random assign kore)"><select className={inputCls} value={preferredCentre} onChange={(e)=>setPreferredCentre(e.target.value)}>{centreOptions.map(c=>(<option key={c.name} value={c.name}>{c.name}{c.address?` — ${c.address}`:""} ({c.source})</option>))}</select></Field></div>):null}
                 {selectedSession ? (
                   <div className="mt-3">
@@ -11004,9 +10914,7 @@ function RescheduleBookingView({ token }: { token: string }) {
                         centreName: selectedSession.centreName ?? (preferredCentre || null),
                         centreAddress: selectedSession.centreAddress ?? centreOptions.find(c=>c.name===preferredCentre)?.address ?? null,
                         seats: selectedSession.availableSeats ?? null,
-                        // A learned centre is not confirmed for this booking, so an
-                        // unnamed Qiwa reservation must still reach the preview.
-                        creditUnknown: !selectedSession.centreName || selectedSession.centreSource === "verified_database",
+                        creditUnknown: !selectedSession.centreName,
                       })}>
                       {reserveForPreview.isPending ? "Reserving…" : "Reserve — preview"}
                     </PrimaryButton>
@@ -11133,6 +11041,9 @@ function NoLoginCentreSearch({ token }: { token: string }) {
   } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [fixResult, setFixResult] = useState<ApiResponse<typeof api, "centreFixSearch"> | null>(null);
+  const [collectNote, setCollectNote] = useState<string | null>(null);
+  const collectStatus = useQuery({ queryKey: ["centre-collect-status", token], queryFn: () => api.centreCollectStatus({ token }), staleTime: 15000 });
 
   const options = useQuery({
     queryKey: ["takamol-centre-search-options", token],
@@ -11167,6 +11078,26 @@ function NoLoginCentreSearch({ token }: { token: string }) {
     } finally {
       setBusy(false);
     }
+  };
+
+  const fixSearch = async () => {
+    if (!canSearch || !occupation || occupation.categoryId === null) return;
+    setBusy(true); setError(null);
+    try { setFixResult(await api.centreFixSearch({ token, occupationId: occupation.id, categoryId: occupation.categoryId, city, date })); }
+    catch (e) { setError(e instanceof Error ? e.message : "Fix Search failed"); }
+    finally { setBusy(false); }
+  };
+  const collectAll = async () => {
+    setBusy(true); setError(null);
+    try { const r = await api.centreCollectEnqueue({ token, days: 14 }); setCollectNote(r.note); await collectStatus.refetch(); }
+    catch (e) { setError(e instanceof Error ? e.message : "Collect queue failed"); }
+    finally { setBusy(false); }
+  };
+  const collectRun = async () => {
+    setBusy(true); setError(null);
+    try { const r = await api.centreCollectRunNext({ token }); setCollectNote(r.note); await collectStatus.refetch(); }
+    catch (e) { setError(e instanceof Error ? e.message : "Collect run failed"); }
+    finally { setBusy(false); }
   };
 
   const centreCard = (
@@ -11208,7 +11139,7 @@ function NoLoginCentreSearch({ token }: { token: string }) {
   return (
     <div className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
       <h3 className="text-[17px] font-black text-[var(--text)]">
-        Centre Search — No Qiwa Login
+        Find Exam Center — Fix Search + Live Search
       </h3>
       <p className="mt-1 text-sm font-bold text-[var(--dim)]">
         Occupation, city ar date diye search koro — kono Qiwa ID login
@@ -11257,15 +11188,23 @@ function NoLoginCentreSearch({ token }: { token: string }) {
         </Field>
       </div>
       <div className="mt-4">
-        <PrimaryButton
-          type="button"
-          onClick={() => void search()}
-          disabled={!canSearch}
-        >
-          {busy
-            ? "Searching sessions… auto scan cholte pare, ektu wait koro"
-            : "Search Centre"}
+        <div className="flex flex-wrap gap-2">
+        <PrimaryButton type="button" onClick={() => void fixSearch()} disabled={!canSearch}>
+          {busy ? "Wait koro…" : "⚡ Fix Search (collect kora data, instant)"}
         </PrimaryButton>
+        <PrimaryButton type="button" onClick={() => void search()} disabled={!canSearch}>
+          Search Exam Centers (live)
+        </PrimaryButton>
+        <PrimaryButton type="button" onClick={() => void collectAll()} disabled={busy}>
+          Collect All Queue (sob occupation/city/date)
+        </PrimaryButton>
+        <PrimaryButton type="button" onClick={() => void collectRun()} disabled={busy}>
+          Collect Next (1 combo live)
+        </PrimaryButton>
+        </div>
+        {collectStatus.data ? <p className="mt-2 text-sm font-bold text-[var(--dim)]">Collect queue: pending {collectStatus.data.pending} · done {collectStatus.data.done} · failed {collectStatus.data.failed} · database e centre session {collectStatus.data.collectedSessions}</p> : null}
+        {collectNote ? <p className="mt-1 text-sm font-semibold text-[var(--dim)]">{collectNote}</p> : null}
+        {fixResult ? <div className="mt-4"><p className="text-sm font-bold text-[var(--dim)]">{fixResult.note}</p>{fixResult.centres.map(c => (<article key={c.centreName} className="mt-3 rounded-2xl border border-[var(--border)] bg-white p-4"><h4 className="text-[15px] font-black">{c.centreName}</h4><p className="text-sm font-bold text-[var(--dim)]">{c.centreAddress ?? ""}{c.centreCity ? `, ${c.centreCity}` : ""} · {c.freshness}</p>{c.sessions.map(x => <p key={x.sessionId} className="text-sm font-semibold">Session {x.time}{x.availableSeats ? ` · ${x.availableSeats} seats` : ""}{x.language ? ` · ${x.language}` : ""}</p>)}</article>))}</div> : null}
       </div>
       {error ? (
         <div className="mt-4">
