@@ -17,6 +17,7 @@ import { and, desc, eq, isNull, or, sql } from "drizzle-orm";
 import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import * as schema from "./schema";
 import { runOcrImage } from "./passport-ocr";
+import { tryCollectDb, COLLECT_DB_FILE } from "./collect-db";
 import {
   learnVerifiedSessions,
   parseVerifiedCentersImport,
@@ -74,6 +75,8 @@ import {
   collectFreshness,
   groupFixSearchCentres,
   collectRunOutcome,
+  collectAvailableDateDecision,
+  collectReasonCounts,
   sortCollectCombos,
   isCollectDateSkippable,
   collectLoopDelayMs,
@@ -4446,6 +4449,30 @@ async function paccoLearnCentreSession(
   } else {
     await db.insert(schema.examSessions).values(values);
   }
+  // Separate collect database (centre-collect.db next to main DB):
+  // every live-learned centre row — auto collect included — is also
+  // written there, so collected data survives a main-DB wipe when
+  // the Railway Volume (/data) is attached. Never blocks learning.
+  if (values.testCenterName) {
+    tryCollectDb((cdb) =>
+      cdb.upsertSessions([{
+        sessionId: values.session,
+        token: values.token,
+        centreName: values.testCenterName!,
+        centreAddress: args.centre?.address ?? null,
+        centreCity: values.city,
+        occupationId: values.occupationId,
+        categoryId: values.categoryId,
+        city: values.city,
+        date: values.date,
+        time: values.time,
+        language: values.language,
+        availableSeats: values.availableSeats,
+        source: values.source,
+        updatedAt: Date.now(),
+      }]),
+    );
+  }
 }
 
 // SessionScannerController::scanByCity, bounded exactly as Pacco:
@@ -7830,7 +7857,18 @@ function collectLoopState(userId: number): CollectLoopState {
   if (!st) { st = { running: false, stopRequested: false, startedAt: null, processed: 0, currentCombo: null, lastNote: null, lastCredentialId: null }; collectLoops.set(userId, st); }
   return st;
 }
-async function runOneCollectCombo(db: Db, userId: number, rotateAfterCredentialId: number | null): Promise<{ ran: boolean; combo: string | null; collectedCount: number; note: string; kind: CollectLoopOutcomeKind; credentialId: number | null }> {
+const collectAvailableDatesCache = new Map<string, { dates: string[]; at: number }>();
+async function collectAvailableDates(cred: QiwaCredentialRow, job: { categoryId: number; city: string }): Promise<string[]> {
+  const key = `${cred.id}|${job.categoryId}|${job.city.toLowerCase()}`;
+  const hit = collectAvailableDatesCache.get(key);
+  if (hit && Date.now() - hit.at < 30 * 60000) return hit.dates;
+  try {
+    const dates = await paccoVerifiedAvailableDates(cred.token as string, { categoryId: job.categoryId, city: job.city, countryId: 78 });
+    collectAvailableDatesCache.set(key, { dates, at: Date.now() });
+    return dates;
+  } catch { return []; } // empty = unknown, resolver still runs
+}
+async function runOneCollectComboInner(db: Db, userId: number, rotateAfterCredentialId: number | null): Promise<{ ran: boolean; combo: string | null; collectedCount: number; note: string; kind: CollectLoopOutcomeKind; credentialId: number | null }> {
   const now = Date.now(); const today = paccoDhakaToday();
   const all = await db.select().from(schema.centreCollectQueue).where(eq(schema.centreCollectQueue.veoUserId, userId));
   // Today/past combos skip fast (bulk).
@@ -7857,18 +7895,58 @@ async function runOneCollectCombo(db: Db, userId: number, rotateAfterCredentialI
     const { pick, cred } = picked;
     if (pick.kind !== "picked" || !cred) {
       const locked = pick.kind === "all_locked";
-      await db.update(schema.centreCollectQueue).set({ status: "failed", lastError: locked ? "candidate lock" : "no zero-credit candidate", nextRunAt: now + (locked ? 10 : 15) * 60000, updatedAt: new Date() }).where(eq(schema.centreCollectQueue.id, job.id));
+      await db.update(schema.centreCollectQueue).set({ status: "failed", lastError: locked ? "lock: candidate lock" : "no_candidate: no zero-credit candidate", nextRunAt: now + (locked ? 10 : 15) * 60000, updatedAt: new Date() }).where(eq(schema.centreCollectQueue.id, job.id));
+      if (locked) for (const r of all) if (r.id !== job.id && r.categoryId === job.categoryId && (r.status === "pending" || r.status === "failed") && (!r.nextRunAt || r.nextRunAt <= now)) await db.update(schema.centreCollectQueue).set({ nextRunAt: now + 10 * 60000, updatedAt: new Date() }).where(eq(schema.centreCollectQueue.id, r.id));
       return { ran: true, combo, collectedCount: 0, kind: locked ? "lock" : "no_candidate", credentialId: null, note: locked ? `Collect wait: ${combo} — candidate lock, onno combo try hobe.` : "Collect hoi nai: credit chara saved candidate nai. Exam Booking e candidate Active login koro." };
     }
+    // Available dates FIRST (read-only, cached 30m per category+city):
+    // blind near-date combos had no session and burned the queue.
+    const avail = await collectAvailableDates(cred, job);
+    const decision = collectAvailableDateDecision(job.examDate, avail);
+    if (!decision.run) {
+      const have = new Set(all.map(r => `${r.occupationId}|${r.city.toLowerCase()}|${r.examDate}`));
+      let added = 0; const ts = new Date();
+      for (const d of decision.insertDates) {
+        if (have.has(`${job.occupationId}|${job.city.toLowerCase()}|${d}`)) continue;
+        await db.insert(schema.centreCollectQueue).values({ veoUserId: userId, occupationId: job.occupationId, occupationName: job.occupationName, categoryId: job.categoryId, city: job.city, examDate: d, status: "pending", createdAt: ts, updatedAt: ts }); added++;
+      }
+      await db.update(schema.centreCollectQueue).set({ status: "skipped", collectedCount: 0, lastError: `no_available_date: available ${decision.insertDates.join(",")}`, lastCollectedAt: Date.now(), nextRunAt: null, updatedAt: new Date() }).where(eq(schema.centreCollectQueue.id, job.id));
+      return { ran: true, combo, collectedCount: 0, kind: "no_session" as CollectLoopOutcomeKind, credentialId: cred.id, note: `Collect skip: ${combo} — ei date available na, available date ${decision.insertDates.join(", ")} queue te add hoiche (${added} notun).` };
+    }
     const res = await centerFinderRunFixSearch(db, userId, cred, { credentialId: cred.id, categoryId: job.categoryId, occupationId: job.occupationId, city: job.city, date: job.examDate, countryId: 78 });
-    const outcome = collectRunOutcome({ resolvedCount: res.resolvedCount, note: res.note });
-    await db.update(schema.centreCollectQueue).set({ status: outcome.status, collectedCount: res.resolvedCount, lastError: outcome.status === "failed" ? (res.note ?? "collect failed").slice(0, 300) : null, lastCollectedAt: Date.now(), nextRunAt: outcome.retryAfterMinutes ? Date.now() + outcome.retryAfterMinutes * 60000 : null, updatedAt: new Date() }).where(eq(schema.centreCollectQueue.id, job.id));
+    const outcome = collectRunOutcome({ resolvedCount: res.resolvedCount, sessionCount: res.sessions.length, note: res.note });
+    // Record checkout lock so rotation skips this candidate+category
+    // (collect path never set it — same candidate re-probed into lock).
+    if (outcome.reason === "lock" || outcome.reason === "rate_limit" || (outcome.reason === "collected" && /checkout|locks this category/i.test(res.note ?? "")))
+      revealCheckoutLockUntil.set(revealLockKey(userId, cred.id, job.categoryId), Date.now() + 10 * 60000);
+    await db.update(schema.centreCollectQueue).set({ status: outcome.status, collectedCount: res.resolvedCount, lastError: outcome.status === "done" && res.resolvedCount > 0 ? null : `${outcome.reason}: ${(res.note ?? "centre/session nai").slice(0, 280)}`, lastCollectedAt: Date.now(), nextRunAt: outcome.retryAfterMinutes ? Date.now() + outcome.retryAfterMinutes * 60000 : null, updatedAt: new Date() }).where(eq(schema.centreCollectQueue.id, job.id));
     const kind: CollectLoopOutcomeKind = outcome.status === "failed" ? "lock" : res.resolvedCount > 0 ? "collected" : "no_session";
-    return { ran: true, combo, collectedCount: res.resolvedCount, kind, credentialId: cred.id, note: outcome.status === "done" ? (res.resolvedCount > 0 ? `Collect done: ${combo} — ${res.resolvedCount} centre session save hoiche.` : `Collect skip: ${combo} — centre/session nai, next combo.`) : `Collect wait: ${combo} — lock/rate limit, ${outcome.retryAfterMinutes} minute por retry.` };
+    return { ran: true, combo, collectedCount: res.resolvedCount, kind, credentialId: cred.id, note: res.resolvedCount > 0 ? `Collect done: ${combo} — ${res.resolvedCount} centre session save hoiche.` : outcome.status === "failed" ? `Collect wait: ${combo} — ${outcome.reason}, ${outcome.retryAfterMinutes} minute por retry, onno combo cholbe.` : `Collect skip: ${combo} — ${outcome.reason}, next combo.` };
   } catch (e) {
     const msg = e instanceof Error ? e.message : "collect failed";
     await db.update(schema.centreCollectQueue).set({ status: "failed", lastError: msg.slice(0, 300), nextRunAt: Date.now() + 15 * 60000, updatedAt: new Date() }).where(eq(schema.centreCollectQueue.id, job.id));
     return { ran: true, combo, collectedCount: 0, kind: "error", credentialId: null, note: `Collect failed: ${combo} — ${msg}` };
+  }
+}
+// Mirror the collect queue into the separate centre-collect.db so
+// progress survives a main-DB wipe (Volume /data). Best-effort.
+async function mirrorCollectQueue(db: Db, userId: number): Promise<void> {
+  try {
+    const q = await db.select().from(schema.centreCollectQueue).where(eq(schema.centreCollectQueue.veoUserId, userId));
+    tryCollectDb((cdb) => cdb.mirrorQueue(q.map(r => ({
+      veoUserId: r.veoUserId, occupationId: r.occupationId, occupationName: r.occupationName,
+      categoryId: r.categoryId, city: r.city, examDate: r.examDate, status: r.status,
+      attempts: r.attempts, collectedCount: r.collectedCount, lastError: r.lastError,
+      lastCollectedAt: r.lastCollectedAt, nextRunAt: r.nextRunAt,
+      updatedAt: r.updatedAt ? r.updatedAt.getTime() : null,
+    }))));
+  } catch { /* mirror never blocks collect */ }
+}
+async function runOneCollectCombo(db: Db, userId: number, rotateAfterCredentialId: number | null) {
+  try {
+    return await runOneCollectComboInner(db, userId, rotateAfterCredentialId);
+  } finally {
+    await mirrorCollectQueue(db, userId);
   }
 }
 function startCollectLoop(db: Db, userId: number): CollectLoopState {
@@ -13379,15 +13457,28 @@ export const Actions = {
     async handler(ctx, args) {
       await requireUser(ctx, args.token);
       const db = ctx.db<typeof schema>();
-      const rows = await paccoVerifiedCentreRows(db, { categoryId: args.categoryId, occupationId: args.occupationId, city: args.city, date: args.date });
-      const all = await db.select().from(schema.examSessions);
-      const upd = new Map(all.map(r => [r.session, r.updatedAt ? r.updatedAt.getTime() : null]));
+      // Separate collect database first (centre-collect.db): collected
+      // data shows even after a main-DB wipe. Main exam_sessions is
+      // fallback + backfill into the separate DB.
+      const separate = tryCollectDb((cdb) => cdb.readFixSearch({ categoryId: args.categoryId, occupationId: args.occupationId, city: args.city, date: args.date, today: paccoDhakaToday() })) ?? [];
+      let rows: Awaited<ReturnType<typeof paccoVerifiedCentreRows>>;
+      let upd: Map<string, number | null>;
+      let fromSeparate = separate.length > 0;
+      if (fromSeparate) {
+        rows = separate.map(r => ({ sessionId: r.sessionId, centerName: r.centreName, centerAddress: r.centreAddress, centerCity: r.centreCity ?? r.city, date: r.date!, time: r.time ?? "—", availableSeats: r.availableSeats && r.availableSeats > 0 ? r.availableSeats : null, language: r.language, source: r.source }));
+        upd = new Map(separate.map(r => [r.sessionId, r.updatedAt]));
+      } else {
+        rows = await paccoVerifiedCentreRows(db, { categoryId: args.categoryId, occupationId: args.occupationId, city: args.city, date: args.date });
+        const all = await db.select().from(schema.examSessions);
+        upd = new Map(all.map(r => [r.session, r.updatedAt ? r.updatedAt.getTime() : null]));
+        if (rows.length) tryCollectDb((cdb) => cdb.upsertSessions(rows.map(r => ({ sessionId: r.sessionId, token: null, centreName: r.centerName, centreAddress: r.centerAddress, centreCity: r.centerCity, occupationId: args.occupationId, categoryId: args.categoryId, city: r.centerCity ?? args.city, date: r.date, time: r.time === "—" ? null : r.time, language: r.language, availableSeats: r.availableSeats, source: r.source, updatedAt: upd.get(r.sessionId) ?? Date.now() }))));
+      }
       const grouped = groupFixSearchCentres(rows.map(r => ({ sessionId: r.sessionId, centreName: r.centerName, centreAddress: r.centerAddress, centreCity: r.centerCity, date: r.date, time: r.time, availableSeats: r.availableSeats, language: r.language, updatedAt: upd.get(r.sessionId) ?? null })));
       const now = Date.now();
       return {
         centres: grouped.map(g => { const f = collectFreshness(g.updatedAt, now); return { centreName: g.centreName, centreAddress: g.centreAddress, centreCity: g.centreCity, updatedAt: g.updatedAt, freshness: f.label, stale: f.stale, sessions: g.sessions.map(x => ({ sessionId: x.sessionId, time: x.time, availableSeats: x.availableSeats, language: x.language })) }; }),
         collectedCount: rows.length,
-        note: rows.length ? `Fix Search: collect kora database theke ${rows.length} session instant asche, Qiwa call hoi nai. Booking er somoy live verify hobe.` : "Fix Search e ei occupation/city/date er centre collect kora nai ekhono. Collect queue chalao ba live Search Exam Centers dao.",
+        note: rows.length ? `Fix Search: alada collect database (${COLLECT_DB_FILE}) theke ${rows.length} session instant asche, Qiwa call hoi nai. Booking er somoy live verify hobe.` : "Fix Search e ei occupation/city/date er centre collect kora nai ekhono. Collect queue chalao ba live Search Exam Centers dao.",
       };
     },
   }),
@@ -13403,7 +13494,7 @@ export const Actions = {
       const learned = await db.select().from(schema.examSessions);
       let occupations = mergeOccupationOptions(cached.filter(r => r.paccId && r.name).map(r => ({ id: r.paccId as string, name: r.name, categoryId: r.categoryId })), learned.map(r => ({ occupationId: r.occupationId, categoryId: r.categoryId })));
       if (args.occupationId) occupations = occupations.filter(o => o.id === args.occupationId);
-      const combos = buildCollectQueue({ occupations, cities: args.cities?.length ? args.cities : BANGLADESH_CITIES, dates: collectDatesAhead(paccoDhakaToday(), (args.days ?? 14) + 1).slice(1) });
+      const combos = buildCollectQueue({ occupations, cities: args.cities?.length ? args.cities : BANGLADESH_CITIES, dates: collectDatesAhead(paccoDhakaToday(), (args.days ?? 21) + 1).slice(1) });
       const existing = await db.select().from(schema.centreCollectQueue).where(eq(schema.centreCollectQueue.veoUserId, user.id));
       const have = new Set(existing.map(r => `${r.occupationId}|${r.city.toLowerCase()}|${r.examDate}`));
       let queued = 0; const now = new Date();
@@ -13412,6 +13503,7 @@ export const Actions = {
         await db.insert(schema.centreCollectQueue).values({ veoUserId: user.id, occupationId: c.occupationId, occupationName: c.occupationName, categoryId: c.categoryId, city: c.city, examDate: c.date, status: "pending", createdAt: now, updatedAt: now });
         queued++;
       }
+      await mirrorCollectQueue(db, user.id);
       return { queued, total: combos.length, note: `Collect queue: ${queued} notun combo add hoiche (mot ${combos.length}). Scanner ekta ekta kore live collect korbe, rate limit er jonno dhire.` };
     },
   }),
@@ -13419,7 +13511,7 @@ export const Actions = {
   centreCollectStatus: defineAction({
     description: "Centre collect queue status counts + collected session count.",
     request: z.object({ token: z.string().min(1) }),
-    response: z.object({ pending: z.number(), running: z.number(), done: z.number(), failed: z.number(), skipped: z.number(), total: z.number(), progress: z.number(), collectedSessions: z.number(), lastCollectedAt: z.number().nullable(), autoRunning: z.boolean(), autoProcessed: z.number(), currentCombo: z.string().nullable(), lastNote: z.string().nullable() }),
+    response: z.object({ pending: z.number(), running: z.number(), done: z.number(), failed: z.number(), skipped: z.number(), total: z.number(), progress: z.number(), collectedSessions: z.number(), separateDbSessions: z.number(), separateDbQueue: z.number(), separateDbFile: z.string(), lastCollectedAt: z.number().nullable(), autoRunning: z.boolean(), autoProcessed: z.number(), currentCombo: z.string().nullable(), lastNote: z.string().nullable(), reasonCounts: z.record(z.string(), z.number()) }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
       const db = ctx.db<typeof schema>();
@@ -13427,7 +13519,7 @@ export const Actions = {
       const sessions = (await db.select().from(schema.examSessions)).filter(r => r.testCenterName && r.source !== "imported_database" && r.source !== "verified_import");
       const count = (st: string) => q.filter(r => r.status === st).length;
       const st = collectLoopState(user.id);
-      return { pending: count("pending"), running: count("running"), done: count("done"), failed: count("failed"), skipped: count("skipped"), total: q.length, progress: collectProgress(count("done"), count("skipped"), q.length), collectedSessions: sessions.length, lastCollectedAt: q.reduce<number | null>((m, r) => r.lastCollectedAt && (!m || r.lastCollectedAt > m) ? r.lastCollectedAt : m, null), autoRunning: st.running, autoProcessed: st.processed, currentCombo: st.currentCombo, lastNote: st.lastNote };
+      return { pending: count("pending"), running: count("running"), done: count("done"), failed: count("failed"), skipped: count("skipped"), total: q.length, progress: collectProgress(count("done"), count("skipped"), q.length), collectedSessions: sessions.length, separateDbSessions: tryCollectDb((cdb) => cdb.counts().sessions) ?? 0, separateDbQueue: tryCollectDb((cdb) => cdb.counts().queue) ?? 0, separateDbFile: COLLECT_DB_FILE, lastCollectedAt: q.reduce<number | null>((m, r) => r.lastCollectedAt && (!m || r.lastCollectedAt > m) ? r.lastCollectedAt : m, null), autoRunning: st.running, autoProcessed: st.processed, currentCombo: st.currentCombo, lastNote: st.lastNote, reasonCounts: collectReasonCounts(q) };
     },
   }),
 
@@ -13467,6 +13559,30 @@ export const Actions = {
       const st = collectLoopState(user.id);
       st.stopRequested = true;
       return { autoRunning: st.running, note: "Auto collect pause hocche — current combo sesh hole thambe." };
+    },
+  }),
+
+  centreCollectExport: defineAction({
+    description: "Export separate centre collect database (centre-collect.db) as JSON backup: collected sessions + queue mirror. Operator download kore rekhe dile main DB wipe holeo import kore ferot ana jabe.",
+    request: z.object({ token: z.string().min(1) }),
+    response: z.object({ filename: z.string(), json: z.string(), sessions: z.number(), queue: z.number(), note: z.string() }),
+    async handler(ctx, args) {
+      await requireUser(ctx, args.token);
+      const out = tryCollectDb((cdb) => ({ json: cdb.exportJson(), counts: cdb.counts() }));
+      if (!out) throw new Error("Collect database paowa jacche na — server log dekho.");
+      return { filename: `veo-centre-collect-backup-${paccoDhakaToday()}.json`, json: out.json, sessions: out.counts.sessions, queue: out.counts.queue, note: `Backup ready: ${out.counts.sessions} collected session, ${out.counts.queue} queue combo. File ta download kore rekhe dao.` };
+    },
+  }),
+
+  centreCollectImport: defineAction({
+    description: "Import a VEO centre collect JSON backup into the separate centre-collect.db. Only live-learned rows; imported/old database sources rejected.",
+    request: z.object({ token: z.string().min(1), json: z.string().min(2).max(20000000) }),
+    response: z.object({ sessions: z.number(), queue: z.number(), rejected: z.number(), note: z.string() }),
+    async handler(ctx, args) {
+      await requireUser(ctx, args.token);
+      const out = tryCollectDb((cdb) => cdb.importJson(args.json));
+      if (!out) throw new Error("Collect database paowa jacche na — server log dekho.");
+      return { ...out, note: `Import done: ${out.sessions} session, ${out.queue} queue combo alada collect database e save hoiche${out.rejected ? `, ${out.rejected} junk/old row reject` : ""}.` };
     },
   }),
 

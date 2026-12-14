@@ -3,7 +3,7 @@ import { buildCollectQueue, collectDatesAhead, collectFreshness, groupFixSearchC
 describe("collect queue", () => {
   test("all occupation x city x date, dedupe, cap, null category skipped", () => {
     const q = buildCollectQueue({ occupations: [{id:"2061",name:"Load",categoryId:159},{id:"x",name:"NoCat",categoryId:null}], cities:["Dhaka","Dhaka","Khulna"], dates:["2026-12-29","2026-12-28","bad"] });
-    expect(q.length).toBe(4); expect(q[0]!.date).toBe("2026-12-28");
+    expect(q.length).toBe(4); expect(q[0]!.date).toBe("2026-12-29");
     expect(buildCollectQueue({occupations:[{id:"1",name:"A",categoryId:1}],cities:["Dhaka"],dates:collectDatesAhead("2026-12-14",60),cap:5}).length).toBe(5);
   });
   test("dates ahead", () => { expect(collectDatesAhead("2026-12-30",3)).toEqual(["2026-12-30","2026-12-31","2027-01-01"]); });
@@ -28,7 +28,7 @@ describe("collect queue", () => {
     expect(bookingCentreGate({collectedCentre:null,liveCentre:null}).ok).toBe(false);
   });
   test("run outcome lock retry", () => {
-    expect(collectRunOutcome({resolvedCount:0,note:"429 rate limit"}).retryAfterMinutes).toBe(15);
+    expect(collectRunOutcome({resolvedCount:0,note:"429 rate limit"}).retryAfterMinutes).toBe(10);
     expect(collectRunOutcome({resolvedCount:2,note:null}).status).toBe("done");
   });
 });
@@ -67,5 +67,38 @@ describe("auto collect loop", () => {
     expect(collectProgress(0, 0, 2000)).toBe(0);
     expect(collectProgress(500, 500, 2000)).toBe(50);
     expect(collectProgress(10, 0, 0)).toBe(0);
+  });
+});
+import { classifyCollectReason, collectAvailableDateDecision, collectReasonCounts } from "../src/centre-search";
+describe("collect 0 centre audit fix", () => {
+  test("collected wins over checkout lock note", () => {
+    expect(collectRunOutcome({resolvedCount:2,sessionCount:2,note:"checkout stays pending locks this category wait 8-10 minute"})).toEqual({status:"done",retryAfterMinutes:0,reason:"collected"});
+  });
+  test("reason classification", () => {
+    expect(classifyCollectReason({resolvedCount:0,sessionCount:0,note:null})).toBe("no_session");
+    expect(classifyCollectReason({resolvedCount:0,sessionCount:2,note:"HTTP 429 rate limit"})).toBe("rate_limit");
+    expect(classifyCollectReason({resolvedCount:0,sessionCount:2,note:"pending checkout locks this category"})).toBe("lock");
+    expect(classifyCollectReason({resolvedCount:0,sessionCount:2,note:"holds reservation credit"})).toBe("credit");
+    expect(classifyCollectReason({resolvedCount:0,sessionCount:2,note:"no exam code"})).toBe("language");
+  });
+  test("available dates first decision", () => {
+    expect(collectAvailableDateDecision("2026-12-15",["2026-12-28","2026-12-29"]).run).toBe(false);
+    expect(collectAvailableDateDecision("2026-12-28",["2026-12-28"]).run).toBe(true);
+    expect(collectAvailableDateDecision("2026-12-15",[]).run).toBe(true);
+  });
+  test("priority real session window beats near date", () => {
+    const near={occupationId:"2061",occupationName:"Load and Unload Worker",categoryId:159,city:"Dhaka",date:"2026-12-15"};
+    const real={...near,date:"2026-12-28"};
+    expect(collectPriorityScore(real,"2026-12-14")).toBeGreaterThan(collectPriorityScore(near,"2026-12-14"));
+  });
+  test("reason counts diagnostics", () => {
+    const c=collectReasonCounts([
+      {status:"done",lastError:"no_session: centre/session nai",collectedCount:0},
+      {status:"failed",lastError:"lock: pending checkout",collectedCount:0},
+      {status:"skipped",lastError:"no_available_date: available 2026-12-28",collectedCount:0},
+      {status:"done",lastError:null,collectedCount:2},
+      {status:"pending",lastError:null,collectedCount:0},
+    ]);
+    expect(c).toEqual({no_session:1,lock:1,no_available_date:1,collected:1});
   });
 });

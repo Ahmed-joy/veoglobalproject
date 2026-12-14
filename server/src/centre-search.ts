@@ -2411,14 +2411,47 @@ export function bookingCentreGate(args: {
     return { ok: true, centreShown: args.collectedCentre, note: "Collect kora centre dekhano hocche; booking complete e Qiwa centre verify hobe, mismatch hole credit/payment stop." };
   return { ok: false, centreShown: null, note: "Centre collect/live konotai nai — age Fix Search collect ba live search dao." };
 }
-export function collectRunOutcome(args: {
-  resolvedCount: number; note: string | null;
-}): { status: "done" | "failed"; retryAfterMinutes: number } {
+export type CollectReason = "collected" | "no_session" | "no_available_date" | "lock" | "rate_limit" | "credit" | "language" | "probe_block" | "auth" | "no_candidate" | "unresolved";
+export function classifyCollectReason(args: { resolvedCount: number; sessionCount?: number; note: string | null }): CollectReason {
+  if (args.resolvedCount > 0) return "collected";
   const n = (args.note ?? "").toLowerCase();
-  if (/429|rate|pending.*lock|checkout lock|8-10|wait/.test(n))
-    return { status: "failed", retryAfterMinutes: 15 };
-  // No-session combos are done fast — no retry burn in the loop.
-  return { status: "done", retryAfterMinutes: 0 };
+  if (/no_available_date|available date.*nai|date.*available na/.test(n)) return "no_available_date";
+  if (/^rate_limit:|429|rate limit|too many/.test(n)) return "rate_limit";
+  if (/^lock:|pending.*lock|checkout.*lock|pending transaction|locks this category|8-10 minute/.test(n)) return "lock";
+  if (/^credit:|reservation credit|credit.*refus|holds.*credit/.test(n)) return "credit";
+  if (/^language:|exam code|language code|no.*exam-engine|probe language/.test(n)) return "language";
+  if (/probe.*block|unpaid reservation|could not be confirmed released/.test(n)) return "probe_block";
+  if (/401|403|token is expired|auth/.test(n)) return "auth";
+  if (/credit chara.*candidate nai|no zero-credit candidate|no candidate/.test(n)) return "no_candidate";
+  if ((args.sessionCount ?? 0) === 0 || /centre\/session nai|no session|0 session/.test(n)) return "no_session";
+  return "unresolved";
+}
+export function collectRunOutcome(args: {
+  resolvedCount: number; sessionCount?: number; note: string | null;
+}): { status: "done" | "failed" | "skipped"; retryAfterMinutes: number; reason: CollectReason } {
+  const reason = classifyCollectReason(args);
+  // Collected centre wins even though the reveal note mentions the
+  // pending checkout lock/wait — old regex marked success failed.
+  if (reason === "collected" || reason === "no_session") return { status: "done", retryAfterMinutes: 0, reason };
+  if (reason === "no_available_date") return { status: "skipped", retryAfterMinutes: 0, reason };
+  if (reason === "lock" || reason === "rate_limit") return { status: "failed", retryAfterMinutes: 10, reason };
+  if (reason === "credit" || reason === "language" || reason === "probe_block" || reason === "auth" || reason === "no_candidate")
+    return { status: "failed", retryAfterMinutes: 15, reason };
+  return { status: "done", retryAfterMinutes: 0, reason };
+}
+export function collectReasonCounts(rows: { status: string; lastError: string | null; collectedCount: number }[]): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const r of rows) {
+    if (r.status !== "done" && r.status !== "failed" && r.status !== "skipped") continue;
+    const reason = r.collectedCount > 0 ? "collected" : classifyCollectReason({ resolvedCount: 0, note: r.lastError ?? (r.status === "done" ? "centre/session nai" : null) });
+    out[reason] = (out[reason] ?? 0) + 1;
+  }
+  return out;
+}
+export function collectAvailableDateDecision(jobDate: string, availableDates: string[]): { run: boolean; reason: CollectReason | null; insertDates: string[] } {
+  const dates = [...new Set(availableDates.filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d)))].sort();
+  if (!dates.length || dates.includes(jobDate)) return { run: true, reason: null, insertDates: [] };
+  return { run: false, reason: "no_available_date", insertDates: dates };
 }
 
 // ---------- auto collect loop helpers (2026-12-14) ----------
@@ -2435,7 +2468,10 @@ export function collectPriorityScore(c: CollectCombo, todayIso: string): number 
   let score = popIdx >= 0 ? (POPULAR_OCCUPATION_KEYWORDS.length - popIdx) * 1000 : 0;
   if (c.city.toLowerCase() === "dhaka") score += 500;
   const days = Math.round((Date.parse(c.date) - Date.parse(todayIso)) / 86400000);
-  if (Number.isFinite(days)) score += Math.max(0, 60 - days) * 10;
+  // Real Qiwa sessions sit ~1-3 weeks out (live Dhaka 28-31 Dec on
+  // 14 Dec); nearest dates mostly have no session and burned the
+  // queue. Peak 7-21 days, near dates deprioritised, far dates decay.
+  if (Number.isFinite(days)) score += days < 0 ? -1000 : days < 3 ? days * 20 : days <= 21 ? 300 + (21 - days) * 5 : Math.max(0, 300 - (days - 21) * 10);
   return score;
 }
 export function sortCollectCombos<T extends CollectCombo>(combos: T[], todayIso: string): T[] {

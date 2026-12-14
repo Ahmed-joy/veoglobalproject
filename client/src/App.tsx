@@ -11105,6 +11105,23 @@ function NoLoginCentreSearch({ token }: { token: string }) {
     catch (e) { setError(e instanceof Error ? e.message : "Collect pause failed"); }
     finally { setBusy(false); }
   };
+  const collectExport = async () => {
+    setBusy(true); setError(null);
+    try {
+      const r = await api.centreCollectExport({ token });
+      const url = URL.createObjectURL(new Blob([r.json], { type: "application/json" }));
+      const a = document.createElement("a"); a.href = url; a.download = r.filename; a.click();
+      URL.revokeObjectURL(url); setCollectNote(r.note);
+    } catch (e) { setError(e instanceof Error ? e.message : "Export failed"); }
+    finally { setBusy(false); }
+  };
+  const collectImport = async (file: File | null) => {
+    if (!file) return;
+    setBusy(true); setError(null);
+    try { const r = await api.centreCollectImport({ token, json: await file.text() }); setCollectNote(r.note); await collectStatus.refetch(); }
+    catch (e) { setError(e instanceof Error ? e.message : "Import failed"); }
+    finally { setBusy(false); }
+  };
   const collectRun = async () => {
     setBusy(true); setError(null);
     try { const r = await api.centreCollectRunNext({ token }); setCollectNote(r.note); await collectStatus.refetch(); }
@@ -11222,8 +11239,15 @@ function NoLoginCentreSearch({ token }: { token: string }) {
             ▶ Start Auto Collect
           </PrimaryButton>
         )}
+        <PrimaryButton type="button" onClick={() => void collectExport()} disabled={busy}>
+          ⬇ Collect Backup Export
+        </PrimaryButton>
+        <label className="inline-flex cursor-pointer items-center rounded-full bg-[#0b2a5b] px-4 py-2 text-sm font-extrabold text-white">
+          ⬆ Collect Backup Import
+          <input type="file" accept="application/json,.json" className="hidden" disabled={busy} onChange={(e) => void collectImport(e.target.files?.[0] ?? null)} />
+        </label>
         </div>
-        {collectStatus.data ? <div className="mt-2"><p className="text-sm font-bold text-[var(--dim)]">Collect queue: pending {collectStatus.data.pending} · done {collectStatus.data.done} · failed {collectStatus.data.failed} · skipped {collectStatus.data.skipped} · database e centre session {collectStatus.data.collectedSessions}</p><div className="mt-1 h-2 w-full overflow-hidden rounded-full bg-slate-200"><div className="h-full bg-[#0b2a5b] transition-all" style={{ width: `${collectStatus.data.progress}%` }} /></div><p className="mt-1 text-sm font-semibold text-[var(--dim)]">{collectStatus.data.autoRunning ? `Auto collect cholche · ${collectStatus.data.progress}% · processed ${collectStatus.data.autoProcessed}` : `Auto collect bondho · ${collectStatus.data.progress}%`}{collectStatus.data.currentCombo ? ` · ekhon: ${collectStatus.data.currentCombo}` : ""}</p>{collectStatus.data.lastNote ? <p className="mt-1 text-sm font-semibold text-[var(--dim)]">{collectStatus.data.lastNote}</p> : null}</div> : null}
+        {collectStatus.data ? <div className="mt-2"><p className="text-sm font-bold text-[var(--dim)]">Collect queue: pending {collectStatus.data.pending} · done {collectStatus.data.done} · failed {collectStatus.data.failed} · skipped {collectStatus.data.skipped} · database e centre session {collectStatus.data.collectedSessions} · alada collect DB ({collectStatus.data.separateDbFile}): {collectStatus.data.separateDbSessions} session · {collectStatus.data.separateDbQueue} queue</p><div className="mt-1 h-2 w-full overflow-hidden rounded-full bg-slate-200"><div className="h-full bg-[#0b2a5b] transition-all" style={{ width: `${collectStatus.data.progress}%` }} /></div><p className="mt-1 text-sm font-semibold text-[var(--dim)]">{collectStatus.data.autoRunning ? `Auto collect cholche · ${collectStatus.data.progress}% · processed ${collectStatus.data.autoProcessed}` : `Auto collect bondho · ${collectStatus.data.progress}%`}{collectStatus.data.currentCombo ? ` · ekhon: ${collectStatus.data.currentCombo}` : ""}</p>{collectStatus.data.lastNote ? <p className="mt-1 text-sm font-semibold text-[var(--dim)]">{collectStatus.data.lastNote}</p> : null}{collectStatus.data.reasonCounts && Object.keys(collectStatus.data.reasonCounts).length ? <p className="mt-1 text-sm font-semibold text-[var(--dim)]">Collect reason: {Object.entries(collectStatus.data.reasonCounts).map(([k,v]) => `${k} ${v}`).join(" · ")}</p> : null}</div> : null}
         {collectNote ? <p className="mt-1 text-sm font-semibold text-[var(--dim)]">{collectNote}</p> : null}
         {fixResult ? <div className="mt-4"><p className="text-sm font-bold text-[var(--dim)]">{fixResult.note}</p>{fixResult.centres.map(c => (<article key={c.centreName} className="mt-3 rounded-2xl border border-[var(--border)] bg-white p-4"><h4 className="text-[15px] font-black">{c.centreName}</h4><p className="text-sm font-bold text-[var(--dim)]">{c.centreAddress ?? ""}{c.centreCity ? `, ${c.centreCity}` : ""} · {c.freshness}</p>{c.sessions.map(x => <p key={x.sessionId} className="text-sm font-semibold">Session {x.time}{x.availableSeats ? ` · ${x.availableSeats} seats` : ""}{x.language ? ` · ${x.language}` : ""}</p>)}</article>))}</div> : null}
       </div>
