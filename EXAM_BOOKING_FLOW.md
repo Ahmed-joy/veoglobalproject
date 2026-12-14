@@ -1352,3 +1352,21 @@ verify. VEO mirror (staging, mock only, not pushed yet):
   (`bookingCentreGate` pure helper documents the rule).
 - Reschedule own system untouched. Collected data is live-learned
   only — never seeded/imported/invented; imported sources excluded.
+
+## Auto collect loop (2026-12-14)
+Live queue 2000, manual Collect Next 1 combo, first combo
+A glazier/Barishal 0 centre — tai server background loop:
+`centreCollectStart`/`centreCollectPause`, status e autoRunning/
+processed/currentCombo/lastNote/skipped/total/progress. Loop
+sequentially queue process kore priority order e (popular
+occupation Load/Car Driver/Cleaning/Admin + Dhaka + nearest
+future date first; existing queue o sort hoy, notun enqueue
+today skip kore future date theke), candidate rotation (last
+used exclude, ekta candidate thakle fallback same), lock hole
+job retry + next combo, today/past bulk skipped, no-session
+fast (3s), collected 20s cool-down, no-candidate/empty 60s wait.
+Client Start/Pause button + progress bar + 5s polling while
+running. Loop in-memory per user — redeploy hole abar Start
+lagbe, queue/collected data DB te thake (Volume /data lagbe
+persistence er jonno). No booking/payment/credit. Mock tests
+centre-collect + centre-booking-order. Not pushed yet.

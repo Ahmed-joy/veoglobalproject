@@ -11043,7 +11043,7 @@ function NoLoginCentreSearch({ token }: { token: string }) {
   const [error, setError] = useState<string | null>(null);
   const [fixResult, setFixResult] = useState<ApiResponse<typeof api, "centreFixSearch"> | null>(null);
   const [collectNote, setCollectNote] = useState<string | null>(null);
-  const collectStatus = useQuery({ queryKey: ["centre-collect-status", token], queryFn: () => api.centreCollectStatus({ token }), staleTime: 15000 });
+  const collectStatus = useQuery({ queryKey: ["centre-collect-status", token], queryFn: () => api.centreCollectStatus({ token }), staleTime: 5000, refetchInterval: (q) => (q.state.data?.autoRunning ? 5000 : false) });
 
   const options = useQuery({
     queryKey: ["takamol-centre-search-options", token],
@@ -11091,6 +11091,18 @@ function NoLoginCentreSearch({ token }: { token: string }) {
     setBusy(true); setError(null);
     try { const r = await api.centreCollectEnqueue({ token, days: 14 }); setCollectNote(r.note); await collectStatus.refetch(); }
     catch (e) { setError(e instanceof Error ? e.message : "Collect queue failed"); }
+    finally { setBusy(false); }
+  };
+  const collectStart = async () => {
+    setBusy(true); setError(null);
+    try { const r = await api.centreCollectStart({ token }); setCollectNote(r.note); await collectStatus.refetch(); }
+    catch (e) { setError(e instanceof Error ? e.message : "Collect start failed"); }
+    finally { setBusy(false); }
+  };
+  const collectPause = async () => {
+    setBusy(true); setError(null);
+    try { const r = await api.centreCollectPause({ token }); setCollectNote(r.note); await collectStatus.refetch(); }
+    catch (e) { setError(e instanceof Error ? e.message : "Collect pause failed"); }
     finally { setBusy(false); }
   };
   const collectRun = async () => {
@@ -11201,8 +11213,17 @@ function NoLoginCentreSearch({ token }: { token: string }) {
         <PrimaryButton type="button" onClick={() => void collectRun()} disabled={busy}>
           Collect Next (1 combo live)
         </PrimaryButton>
+        {collectStatus.data?.autoRunning ? (
+          <PrimaryButton type="button" onClick={() => void collectPause()} disabled={busy}>
+            ⏸ Pause Auto Collect
+          </PrimaryButton>
+        ) : (
+          <PrimaryButton type="button" onClick={() => void collectStart()} disabled={busy}>
+            ▶ Start Auto Collect
+          </PrimaryButton>
+        )}
         </div>
-        {collectStatus.data ? <p className="mt-2 text-sm font-bold text-[var(--dim)]">Collect queue: pending {collectStatus.data.pending} · done {collectStatus.data.done} · failed {collectStatus.data.failed} · database e centre session {collectStatus.data.collectedSessions}</p> : null}
+        {collectStatus.data ? <div className="mt-2"><p className="text-sm font-bold text-[var(--dim)]">Collect queue: pending {collectStatus.data.pending} · done {collectStatus.data.done} · failed {collectStatus.data.failed} · skipped {collectStatus.data.skipped} · database e centre session {collectStatus.data.collectedSessions}</p><div className="mt-1 h-2 w-full overflow-hidden rounded-full bg-slate-200"><div className="h-full bg-[#0b2a5b] transition-all" style={{ width: `${collectStatus.data.progress}%` }} /></div><p className="mt-1 text-sm font-semibold text-[var(--dim)]">{collectStatus.data.autoRunning ? `Auto collect cholche · ${collectStatus.data.progress}% · processed ${collectStatus.data.autoProcessed}` : `Auto collect bondho · ${collectStatus.data.progress}%`}{collectStatus.data.currentCombo ? ` · ekhon: ${collectStatus.data.currentCombo}` : ""}</p>{collectStatus.data.lastNote ? <p className="mt-1 text-sm font-semibold text-[var(--dim)]">{collectStatus.data.lastNote}</p> : null}</div> : null}
         {collectNote ? <p className="mt-1 text-sm font-semibold text-[var(--dim)]">{collectNote}</p> : null}
         {fixResult ? <div className="mt-4"><p className="text-sm font-bold text-[var(--dim)]">{fixResult.note}</p>{fixResult.centres.map(c => (<article key={c.centreName} className="mt-3 rounded-2xl border border-[var(--border)] bg-white p-4"><h4 className="text-[15px] font-black">{c.centreName}</h4><p className="text-sm font-bold text-[var(--dim)]">{c.centreAddress ?? ""}{c.centreCity ? `, ${c.centreCity}` : ""} · {c.freshness}</p>{c.sessions.map(x => <p key={x.sessionId} className="text-sm font-semibold">Session {x.time}{x.availableSeats ? ` · ${x.availableSeats} seats` : ""}{x.language ? ` · ${x.language}` : ""}</p>)}</article>))}</div> : null}
       </div>

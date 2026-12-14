@@ -2340,18 +2340,18 @@ export function buildCollectQueue(args: {
   const seen = new Set<string>(); const out: CollectCombo[] = [];
   const dates = [...new Set(args.dates)].filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort();
   const cities = [...new Set(args.cities.map(c => c.trim()).filter(Boolean))];
-  // Date-first ordering: nearest dates for every occupation/city
-  // collect before far dates, so useful data lands first.
   for (const date of dates) for (const o of args.occupations) {
     if (o.categoryId === null || !o.id) continue;
     for (const city of cities) {
       const key = `${o.id}|${city.toLowerCase()}|${date}`;
       if (seen.has(key)) continue; seen.add(key);
       out.push({ occupationId: o.id, occupationName: o.name, categoryId: o.categoryId, city, date });
-      if (out.length >= cap) return out;
     }
   }
-  return out;
+  // Priority ordering (2026-12-14 auto collect): popular
+  // occupation + Dhaka + nearest future date first, so the
+  // 2000-cap queue is useful data, not A-glazier/Barishal first.
+  return sortCollectCombos(out, dates[0] ?? "").slice(0, cap);
 }
 export function collectDatesAhead(todayIso: string, days: number): string[] {
   const out: string[] = []; const base = new Date(`${todayIso}T00:00:00Z`);
@@ -2417,5 +2417,49 @@ export function collectRunOutcome(args: {
   const n = (args.note ?? "").toLowerCase();
   if (/429|rate|pending.*lock|checkout lock|8-10|wait/.test(n))
     return { status: "failed", retryAfterMinutes: 15 };
+  // No-session combos are done fast — no retry burn in the loop.
   return { status: "done", retryAfterMinutes: 0 };
+}
+
+// ---------- auto collect loop helpers (2026-12-14) ----------
+const POPULAR_OCCUPATION_KEYWORDS = [
+  "load and unload", "car driver", "offices and facilities cleaning",
+  "administrative assistant", "electrician", "plumber", "welder",
+  "painter", "construction", "cleaner", "cleaning worker",
+  "driver", "cook", "chef", "waiter", "sales", "technician",
+  "mechanic", "carpenter", "mason", "security guard",
+];
+export function collectPriorityScore(c: CollectCombo, todayIso: string): number {
+  const name = c.occupationName.toLowerCase();
+  const popIdx = POPULAR_OCCUPATION_KEYWORDS.findIndex(k => name.includes(k));
+  let score = popIdx >= 0 ? (POPULAR_OCCUPATION_KEYWORDS.length - popIdx) * 1000 : 0;
+  if (c.city.toLowerCase() === "dhaka") score += 500;
+  const days = Math.round((Date.parse(c.date) - Date.parse(todayIso)) / 86400000);
+  if (Number.isFinite(days)) score += Math.max(0, 60 - days) * 10;
+  return score;
+}
+export function sortCollectCombos<T extends CollectCombo>(combos: T[], todayIso: string): T[] {
+  return [...combos].sort((a, b) =>
+    collectPriorityScore(b, todayIso) - collectPriorityScore(a, todayIso)
+    || a.date.localeCompare(b.date)
+    || a.occupationName.localeCompare(b.occupationName)
+    || a.city.localeCompare(b.city));
+}
+export function isCollectDateSkippable(date: string, todayIso: string): boolean {
+  return date <= todayIso; // today/past: seat pray sesh, skip fast
+}
+export type CollectLoopOutcomeKind = "collected" | "no_session" | "lock" | "no_candidate" | "empty" | "error";
+export function collectLoopDelayMs(kind: CollectLoopOutcomeKind): number {
+  switch (kind) {
+    case "collected": return 20000; // checkout lock/category cool-down, rotation helps
+    case "no_session": return 3000; // fast skip
+    case "lock": return 30000;
+    case "no_candidate": return 60000;
+    case "empty": return 60000;
+    case "error": return 30000;
+  }
+}
+export function collectProgress(done: number, skipped: number, total: number): number {
+  if (total <= 0) return 0;
+  return Math.min(100, Math.round(((done + skipped) / total) * 100));
 }

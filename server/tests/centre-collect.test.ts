@@ -32,3 +32,40 @@ describe("collect queue", () => {
     expect(collectRunOutcome({resolvedCount:2,note:null}).status).toBe("done");
   });
 });
+import { sortCollectCombos, isCollectDateSkippable, collectLoopDelayMs, collectProgress, collectPriorityScore } from "../src/centre-search";
+describe("auto collect loop", () => {
+  const today = "2026-12-14";
+  test("priority popular Dhaka future first, glazier Barishal last", () => {
+    const q = sortCollectCombos([
+      { occupationId: "1", occupationName: "A glazier", categoryId: 1, city: "Barishal", date: "2026-12-15" },
+      { occupationId: "2061", occupationName: "Load and Unload Worker", categoryId: 159, city: "Dhaka", date: "2026-12-28" },
+      { occupationId: "2021", occupationName: "Car Driver", categoryId: 52, city: "Dhaka", date: "2026-12-20" },
+      { occupationId: "2061", occupationName: "Load and Unload Worker", categoryId: 159, city: "Khulna", date: "2026-12-15" },
+    ], today);
+    expect(q[0]!.occupationName).toBe("Load and Unload Worker");
+    expect(q[0]!.city).toBe("Dhaka");
+    expect(q[q.length - 1]!.occupationName).toBe("A glazier");
+    expect(collectPriorityScore(q[0]!, today)).toBeGreaterThan(collectPriorityScore(q[3]!, today));
+  });
+  test("build queue cap keeps priority combos", () => {
+    const q = buildCollectQueue({ occupations: [{id:"1",name:"A glazier",categoryId:1},{id:"2061",name:"Load and Unload Worker",categoryId:159}], cities:["Barishal","Dhaka"], dates:["2026-12-15","2026-12-28"], cap:2 });
+    expect(q[0]!.city).toBe("Dhaka");
+    expect(q.every(c => c.occupationName.includes("Load"))).toBe(true);
+  });
+  test("skip today/past, future runs", () => {
+    expect(isCollectDateSkippable("2026-12-14", today)).toBe(true);
+    expect(isCollectDateSkippable("2026-12-13", today)).toBe(true);
+    expect(isCollectDateSkippable("2026-12-15", today)).toBe(false);
+  });
+  test("loop delays: no-session fast, lock/no-candidate wait", () => {
+    expect(collectLoopDelayMs("no_session")).toBeLessThan(collectLoopDelayMs("collected"));
+    expect(collectLoopDelayMs("lock")).toBeGreaterThan(collectLoopDelayMs("collected"));
+    expect(collectLoopDelayMs("no_candidate")).toBe(60000);
+    expect(collectLoopDelayMs("empty")).toBe(60000);
+  });
+  test("progress", () => {
+    expect(collectProgress(0, 0, 2000)).toBe(0);
+    expect(collectProgress(500, 500, 2000)).toBe(50);
+    expect(collectProgress(10, 0, 0)).toBe(0);
+  });
+});
