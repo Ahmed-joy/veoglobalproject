@@ -2319,3 +2319,24 @@ export function buildRescheduleOwnSystem(args: {
   const centreOptions = [...opts.values()].sort((a,b)=>a.name.localeCompare(b.name));
   return { sessions, centreOptions, note: `Reschedule own system: ${sessions.length} session(s) ${args.date} ${args.city}; ${centreOptions.length} centre option(s) live public list + available_dates. Credit chara candidate lagbe na. Session select kore Reserve preview dao; booking complete korlei credit katbe ar Qiwa centre verify hobe. Preferred centre preference matro — Qiwa load-balancer centre random assign kore; mismatch hole slip cancel kore credit ferot niye abar booking.` };
 }
+
+// Reschedule auto reveal: centres found on the reveal candidate.
+// sessionId is kept only when the centre belongs to that very
+// session; order-mapped (*_date_city) rows are listed for the date
+// but never pinned to a session card.
+export type RevealedCentre = {
+  sessionId: string | null; name: string; address: string | null;
+  time: string | null;
+};
+export function revealedCentres(
+  rows: { sessionId: string; centerName: string | null; centerAddress: string | null; examTime: string | null; source: string }[],
+): RevealedCentre[] {
+  return rows.flatMap((r) =>
+    r.centerName && r.centerName !== "No Name Found"
+      ? [{
+          sessionId: r.source.endsWith("_date_city") ? null : r.sessionId,
+          name: r.centerName, address: r.centerAddress, time: r.examTime,
+        }]
+      : [],
+  );
+}

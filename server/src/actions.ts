@@ -49,6 +49,8 @@ import {
   probeLanguageNoneNote,
   probeLanguageNote,
   type ProbeLanguagePick,
+  revealedCentres,
+  type RevealedCentre,
   rescheduleAutoRevealNoneNote,
   shouldAutoRevealOnLoadSessions,
   buildAvailableDatesParams,
@@ -4890,6 +4892,12 @@ async function paccoAutoPickRevealCandidate(
 // re-probing another candidate on every click while credit blocks
 // the reveal on the booking account.
 const rescheduleRevealScanLastRun = new Map<string, number>();
+// Last Reschedule auto reveal per combo, served while the 5-minute
+// guard holds so reselecting a date keeps its centres.
+const rescheduleAutoRevealLast = new Map<
+  string,
+  { at: number; centres: RevealedCentre[]; note: string }
+>();
 // Pending-checkout lock expiry per reveal candidate+category
 // (8-10 min, no payment-cancel endpoint). Probing inside the
 // lock only burns Qiwa 429s, so Scan All reports the wait
@@ -15465,6 +15473,72 @@ export const Actions = {
           `Other-candidate reveal for ${args.date}: ${result.resolvedCount} of ${result.sessions.length} session(s) resolved with real Qiwa centres, learned into the shared database. Probe reservations on the reveal candidate were released; no credit or card was used on either account. A payment checkout from the reveal may lock that category on the reveal candidate for about 8-10 minutes.` +
           (result.note ? ` ${result.note}` : ""),
       };
+    },
+  }),
+
+  paccoRescheduleAutoReveal: defineAction({
+    description:
+      "Reschedule centre auto reveal: runs the Exam Booking centre resolver for the selected date on an auto-picked saved candidate without reservation credit (the credit candidate is excluded). Probe reservations are released; a payment checkout object may be created on the reveal candidate; no credit or card is used. Once per combo per 5 minutes.",
+    request: z.object({
+      token: tokenArg,
+      credentialId: z.number().int().positive(),
+      occupationId: z.string().trim().min(1).max(50),
+      categoryId: z.number().int(),
+      city: z.string().trim().min(1).max(100),
+      date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/),
+      languageCode: z.string().trim().min(1).max(20),
+      countryId: z.number().int().nullable().optional(),
+    }),
+    response: z.object({
+      centres: z.array(z.object({ sessionId: z.string().nullable(), name: z.string(), address: z.string().nullable(), time: z.string().nullable() })),
+      note: z.string(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
+      const db = ctx.db<typeof schema>();
+      const guardKey = [user.id, cred.id, args.categoryId, args.city.trim().toLowerCase(), args.date, args.languageCode].join("|");
+      const last = rescheduleAutoRevealLast.get(guardKey);
+      if (last && Date.now() - last.at < CENTER_FINDER_MIN_RERUN_MS) {
+        return { centres: last.centres, note: last.note };
+      }
+      const { pick, cred: revealCred } = await paccoAutoPickRevealCandidate(db, user.id, {
+        occupationId: args.occupationId,
+        excludeCredentialId: cred.id,
+        categoryId: args.categoryId,
+      });
+      if (pick.kind !== "picked" || !revealCred) {
+        return {
+          centres: [],
+          note: rescheduleAutoRevealNoneNote(pick.kind === "picked" ? "unconfirmed" : pick.kind, pick.locked),
+        };
+      }
+      // Claim the combo before probing so a second request cannot
+      // start another reveal while this one runs.
+      rescheduleAutoRevealLast.set(guardKey, { at: Date.now(), centres: [], note: "Centre reveal ran less than 5 minutes ago and has no result yet — try again shortly." });
+      const result = await centerFinderRunFixSearch(
+        db,
+        user.id,
+        revealCred,
+        alignedRevealFinderArgs({
+          revealCredentialId: revealCred.id,
+          categoryId: args.categoryId,
+          occupationId: args.occupationId,
+          city: args.city,
+          date: args.date,
+          countryId: args.countryId ?? null,
+          languageCode: args.languageCode,
+        }),
+      );
+      const revealNote = result.note ?? "";
+      if (revealNote.includes("payment checkout") || /HTTP 429\b/.test(revealNote) || isPendingCheckoutLockNote(revealNote)) {
+        revealCheckoutLockUntil.set(revealLockKey(user.id, revealCred.id, args.categoryId), Date.now() + 10 * 60 * 1000);
+      }
+      const centres = revealedCentres(result.sessions);
+      const who = pick.candidate.name ? ` (${pick.candidate.name})` : "";
+      const note = `Reveal candidate${who}: ${centres.length} centre(s) from ${result.sessions.length} session(s) on ${args.date}. ${revealNote}`.trim();
+      rescheduleAutoRevealLast.set(guardKey, { at: Date.now(), centres, note });
+      return { centres, note };
     },
   }),
 

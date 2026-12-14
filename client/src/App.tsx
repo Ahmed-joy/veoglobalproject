@@ -10699,11 +10699,47 @@ function RescheduleBookingView({ token }: { token: string }) {
   };
   const availableDates = dates.data?.dates ?? [];
   const loadSessions = useMutation({
-    mutationFn: async () => await api.paccoRescheduleOwnSessions({ token, credentialId: credentialId as number, categoryId: categoryId as number, occupationId: occupation?.id as string, city, date, languageCode: language, countryId: cityCountryId }),
-    onSuccess: (r) => { setSessions(r.sessions); setCentreOptions(r.centreOptions); setPreferredCentre(r.centreOptions[0]?.name ?? ""); setLoadNote(r.note); setSessionId(r.sessions[0]?.id ?? ""); setError(null); },
+    mutationFn: async (_key: string) => await api.paccoRescheduleOwnSessions({ token, credentialId: credentialId as number, categoryId: categoryId as number, occupationId: occupation?.id as string, city, date, languageCode: language, countryId: cityCountryId }),
+    onSuccess: (r, key) => { if (key !== comboRef.current) return; setSessions(r.sessions); setCentreOptions(r.centreOptions); setPreferredCentre(r.centreOptions[0]?.name ?? ""); setLoadNote(r.note); setSessionId(r.sessions[0]?.id ?? ""); setError(null); },
     onError: (e) => setError(e instanceof Error ? e.message : "Could not load sessions."),
   });
-  const selectedSession = sessions.find((s) => s.id === sessionId) ?? null;
+  // Everything selected -> load sessions, and on a credit account
+  // reveal centres through a saved candidate without credit.
+  const comboKey =
+    credentialId !== null && occupation && categoryId !== null && city && date && language
+      ? [credentialId, occupation.id, city, date, language].join("|")
+      : "";
+  const comboRef = useRef(comboKey);
+  comboRef.current = comboKey;
+  const autoReveal = useMutation({
+    mutationFn: async (_key: string) => await api.paccoRescheduleAutoReveal({ token, credentialId: credentialId as number, occupationId: occupation?.id as string, categoryId: categoryId as number, city, date, languageCode: language, countryId: cityCountryId }),
+  });
+  const loadedFor = useRef("");
+  const revealedFor = useRef("");
+  useEffect(() => {
+    if (!comboKey) { loadedFor.current = ""; revealedFor.current = ""; return; }
+    if (loadedFor.current === comboKey) return;
+    loadedFor.current = comboKey;
+    loadSessions.mutate(comboKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [comboKey]);
+  useEffect(() => {
+    if (!comboKey || !hasCredit || revealedFor.current === comboKey) return;
+    if (!sessions.some((s) => !s.centreName)) return;
+    revealedFor.current = comboKey;
+    autoReveal.mutate(comboKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [comboKey, hasCredit, sessions]);
+  const revealCurrent = autoReveal.variables === comboKey && comboKey !== "";
+  const revealed = revealCurrent ? (autoReveal.data?.centres ?? []) : [];
+  const shownSessions = sessions.map((s) => {
+    if (s.centreName) return s;
+    const r = revealed.find((c) => c.sessionId === s.id);
+    return r
+      ? { ...s, centreName: r.name, centreAddress: r.address, time: s.time ?? r.time, centreSource: "verified_database" as const }
+      : s;
+  });
+  const selectedSession = shownSessions.find((s) => s.id === sessionId) ?? null;
 
   async function downloadSlip(bookingId: number) {
     try {
@@ -10892,7 +10928,7 @@ function RescheduleBookingView({ token }: { token: string }) {
             <div className="mt-4 flex flex-wrap gap-2">
               <PrimaryButton type="button"
                 disabled={!occupation || !city || !date || !language || loadSessions.isPending}
-                onClick={() => loadSessions.mutate()}>
+                onClick={() => { revealedFor.current = ""; loadSessions.mutate(comboKey); }}>
                 {loadSessions.isPending ? "Loading sessions…" : "Load Sessions"}
               </PrimaryButton>
                             <GhostButton onClick={resetDownstream}>Cancel</GhostButton>
@@ -10903,7 +10939,21 @@ function RescheduleBookingView({ token }: { token: string }) {
                 <h3 className="mb-2 text-[15px] font-black text-[#0b2a5b]">
                   Sessions — {sessions.length} on {date} · {centreOptions.length} centre options
                 </h3>
-                <div className="grid gap-3 md:grid-cols-2">{sessions.map((s)=>(<button key={s.id} type="button" onClick={()=>setSessionId(s.id)} className={`rounded-2xl border p-4 text-left ${sessionId===s.id?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{s.date} · {s.city}</b><p className="text-sm font-semibold">{s.time ?? "Time booking complete e verify hobe"} · Language {language}</p><p className="text-sm font-bold">{s.centreName ?? "Centre booking complete e Qiwa verify korbe"}{s.centreSource==="verified_database"?" (ager reveal theke, ekhon Qiwa confirm kore nai)":""}{s.availableSeats!==null?` · ${s.availableSeats} seats`:""}</p></button>))}</div>
+                <div className="grid gap-3 md:grid-cols-2">{shownSessions.map((s)=>(<button key={s.id} type="button" onClick={()=>setSessionId(s.id)} className={`rounded-2xl border p-4 text-left ${sessionId===s.id?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{s.date} · {s.city}</b><p className="text-sm font-semibold">{s.time ?? "Time booking complete e verify hobe"} · Language {language}</p><p className="text-sm font-bold">{s.centreName ?? "Centre booking complete e Qiwa verify korbe"}{s.centreSource==="verified_database"?" (ager reveal theke, ekhon Qiwa confirm kore nai)":""}{s.availableSeats!==null?` · ${s.availableSeats} seats`:""}</p></button>))}</div>
+                {revealCurrent && autoReveal.isPending ? (
+                  <p className="mt-3 text-sm font-bold text-[#0b2a5b]">Centre reveal cholche…</p>
+                ) : null}
+                {revealed.length > 0 ? (
+                  <div className="mt-3 rounded-2xl border border-[var(--border)] bg-white p-4">
+                    <p className="text-sm font-black text-[#0b2a5b]">{date} e reveal-e paoa centre</p>
+                    {revealed.map((c, i) => (
+                      <p key={i} className="text-sm font-semibold">{c.name}{c.time ? ` · ${c.time}` : ""}{c.address ? ` — ${c.address}` : ""}</p>
+                    ))}
+                  </div>
+                ) : null}
+                {revealCurrent && !autoReveal.isPending && (autoReveal.data || autoReveal.error) ? (
+                  <p className="mt-2 text-xs font-semibold text-[var(--dim)]">{autoReveal.data?.note ?? (autoReveal.error instanceof Error ? autoReveal.error.message : "Centre reveal failed.")}</p>
+                ) : null}
                 {centreOptions.length>0?(<div className="mt-4"><Field label="Preferred Centre (preference, Qiwa random assign kore)"><select className={inputCls} value={preferredCentre} onChange={(e)=>setPreferredCentre(e.target.value)}>{centreOptions.map(c=>(<option key={c.name} value={c.name}>{c.name}{c.address?` — ${c.address}`:""} ({c.source})</option>))}</select></Field></div>):null}
                 {selectedSession ? (
                   <div className="mt-3">

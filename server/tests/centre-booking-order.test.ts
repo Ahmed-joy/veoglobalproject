@@ -12,6 +12,7 @@ import {
   classifyCentreBlocker,
   creditCentreRevealPlan,
   isPendingCheckoutLockNote,
+  revealedCentres,
   shouldRetryExpiredSeat,
   shouldRunPostProbeCentrePaths,
   shouldRunTemporaryHold,
@@ -241,5 +242,17 @@ describe("reschedule shows learned centres by exact session only", () => {
     expect(run("tok-1").centreSource).toBe("verified_database");
     expect(run("222").centreName).toBeNull();
     expect(run("111", "2026-12-30").centreName).toBeNull();
+  });
+});
+
+describe("reschedule auto reveal result", () => {
+  test("order-mapped centres are never pinned to a session", () => {
+    const base = { centerAddress: null, examTime: null };
+    const out = revealedCentres([
+      { ...base, sessionId: "a", centerName: "Centre A", source: "probe_payment" },
+      { ...base, sessionId: "b", centerName: "Centre B", source: "verified_database_date_city" },
+      { ...base, sessionId: "c", centerName: null, source: "unresolved" },
+    ]);
+    expect(out.map((c) => [c.sessionId, c.name])).toEqual([["a", "Centre A"], [null, "Centre B"]]);
   });
 });
