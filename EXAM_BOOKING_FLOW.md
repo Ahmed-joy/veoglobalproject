@@ -1338,3 +1338,9 @@ export/import), collect helpers in `centre-search.ts`, and the
 live Search Exam Centers (`takamolCentreSearch` + login-based
 centre search resolver), booking/payment/credit core, and the
 shared available_dates parser used by booking/reschedule dates.
+
+## Narrow admin backend centre store (2026-12-14, staging, NOT pushed)
+Admin Panel candidate IDs (admin-owned, selected in Manage Centers, agents never see them) -> backend reveal checkout on rotated credit-less candidate -> fresh rows in exam_sessions source=admin_centre_store (24h expiry, past/stale hidden). Narrow: popular occupations + Dhaka + Qiwa proven available dates only, cap 24 combos, one reveal per candidate/category then ~10 min lock rest. Users (Takamol Center search) and Reschedule read fresh stored centres without checkout; Reschedule credit gate: stored centre must match live reserved centre, mismatch/unknown stops before credit. No card/payment/credit in store run. Live unproven until a centre saves and shows in Reschedule; Railway Volume /data needed for persistence.
+
+## Occupation + city centre list, date filter (2026-12-14)
+Occupation + city select korle stored admin-centre-store + live-learned centre sessions sob date show kore (provenance + age, past/stale/imported hidden), date filter kore session select, Reserve preview te live centre verify — mismatch/unknown hole payment/credit katbe na. Takamol Center e booking preview summary, Reschedule e stored session theke Reserve preview (credit gate same). DB read only on list; no checkout/booking/payment/credit on select. Live centre row save + display ekhono unproven.

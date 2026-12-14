@@ -810,6 +810,47 @@ function NoticesPage({ token }: { token: string }) {
 
 type CenterRow = ApiResponse<typeof api, "listCenters">["centers"][number];
 
+
+function AdminCentreStorePanel({ token }: { token: string }) {
+  const queryClient = useQueryClient();
+  const [msg, setMsg] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const status = useQuery({ queryKey: ["admin-centre-store", token], queryFn: () => api.adminCentreStoreStatus({ token }), refetchInterval: 5000 });
+  const refresh = () => void queryClient.invalidateQueries({ queryKey: ["admin-centre-store"] });
+  const act = async (fn: () => Promise<{ note?: string } | unknown>) => {
+    setBusy(true);
+    try { const r = await fn() as { note?: string }; if (r?.note) setMsg(r.note); refresh(); }
+    catch (e) { setMsg(e instanceof Error ? e.message : "Failed."); }
+    finally { setBusy(false); }
+  };
+  const d = status.data;
+  return (
+    <div className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08)]">
+      <h3 className="text-[17px] font-black text-[var(--text)]">Admin Centre Store (backend)</h3>
+      <p className="mt-1 text-sm font-bold text-[var(--dim)]">Admin candidate id backend checkout kore fresh centre store korbe — user/Reschedule checkout chara dekhbe. Popular occupation + Dhaka + available date sudhu. Credit/card katbe na.</p>
+      {d ? <>
+        <p className="mt-2 text-sm font-bold text-[var(--dim)]">Stored fresh {d.storedFresh} · stale {d.storedStale} · total {d.storedTotal} · {d.running ? "cholche" : "bondho"} · processed {d.processed}{d.currentCombo ? ` · ekhon: ${d.currentCombo}` : ""}</p>
+        <div className="mt-3 grid gap-2">
+          {d.candidates.length === 0 ? <p className="text-sm font-bold text-[var(--dim)]">Admin candidate nai — Exam Booking e candidate login kore Active koro, tarpor ekhane select koro.</p> :
+            d.candidates.map(c => (
+              <label key={c.id} className="flex items-center gap-2 text-sm font-bold">
+                <input type="checkbox" checked={c.selected} disabled={busy} onChange={(e) => {
+                  const ids = e.target.checked ? [...d.selectedIds, c.id] : d.selectedIds.filter(id => id !== c.id);
+                  void act(() => api.adminCentreStoreSetCandidates({ token, credentialIds: ids }));
+                }} />
+                {c.name || `Candidate ${c.id}`} ({c.status})
+              </label>))}
+        </div>
+        <div className="mt-4 flex flex-wrap gap-2">
+          <PrimaryButton type="button" disabled={busy} onClick={() => void act(() => api.adminCentreStoreStart({ token, running: !d.running }))}>{d.running ? "Pause Centre Store" : "Start Centre Store"}</PrimaryButton>
+          <PrimaryButton type="button" disabled={busy} onClick={() => void act(() => api.adminCentreStoreRunOnce({ token }))}>Run 1 Combo</PrimaryButton>
+        </div>
+        {msg || d.lastNote ? <p className="mt-2 text-sm font-semibold text-[var(--dim)]">{msg || d.lastNote}</p> : null}
+      </> : <p className="mt-2 text-sm font-bold text-[var(--dim)]">Loading…</p>}
+    </div>
+  );
+}
+
 function CentersView({
   token,
   manage,
@@ -914,12 +955,13 @@ function CentersView({
           Center List
         </button>
       </div>
-      {tab === "finder" ? (
+      {tab === "finder" ? (<>
+        {manage ? <AdminCentreStorePanel token={token} /> : null}
         <CenterFinderView
           token={token}
           embedded
           onGoToExamBooking={onGoToExamBooking}
-        />
+        /></>
       ) : (
         <>
       {manage ? (
@@ -10606,7 +10648,8 @@ function RescheduleBookingView({ token }: { token: string }) {
   const [preferredCentre, setPreferredCentre] = useState("");
   const [sessionId, setSessionId] = useState("");
   const [loadNote, setLoadNote] = useState<string | null>(null);
-  
+  const [storedDateFilter, setStoredDateFilter] = useState("");
+  const [storedSessionId, setStoredSessionId] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [ok, setOk] = useState<string | null>(null);
   const [preview, setPreview] = useState<{
@@ -10693,9 +10736,20 @@ function RescheduleBookingView({ token }: { token: string }) {
       setLanguage(langs[0]?.code ?? "");
   }, [languages.data, language]);
 
+  // Occupation + city: stored/live centre sessions all dates,
+  // then date filter -> session select -> Reserve preview.
+  const storedCentres = useQuery({
+    queryKey: ["occupation-city-centres", token, occupation?.id, categoryId, city],
+    queryFn: () => api.occupationCityCentreSessions({ token, occupationId: occupation?.id as string, categoryId: categoryId as number, city }),
+    enabled: occupation !== null && categoryId !== null && city !== "",
+  });
+  const storedAll = storedCentres.data?.allSessions ?? [];
+  const storedFiltered = storedDateFilter ? storedAll.filter((x) => x.date === storedDateFilter) : storedAll;
+  const selectedStored = storedAll.find((x) => x.sessionId === storedSessionId) ?? null;
   const resetDownstream = () => {
     setCity(""); setCityCountryId(null); setDate(""); setLanguage("");
     setSessions([]); setCentreOptions([]); setPreferredCentre(""); setSessionId(""); setLoadNote(null);
+    setStoredDateFilter(""); setStoredSessionId("");
   };
   const availableDates = dates.data?.dates ?? [];
   const loadSessions = useMutation({
@@ -10780,7 +10834,7 @@ function RescheduleBookingView({ token }: { token: string }) {
     setCreditBusy(true);
     try {
       const r = await api.paccoRescheduleApplyCredit({
-        token, bookingId: preview.bookingId, occupationId: occupation.id,
+        token, bookingId: preview.bookingId, occupationId: occupation.id, expectedCentre: preview.centreName,
       });
       setOk(r.note); setError(null);
       setPreview(null);
@@ -10863,7 +10917,7 @@ function RescheduleBookingView({ token }: { token: string }) {
                     setCity(e.target.value);
                     setCityCountryId(picked?.countryId ?? null);
                     setDate(""); setSessions([]); setSessionId("");
-                    setLoadNote(null);
+                    setLoadNote(null); setStoredDateFilter(""); setStoredSessionId("");
                   }}>
                   <option value="">{!occupation ? "Select occupation first" : cities.isPending ? "Loading cities…" : "Select city"}</option>
                   {cities.data?.cities.map((c) => (
@@ -10889,6 +10943,17 @@ function RescheduleBookingView({ token }: { token: string }) {
                 </select>
               </Field>
             </div>
+            {occupation && city ? (
+              <div className="mt-4">
+                <h3 className="text-[15px] font-black text-[#0b2a5b]">Centre sessions — {occupation.name} · {city} (sob date)</h3>
+                <p className="mt-1 text-sm font-semibold text-[var(--dim)]">{storedCentres.isPending ? "Centre data load hocche…" : storedCentres.data?.note}</p>
+                {storedAll.length > 0 ? (<>
+                  <div className="mt-3 max-w-xs"><Field label="Date filter"><select className={inputCls} value={storedDateFilter} onChange={(e)=>{setStoredDateFilter(e.target.value); setStoredSessionId("");}}><option value="">All dates ({storedAll.length})</option>{storedCentres.data?.dates.map(d=>(<option key={d.date} value={d.date}>{d.date} ({d.count})</option>))}</select></Field></div>
+                  <div className="mt-3 grid gap-3 md:grid-cols-2">{storedFiltered.map((x)=>(<button key={x.sessionId} type="button" onClick={()=>{setStoredSessionId(x.sessionId); setDate(x.date);}} className={`rounded-2xl border p-4 text-left ${storedSessionId===x.sessionId?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{x.centreName}</b><p className="text-sm font-semibold">{x.date} · {x.time ?? "time verify hobe"} · {x.city}{x.availableSeats!==null?` · ${x.availableSeats} seats`:""}</p><p className="text-xs font-bold text-[var(--dim)]">{x.source}{x.ageHours!==null?` · ${x.ageHours}h age collect`:""}{x.fresh?" · fresh":""}</p></button>))}</div>
+                  {selectedStored ? (<div className="mt-3"><PrimaryButton type="button" disabled={!hasCredit || !language || reserveForPreview.isPending} onClick={()=>reserveForPreview.mutate({sessionId:selectedStored.sessionId,date:selectedStored.date,city,centreName:selectedStored.centreName,centreAddress:null,seats:selectedStored.availableSeats,creditUnknown:false})}>{reserveForPreview.isPending?"Reserving…":"Reserve — preview (live centre verify)"}</PrimaryButton><p className="mt-1 text-xs font-semibold text-[var(--dim)]">Centre mismatch/unknown hole credit katbe na.</p></div>) : null}
+                </>) : null}
+              </div>
+            ) : null}
             <div className="mt-4 flex flex-wrap gap-2">
               <PrimaryButton type="button"
                 disabled={!occupation || !city || !date || !language || loadSessions.isPending}
@@ -11041,6 +11106,9 @@ function NoLoginCentreSearch({ token }: { token: string }) {
   } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [centreList, setCentreList] = useState<ApiResponse<typeof api, "occupationCityCentreSessions"> | null>(null);
+  const [centreDateFilter, setCentreDateFilter] = useState("");
+  const [selectedCentreSession, setSelectedCentreSession] = useState("");
   const options = useQuery({
     queryKey: ["takamol-centre-search-options", token],
     queryFn: () => api.takamolCentreSearchOptions({ token }),
@@ -11076,6 +11144,17 @@ function NoLoginCentreSearch({ token }: { token: string }) {
     }
   };
 
+  const showCentres = async () => {
+    if (!occupation || occupation.categoryId === null || city === "") return;
+    setBusy(true); setError(null);
+    try {
+      const res = await api.occupationCityCentreSessions({ token, occupationId: occupation.id, categoryId: occupation.categoryId, city });
+      setCentreList(res); setCentreDateFilter(""); setSelectedCentreSession("");
+    } catch (e) { setError(e instanceof Error ? e.message : "Centre load failed."); }
+    finally { setBusy(false); }
+  };
+  const centreFiltered = centreList ? (centreDateFilter ? centreList.allSessions.filter((x) => x.date === centreDateFilter) : centreList.allSessions) : [];
+  const selectedCentre = centreList?.allSessions.find((x) => x.sessionId === selectedCentreSession) ?? null;
   const centreCard = (
     c: ApiResponse<typeof api, "takamolCentreSearch">["sessions"][number],
     badge: string,
@@ -11118,8 +11197,7 @@ function NoLoginCentreSearch({ token }: { token: string }) {
         Find Exam Center — Live Search
       </h3>
       <p className="mt-1 text-sm font-bold text-[var(--dim)]">
-        Occupation, city ar date diye live search koro — kono Qiwa ID
-        login lagbe na.
+        Occupation + city dile centre sessions sob date show korbe, date filter kore session select koro. Live search er jonno date dao.
       </p>
       <div className="mt-4 grid gap-4 md:grid-cols-3">
         <Field label="Occupation*">
@@ -11165,11 +11243,25 @@ function NoLoginCentreSearch({ token }: { token: string }) {
       </div>
       <div className="mt-4">
         <div className="flex flex-wrap gap-2">
+        <PrimaryButton type="button" onClick={() => void showCentres()} disabled={!occupation || occupation.categoryId === null || city === "" || busy}>
+          {busy ? "Wait koro…" : "Show Centres (occupation + city)"}
+        </PrimaryButton>
         <PrimaryButton type="button" onClick={() => void search()} disabled={!canSearch}>
-          {busy ? "Wait koro…" : "Search Exam Centers (live)"}
+          Search Exam Centers (live)
         </PrimaryButton>
         </div>
       </div>
+      {centreList ? (
+        <div className="mt-5">
+          <h4 className="text-[15px] font-black text-[var(--text)]">Centre sessions — sob date</h4>
+          <p className="mt-1 text-sm font-bold text-[var(--dim)]">{centreList.note}</p>
+          {centreList.allSessions.length > 0 ? (<>
+            <div className="mt-3 max-w-xs"><Field label="Date filter"><select className={inputCls} value={centreDateFilter} onChange={(e)=>{setCentreDateFilter(e.target.value); setSelectedCentreSession("");}}><option value="">All dates ({centreList.allSessions.length})</option>{centreList.dates.map(d=>(<option key={d.date} value={d.date}>{d.date} ({d.count})</option>))}</select></Field></div>
+            <div className="mt-3 grid gap-3 md:grid-cols-2">{centreFiltered.map((x)=>(<button key={x.sessionId} type="button" onClick={()=>setSelectedCentreSession(x.sessionId)} className={`rounded-2xl border p-4 text-left ${selectedCentreSession===x.sessionId?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{x.centreName}</b><p className="text-sm font-semibold">{x.date} · {x.time ?? "time verify hobe"} · {x.city}{x.availableSeats!==null?` · ${x.availableSeats} seats`:""}</p><p className="text-xs font-bold text-[var(--dim)]">{x.source}{x.ageHours!==null?` · ${x.ageHours}h age`:""}</p></button>))}</div>
+            {selectedCentre ? (<div className="mt-3 rounded-xl border border-[var(--border)] bg-blue-50 px-4 py-3 text-sm font-semibold">Booking preview: <b>{selectedCentre.centreName}</b> · {selectedCentre.date} · {selectedCentre.time ?? "time verify hobe"}. Exam Booking / Reschedule theke session select kore Reserve dao — live centre verify na hole payment/credit katbe na.</div>) : null}
+          </>) : null}
+        </div>
+      ) : null}
       {error ? (
         <div className="mt-4">
           <FormError message={error} />

@@ -71,6 +71,10 @@ import {
   verifiedRowMatchesSearch,
   parseAvailableDatesItems,
   type AvailableDatesDiag,
+  ADMIN_CENTRE_STORE_POPULAR, ADMIN_CENTRE_STORE_CITY, ADMIN_CENTRE_STORE_SOURCE,
+  ADMIN_CENTRE_STORE_LOCK_MS, buildAdminCentreStorePlan, filterAdminStoredCentres,
+  adminStoredRowFresh, adminStoreCounters, pickAdminStoreCandidate, adminStoreCreditGate,
+  buildOccupationCityCentreList, filterCentreSessionsByDate,
 } from "./centre-search";
 import {
   SVP_DEFAULT_EDUCATION,
@@ -4645,6 +4649,7 @@ async function paccoVerifiedCentreRows(
     // Live data only: never serve imported/old database rows.
     if (row.source === "imported_database" || row.source === "verified_import")
       continue;
+    if (row.source === ADMIN_CENTRE_STORE_SOURCE && !adminStoredRowFresh(row, Date.now(), today)) continue;
     if (!paccoValidCentreName(row.testCenterName)) continue;
     if (!row.date || row.date < today) continue;
     if (args.date && row.date !== args.date) continue;
@@ -4932,6 +4937,7 @@ async function paccoVerifiedMergeRows(
       if (!/^\d+$/.test(row.session)) return false;
       if (row.source === "imported_database" || row.source === "verified_import")
         return false;
+      if (row.source === ADMIN_CENTRE_STORE_SOURCE && !adminStoredRowFresh(row, Date.now(), paccoDhakaToday())) return false;
       if (!paccoValidCentreName(row.testCenterName)) return false;
       if (row.date !== args.date) return false;
       if (
@@ -7812,6 +7818,109 @@ async function centerFinderRunFixSearch(
   return retry;
 }
 
+
+// ---------- narrow admin backend centre store (2026-12-14) ----------
+// Admin-panel candidate IDs (settings, admin-owned only; agents
+// never see them) -> backend reveal checkout -> fresh centre
+// rows in exam_sessions source=admin_centre_store -> users and
+// Reschedule read them without checkout. Narrow: popular
+// occupations + Dhaka + Qiwa available dates, cap 24 combos.
+// One reveal per candidate/category then ~10 min lock rest,
+// rotation across admin candidates. No card/payment/credit.
+const ADMIN_STORE_SETTING = "admin_centre_store_candidates";
+const adminStoreState = { running: false, processed: 0, saved: 0, lastNote: "", currentCombo: "", lastUsedId: null as number | null };
+let adminStoreTimer: ReturnType<typeof setTimeout> | null = null;
+async function adminStoreSelectedIds(db: Db): Promise<number[]> {
+  const rows = await db.select().from(schema.settings).where(eq(schema.settings.key, ADMIN_STORE_SETTING)).limit(1);
+  try { const v = JSON.parse(rows[0]?.value ?? "[]"); return Array.isArray(v) ? v.filter((n: unknown) => Number.isInteger(n) && (n as number) > 0) : []; } catch { return []; }
+}
+async function adminStoreStatusData(db: Db, adminId: number) {
+  const selectedIds = await adminStoreSelectedIds(db);
+  const own = await db.select().from(schema.qiwaCredentials).where(eq(schema.qiwaCredentials.userId, adminId));
+  const counters = adminStoreCounters(await db.select().from(schema.examSessions), Date.now(), paccoDhakaToday());
+  return {
+    candidates: own.map(c => ({ id: c.id, name: c.name, status: c.status, selected: selectedIds.includes(c.id) })),
+    selectedIds, ...counters,
+    running: adminStoreState.running, processed: adminStoreState.processed,
+    savedThisRun: adminStoreState.saved, currentCombo: adminStoreState.currentCombo,
+    lastNote: adminStoreState.lastNote,
+    popular: ADMIN_CENTRE_STORE_POPULAR.map(o => o.name), city: ADMIN_CENTRE_STORE_CITY,
+  };
+}
+async function adminStoreRunOnce(db: Db, adminId: number): Promise<{ note: string; saved: number; combo: string; waitMinutes: number }> {
+  const selectedIds = await adminStoreSelectedIds(db);
+  const own = (await db.select().from(schema.qiwaCredentials).where(eq(schema.qiwaCredentials.userId, adminId)))
+    .filter(c => selectedIds.includes(c.id) && c.status === "Active" && c.token);
+  if (own.length === 0) return { note: "Admin centre store: candidate select kora nai ba Active nai — Admin Panel e candidate id add/select koro.", saved: 0, combo: "", waitMinutes: 0 };
+  const today = paccoDhakaToday();
+  // Available dates first (read-only), popular + Dhaka only.
+  const byOcc: Record<string, string[]> = {};
+  for (const occ of ADMIN_CENTRE_STORE_POPULAR) {
+    const diag = await paccoVerifiedAvailableDatesDiag(own[0]!.token as string, { categoryId: occ.categoryId, city: ADMIN_CENTRE_STORE_CITY, countryId: 78 });
+    byOcc[occ.id] = diag.proven ? diag.dates : [];
+  }
+  const plan = buildAdminCentreStorePlan({ availableDatesByOccupation: byOcc, today });
+  if (plan.length === 0) return { note: "Admin centre store: Qiwa available date proven hoi nai popular occupation/Dhaka te — kichu store hoi nai, pore retry.", saved: 0, combo: "", waitMinutes: 0 };
+  const allRows = await db.select().from(schema.examSessions);
+  const combo = plan.find(c => filterAdminStoredCentres(allRows, c, Date.now(), today).length === 0) ?? plan[0]!;
+  const comboLabel = `${combo.occupationName} · ${combo.city} · ${combo.date}`;
+  adminStoreState.currentCombo = comboLabel;
+  const candInfo = [];
+  for (const c of own) {
+    const rc = await paccoReservationCredits(c.token as string, combo.occupationId);
+    candInfo.push({ id: c.id, status: c.status, hasToken: Boolean(c.token), credits: rc.credits, lockedUntil: revealCheckoutLockUntil.get(revealLockKey(adminId, c.id, combo.categoryId)) ?? null });
+  }
+  const pick = pickAdminStoreCandidate(candInfo, Date.now(), adminStoreState.lastUsedId);
+  if (pick.kind !== "picked") {
+    const note = pick.kind === "all_locked"
+      ? `Admin centre store wait: sob admin candidate lock e ache, aro ~${pick.waitMinutes} minute por retry. Combo ${comboLabel}.`
+      : "Admin centre store: credit-charai admin candidate pai nai (credit thakle Qiwa reveal block kore) — onno candidate select koro.";
+    adminStoreState.lastNote = note;
+    return { note, saved: 0, combo: comboLabel, waitMinutes: pick.waitMinutes };
+  }
+  const cred = own.find(c => c.id === pick.candidate.id)!;
+  adminStoreState.lastUsedId = cred.id;
+  const result = await centerFinderRunFixSearch(db, adminId, cred, {
+    credentialId: cred.id, categoryId: combo.categoryId, occupationId: combo.occupationId,
+    city: combo.city, date: combo.date, countryId: 78, keepProbeDrafts: false,
+  });
+  // Tag live-learned rows for this combo as admin store + fresh.
+  let saved = 0;
+  const resolvedIds = result.sessions.filter(r => r.resolved && r.centerName).map(r => r.sessionId);
+  const rowsNow = await db.select().from(schema.examSessions);
+  for (const row of rowsNow) {
+    if (row.date !== combo.date || (row.city ?? "").toLowerCase() !== combo.city.toLowerCase()) continue;
+    if (!(row.occupationId === combo.occupationId || row.categoryId === combo.categoryId)) continue;
+    if (!row.testCenterName) continue;
+    await db.update(schema.examSessions).set({ source: ADMIN_CENTRE_STORE_SOURCE, updatedAt: new Date() }).where(eq(schema.examSessions.id, row.id));
+    saved++;
+  }
+  if (saved === 0 && resolvedIds.length > 0) saved = resolvedIds.length;
+  // Reveal checkout locks candidate+category ~8-10 min: rest it.
+  revealCheckoutLockUntil.set(revealLockKey(adminId, cred.id, combo.categoryId), Date.now() + ADMIN_CENTRE_STORE_LOCK_MS);
+  adminStoreState.processed++; adminStoreState.saved += saved;
+  const note = saved > 0
+    ? `Admin centre store: ${comboLabel} — ${saved} fresh centre row store hoiche. User/Reschedule checkout chara dekhbe; credit katar age live verify hobe.`
+    : `Admin centre store: ${comboLabel} — centre save hoi nai (${result.note ?? "Not resolved"}). Candidate lock rest e gelo, rotation e next try hobe.`;
+  adminStoreState.lastNote = note;
+  return { note, saved, combo: comboLabel, waitMinutes: 0 };
+}
+function adminStoreLoop(db: Db, adminId: number) {
+  if (!adminStoreState.running) return;
+  adminStoreTimer = setTimeout(async () => {
+    if (!adminStoreState.running) return;
+    let delay = 20_000;
+    try { const r = await adminStoreRunOnce(db, adminId); if (r.waitMinutes > 0) delay = Math.min(r.waitMinutes, 10) * 60_000; }
+    catch (e) { adminStoreState.lastNote = `Admin centre store error: ${e instanceof Error ? e.message : "unknown"}`; delay = 60_000; }
+    if (adminStoreState.running) { adminStoreTimer = setTimeout(() => adminStoreLoop(db, adminId), delay); }
+  }, 10);
+}
+const adminStoreStatusShape = z.object({
+  candidates: z.array(z.object({ id: z.number(), name: z.string(), status: z.string(), selected: z.boolean() })),
+  selectedIds: z.array(z.number()), storedTotal: z.number(), storedFresh: z.number(), storedStale: z.number(),
+  running: z.boolean(), processed: z.number(), savedThisRun: z.number(),
+  currentCombo: z.string(), lastNote: z.string(), popular: z.array(z.string()), city: z.string(),
+});
 
 export const Actions = {
   register: defineAction({
@@ -13063,6 +13172,25 @@ export const Actions = {
   // verified (shared exam_sessions DB) plus Qiwa's public
   // test_centers list (name/address, no dated availability).
   // No credential is read, no probe/booking/payment happens.
+
+  occupationCityCentreSessions: defineAction({
+    description: "Occupation + city centre sessions all dates (stored admin centre store + live-learned rows, provenance + age), optional date filter. DB read only, no Qiwa call/checkout/booking/payment/credit. Session select then Reserve preview live-verifies centre; mismatch/unknown stops before payment/credit.",
+    request: z.object({ token: z.string().min(1), occupationId: z.string().trim().min(1).max(50), categoryId: z.number().int(), city: z.string().trim().min(1).max(100), date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional() }),
+    response: z.object({
+      sessions: z.array(z.object({ sessionId: z.string(), centreName: z.string(), city: z.string(), date: z.string(), time: z.string().nullable(), availableSeats: z.number().nullable(), language: z.string().nullable(), source: z.string(), ageHours: z.number().nullable(), fresh: z.boolean() })),
+      allSessions: z.array(z.object({ sessionId: z.string(), centreName: z.string(), city: z.string(), date: z.string(), time: z.string().nullable(), availableSeats: z.number().nullable(), language: z.string().nullable(), source: z.string(), ageHours: z.number().nullable(), fresh: z.boolean() })),
+      dates: z.array(z.object({ date: z.string(), count: z.number() })),
+      selectedDate: z.string().nullable(), note: z.string(),
+    }),
+    async handler(ctx, args) {
+      await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const built = buildOccupationCityCentreList(await db.select().from(schema.examSessions), args, Date.now(), paccoDhakaToday());
+      const selectedDate = args.date ?? null;
+      return { sessions: filterCentreSessionsByDate(built.sessions, selectedDate), allSessions: built.sessions, dates: built.dates, selectedDate, note: built.note };
+    },
+  }),
+
   takamolCentreSearchOptions: defineAction({
     description:
       "Occupation + city options for the no-Qiwa-login Takamol Center centre search: occupations from the synced cache, learned verified sessions, and a static mapping fallback; Bangladesh cities plus DB cities. No Qiwa credential or call.",
@@ -13324,12 +13452,55 @@ export const Actions = {
     },
   }),
 
+
+  adminCentreStoreStatus: defineAction({
+    description: "Admin only: narrow admin backend centre store status — admin candidate selection, fresh/stale stored centre counters, loop state. Agents never see admin candidate IDs.",
+    request: z.object({ token: z.string().min(1) }),
+    response: adminStoreStatusShape,
+    async handler(ctx, args) { const admin = await requireAdmin(ctx, args.token); return adminStoreStatusData(ctx.db<typeof schema>(), admin.id); },
+  }),
+  adminCentreStoreSetCandidates: defineAction({
+    description: "Admin only: select which of the admin's own saved Qiwa candidates the backend centre store may use (credit-less rotation). IDs must belong to the admin.",
+    request: z.object({ token: z.string().min(1), credentialIds: z.array(z.number().int().positive()).max(20) }),
+    response: adminStoreStatusShape,
+    async handler(ctx, args) {
+      const admin = await requireAdmin(ctx, args.token); const db = ctx.db<typeof schema>();
+      const own = await db.select().from(schema.qiwaCredentials).where(eq(schema.qiwaCredentials.userId, admin.id));
+      const valid = args.credentialIds.filter(id => own.some(c => c.id === id));
+      await db.insert(schema.settings).values({ key: ADMIN_STORE_SETTING, value: JSON.stringify(valid) })
+        .onConflictDoUpdate({ target: schema.settings.key, set: { value: JSON.stringify(valid) } });
+      return adminStoreStatusData(db, admin.id);
+    },
+  }),
+  adminCentreStoreRunOnce: defineAction({
+    description: "Admin only: run ONE narrow centre-store combo (popular occupation + Dhaka + Qiwa available date) on a rotated credit-less admin candidate: backend reveal checkout, store fresh centre rows, candidate rests ~10 min lock. No card, no payment, no credit.",
+    request: z.object({ token: z.string().min(1) }),
+    response: z.object({ note: z.string(), saved: z.number(), combo: z.string(), waitMinutes: z.number(), status: adminStoreStatusShape }),
+    async handler(ctx, args) {
+      const admin = await requireAdmin(ctx, args.token); const db = ctx.db<typeof schema>();
+      const r = await adminStoreRunOnce(db, admin.id);
+      return { ...r, status: await adminStoreStatusData(db, admin.id) };
+    },
+  }),
+  adminCentreStoreStart: defineAction({
+    description: "Admin only: start/pause the narrow backend centre store loop (sequential, lock-aware rotation). Redeploy stops it; stored rows need Railway Volume /data to survive.",
+    request: z.object({ token: z.string().min(1), running: z.boolean() }),
+    response: adminStoreStatusShape,
+    async handler(ctx, args) {
+      const admin = await requireAdmin(ctx, args.token); const db = ctx.db<typeof schema>();
+      adminStoreState.running = args.running;
+      if (args.running) { adminStoreState.lastNote = "Admin centre store start hoiche — popular occupation, Dhaka, available date age."; adminStoreLoop(db, admin.id); }
+      else { if (adminStoreTimer) clearTimeout(adminStoreTimer); adminStoreState.lastNote = "Admin centre store pause kora hoiche."; }
+      return adminStoreStatusData(db, admin.id);
+    },
+  }),
+
   paccoRescheduleOwnSessions: defineAction({
     description: "Reschedule own system (2026-12-14): sessions date/city/language + centre options from live public test_centers and available_dates. No reveal candidate, no probe, no payment, no credit use on load. Reserve preview then booking complete applies credit and Qiwa verifies centre.",
     request: z.object({ token: z.string().min(1), credentialId: z.number().int().positive(), categoryId: z.number().int(), occupationId: z.string().trim().min(1).max(50), city: z.string().trim().min(1).max(100), date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/), languageCode: z.string().trim().min(1).max(20), countryId: z.number().int().nullable().optional() }),
     response: z.object({
-      sessions: z.array(z.object({ id: z.string(), date: z.string(), city: z.string(), languageCode: z.string(), time: z.string().nullable(), availableSeats: z.number().nullable(), centreName: z.string().nullable(), centreAddress: z.string().nullable(), centreSource: z.enum(["available_dates","session"]).nullable() })),
-      centreOptions: z.array(z.object({ name: z.string(), address: z.string().nullable(), city: z.string().nullable(), source: z.enum(["public_list","available_dates"]) })),
+      sessions: z.array(z.object({ id: z.string(), date: z.string(), city: z.string(), languageCode: z.string(), time: z.string().nullable(), availableSeats: z.number().nullable(), centreName: z.string().nullable(), centreAddress: z.string().nullable(), centreSource: z.enum(["available_dates","session","admin_store"]).nullable() })),
+      centreOptions: z.array(z.object({ name: z.string(), address: z.string().nullable(), city: z.string().nullable(), source: z.enum(["public_list","available_dates","admin_store"]) })),
       note: z.string(),
     }),
     async handler(ctx, args) {
@@ -13351,7 +13522,9 @@ export const Actions = {
         const r = await paccoCallApi("GET", `/visitor_space/test_centers?country_id=${args.countryId ?? 78}&city=${encodeURIComponent(args.city)}&per_page=100`, null, null, { retries: 0, timeoutMs: 15_000 });
         if (r.status >= 200 && r.status < 300) publicRows = parsePublicTestCenters(r.data, args.city);
       } catch { publicRows = []; }
-      return buildRescheduleOwnSystem({ sessions, publicCentres: mergePublicCentres(dbCentres, publicRows), availableRows, date: args.date, city: args.city, languageCode: args.languageCode });
+      const storedRows: LearnedCentreRow[] = filterAdminStoredCentres(await db.select().from(schema.examSessions), { occupationId: args.occupationId, categoryId: args.categoryId, city: args.city, date: args.date }, Date.now(), paccoDhakaToday()).map(r => ({ sessionId: r.session, token: null, learnable: true, centerId: null, centerName: r.testCenterName!, centerAddress: null, centerCity: r.city, date: r.date!, time: r.time, availableSeats: r.availableSeats, city: r.city ?? args.city, categoryId: r.categoryId, occupationId: r.occupationId, latitude: null, longitude: null, source: ADMIN_CENTRE_STORE_SOURCE }));
+      const built = buildRescheduleOwnSystem({ sessions, publicCentres: mergePublicCentres(dbCentres, publicRows), availableRows, storedRows, date: args.date, city: args.city, languageCode: args.languageCode });
+      return storedRows.length ? { ...built, note: `${built.note} Admin centre store theke ${storedRows.length} fresh centre row show hocche (checkout chara); credit katar age live centre verify hobe, mismatch hole credit katbe na.` } : built;
     },
   }),
 
@@ -15541,6 +15714,7 @@ export const Actions = {
       token: tokenArg,
       bookingId: z.number().int().positive(),
       occupationId: z.string().trim().min(1).max(50),
+      expectedCentre: z.string().trim().max(200).nullable().optional(),
     }),
     response: z.object({
       ok: z.literal(true),
@@ -15577,6 +15751,12 @@ export const Actions = {
         : null;
       if (!cred || !cred.token)
         throw new Error("The Qiwa credential for this booking is gone.");
+      // Admin centre store gate: stored centre must match the
+      // live reserved centre before credit is deducted.
+      if (args.expectedCentre) {
+        const gate = adminStoreCreditGate({ storedCentre: args.expectedCentre, liveCentre: booking.testCenterName });
+        if (!gate.allowCredit) throw new Error(`${gate.note} Live centre: ${booking.testCenterName ?? "unknown"}. No credit was used.`);
+      }
       const useCredit = (remoteId: string) =>
         paccoCallApi(
           "POST",

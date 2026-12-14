@@ -2357,33 +2357,179 @@ export type RescheduleOwnSession = {
   id: string; date: string; city: string; languageCode: string;
   time: string | null; availableSeats: number | null;
   centreName: string | null; centreAddress: string | null;
-  centreSource: "available_dates" | "session" | null;
+  centreSource: "available_dates" | "session" | "admin_store" | null;
 };
 export type RescheduleCentreOption = {
   name: string; address: string | null; city: string | null;
-  source: "public_list" | "available_dates";
+  source: "public_list" | "available_dates" | "admin_store";
 };
 export function buildRescheduleOwnSystem(args: {
   sessions: { id: string; time?: string | null; availableSeats?: number | null; testCenterName?: string | null; testCenterAddress?: string | null }[];
   publicCentres: PublicCentre[];
-  availableRows: LearnedCentreRow[];
+  availableRows: LearnedCentreRow[]; storedRows?: LearnedCentreRow[];
   date: string; city: string; languageCode: string;
 }): { sessions: RescheduleOwnSession[]; centreOptions: RescheduleCentreOption[]; note: string } {
   const bySession = new Map(args.availableRows.map(r => [r.sessionId, r]));
+  const storedBySession = new Map((args.storedRows ?? []).map(r => [r.sessionId, r]));
+  const storedList = args.storedRows ?? [];
   const sessions = args.sessions.map(s => {
-    const a = bySession.get(s.id);
+    const a = bySession.get(s.id) ?? storedBySession.get(s.id) ?? storedList.find(r => r.time && s.time && r.time === s.time);
     return {
       id: s.id, date: args.date, city: args.city, languageCode: args.languageCode,
       time: s.time ?? a?.time ?? null,
       availableSeats: s.availableSeats ?? a?.availableSeats ?? null,
       centreName: s.testCenterName ?? a?.centerName ?? null,
       centreAddress: s.testCenterAddress ?? a?.centerAddress ?? null,
-      centreSource: s.testCenterName ? "session" as const : a ? "available_dates" as const : null,
+      centreSource: s.testCenterName ? "session" as const : a ? (storedList.includes(a) ? "admin_store" as const : "available_dates" as const) : null,
     };
   });
   const opts = new Map<string, RescheduleCentreOption>();
   for (const c of args.publicCentres) opts.set(c.name.toLowerCase(), { name: c.name, address: c.address, city: c.city, source: "public_list" });
   for (const r of args.availableRows) opts.set(r.centerName.toLowerCase(), { name: r.centerName, address: r.centerAddress, city: r.centerCity ?? args.city, source: "available_dates" });
+  for (const r of storedList) opts.set(r.centerName.toLowerCase(), { name: r.centerName, address: r.centerAddress, city: r.centerCity ?? args.city, source: "admin_store" });
   const centreOptions = [...opts.values()].sort((a,b)=>a.name.localeCompare(b.name));
   return { sessions, centreOptions, note: `Reschedule own system: ${sessions.length} session(s) ${args.date} ${args.city}; ${centreOptions.length} centre option(s) live public list + available_dates. Credit chara candidate lagbe na. Session select kore Reserve preview dao; booking complete korlei credit katbe ar Qiwa centre verify hobe. Preferred centre preference matro — Qiwa load-balancer centre random assign kore; mismatch hole slip cancel kore credit ferot niye abar booking.` };
+}
+
+// ---------- narrow admin backend centre store (2026-12-14) ----------
+// Admin-panel candidate IDs only; backend reveal-checkout stores
+// fresh centre rows users/Reschedule read without checkout.
+// Narrow on purpose: popular occupations + Dhaka + Qiwa
+// available dates only, small cap. Wide queue saved 0 before.
+export const ADMIN_CENTRE_STORE_CITY = "Dhaka";
+export const ADMIN_CENTRE_STORE_MAX_COMBOS = 24;
+export const ADMIN_CENTRE_STORE_FRESH_MS = 24 * 60 * 60 * 1000;
+export const ADMIN_CENTRE_STORE_LOCK_MS = 10 * 60 * 1000;
+export const ADMIN_CENTRE_STORE_SOURCE = "admin_centre_store";
+export const ADMIN_CENTRE_STORE_POPULAR: { id: string; name: string; categoryId: number }[] = [
+  { id: "2061", name: "Load and Unload Worker", categoryId: 159 },
+  { id: "2063", name: "Offices and Facilities Cleaning Worker", categoryId: 160 },
+  { id: "2021", name: "Car Driver", categoryId: 52 },
+  { id: "2040", name: "Electrician", categoryId: 28 },
+  { id: "2081", name: "Warehouse Worker", categoryId: 165 },
+  { id: "2028", name: "Construction Worker", categoryId: 74 },
+];
+export type AdminCentreStoreCombo = { occupationId: string; occupationName: string; categoryId: number; city: string; date: string };
+export function buildAdminCentreStorePlan(args: {
+  availableDatesByOccupation: Record<string, string[]>;
+  today: string;
+  maxCombos?: number;
+}): AdminCentreStoreCombo[] {
+  const cap = Math.max(1, Math.min(args.maxCombos ?? ADMIN_CENTRE_STORE_MAX_COMBOS, ADMIN_CENTRE_STORE_MAX_COMBOS));
+  const combos: AdminCentreStoreCombo[] = [];
+  for (const occ of ADMIN_CENTRE_STORE_POPULAR) {
+    const dates = [...new Set(args.availableDatesByOccupation[occ.id] ?? [])]
+      .filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d) && d > args.today)
+      .sort();
+    for (const date of dates) combos.push({ occupationId: occ.id, occupationName: occ.name, categoryId: occ.categoryId, city: ADMIN_CENTRE_STORE_CITY, date });
+  }
+  // Popular order first, then nearest available date.
+  combos.sort((a, b) => {
+    const pa = ADMIN_CENTRE_STORE_POPULAR.findIndex(o => o.id === a.occupationId);
+    const pb = ADMIN_CENTRE_STORE_POPULAR.findIndex(o => o.id === b.occupationId);
+    return pa !== pb ? pa - pb : a.date < b.date ? -1 : 1;
+  });
+  return combos.slice(0, cap);
+}
+export type AdminStoredCentreRow = {
+  session: string; testCenterName: string | null; occupationId: string | null;
+  categoryId: number | null; city: string | null; date: string | null;
+  time: string | null; language: string | null; availableSeats: number | null;
+  source: string | null; updatedAt: Date | number | null;
+};
+export function adminStoredRowFresh(row: AdminStoredCentreRow, now: number, today: string): boolean {
+  if (row.source !== ADMIN_CENTRE_STORE_SOURCE) return false;
+  if (!/^\d+$/.test(row.session) || !row.testCenterName?.trim()) return false;
+  if (!row.date || row.date < today) return false;
+  const t = row.updatedAt instanceof Date ? row.updatedAt.getTime() : row.updatedAt;
+  return typeof t === "number" && now - t >= 0 && now - t <= ADMIN_CENTRE_STORE_FRESH_MS;
+}
+export function filterAdminStoredCentres(rows: AdminStoredCentreRow[], q: { occupationId: string; categoryId: number; city: string; date: string }, now: number, today: string): AdminStoredCentreRow[] {
+  const seen = new Set<string>();
+  return rows.filter(r => {
+    if (!adminStoredRowFresh(r, now, today)) return false;
+    if (r.date !== q.date) return false;
+    if ((r.city ?? "").trim().toLowerCase() !== q.city.trim().toLowerCase()) return false;
+    if (!(r.occupationId === q.occupationId || r.categoryId === q.categoryId)) return false;
+    if (seen.has(r.session)) return false;
+    seen.add(r.session);
+    return true;
+  }).sort((a, b) => (a.time ?? "").localeCompare(b.time ?? ""));
+}
+export type AdminStoreCandidate = { id: number; status: string; hasToken: boolean; credits: number | null; lockedUntil: number | null };
+export function pickAdminStoreCandidate(candidates: AdminStoreCandidate[], now: number, lastUsedId: number | null): { kind: "picked"; candidate: AdminStoreCandidate } | { kind: "none" | "all_locked" | "credit_or_unknown"; waitMinutes: number } {
+  const eligible = candidates.filter(c => c.status === "Active" && c.hasToken && c.credits === 0);
+  if (eligible.length === 0) return { kind: candidates.length ? "credit_or_unknown" : "none", waitMinutes: 0 };
+  const free = eligible.filter(c => !c.lockedUntil || c.lockedUntil <= now);
+  if (free.length === 0) {
+    const soonest = Math.min(...eligible.map(c => c.lockedUntil ?? now));
+    return { kind: "all_locked", waitMinutes: Math.max(1, Math.ceil((soonest - now) / 60000)) };
+  }
+  const rotated = [...free].sort((a, b) => (a.id === lastUsedId ? 1 : 0) - (b.id === lastUsedId ? 1 : 0));
+  return { kind: "picked", candidate: rotated[0]! };
+}
+export function adminStoreCreditGate(args: { storedCentre: string | null; liveCentre: string | null }): { allowCredit: boolean; state: "match" | "mismatch" | "unknown" | "no_stored"; note: string } {
+  const norm = (s: string | null) => (s ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+  if (!norm(args.storedCentre)) return { allowCredit: true, state: "no_stored", note: "Stored centre nai — live booking centre verify kore credit." };
+  if (!norm(args.liveCentre)) return { allowCredit: false, state: "unknown", note: "Live centre verify hoi nai — credit kata hobe na, age verify koro." };
+  if (norm(args.storedCentre) === norm(args.liveCentre)) return { allowCredit: true, state: "match", note: "Stored centre live centre er sathe milche — credit kata jabe." };
+  return { allowCredit: false, state: "mismatch", note: "Stored centre live centre er sathe mile nai — credit kata hobe na." };
+}
+export function adminStoreCounters(rows: AdminStoredCentreRow[], now: number, today: string): { storedTotal: number; storedFresh: number; storedStale: number } {
+  const mine = rows.filter(r => r.source === ADMIN_CENTRE_STORE_SOURCE);
+  const fresh = mine.filter(r => adminStoredRowFresh(r, now, today)).length;
+  return { storedTotal: mine.length, storedFresh: fresh, storedStale: mine.length - fresh };
+}
+
+// ---------- occupation + city centre list, date filter ----------
+// User 2026-12-14: occupation + city dile centre data asbe,
+// date filter kore session dhore booking. Reads live-learned /
+// admin-stored rows only (provenance kept); no seeded/imported
+// rows, past/stale admin rows hidden, age shown. Selecting a
+// session never spends payment/credit: Reserve preview live-
+// verifies centre, mismatch/unknown stops before payment/credit.
+export type OccupationCityCentreSession = {
+  sessionId: string; centreName: string; city: string; date: string;
+  time: string | null; availableSeats: number | null; language: string | null;
+  source: string; ageHours: number | null; fresh: boolean;
+};
+export function buildOccupationCityCentreList(
+  rows: AdminStoredCentreRow[],
+  q: { occupationId: string; categoryId: number; city: string },
+  now: number, today: string,
+): { sessions: OccupationCityCentreSession[]; dates: { date: string; count: number }[]; note: string } {
+  const seen = new Set<string>();
+  const sessions: OccupationCityCentreSession[] = [];
+  for (const r of rows) {
+    if (!/^\d+$/.test(r.session) || !r.testCenterName?.trim()) continue;
+    if (!r.date || r.date < today) continue;
+    if ((r.city ?? "").trim().toLowerCase() !== q.city.trim().toLowerCase()) continue;
+    if (!(r.occupationId === q.occupationId || r.categoryId === q.categoryId)) continue;
+    if (r.source === "verified_import" || r.source === "imported_database") continue;
+    const isAdmin = r.source === ADMIN_CENTRE_STORE_SOURCE;
+    if (isAdmin && !adminStoredRowFresh(r, now, today)) continue;
+    if (seen.has(r.session)) continue;
+    seen.add(r.session);
+    const t = r.updatedAt instanceof Date ? r.updatedAt.getTime() : r.updatedAt;
+    const ageHours = typeof t === "number" ? Math.max(0, Math.round((now - t) / 360000) / 10) : null;
+    sessions.push({
+      sessionId: r.session, centreName: r.testCenterName.trim(), city: r.city ?? q.city,
+      date: r.date, time: r.time, availableSeats: r.availableSeats, language: r.language,
+      source: isAdmin ? "admin_store" : (r.source ?? "live_learned"),
+      ageHours, fresh: ageHours !== null && ageHours <= 24,
+    });
+  }
+  sessions.sort((a, b) => a.date.localeCompare(b.date) || (a.time ?? "").localeCompare(b.time ?? "") || a.centreName.localeCompare(b.centreName));
+  const byDate = new Map<string, number>();
+  for (const s of sessions) byDate.set(s.date, (byDate.get(s.date) ?? 0) + 1);
+  const dates = [...byDate.entries()].sort().map(([date, count]) => ({ date, count }));
+  return {
+    sessions, dates,
+    note: sessions.length
+      ? `Occupation + city centre data: ${sessions.length} session, ${dates.length} date. Date filter kore session select koro; Reserve preview te live centre verify hobe, mismatch hole payment/credit katbe na.`
+      : "Ei occupation + city te stored/live centre session ekhono nai — Not resolved. Admin Centre Store collect hole ekhane date onujayi show korbe; onno date/city theke centre ana hobe na.",
+  };
+}
+export function filterCentreSessionsByDate<T extends { date: string }>(sessions: T[], date: string | null): T[] {
+  return date ? sessions.filter(s => s.date === date) : sessions;
 }
