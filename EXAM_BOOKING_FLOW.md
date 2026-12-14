@@ -1304,3 +1304,18 @@ Exam Booking and Reschedule Booking both call `paccoBookingResolveSessions` with
 
 ## Credit-safe centre reveal (2026-12-14)
 Zip research: every `payment_method` in Pacco is `card`; no reservation_credit/credit payment variant exists. Credit is spent only via `POST reservation_credits/use`, after which reservation detail names the centre. Logic added: when credit balance is known > 0, VEO skips the card `POST /payments` Qiwa refuses (HTTP 400) and reads centre from existing payment/reservation/ticket + available_dates/temporary hold/learned DB only — no credit spent on Load Sessions, no checkout lock created. Credit applies only at operator preview Confirm; preview Cancel releases draft, mismatch stops before credit. Balance unknown/zero keeps Exam Booking card reveal with credit-block fallback reads.
+
+## Expired-seat retry + banner (2026-12-14 13:37 live)
+Live Dhaka 29 Dec: available_dates city-only 2 (Qiwa sent no
+centre name), temporary hold assigned centre no, probe create
+HTTP 422 "Your seat reservation has expired. Please select a
+session again.", sessions Not resolved, banner blamed missing
+credit-charai candidate. Fix: resolver wrapper detects the
+422 expired-seat answer, clears the stale placeholder cache
+for the combo, refetches fresh sessions and retries the whole
+probe/reserve path exactly once (no loop, credit-safe logic
+unchanged, no credit spent). Banner primary truth now: Qiwa
+booking complete korar age centre name dey nai; next step Scan
+All fresh session diye, na ashle booking complete korlei centre
+verify hobe, credit tokhoni katbe. Missing zero-credit
+candidate is only the fallback reveal path, never the headline.

@@ -1205,6 +1205,39 @@ export function alignedRevealFinderArgs(args: {
   };
 }
 
+// Live 2026-12-14 13:37 +06 (Dhaka 29 Dec, credit account):
+// available_dates sent city-only test_center (no centre name),
+// the whole-list temporary hold assigned a session with no
+// centre, then probe create answered HTTP 422 "Your seat
+// reservation has expired. Please select a session again." —
+// the placeholder ids the resolver was probing were stale
+// (the temporary hold consumed/expired them). The fix is one
+// fresh-session refetch + retry of the whole resolver, never a
+// loop: a second expired answer is reported honestly.
+export function isSeatReservationExpired(
+  status: number,
+  message: string | null | undefined,
+): boolean {
+  return (
+    status === 422 &&
+    /seat reservation has expired|select a session again/i.test(
+      message ?? "",
+    )
+  );
+}
+
+export function shouldRetryExpiredSeat(args: {
+  note?: string | null;
+  attempt: number;
+}): boolean {
+  if (args.attempt > 0) return false;
+  const note = args.note ?? "";
+  return (
+    /HTTP 422\b/.test(note) &&
+    /seat reservation has expired|select a session again/i.test(note)
+  );
+}
+
 export function classifyCentreBlocker(args: {
   pickKind?: string | null;
   note?: string | null;
@@ -1279,21 +1312,19 @@ export function centreStatusLine(args: {
     : "";
   switch (args.blocker) {
     case "no_zero_credit_candidate":
-      return {
-        state: args.blocker,
-        message:
-          "Centre ashe nai: credit chara candidate save nai, ar credit account e Qiwa centre reveal kore na.",
-        nextStep:
-          "Exam Booking e credit chara ekta candidate login kore Active koro, tarpor ekhane Scan All Sessions dao.",
-        waitMinutes: 0,
-      };
     case "all_credit":
+      // Primary truth (live 2026-12-14): Qiwa itself does not
+      // send the centre name before booking completes on a
+      // credit account (available_dates city-only, payment
+      // reveal refused). The missing zero-credit candidate is
+      // only the fallback reveal path — never blame it as the
+      // main cause in the banner.
       return {
         state: args.blocker,
         message:
-          "Centre ashe nai: save kora sob candidate er credit ache, credit account e Qiwa centre reveal kore na.",
+          "Centre ashe nai: Qiwa booking complete korar age centre name dey nai (credit account e centre reveal kore na).",
         nextStep:
-          "Exam Booking e credit chara ekta candidate login kore Active koro, tarpor Scan All Sessions dao.",
+          "Scan All Sessions dao fresh session diye abar try korte; centre na ashle session select kore booking complete korlei centre verify hobe, credit tokhoni katbe.",
         waitMinutes: 0,
       };
     case "probe_blocked":
@@ -1346,9 +1377,10 @@ export function centreStatusLine(args: {
     default:
       return {
         state: "unknown",
-        message: "Centre ekhono ashe nai — live reveal complete hoy nai.",
+        message:
+          "Centre ekhono ashe nai — Qiwa centre name dey nai, live reveal complete hoy nai.",
         nextStep:
-          "Credit chara candidate Active ache kina dekhe Scan All Sessions dao; na ashle niche diagnostics screenshot dio.",
+          "Scan All Sessions dao; centre na ashle session select kore booking complete korlei centre verify hobe, credit tokhoni katbe.",
         waitMinutes: wait,
       };
   }

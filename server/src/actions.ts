@@ -57,6 +57,7 @@ import {
   learnedRowFromTemporaryHold,
   mergeLearnedCentresOntoSessions,
   parseAvailableDatesCentres,
+  shouldRetryExpiredSeat,
   shouldRunTemporaryHold,
   temporaryHoldAssignedCentre,
   type LearnedCentreRow,
@@ -6877,7 +6878,7 @@ async function centerFinderApplyDatabase(
   }
 }
 
-async function centerFinderRunFixSearch(
+async function centerFinderRunFixSearchOnce(
   db: Db,
   userId: number,
   cred: QiwaCredentialRow,
@@ -7692,6 +7693,47 @@ async function centerFinderRunFixSearch(
   }
 }
 
+
+// Expired-seat retry (live 2026-12-14 13:37 +06, Dhaka 29 Dec):
+// probe create answered HTTP 422 "Your seat reservation has
+// expired. Please select a session again." — the placeholder
+// ids were stale after the temporary hold. Refetch fresh
+// sessions once (the resolver's first step) and retry the
+// whole probe/reserve path; clear the stale placeholder cache
+// for the combo first so the expired rows can never be served
+// again. Exactly one retry — a second expired answer is
+// reported honestly, no loop, no credit spent either way
+// (credit-safe reveal logic inside is unchanged).
+async function centerFinderRunFixSearch(
+  db: Db,
+  userId: number,
+  cred: QiwaCredentialRow,
+  args: CenterFinderArgs,
+): Promise<z.infer<typeof centerFinderResultShape>> {
+  const first = await centerFinderRunFixSearchOnce(db, userId, cred, args);
+  if (!shouldRetryExpiredSeat({ note: first.note, attempt: 0 })) {
+    return first;
+  }
+  await db
+    .delete(schema.centerFinderSessions)
+    .where(
+      and(
+        eq(schema.centerFinderSessions.veoUserId, userId),
+        eq(schema.centerFinderSessions.credentialId, args.credentialId),
+        eq(schema.centerFinderSessions.categoryId, args.categoryId),
+        eq(schema.centerFinderSessions.city, args.city),
+        eq(schema.centerFinderSessions.examDate, args.date),
+      ),
+    );
+  const retry = await centerFinderRunFixSearchOnce(db, userId, cred, args);
+  retry.note = [
+    "Qiwa seat reservation expired (HTTP 422) — stale session cache cleared, fresh sessions refetched and the centre search retried once. No credit was used.",
+    retry.note,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return retry;
+}
 
 export const Actions = {
   register: defineAction({
