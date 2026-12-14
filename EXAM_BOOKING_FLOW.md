@@ -1240,3 +1240,47 @@ Temporary-seat preview runs FIRST on same credit credential with live summary-ho
 
 ## Temporary-seat preview centre handling (2026-12-14)
 Live Dhaka 28 Dec credit account: temporary preview HTTP 200, assigned session parsed, but assigned session detail had no centre/time/seats/coords and was a different session — 0 resolved. Fix: parse the temporary_seats response itself (nested temporary_seat.exam_session.test_center, flat test_center_name, centre/center/site variants, location_link, lat/lng) via parseTemporarySeatPreview; a different-session assigned centre is never shown on the placeholder row but is learned (source temporary_preview_assigned, coords matched to test_centers directory) for the same occupation/category+city+date merge; when no centre fields exist, diagnostics name sanitized response keys (names only, no values).
+
+## New reschedule centre paths (2026-12-14, staging, not pushed)
+
+Research ranked for centre on the credit credential itself
+(payment-detail reveal HTTP 400 under credit): (1) available_dates
+centre read — read-only, same credential, items carry test_center
+(live site filters dates by test_center.city); previously only the
+centres-for-date action used it, never the resolver merge.
+(2) Whole-list temporary_seats hold — live Qiwa summary shape
+{exam_session_id:[...all placeholder ids], country_id, category_id},
+no methodology; assigned exam_session_id is the real session.
+Single-id preview + methodology assigned a different session with
+no centre in detail. (3) Probe/payment reveal + zero-credit reveal
+candidate unchanged as later fallbacks.
+
+Built in centerFinderRunFixSearch before probes (steps 4c/4d, only
+while load-balancer rows unresolved): 4c available_dates read
+(category/country/date/city filter, Dhaka today), named rows learned
+source available_dates (cap 60, dedup, city-unconfirmed counted),
+merged exact token/id then date-city in time order
+(available_dates / available_dates_date_city), sanitized item keys
+in diagnostics when none named. 4d one whole-list temporary hold
+(all unresolved placeholder ids, summary shape, no credit/payment,
+hold expires), parseTemporarySeatPreview on the response + assigned
+session detail read, centre/coords learned source
+temporary_hold_assigned (coords matched to test_centers directory
+when no name), merged exact/date-city; bounded once per resolver
+run, auth/rate-limit stops new paths and probing. Pure helpers in
+server/src/centre-search.ts (parseAvailableDatesCentres,
+buildAvailableDatesParams, buildTemporaryHoldPayload,
+shouldRunTemporaryHold, isAuthOrLimitStop,
+temporaryHoldAssignedCentre, learnedRowFromTemporaryHold,
+mergeLearnedCentresOntoSessions); mergeVerifiedCentresOntoSessions
+gained source-label opts + centre-id apply, defaults unchanged.
+Mock /tmp/veo-new-centre-way-test.ts 35/35, typecheck clean, build
+clean, client bundle main-0gwzgqsq.js (unchanged, server-only),
+server bundle sha256 66ee1a9e…d2df. No live call/probe/booking/
+payment/credit in this build; not pushed. Live chance honest:
+available_dates is the best shot (read-only, centre-bearing items
+already proven in centres-for-date) but unproven that its items
+name centres for load-balancer Dhaka dates; whole-list hold is the
+real summary shape but assigned detail previously carried no
+centre, so it depends on the response embedding test_center/coords
+— diagnostics now print sanitized keys either way.

@@ -578,6 +578,10 @@ export type VerifiedMergeRow = VerifiedCentreRow & {
   categoryId?: number | string | null;
   occupationId?: string | number | null;
   city?: string | null;
+  // Qiwa test_center id when the learned row carries one
+  // (available_dates / temporary-hold rows do); applied onto the
+  // session row so Reserve preview can compare centre ids too.
+  centerId?: string | null;
 };
 
 export type VerifiedMergeSearch = {
@@ -613,7 +617,15 @@ export type MergeableSession = {
 // Extra rows stay honest unknown; no row used twice. Reserve
 // preview verifies Qiwa's booked centre; mismatch stops before
 // credit. Resolved = centre + time.
-const MERGE_FALLBACK_SOURCES = new Set(["verified_database_date_city"]);
+// Date-city mapped rows (centre borrowed in order from a
+// same-date+city learned row, not an exact session match). A
+// later exact match may still correct them, and a repeat merge
+// keeps the centre already shown instead of shuffling rows.
+const MERGE_FALLBACK_SOURCES = new Set([
+  "verified_database_date_city",
+  "available_dates_date_city",
+  "temporary_hold_assigned_date_city",
+]);
 
 function mergeDayNumber(date: string): number | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date.trim());
@@ -659,6 +671,11 @@ export function mergeVerifiedCentresOntoSessions<T extends MergeableSession>(
   verified: VerifiedMergeRow[],
   date: string,
   search?: VerifiedMergeSearch,
+  // Row source labels for non-DB learned rows (available_dates,
+  // temporary_hold_assigned). Exact matches take exactSource,
+  // date-city mapped rows take dateCitySource (a fallback source
+  // above, so exact data can still correct them later).
+  opts?: { exactSource?: string; dateCitySource?: string },
 ): {
   sessions: T[];
   mergedCount: number;
@@ -689,11 +706,7 @@ export function mergeVerifiedCentresOntoSessions<T extends MergeableSession>(
   }
   const used = new Set<string>();
   let mergedCount = 0;
-  const applyVerified = (
-    s: T,
-    v: VerifiedMergeRow,
-    source: "verified_database" | "verified_database_date_city",
-  ): T => {
+  const applyVerified = (s: T, v: VerifiedMergeRow, source: string): T => {
     const verifiedTime =
       v.time && v.time.trim() !== "" && v.time.trim() !== "—"
         ? v.time.trim()
@@ -703,6 +716,7 @@ export function mergeVerifiedCentresOntoSessions<T extends MergeableSession>(
     mergedCount++;
     return {
       ...s,
+      centerId: v.centerId ?? s.centerId,
       centerName: v.centerName,
       centerAddress: v.centerAddress ?? s.centerAddress,
       centerCity: v.centerCity ?? s.centerCity,
@@ -730,7 +744,7 @@ export function mergeVerifiedCentresOntoSessions<T extends MergeableSession>(
     }
     if (!v) return s;
     used.add(v.sessionId);
-    return applyVerified(s, v, "verified_database");
+    return applyVerified(s, v, opts?.exactSource ?? "verified_database");
   });
 
   // Pass 2 eligibility: unresolved rows, or stale fallback rows
@@ -738,7 +752,7 @@ export function mergeVerifiedCentresOntoSessions<T extends MergeableSession>(
   const mapInOrder = (
     rows: T[],
     candidates: VerifiedMergeRow[],
-    source: "verified_database_date_city",
+    source: string,
   ): T[] => {
     const remaining = candidates.filter((v) => !used.has(v.sessionId));
     // A fallback row already showing a centre keeps that centre
@@ -771,7 +785,11 @@ export function mergeVerifiedCentresOntoSessions<T extends MergeableSession>(
     });
   };
 
-  const out = mapInOrder(exactPass, exactDate, "verified_database_date_city");
+  const out = mapInOrder(
+    exactPass,
+    exactDate,
+    opts?.dateCitySource ?? "verified_database_date_city",
+  );
   return {
     sessions: out,
     mergedCount,
@@ -1506,4 +1524,455 @@ export function parseTemporarySeatPreview(
     session,
     keys: sanitizedResponseKeys(data),
   };
+}
+
+// ---- New reschedule centre paths (2026-12-14, staging) ----
+//
+// Research ranking for a centre on the CREDIT credential itself
+// (Qiwa refuses the payment-detail reveal while credit exists,
+// HTTP 400; no other candidate may be assumed):
+// 1. available_dates centre read — read-only GET on the same
+//    credential, items are session-shaped and carry test_center
+//    (the live site filters its dates by test_center.city).
+//    Previously used only by the centres-for-date action, never
+//    merged onto resolver rows. No reservation/payment/credit.
+// 2. Whole-list temporary_seats hold — the live Qiwa summary
+//    hold for load-balancer countries sends the WHOLE placeholder
+//    id list as one array {exam_session_id:[...ids], country_id,
+//    category_id} (no methodology) and the response carries the
+//    ASSIGNED real session id. VEO's preview sent a single id +
+//    methodology; live that assigned a different session whose
+//    detail carried no centre. One bounded hold, no credit, no
+//    payment, hold expires on its own (no release endpoint).
+// 3. Existing probe + payment reveal (blocked under credit) and
+//    zero-credit reveal candidate stay as later fallbacks,
+//    unchanged.
+//
+// Pure helpers only — actions.ts wires the calls, learning, and
+// diagnostics. Nothing here invents a centre/time/seats.
+
+export type LearnedCentreRow = {
+  // Real Qiwa session id / placeholder token when the source
+  // carried one; otherwise an internal merge key only
+  // (learnable=false — never written to the DB as a session).
+  sessionId: string;
+  token: string | null;
+  learnable: boolean;
+  centerId: string | null;
+  centerName: string;
+  centerAddress: string | null;
+  centerCity: string | null;
+  date: string;
+  time: string | null;
+  availableSeats: number | null;
+  // Search context the row was learned under.
+  city: string;
+  categoryId: number | null;
+  occupationId: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  source: string;
+};
+
+const INVALID_CENTRE_NAMES = new Set([
+  "no name found",
+  "unknown",
+  "pending auto-reserve",
+  "n/a",
+  "test center unknown",
+  "",
+]);
+
+export function isValidLearnedCentreName(
+  name: string | null | undefined,
+): boolean {
+  if (!name) return false;
+  return !INVALID_CENTRE_NAMES.has(name.trim().toLowerCase());
+}
+
+// Session date off a session-shaped item: test-centre zone first
+// (the live site's available_dates read), then browser zone,
+// then the plain date fields, then start_at's date part.
+export function learnedSessionDate(
+  s: Record<string, unknown>,
+): string | null {
+  const raw =
+    tpStr(s.start_date_in_tc_time_zone) ??
+    tpStr(s.start_at_in_tc_time_zone) ??
+    tpStr(s.start_date_in_browser_time_zone) ??
+    tpStr(s.start_at_in_browser_time_zone) ??
+    tpStr(s.start_date) ??
+    tpStr(s.exam_date) ??
+    tpStr(s.test_date) ??
+    tpStr(s.date) ??
+    tpStr(s.start_at) ??
+    tpStr(s.startDateTime);
+  if (!raw) return null;
+  const m = raw.match(/^(\d{4}-\d{2}-\d{2})/);
+  return m ? m[1]! : null;
+}
+
+// Session start time "HH:MM" off a session-shaped item: explicit
+// time fields first (test-centre zone preferred), then the time
+// part of the start datetimes. No timezone conversion — the
+// *_in_tc_time_zone fields already carry centre-local time, and
+// a bare start_at time part is shown as Qiwa gave it.
+export function learnedSessionTime(
+  s: Record<string, unknown>,
+): string | null {
+  const explicit =
+    tpStr(s.start_time_in_tc_time_zone) ??
+    tpStr(s.start_time_in_browser_time_zone) ??
+    tpStr(s.start_time) ??
+    tpStr(s.test_time) ??
+    tpStr(s.exam_time) ??
+    tpStr(s.time);
+  const fromValue = (v: string | null): string | null => {
+    if (!v) return null;
+    const bare = v.match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM)?$/i);
+    if (bare) {
+      let h = Number(bare[1]);
+      if (bare[3]) {
+        h = h % 12;
+        if (bare[3].toUpperCase() === "PM") h += 12;
+      }
+      return `${String(h).padStart(2, "0")}:${bare[2]}`;
+    }
+    const dt = v.match(/[T ](\d{2}):(\d{2})/);
+    return dt ? `${dt[1]}:${dt[2]}` : null;
+  };
+  return (
+    fromValue(explicit) ??
+    fromValue(tpStr(s.start_at_in_tc_time_zone)) ??
+    fromValue(tpStr(s.start_at_in_browser_time_zone)) ??
+    fromValue(tpStr(s.start_at)) ??
+    fromValue(tpStr(s.startDateTime))
+  );
+}
+
+export function learnedSessionSeats(
+  s: Record<string, unknown>,
+): number | null {
+  return (
+    tpNum(s.available_seats) ?? tpNum(s.seats) ?? tpNum(s.remaining_seats)
+  );
+}
+
+// Live available_dates params (BookingAppointment
+// fetchAvailableDatesForCity): category_id, country_id when
+// known, start_at_date_from, available_seats greater_than::0,
+// status scheduled. From-date is today, or the searched date
+// when that is earlier, so a past-date search is not filtered
+// out by the from-date itself.
+export function buildAvailableDatesParams(args: {
+  categoryId: number;
+  countryId?: number | null;
+  date: string;
+  today: string;
+}): Record<string, string | number> {
+  const params: Record<string, string | number> = {
+    category_id: args.categoryId,
+    start_at_date_from: args.date < args.today ? args.date : args.today,
+    available_seats: "greater_than::0",
+    status: "scheduled",
+  };
+  if (args.countryId !== null && args.countryId !== undefined) {
+    params.country_id = args.countryId;
+  }
+  return params;
+}
+
+function availableDatesItemCity(
+  item: Record<string, unknown>,
+): string | null {
+  const tc =
+    tpObj(item.test_center) ??
+    tpObj(item.test_centre) ??
+    tpObj(item.centre) ??
+    tpObj(item.center) ??
+    tpObj(item.site);
+  return (
+    (tc ? (tpStr(tc.city) ?? tpStr(tc.test_center_city)) : null) ??
+    tpStr(item.test_center_city) ??
+    tpStr(item.site_city)
+  );
+}
+
+export type AvailableDatesCentreParse = {
+  rows: LearnedCentreRow[];
+  itemsSeen: number;
+  // Items matching the searched date and not naming another city.
+  forDateCity: number;
+  // Named-centre rows returned (after the learn cap).
+  named: number;
+  namedTotal: number;
+  // Named rows whose item carried no city (kept, matching the
+  // centres-for-date action; counted so diagnostics stay honest).
+  cityUnconfirmed: number;
+  // Sanitized key paths of a representative item, only when no
+  // named centre was found — names only, never values.
+  keys: string[];
+};
+
+// Parse available_dates items into learnable centre rows for one
+// date+city. City filter: an item naming a different city is
+// dropped; an item with no city passes (live site filters by
+// test_center.city, so a named centre normally carries it) and
+// is counted city-unconfirmed. Dedup by real session id/token;
+// the cap bounds DB learning writes per resolver run.
+export function parseAvailableDatesCentres(
+  items: unknown,
+  filter: {
+    date: string;
+    city: string;
+    categoryId?: number | null;
+    occupationId?: string | null;
+    cap?: number;
+  },
+): AvailableDatesCentreParse {
+  const list = Array.isArray(items)
+    ? items
+    : arr(tpObj(items)?.available_dates);
+  const cap = filter.cap ?? 60;
+  const wantedCity = filter.city.trim().toLowerCase();
+  const rows: LearnedCentreRow[] = [];
+  const seen = new Set<string>();
+  let forDateCity = 0;
+  let namedTotal = 0;
+  let cityUnconfirmed = 0;
+  let representative: Record<string, unknown> | null = null;
+  let firstItem: Record<string, unknown> | null = null;
+  list.forEach((raw, index) => {
+    const item = tpObj(raw);
+    if (!item) return;
+    firstItem = firstItem ?? item;
+    if (learnedSessionDate(item) !== filter.date) return;
+    const itemCity = availableDatesItemCity(item);
+    if (itemCity && itemCity.trim().toLowerCase() !== wantedCity) return;
+    forDateCity++;
+    representative = representative ?? item;
+    const centre = tpCentreFrom(item);
+    if (!centre || !isValidLearnedCentreName(centre.name)) return;
+    namedTotal++;
+    if (rows.length >= cap) return;
+    const tokenRaw = tpStr(item.token);
+    const token =
+      tokenRaw && !/^\d+$/.test(tokenRaw) ? tokenRaw : null;
+    const realId = tpId(item.id) ?? tpId(item.exam_session_id) ?? token;
+    const sessionId = realId ?? `available_dates:${filter.date}:${index}`;
+    if (seen.has(sessionId)) return;
+    seen.add(sessionId);
+    if (!itemCity && !centre.city) cityUnconfirmed++;
+    rows.push({
+      sessionId,
+      token,
+      learnable: realId !== null,
+      centerId: centre.id,
+      centerName: centre.name,
+      centerAddress: centre.address,
+      centerCity: centre.city ?? itemCity,
+      date: filter.date,
+      time: learnedSessionTime(item),
+      availableSeats: learnedSessionSeats(item),
+      city: filter.city,
+      categoryId: filter.categoryId ?? null,
+      occupationId: filter.occupationId ?? null,
+      latitude: centre.latitude,
+      longitude: centre.longitude,
+      source: "available_dates",
+    });
+  });
+  return {
+    rows,
+    itemsSeen: list.length,
+    forDateCity,
+    named: rows.length,
+    namedTotal,
+    cityUnconfirmed,
+    keys:
+      rows.length === 0
+        ? sanitizedResponseKeys(representative ?? firstItem ?? {})
+        : [],
+  };
+}
+
+// Whole-list temporary hold payload, live Qiwa summary shape:
+// {exam_session_id:[...all placeholder ids], country_id,
+// category_id} — deliberately NO methodology (that was the
+// single-id preview shape). Null when there is nothing to hold.
+export function buildTemporaryHoldPayload(args: {
+  placeholderIds: string[];
+  categoryId: number;
+  countryId?: number | null;
+}): {
+  exam_session_id: string[];
+  country_id: number;
+  category_id: number;
+} | null {
+  const ids = [...new Set(args.placeholderIds.map((id) => id.trim()))].filter(
+    (id) => id !== "",
+  );
+  if (ids.length === 0) return null;
+  return {
+    exam_session_id: ids,
+    country_id: args.countryId ?? 78,
+    category_id: args.categoryId,
+  };
+}
+
+// Auth expiry / rate limit: stop the new paths (and probing)
+// instead of burning more calls into the same wall.
+export function isAuthOrLimitStop(
+  status: number,
+  message: string,
+): boolean {
+  return (
+    status === 401 ||
+    status === 403 ||
+    status === 429 ||
+    /rate.?limit|too many|maximum number|exceeded the (allowed|maximum)|try again in|token is expired|unauthorized/i.test(
+      message,
+    )
+  );
+}
+
+// The whole-list hold runs at most once per resolver run, only
+// while placeholder rows are still unresolved, and never after
+// an auth/limit stop. It spends no credit and creates no
+// payment; the hold expires on its own.
+export function shouldRunTemporaryHold(args: {
+  unresolvedPlaceholderCount: number;
+  alreadyRan: boolean;
+  stopped: boolean;
+}): boolean {
+  return (
+    args.unresolvedPlaceholderCount > 0 && !args.alreadyRan && !args.stopped
+  );
+}
+
+export type TemporaryHoldAssigned = {
+  assignedId: string | null;
+  centre: TemporaryPreviewCentre | null;
+  coords: { lat: number; lng: number } | null;
+  time: string | null;
+  seats: number | null;
+  date: string | null;
+  keys: string[];
+};
+
+// Assigned-session centre from the hold response itself plus the
+// assigned session detail read. Response centre wins (live, the
+// detail carried none); detail fills time/seats/date/coords.
+export function temporaryHoldAssignedCentre(
+  parsed: TemporaryPreviewParse,
+  detail: {
+    centre: TemporaryPreviewCentre | null;
+    coords: { lat: number; lng: number } | null;
+    time: string | null;
+    seats: number | null;
+    date: string | null;
+  } | null,
+  fallbackDate: string,
+): TemporaryHoldAssigned {
+  const responseCentre =
+    parsed.centre && isValidLearnedCentreName(parsed.centre.name)
+      ? parsed.centre
+      : null;
+  const detailCentre =
+    detail?.centre && isValidLearnedCentreName(detail.centre.name)
+      ? detail.centre
+      : null;
+  const session = parsed.session;
+  return {
+    assignedId: parsed.assignedId,
+    centre: responseCentre ?? detailCentre,
+    coords: parsed.coords ?? detail?.coords ?? null,
+    time:
+      (session ? learnedSessionTime(session) : null) ??
+      detail?.time ??
+      null,
+    seats:
+      (session ? learnedSessionSeats(session) : null) ??
+      detail?.seats ??
+      null,
+    date:
+      (session ? learnedSessionDate(session) : null) ??
+      detail?.date ??
+      fallbackDate,
+    keys: parsed.keys,
+  };
+}
+
+// Learnable row for the assigned session. centreOverride is the
+// test_centers-directory match for coordinates with no centre
+// name. Null when Qiwa assigned nothing or named no centre —
+// the caller then reports sanitized keys, never a guess.
+export function learnedRowFromTemporaryHold(args: {
+  assigned: TemporaryHoldAssigned;
+  city: string;
+  categoryId: number;
+  occupationId: string;
+  centreOverride?: TemporaryPreviewCentre | null;
+}): LearnedCentreRow | null {
+  const { assigned } = args;
+  const centre = assigned.centre ?? args.centreOverride ?? null;
+  if (!assigned.assignedId || !centre) return null;
+  if (!isValidLearnedCentreName(centre.name)) return null;
+  return {
+    sessionId: assigned.assignedId,
+    token: null,
+    learnable: true,
+    centerId: centre.id,
+    centerName: centre.name,
+    centerAddress: centre.address,
+    centerCity: centre.city,
+    date: assigned.date ?? "",
+    time: assigned.time,
+    availableSeats: assigned.seats,
+    city: args.city,
+    categoryId: args.categoryId,
+    occupationId: args.occupationId,
+    latitude: centre.latitude ?? assigned.coords?.lat ?? null,
+    longitude: centre.longitude ?? assigned.coords?.lng ?? null,
+    source: "temporary_hold_assigned",
+  };
+}
+
+// Merge learned rows from one new path onto session rows with
+// the shared exact-then-date-city order. Exact session/token
+// matches are labelled `source`, date-city mapped rows
+// `${source}_date_city` (fallback: a later exact match can
+// still correct them; Reserve preview verifies the booked
+// centre before any credit is spent).
+export function mergeLearnedCentresOntoSessions<T extends MergeableSession>(
+  sessions: T[],
+  learned: LearnedCentreRow[],
+  date: string,
+  search: VerifiedMergeSearch,
+  source: string,
+): {
+  sessions: T[];
+  mergedCount: number;
+  exactDateVerifiedCount: number;
+} {
+  const verified: VerifiedMergeRow[] = learned.map((r) => ({
+    sessionId: r.sessionId,
+    token: r.token,
+    centerId: r.centerId,
+    centerName: r.centerName,
+    centerAddress: r.centerAddress,
+    centerCity: r.centerCity,
+    date: r.date,
+    time: r.time ?? "—",
+    availableSeats: r.availableSeats,
+    language: null,
+    source: r.source,
+    categoryId: r.categoryId,
+    occupationId: r.occupationId,
+    city: r.city,
+  }));
+  return mergeVerifiedCentresOntoSessions(sessions, verified, date, search, {
+    exactSource: source,
+    dateCitySource: `${source}_date_city`,
+  });
 }
