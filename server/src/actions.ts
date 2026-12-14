@@ -14344,13 +14344,12 @@ export const Actions = {
             .update(schema.examBookings)
             .set({
               paymentStatus: "pending",
-              testCenterName:
-                draft.testCenterName &&
-                draft.testCenterName !== "No Name Found"
-                  ? draft.testCenterName
-                  : (args.testCenterName ?? draft.testCenterName),
-              testCenterAddress:
-                draft.testCenterAddress || args.testCenterAddress || "",
+              // Centre name/address come only from the draft (Qiwa or
+              // learned data). The request may carry the operator's
+              // Preferred Centre, which must never be stored or
+              // learned as this booking's centre.
+              testCenterName: draft.testCenterName,
+              testCenterAddress: draft.testCenterAddress || "",
               testCenterCity:
                 draft.testCenterCity ?? args.testCenterCity ?? args.city,
               city: draft.city ?? args.city,

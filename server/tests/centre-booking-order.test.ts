@@ -210,3 +210,16 @@ describe("reschedule own system untouched", () => {
     expect(out.centreOptions.map((c) => c.name)).toEqual(["Centre A"]);
   });
 });
+
+describe("draft adoption never claims the requested centre", () => {
+  test("adopted booking takes centre name/address from the draft only", () => {
+    const src = readFileSync(new URL("../src/actions.ts", import.meta.url), "utf8");
+    const start = src.indexOf("let draft = (await draftQuery(args.sessionId))[0];");
+    const end = src.indexOf("adopted from centre-reveal draft via");
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const body = src.slice(start, end);
+    expect(body).not.toContain("args.testCenterName");
+    expect(body).not.toContain("args.testCenterAddress");
+  });
+});
