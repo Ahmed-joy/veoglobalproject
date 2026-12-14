@@ -13324,7 +13324,7 @@ export const Actions = {
     description: "Reschedule own system (2026-12-14): sessions date/city/language + centre options from live public test_centers and available_dates. No reveal candidate, no probe, no payment, no credit use on load. Reserve preview then booking complete applies credit and Qiwa verifies centre.",
     request: z.object({ token: z.string().min(1), credentialId: z.number().int().positive(), categoryId: z.number().int(), occupationId: z.string().trim().min(1).max(50), city: z.string().trim().min(1).max(100), date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/), languageCode: z.string().trim().min(1).max(20), countryId: z.number().int().nullable().optional() }),
     response: z.object({
-      sessions: z.array(z.object({ id: z.string(), date: z.string(), city: z.string(), languageCode: z.string(), time: z.string().nullable(), availableSeats: z.number().nullable(), centreName: z.string().nullable(), centreAddress: z.string().nullable(), centreSource: z.enum(["available_dates","session"]).nullable() })),
+      sessions: z.array(z.object({ id: z.string(), date: z.string(), city: z.string(), languageCode: z.string(), time: z.string().nullable(), availableSeats: z.number().nullable(), centreName: z.string().nullable(), centreAddress: z.string().nullable(), centreSource: z.enum(["available_dates","session","verified_database"]).nullable() })),
       centreOptions: z.array(z.object({ name: z.string(), address: z.string().nullable(), city: z.string().nullable(), source: z.enum(["public_list","available_dates"]) })),
       note: z.string(),
     }),
@@ -13347,7 +13347,8 @@ export const Actions = {
         const r = await paccoCallApi("GET", `/visitor_space/test_centers?country_id=${args.countryId ?? 78}&city=${encodeURIComponent(args.city)}&per_page=100`, null, null, { retries: 0, timeoutMs: 15_000 });
         if (r.status >= 200 && r.status < 300) publicRows = parsePublicTestCenters(r.data, args.city);
       } catch { publicRows = []; }
-      return buildRescheduleOwnSystem({ sessions, publicCentres: mergePublicCentres(dbCentres, publicRows), availableRows, date: args.date, city: args.city, languageCode: args.languageCode });
+      const verifiedRows = await paccoVerifiedMergeRows(db, { categoryId: args.categoryId, occupationId: args.occupationId, city: args.city, date: args.date });
+      return buildRescheduleOwnSystem({ sessions, publicCentres: mergePublicCentres(dbCentres, publicRows), availableRows, verifiedRows, date: args.date, city: args.city, languageCode: args.languageCode });
     },
   }),
 

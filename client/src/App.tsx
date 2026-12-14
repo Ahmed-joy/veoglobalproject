@@ -10903,7 +10903,7 @@ function RescheduleBookingView({ token }: { token: string }) {
                 <h3 className="mb-2 text-[15px] font-black text-[#0b2a5b]">
                   Sessions — {sessions.length} on {date} · {centreOptions.length} centre options
                 </h3>
-                <div className="grid gap-3 md:grid-cols-2">{sessions.map((s)=>(<button key={s.id} type="button" onClick={()=>setSessionId(s.id)} className={`rounded-2xl border p-4 text-left ${sessionId===s.id?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{s.date} · {s.city}</b><p className="text-sm font-semibold">{s.time ?? "Time booking complete e verify hobe"} · Language {language}</p><p className="text-sm font-bold">{s.centreName ?? "Centre booking complete e Qiwa verify korbe"}{s.availableSeats!==null?` · ${s.availableSeats} seats`:""}</p></button>))}</div>
+                <div className="grid gap-3 md:grid-cols-2">{sessions.map((s)=>(<button key={s.id} type="button" onClick={()=>setSessionId(s.id)} className={`rounded-2xl border p-4 text-left ${sessionId===s.id?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{s.date} · {s.city}</b><p className="text-sm font-semibold">{s.time ?? "Time booking complete e verify hobe"} · Language {language}</p><p className="text-sm font-bold">{s.centreName ?? "Centre booking complete e Qiwa verify korbe"}{s.centreSource==="verified_database"?" (ager reveal theke, ekhon Qiwa confirm kore nai)":""}{s.availableSeats!==null?` · ${s.availableSeats} seats`:""}</p></button>))}</div>
                 {centreOptions.length>0?(<div className="mt-4"><Field label="Preferred Centre (preference, Qiwa random assign kore)"><select className={inputCls} value={preferredCentre} onChange={(e)=>setPreferredCentre(e.target.value)}>{centreOptions.map(c=>(<option key={c.name} value={c.name}>{c.name}{c.address?` — ${c.address}`:""} ({c.source})</option>))}</select></Field></div>):null}
                 {selectedSession ? (
                   <div className="mt-3">
@@ -10914,7 +10914,9 @@ function RescheduleBookingView({ token }: { token: string }) {
                         centreName: selectedSession.centreName ?? (preferredCentre || null),
                         centreAddress: selectedSession.centreAddress ?? centreOptions.find(c=>c.name===preferredCentre)?.address ?? null,
                         seats: selectedSession.availableSeats ?? null,
-                        creditUnknown: !selectedSession.centreName,
+                        // A learned centre is not confirmed for this booking, so an
+                        // unnamed Qiwa reservation must still reach the preview.
+                        creditUnknown: !selectedSession.centreName || selectedSession.centreSource === "verified_database",
                       })}>
                       {reserveForPreview.isPending ? "Reserving…" : "Reserve — preview"}
                     </PrimaryButton>

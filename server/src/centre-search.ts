@@ -2282,7 +2282,7 @@ export type RescheduleOwnSession = {
   id: string; date: string; city: string; languageCode: string;
   time: string | null; availableSeats: number | null;
   centreName: string | null; centreAddress: string | null;
-  centreSource: "available_dates" | "session" | null;
+  centreSource: "available_dates" | "session" | "verified_database" | null;
 };
 export type RescheduleCentreOption = {
   name: string; address: string | null; city: string | null;
@@ -2292,18 +2292,25 @@ export function buildRescheduleOwnSystem(args: {
   sessions: { id: string; time?: string | null; availableSeats?: number | null; testCenterName?: string | null; testCenterAddress?: string | null }[];
   publicCentres: PublicCentre[];
   availableRows: LearnedCentreRow[];
+  // Centres learned from earlier real Qiwa reveals.
+  verifiedRows?: VerifiedMergeRow[];
   date: string; city: string; languageCode: string;
 }): { sessions: RescheduleOwnSession[]; centreOptions: RescheduleCentreOption[]; note: string } {
   const bySession = new Map(args.availableRows.map(r => [r.sessionId, r]));
   const sessions = args.sessions.map(s => {
     const a = bySession.get(s.id);
+    // Exact session/token + date only: never map a learned centre
+    // onto a session by order, city or time.
+    const v = s.testCenterName || a ? undefined : args.verifiedRows?.find(
+      r => r.date === args.date && (r.sessionId === s.id || r.token === s.id),
+    );
     return {
       id: s.id, date: args.date, city: args.city, languageCode: args.languageCode,
       time: s.time ?? a?.time ?? null,
       availableSeats: s.availableSeats ?? a?.availableSeats ?? null,
-      centreName: s.testCenterName ?? a?.centerName ?? null,
-      centreAddress: s.testCenterAddress ?? a?.centerAddress ?? null,
-      centreSource: s.testCenterName ? "session" as const : a ? "available_dates" as const : null,
+      centreName: s.testCenterName ?? a?.centerName ?? v?.centerName ?? null,
+      centreAddress: s.testCenterAddress ?? a?.centerAddress ?? v?.centerAddress ?? null,
+      centreSource: s.testCenterName ? "session" as const : a ? "available_dates" as const : v ? "verified_database" as const : null,
     };
   });
   const opts = new Map<string, RescheduleCentreOption>();

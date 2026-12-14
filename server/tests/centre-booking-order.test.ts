@@ -223,3 +223,23 @@ describe("draft adoption never claims the requested centre", () => {
     expect(body).not.toContain("args.testCenterAddress");
   });
 });
+
+describe("reschedule shows learned centres by exact session only", () => {
+  const row = {
+    sessionId: "111", token: "tok-1", centerName: "Centre B", centerAddress: "Dhaka",
+    centerCity: "Dhaka", date: "2026-12-31", time: "—", availableSeats: null,
+    language: null, source: null, categoryId: null, occupationId: null, city: "Dhaka",
+  };
+  const run = (id: string, date = "2026-12-31") =>
+    buildRescheduleOwnSystem({
+      sessions: [{ id }], publicCentres: [], availableRows: [],
+      verifiedRows: [{ ...row, date }], date: "2026-12-31", city: "Dhaka", languageCode: "bn",
+    }).sessions[0]!;
+
+  test("exact id or token gets the centre, anything else stays unknown", () => {
+    expect(run("111").centreName).toBe("Centre B");
+    expect(run("tok-1").centreSource).toBe("verified_database");
+    expect(run("222").centreName).toBeNull();
+    expect(run("111", "2026-12-30").centreName).toBeNull();
+  });
+});
