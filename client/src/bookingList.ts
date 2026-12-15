@@ -304,3 +304,176 @@ export function mergeRevealedSessions<T extends CurrentSessionLike>(
   });
   return { sessions, matched };
 }
+
+// ---------- merged stored + live centre sessions ----------
+// Occupation + city list must show every session for the filtered
+// date: stored centre rows AND live resolved/unresolved rows for
+// the selected date, deduped only when they are the same session
+// (same id, or same date + centre + time). A credit-unknown live
+// row is kept as its own honest row — never hidden because the
+// stored list already has resolved rows for that date, and never
+// given a borrowed centre. Date counts come from this merged list
+// so the filter count always matches the rows shown.
+export interface StoredCentreSessionLike {
+  sessionId: string;
+  centreName: string;
+  city: string;
+  date: string;
+  time: string | null;
+  availableSeats: number | null;
+  source: string;
+}
+export interface LiveCentreSessionLike {
+  id: string;
+  date?: string | null;
+  time: string | null;
+  startAt?: string | null;
+  testCenterName: string | null;
+  testCenterAddress?: string | null;
+  testCenterCity?: string | null;
+  availableSeats: number | null;
+  resolved: boolean;
+  source: string;
+}
+export interface MergedCentreSession {
+  id: string;
+  storedSessionId: string | null;
+  liveSessionId: string | null;
+  date: string;
+  city: string;
+  time: string | null;
+  startAt: string | null;
+  testCenterName: string | null;
+  testCenterAddress: string | null;
+  testCenterCity: string | null;
+  availableSeats: number | null;
+  resolved: boolean;
+  source: string;
+  creditCentreUnknown: boolean;
+}
+const normCentreKey = (v: string | null | undefined) =>
+  (v ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+const normTimeKey = (v: string | null | undefined) =>
+  (v ?? "").toLowerCase().replace(/[^0-9a-z]/g, "");
+export function mergeCentreSessions(args: {
+  stored: StoredCentreSessionLike[];
+  live: LiveCentreSessionLike[];
+  liveDate: string;
+  city: string;
+}): { sessions: MergedCentreSession[]; dates: { date: string; count: number }[] } {
+  const sessions: MergedCentreSession[] = args.stored.map((x) => ({
+    id: x.sessionId,
+    storedSessionId: x.sessionId,
+    liveSessionId: null,
+    date: x.date,
+    city: x.city,
+    time: x.time,
+    startAt: null,
+    testCenterName: x.centreName,
+    testCenterAddress: null,
+    testCenterCity: x.city,
+    availableSeats: x.availableSeats,
+    resolved: true,
+    source: x.source,
+    creditCentreUnknown: false,
+  }));
+  for (const s of args.live) {
+    const liveDate = (s.date ?? "").slice(0, 10) || args.liveDate;
+    if (!liveDate) continue;
+    const centre = normCentreKey(s.testCenterName);
+    const time = normTimeKey(s.time ?? s.startAt);
+    let hit = sessions.find(
+      (x) => x.storedSessionId === s.id || x.liveSessionId === s.id,
+    );
+    if (!hit && centre && time) {
+      hit = sessions.find(
+        (x) =>
+          x.date === liveDate &&
+          normCentreKey(x.testCenterName) === centre &&
+          normTimeKey(x.time ?? x.startAt) === time,
+      );
+    }
+    if (!hit && centre && !time) {
+      const sameCentre = sessions.filter(
+        (x) => x.date === liveDate && normCentreKey(x.testCenterName) === centre,
+      );
+      if (sameCentre.length === 1) hit = sameCentre[0];
+    }
+    if (hit) {
+      hit.liveSessionId = s.id;
+      hit.id = s.id;
+      hit.time = s.time ?? hit.time;
+      hit.startAt = s.startAt ?? hit.startAt;
+      hit.testCenterName = s.testCenterName ?? hit.testCenterName;
+      hit.testCenterAddress = s.testCenterAddress ?? hit.testCenterAddress;
+      hit.testCenterCity = s.testCenterCity ?? hit.testCenterCity;
+      hit.availableSeats = s.availableSeats ?? hit.availableSeats;
+      hit.resolved = hit.resolved || s.resolved;
+      hit.source = s.source || hit.source;
+      hit.creditCentreUnknown = false;
+      continue;
+    }
+    sessions.push({
+      id: s.id,
+      storedSessionId: null,
+      liveSessionId: s.id,
+      date: liveDate,
+      city: s.testCenterCity ?? args.city,
+      time: s.time,
+      startAt: s.startAt ?? null,
+      testCenterName: s.testCenterName,
+      testCenterAddress: s.testCenterAddress ?? null,
+      testCenterCity: s.testCenterCity ?? null,
+      availableSeats: s.availableSeats,
+      resolved: s.resolved,
+      source: s.source,
+      creditCentreUnknown: isCreditCentreUnknown(s),
+    });
+  }
+  sessions.sort(
+    (a, b) =>
+      a.date.localeCompare(b.date) ||
+      Number(b.resolved) - Number(a.resolved) ||
+      (a.time ?? a.startAt ?? "").localeCompare(b.time ?? b.startAt ?? "") ||
+      (a.testCenterName ?? "").localeCompare(b.testCenterName ?? ""),
+  );
+  const byDate = new Map<string, number>();
+  for (const s of sessions) byDate.set(s.date, (byDate.get(s.date) ?? 0) + 1);
+  return {
+    sessions,
+    dates: [...byDate.entries()].sort().map(([date, count]) => ({ date, count })),
+  };
+}
+
+// Booking/reschedule UI shows short operator messages only —
+// server diagnostics/all-data notes are never rendered.
+export function cleanBookingUiMessage(
+  message: string | null | undefined,
+): string | null {
+  if (!message) return null;
+  let text = message.replace(/\s+/g, " ").trim();
+  const markers = [
+    "Probe diagnostics:",
+    "Run diagnostics:",
+    "Session detail diagnostics:",
+    "Reserve diagnostics:",
+    "Diagnostics:",
+    "diagnostics:",
+  ];
+  for (const marker of markers) {
+    const at = text.indexOf(marker);
+    if (at >= 0) text = text.slice(0, at).trim();
+  }
+  text = text
+    .split(/(?<=[.!?])\s+/)
+    .filter(
+      (part) =>
+        !/\b(HTTP \d{3}|response keys|parsed yes|parsed no|create keys|scanner HTTP|available_dates|temporary preview|payment lookup HTTP|reservation detail|credit state:)/i.test(
+          part,
+        ),
+    )
+    .join(" ")
+    .trim();
+  if (!text) return null;
+  return text.length > 360 ? `${text.slice(0, 357).trim()}…` : text;
+}

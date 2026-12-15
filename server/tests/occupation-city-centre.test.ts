@@ -41,8 +41,6 @@ describe("exam booking occupation+city centre-first flow",()=>{
   expect(exam).toContain("Centre sessions — {occupation.name} · {city} (sob date)");
   expect(exam).toContain("Date filter");
   expect(exam).toContain('storedSessionId === ""');
-  expect(exam).toContain("Stored centre session select kora ache");
-  expect(exam).toContain("admin centre store (live verify at Reserve)");
   expect(exam).not.toContain('"Select date first"');
  });
 });
@@ -74,9 +72,73 @@ describe("exam booking ui: no dashboard, passport text, boxes",()=>{
   expect(theme).toContain("@keyframes veo-modal-pop");
   const exam=app.slice(app.indexOf("function ExamBookingView"),app.indexOf("function RescheduleBookingView"));
   expect(exam).toContain("Centre sessions — {occupation.name} · {city} (sob date)");
-  expect(exam).toContain("<BookingDateBoxes dates={(storedCentres.data?.dates");
-  expect(exam).toContain("<BookingSessionBoxes sessions={storedFiltered.map");
+  expect(exam).toContain("<BookingDateBoxes dates={mergedCentre.dates.map");
+  expect(exam).toContain("<BookingSessionBoxes sessions={mergedFiltered.map");
   expect(exam).toContain("<BookingCentreBoxes");
   expect(boxes).toContain("dateLabel");
+ });
+});
+describe("booking ui extra text removed, blue selects",()=>{
+ test("no diagnostics/source/explanations, account occupation city blue select boxes",()=>{
+  const app=readFileSync(new URL("../../client/src/App.tsx",import.meta.url),"utf8");
+  const boxes=readFileSync(new URL("../../client/src/bookingBoxes.tsx",import.meta.url),"utf8");
+  for(const text of ["sessions.data?.diagnostic","Centre/time/seats source","Reserve / Book keeps","storedCentres.data?.note","centreList.note","result.note","result.scanNote","Select a test centre above","Stored centre session select kora ache","Session select hoiche","age collect","Diagnostics</summary>"]) {
+   expect(app).not.toContain(text); expect(boxes).not.toContain(text);
+  }
+  expect(app).toContain('<BookingSelectField label="Qiwa account*" icon="account"');
+  expect(app).toContain('<BookingSelectField label="Occupation*" icon="occupation"');
+  expect(app).toContain('<BookingSelectField label="City*" icon="city"');
+  expect(boxes).toContain("export function BookingSelectField");
+  expect(boxes).toContain("bg-[#0b2a5b]");
+  expect(boxes).toContain("border-[#bfdbfe]");
+  expect(boxes).toContain("focus:ring-[#0ea5e9]/25");
+  expect(boxes).toContain("data-booking-centre-boxes");
+  expect(boxes).toContain("data-booking-date-boxes");
+  expect(boxes).toContain("data-booking-session-boxes");
+ });
+});
+
+import { mergeCentreSessions, cleanBookingUiMessage } from "../../client/src/bookingList";
+describe("merged stored + live sessions, diagnostics removed",()=>{
+ test("22 Dec: 3 stored + 4 live (1 credit unknown) = 4 rows, count matches, no hiding",()=>{
+  const stored=[
+   {sessionId:"11",centreName:"Noakhali Technical Training Centre",city:"Cumilla",date:"2026-12-22",time:"04:30 AM - 12:30 PM",availableSeats:3,source:"live_learned"},
+   {sessionId:"12",centreName:"Cumilla Technical Training Centre",city:"Cumilla",date:"2026-12-22",time:"06:30 AM - 02:30 PM",availableSeats:6,source:"live_learned"},
+   {sessionId:"13",centreName:"Noakhali Technical Training Centre",city:"Cumilla",date:"2026-12-22",time:"07:00 AM - 03:00 PM",availableSeats:13,source:"live_learned"},
+   {sessionId:"14",centreName:"Cumilla Technical Training Centre",city:"Cumilla",date:"2026-12-23",time:"06:30 AM - 02:30 PM",availableSeats:6,source:"live_learned"},
+  ];
+  const live=[
+   {id:"a",date:"2026-12-22",time:"06:30 AM - 02:30 PM",testCenterName:"Cumilla Technical Training Centre",availableSeats:6,resolved:true,source:"verified_database"},
+   {id:"b",date:"2026-12-22",time:"04:30 AM - 12:30 PM",testCenterName:"Noakhali Technical Training Centre",availableSeats:3,resolved:true,source:"verified_database"},
+   {id:"c",date:"2026-12-22",time:"07:00 AM - 03:00 PM",testCenterName:"Noakhali Technical Training Centre",availableSeats:13,resolved:true,source:"verified_database"},
+   {id:"d",date:"2026-12-22",time:null,testCenterName:null,availableSeats:null,resolved:false,source:"credit_centre_unknown"},
+  ];
+  const r=mergeCentreSessions({stored,live,liveDate:"2026-12-22",city:"Cumilla"});
+  expect(r.sessions.filter(x=>x.date==="2026-12-22")).toHaveLength(4);
+  expect(r.dates).toEqual([{date:"2026-12-22",count:4},{date:"2026-12-23",count:1}]);
+  expect(r.sessions.find(x=>x.id==="d")).toMatchObject({resolved:false,creditCentreUnknown:true,testCenterName:null});
+  expect(r.sessions.filter(x=>x.resolved)).toHaveLength(4);
+ });
+ test("diagnostics/all-data stripped from booking messages",()=>{
+  expect(cleanBookingUiMessage("Session load hoi nai. Probe diagnostics: HTTP 200, response keys [id], parsed yes.")).toBe("Session load hoi nai.");
+  expect(cleanBookingUiMessage("Reserve diagnostics: draft found yes, list HTTP 200")).toBeNull();
+ });
+ test("wiring merged list, no centre hiding, no diagnostics render",()=>{
+  const app=readFileSync(new URL("../../client/src/App.tsx",import.meta.url),"utf8");
+  const exam=app.slice(app.indexOf("function ExamBookingView"),app.indexOf("function RescheduleBookingView"));
+  const resched=app.slice(app.indexOf("function RescheduleBookingView"),app.indexOf("function NoLoginCentreSearch"));
+  for(const view of [exam,resched]){
+   expect(view).toContain("mergeCentreSessions({");
+   expect(view).toContain("mergedCentre.dates.map");
+   expect(view).toContain("cleanBookingUiMessage(error)");
+   expect(view).not.toContain("diagnostics:");
+   expect(view).not.toContain("{resolveNote}");
+   expect(view).not.toContain("{loadNote}");
+  }
+  expect(exam).toContain("const visibleBookingSessions = bookingSessions;");
+  expect(exam).not.toContain("storedSessionId !== \"\" ? null : sessions.data");
+  expect(app).not.toContain("probe reservation (centre from payment detail)");
+  expect(app).not.toContain("Live Search checks the shared session database");
+  expect(app).not.toContain("resolved · ${r.unresolvedCount}");
  });
 });

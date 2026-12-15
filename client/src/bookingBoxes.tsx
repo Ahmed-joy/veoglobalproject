@@ -1,8 +1,10 @@
-import type { ReactNode } from "react";
+import type { ReactNode, SelectHTMLAttributes } from "react";
 import {
+  Briefcase,
   Building2,
   CalendarDays,
   CheckCircle2,
+  ChevronDown,
   Clock3,
   MapPin,
   Users,
@@ -38,7 +40,6 @@ export type BookingSessionBoxData = {
   // Stored centre sessions (occupation+city, sob date): show the
   // session date + collect age on the box itself.
   dateLabel?: string | null;
-  ageLabel?: string | null;
 };
 
 export type BookingReviewRow = {
@@ -78,6 +79,40 @@ function ChoiceStatus({ children }: { children: ReactNode }) {
       </span>
       <span>{children}</span>
     </div>
+  );
+}
+
+export function BookingSelectField({
+  label,
+  icon,
+  children,
+  ...selectProps
+}: {
+  label: string;
+  icon: "account" | "occupation" | "city";
+  children: ReactNode;
+} & SelectHTMLAttributes<HTMLSelectElement>) {
+  const Icon = icon === "account" ? Users : icon === "occupation" ? Briefcase : MapPin;
+  return (
+    <label className="block">
+      <span className="mb-2 block text-[12px] font-black uppercase tracking-[0.14em] text-[#0b2a5b]">
+        {label}
+      </span>
+      <span className="group relative block">
+        <span className="pointer-events-none absolute left-2.5 top-1/2 z-10 inline-flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-xl bg-[#0b2a5b] text-white shadow-[0_6px_16px_rgba(11,42,91,0.22)] transition group-focus-within:bg-[#0ea5e9]">
+          <Icon className="h-5 w-5" aria-hidden="true" />
+        </span>
+        <select
+          {...selectProps}
+          className="min-h-[58px] w-full cursor-pointer appearance-none rounded-2xl border border-[#bfdbfe] bg-gradient-to-r from-white via-white to-[#e0f2fe]/70 py-3 pl-16 pr-12 text-[15px] font-extrabold text-[#0a1f45] shadow-[0_1px_3px_rgba(11,42,91,0.07),0_10px_24px_rgba(11,42,91,0.05)] outline-none transition duration-200 hover:-translate-y-0.5 hover:border-[#0ea5e9] hover:shadow-[0_4px_10px_rgba(11,42,91,0.08),0_14px_30px_rgba(11,42,91,0.08)] focus:border-[#0b2a5b] focus:ring-4 focus:ring-[#0ea5e9]/25 disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:translate-y-0"
+        >
+          {children}
+        </select>
+        <span className="pointer-events-none absolute right-3 top-1/2 inline-flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full bg-[#e0f2fe] text-[#0b2a5b] transition group-focus-within:bg-[#0b2a5b] group-focus-within:text-white">
+          <ChevronDown className="h-4 w-4" aria-hidden="true" />
+        </span>
+      </span>
+    </label>
   );
 }
 
@@ -128,12 +163,14 @@ export function BookingDateBoxes({
   disabled = false,
   emptyText,
   onSelect,
+  counts,
 }: {
   dates: string[];
   selectedDate: string;
   disabled?: boolean;
   emptyText: string;
   onSelect: (date: string) => void;
+  counts?: Record<string, number>;
 }) {
   if (dates.length === 0) return <ChoiceStatus>{emptyText}</ChoiceStatus>;
 
@@ -178,6 +215,15 @@ export function BookingDateBoxes({
             >
               {parts.monthYear || date}
             </span>
+            {counts?.[date] !== undefined ? (
+              <span
+                className={`mt-1 block text-[11px] font-black ${
+                  selected ? "text-sky-100" : "text-[#0ea5e9]"
+                }`}
+              >
+                {counts[date]} sessions
+              </span>
+            ) : null}
           </button>
         );
       })}
@@ -262,14 +308,12 @@ export function BookingSessionBoxes({
   selectedId,
   city,
   date,
-  sourceLabel,
   onSelect,
 }: {
   sessions: BookingSessionBoxData[];
   selectedId: string;
   city: string;
   date: string;
-  sourceLabel: (source: string) => string;
   onSelect: (sessionId: string) => void;
 }) {
   return (
@@ -289,7 +333,7 @@ export function BookingSessionBoxes({
         const centreLine =
           centreName ??
           (session.creditCentreUnknown
-            ? "Centre not shown by Qiwa while reservation credit is available — verified after Reserve applies the credit"
+            ? "Centre after Reserve"
             : session.time ||
                 session.startAt ||
                 session.availableSeats !== null
@@ -390,8 +434,6 @@ export function BookingSessionBoxes({
                   {session.dateLabel}
                 </span>
               ) : null}
-              <span>Source: {sourceLabel(session.source)}</span>
-              {session.ageLabel ? <span>{session.ageLabel}</span> : null}
             </span>
           </button>
         );
@@ -402,11 +444,9 @@ export function BookingSessionBoxes({
 
 export function BookingReviewBox({
   rows,
-  source,
   children,
 }: {
   rows: BookingReviewRow[];
-  source: string;
   children: ReactNode;
 }) {
   return (
@@ -421,9 +461,6 @@ export function BookingReviewBox({
         </span>
         <div>
           <h4 className="text-[17px] font-black leading-tight">Review</h4>
-          <p className="text-xs font-bold text-sky-100">
-            Check the selected exam details before reserving.
-          </p>
         </div>
       </div>
 
@@ -441,15 +478,7 @@ export function BookingReviewBox({
       </dl>
 
       <div className="border-t border-[var(--border)] bg-[var(--surface-soft)] px-5 py-4">
-        <p className="text-xs font-bold text-[var(--dim)]">
-          Centre/time/seats source: {source}.
-        </p>
-        <p className="mt-1 text-xs font-semibold text-[var(--dim)]">
-          Reserve / Book keeps this draft reservation on Qiwa and opens the
-          payment page. Pay by card there; once Qiwa confirms payment, the
-          exam slip downloads here.
-        </p>
-        <div className="mt-3">{children}</div>
+        {children}
       </div>
     </section>
   );

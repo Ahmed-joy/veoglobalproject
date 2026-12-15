@@ -1364,3 +1364,18 @@ call/booking/payment/credit, not pushed.
 - Qiwa dashboard clone after login removed: saved login goes directly to Exam Booking stepper; unsaved/manual login stays with candidate list below.
 - Candidate passport is written text only (no copy thumbnail inline); clicking the passport number smoothly opens the passport image popup.
 - Exam Booking old process kept: occupation + city auto-loads stored centre sessions for all dates, date filter boxes, centre/session beautiful boxes, Reserve preview live verify.
+
+## Booking UI extra text removed + blue selects (2026-12-15, staging)
+User screenshots: extra text remove. Removed session-detail
+diagnostics, centre/time/seats source, Reserve/Book explanation,
+stored-centre Not resolved/long notes, centre-session explanatory
+paragraphs, source/age labels and Reschedule/Finder diagnostics.
+Kept centre/date/session boxes and essential labels/errors/consent.
+Qiwa account, Occupation and City are clean modern blue-only
+select boxes (navy icon tile, sky-blue border/focus/chevron).
+Mock only; not pushed.
+
+## 2026-12-15 merged session list + diagnostics removal (staging)
+- Occupation + city centre list is one merged list: stored rows (sob date) + live rows for the selected date, deduped only on same session id or same date+centre+time. Credit-unknown live rows stay visible as honest centre-after-Reserve rows; centre selection never hides other resolved sessions; duplicate lower Sessions lists removed in Exam Booking/Reschedule.
+- Date filter counts are computed from the merged list (e.g. 3 stored + 4 live on 22 Dec with 3 exact matches = 4 rows, count 4), date boxes show session counts, and date filter / Date step stay in sync.
+- Booking/Reschedule/Finder UI renders no diagnostics/all-data notes, source labels, resolved-count or explanation paragraphs; operator messages are cleaned of diagnostic segments before display. Mock tests only, not pushed in this step.
