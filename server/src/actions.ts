@@ -200,15 +200,21 @@ async function requireAdmin(ctx: Ctx, token: string): Promise<UserRow> {
   return user;
 }
 
-// Sub Management belongs to a parent account: agents, and the admin
-// (whose own agent work lives in the Admin Panel — the first account
-// is admin, so blocking admin made sub-agent add impossible for the
-// owner). A sub-agent can never manage (or fund) other sub-agents.
+// Sub Management lives in the Agent Panel only (2026-12-15): the
+// parent is an agent account. The Admin Panel keeps a read-only
+// overview (counts/table) — admin cannot add, manage or share
+// balance to sub-agents, and a sub-agent can never manage (or fund)
+// other sub-agents.
 async function requireParentAgent(ctx: Ctx, token: string): Promise<UserRow> {
   const user = await requireUser(ctx, token);
   if (user.role === "sub_agent") {
     throw new Error(
       "Sub agent accounts cannot add or manage other sub agents.",
+    );
+  }
+  if (user.role !== "agent") {
+    throw new Error(
+      "Sub Management is in the Agent Panel. Log in with an agent account to add or manage sub agents.",
     );
   }
   return user;
@@ -12156,11 +12162,11 @@ export const Actions = {
     },
   }),
 
-  // ---------- Admin overview / Sub Management ----------
+  // ---------- Admin overview (read-only) ----------
 
   getAdminOverview: defineAction({
     description:
-      "Admin: platform-wide totals for the admin panel and Sub Management — accounts, agents with their balances and workload counts, pending payment requests.",
+      "Admin: read-only platform-wide totals for the admin panel overview — accounts, agents and sub agents with their balances and workload counts, pending payment requests. Sub-agent add/manage/share lives in the Agent Panel only.",
     request: z.object({ token: tokenArg }),
     response: z.object({
       totalUsers: z.number(),

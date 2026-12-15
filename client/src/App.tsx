@@ -7329,7 +7329,7 @@ function SubManagementView({ token, tab }: { token: string; tab: SubTab }) {
   );
 }
 
-// ---------- sub management (admin) ----------
+// ---------- admin overview (read-only) ----------
 
 function SubView({ token }: { token: string }) {
   const overview = useQuery({
@@ -8006,19 +8006,6 @@ const ADMIN_NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
         icon: <Megaphone size={19} />,
         adminOnly: true,
       },
-    ],
-  },
-  {
-    title: "Sub Management",
-    items: [
-      { key: "subAgents", label: "Sub Agents", icon: <UserPlus size={19} />, adminOnly: true },
-      { key: "subPayments", label: "Sub Agent Payments", icon: <HandCoins size={19} />, adminOnly: true },
-      { key: "subBill", label: "Sub Agent Bill", icon: <ReceiptText size={19} />, adminOnly: true },
-      { key: "subBalance", label: "Sub Agent Balance", icon: <Wallet size={19} />, adminOnly: true },
-      { key: "subReport", label: "Sub Agent Report", icon: <ScrollText size={19} />, adminOnly: true },
-      { key: "subShare", label: "Share Balance", icon: <ArrowLeftRight size={19} />, adminOnly: true },
-      { key: "subPaymentMethod", label: "Payment Method", icon: <CreditCard size={19} />, adminOnly: true },
-      { key: "subSettings", label: "Settings", icon: <Settings size={19} />, adminOnly: true },
     ],
   },
   {
@@ -12281,22 +12268,6 @@ function AdminPanel({
         <PaymentsView token={token} />
       ) : view === "myTransactions" ? (
         <TransactionsView token={token} billsOnly={false} />
-      ) : view === "subAgents" ? (
-        <SubManagementView token={token} tab="agents" />
-      ) : view === "subPayments" ? (
-        <SubManagementView token={token} tab="payments" />
-      ) : view === "subBill" ? (
-        <SubManagementView token={token} tab="bill" />
-      ) : view === "subBalance" ? (
-        <SubManagementView token={token} tab="balance" />
-      ) : view === "subReport" ? (
-        <SubManagementView token={token} tab="report" />
-      ) : view === "subShare" ? (
-        <SubManagementView token={token} tab="share" />
-      ) : view === "subPaymentMethod" ? (
-        <SubManagementView token={token} tab="paymentMethod" />
-      ) : view === "subSettings" ? (
-        <SubManagementView token={token} tab="settings" />
       ) : view === "menus" ? (
         <MenuToggles
           token={token}

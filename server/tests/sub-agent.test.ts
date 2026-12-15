@@ -166,15 +166,48 @@ describe("sub management UI + schema", () => {
 });
 
 describe("sub agent add fix (2026-12-15)", () => {
-  test("admin (first account) can add sub agents, sub agent cannot", () => {
-    expect(actions).not.toContain("Sub Management is for agent accounts only");
+  test("agent panel only: admin cannot add/manage/share sub agents", () => {
+    // Server gate: parent must be an agent account.
+    expect(actions).toContain('if (user.role !== "agent")');
+    expect(actions).toContain(
+      "Sub Management is in the Agent Panel. Log in with an agent account to add or manage sub agents.",
+    );
     expect(actions).toContain(
       "Sub agent accounts cannot add or manage other sub agents.",
     );
-    // Admin Panel has its own Sub Management section + add form render
-    const adminNav = app.slice(app.indexOf("ADMIN_NAV_SECTIONS"));
-    expect(adminNav).toContain('title: "Sub Management"');
-    expect(app).toContain('<SubManagementView token={token} tab="agents" />');
+    // Agent Panel keeps the Sub Management section + add/share render.
+    const agentNav = app.slice(
+      app.indexOf("AGENT_NAV_SECTIONS"),
+      app.indexOf("ADMIN_NAV_SECTIONS"),
+    );
+    expect(agentNav).toContain('title: "Sub Management"');
+    expect(agentNav).toContain('key: "subShare"');
+    const agentPanel = app.slice(
+      app.indexOf("function AgentPanel("),
+      app.indexOf("function AdminRolesView("),
+    );
+    expect(agentPanel).toContain(
+      '<SubManagementView token={token} tab="agents" />',
+    );
+    expect(agentPanel).toContain(
+      '<SubManagementView token={token} tab="share" />',
+    );
+    // Admin Panel: no Sub Management nav section, no add/share render —
+    // only the read-only Overview & Sub Agents count/table.
+    const adminNav = app.slice(
+      app.indexOf("ADMIN_NAV_SECTIONS"),
+      app.indexOf("function PanelShell("),
+    );
+    expect(adminNav).not.toContain('title: "Sub Management"');
+    expect(adminNav).not.toContain('key: "subAgents"');
+    expect(adminNav).not.toContain('key: "subShare"');
+    expect(adminNav).toContain('label: "Overview & Sub Agents"');
+    const adminPanel = app.slice(
+      app.indexOf("function AdminPanel("),
+      app.indexOf("function PendingBadge("),
+    );
+    expect(adminPanel).not.toContain("SubManagementView");
+    expect(adminPanel).toContain("<SubView token={token} />");
   });
 
   test("menus saved before Sub Management still show it", () => {
