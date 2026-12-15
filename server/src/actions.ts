@@ -71,6 +71,8 @@ import {
   verifiedRowMatchesSearch,
   parseAvailableDatesItems,
   mergeBookingDates,
+  orderProbeTargets,
+  probeCapForRun,
   type AvailableDatesDiag,
   ADMIN_CENTRE_STORE_POPULAR, ADMIN_CENTRE_STORE_CITY, ADMIN_CENTRE_STORE_SOURCE,
   ADMIN_CENTRE_STORE_LOCK_MS, buildAdminCentreStorePlan, filterAdminStoredCentres,
@@ -3575,7 +3577,7 @@ function paccoReservationDetails(
 // never cancel, invented seats/centre ids, and hard-coded session fixes.
 //
 // VEO safety is part of the design, not bolted on: only the operator's
-// own credential, sequential probes capped at five, pre-probe unpaid
+// own credential, sequential probes capped at ten per date (unresolved first), pre-probe unpaid
 // guard, cancel-first release, persistent probe block + cleanup, honest
 // Not-resolved rows, upstream status/message, and sanitized UI
 // diagnostics. POST /payments creates a Qiwa payment/checkout object so
@@ -7285,12 +7287,15 @@ async function centerFinderRunFixSearchOnce(
         if (!probeLanguage) {
           notes.push(probeLanguageNoneNote(args.languageCode));
         }
-        const probeCap = Math.min(
-          PROBE_RESERVATION_MAX_PER_RUN,
-          Math.max(0, args.probeBudget?.remaining ?? PROBE_RESERVATION_MAX_PER_RUN),
-        );
+        // Unresolved first + cap covers all unresolved (max 10):
+        // resolved-no-draft rows must not eat the cap and leave
+        // centre-unknown sessions Not resolved (22 Dec Cumilla).
+        const probeCap = probeCapForRun({
+          unresolvedCount: rows.filter((r) => !r.resolved).length,
+          budgetRemaining: args.probeBudget?.remaining ?? null,
+        });
         const targets = probeLanguage
-          ? rows.filter(needsProbe).slice(0, probeCap)
+          ? orderProbeTargets(rows.filter(needsProbe)).slice(0, probeCap)
           : [];
         if (probeLanguage && targets.length > 0) {
           notes.push(probeLanguageNote(probeLanguage));

@@ -1414,7 +1414,6 @@ function QiwaLoginPanel({
   rebootTarget,
   onLoginSuccess,
   onCredentialsChanged,
-  onStartBooking,
 }: {
   token: string;
   // Set by the candidate list's Reboot button: the panel calls
@@ -1426,8 +1425,7 @@ function QiwaLoginPanel({
     savedOnServer?: boolean;
   }) => void;
   onCredentialsChanged?: () => void;
-  // Exam Booking: successful login opens the booking stepper directly
-  // for the signed-in saved credential (no Qiwa dashboard clone).
+  // Login hole candidate list e add — direct booking na.
   onStartBooking?: (credentialId: number | null, email: string) => void;
 }) {
   const [step, setStep] = useState<"login" | "otp">("login");
@@ -1465,19 +1463,15 @@ function QiwaLoginPanel({
       .trim()
       .toUpperCase() || "LABOR";
 
-  // Login success: no dashboard clone — saved candidate goes straight
-  // to Exam Booking; unsaved/manual stays with the candidate list.
-  const finishLogin = (credentialId: number | null) => {
+  // Login success: no dashboard, no direct booking page — candidate
+  // list e add hobe, okhan theke Booking click kore booking.
+  const finishLogin = (_credentialId: number | null) => {
     setStep("login");
     setPassword("");
     setOtp("");
     setError(null);
-    if (credentialId !== null && onStartBooking) {
-      onStartBooking(credentialId, email.trim());
-      return;
-    }
     setLoginNotice(
-      "Login hoiche — candidate niche list e ache, Booking button theke booking koro.",
+      "Login hoiche — candidate niche list e add hoiche, Booking button theke booking koro.",
     );
   };
 
@@ -8914,26 +8908,14 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
   // that signed-in candidate. An unsaved/manual login has no saved
   // credential to book with — say so and stay on the candidates.
   const startBookingFromLogin = (
-    credId: number | null,
-    email: string,
+    _credId: number | null,
+    _email: string,
   ) => {
-    // Fresh login: credential id is known before the candidate list
-    // refresh lands — open booking directly, no dashboard in between.
-    if (credId !== null) {
-      openBookingFor(credId);
-      return;
-    }
-    const match = savedCreds.find(
-      (c) => c.email.toLowerCase() === email.toLowerCase(),
-    );
-    if (match && match.status === "Active") {
-      openBookingFor(match.id);
-      return;
-    }
+    // Login hole candidate list e add hobe — booking page direct
+    // khulbe na, list theke Booking click kore booking.
+    setBookingOpen(false);
     setCandidateNotice(
-      match
-        ? "This candidate's saved Qiwa login is expired — Reboot it in the candidate list below, then press Booking."
-        : "This login was not saved, so it cannot be used for booking yet. Log in above so the candidate is saved in the list below, then press Booking on their row.",
+      "Candidate list e add hoiche — Booking button theke booking koro.",
     );
   };
 
@@ -9121,10 +9103,10 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
                 {mergedCentre.sessions.length > 0 ? (<>
                   <span className="mb-2 mt-3 block text-[13px] font-bold text-[var(--dim)]">Date filter</span>
                   <div className="flex flex-wrap items-stretch gap-2.5">
-                    <button type="button" aria-pressed={storedDateFilter === ""} onClick={() => { setStoredDateFilter(""); setStoredSessionId(""); setSessionId(""); }} className={`min-h-[104px] rounded-2xl border px-4 py-3 text-center shadow-[0_1px_3px_rgba(11,42,91,0.07),0_10px_24px_rgba(11,42,91,0.05)] transition duration-200 hover:-translate-y-0.5 hover:border-[#0ea5e9] focus:outline-none focus-visible:ring-4 focus-visible:ring-[#0ea5e9]/30 ${storedDateFilter === "" ? "border-[#0b2a5b] bg-[#0b2a5b] text-white ring-4 ring-[#0ea5e9]/25" : "border-[var(--border)] bg-white text-[var(--text)]"}`}>
+                    <button type="button" aria-pressed={storedDateFilter === ""} onClick={() => { setStoredDateFilter(""); setStoredSessionId(""); setSessionId(""); }} className={`min-h-[72px] rounded-xl border px-3 py-2 text-center shadow-[0_1px_3px_rgba(11,42,91,0.07),0_10px_24px_rgba(11,42,91,0.05)] transition duration-200 hover:-translate-y-0.5 hover:border-[#0ea5e9] focus:outline-none focus-visible:ring-4 focus-visible:ring-[#0ea5e9]/30 ${storedDateFilter === "" ? "border-[#0b2a5b] bg-[#0b2a5b] text-white ring-4 ring-[#0ea5e9]/25" : "border-[var(--border)] bg-white text-[var(--text)]"}`}>
                       <span className={`block text-[11px] font-black uppercase tracking-[0.16em] ${storedDateFilter === "" ? "text-sky-200" : "text-[#0ea5e9]"}`}>All</span>
-                      <span className="mt-1 block text-[26px] font-black leading-none">Dates</span>
-                      <span className={`mt-2 block text-xs font-extrabold ${storedDateFilter === "" ? "text-sky-100" : "text-[var(--dim)]"}`}>{mergedCentre.sessions.length} sessions</span>
+                      <span className="mt-0.5 block text-[20px] font-black leading-none">Dates</span>
+                      <span className={`mt-1 block text-[11px] font-extrabold ${storedDateFilter === "" ? "text-sky-100" : "text-[var(--dim)]"}`}>{mergedCentre.sessions.length} sessions</span>
                     </button>
                     <div className="min-w-[240px] flex-1">
                       <BookingDateBoxes dates={mergedCentre.dates.map((d) => d.date)} counts={Object.fromEntries(mergedCentre.dates.map((d) => [d.date, d.count]))} selectedDate={storedDateFilter} emptyText="No sessions yet." onSelect={(nextDate) => { setStoredDateFilter(nextDate); setStoredSessionId(""); setSessionId(""); setCreditUnknownConfirmed(false); if (nextDate !== date) { setDate(nextDate); setTestCenter(null); setResolvedSessions([]); setResolveError(null); setResolveRetry(0); resolveKeyRef.current = ""; } }} />

@@ -177,7 +177,7 @@ export function BookingDateBoxes({
   return (
     <div
       data-booking-date-boxes=""
-      className="grid grid-cols-3 gap-2.5 sm:grid-cols-4 lg:grid-cols-6 xl:grid-cols-7"
+      className="grid grid-cols-4 gap-2 sm:grid-cols-6 lg:grid-cols-8 xl:grid-cols-10"
       role="group"
       aria-label="Available exam dates"
     >
@@ -193,23 +193,23 @@ export function BookingDateBoxes({
             aria-pressed={selected}
             disabled={disabled}
             onClick={() => onSelect(date)}
-            className={`${choiceBase} min-h-[104px] px-3 py-3 text-center ${
+            className={`${choiceBase} min-h-[72px] rounded-xl px-2 py-2 text-center ${
               selected ? choiceSelected : choiceIdle
             } ${disabled ? choiceDisabled : ""}`}
           >
             <SelectedMark selected={selected} />
             <span
-              className={`block text-[11px] font-black uppercase tracking-[0.16em] ${
+              className={`block text-[10px] font-black uppercase tracking-[0.14em] ${
                 selected ? "text-sky-200" : "text-[#0ea5e9]"
               }`}
             >
               {parts.weekday}
             </span>
-            <span className="mt-1 block text-[32px] font-black leading-none tracking-tight">
+            <span className="mt-0.5 block text-[24px] font-black leading-none tracking-tight">
               {parts.day}
             </span>
             <span
-              className={`mt-2 block text-xs font-extrabold ${
+              className={`mt-1 block text-[11px] font-extrabold ${
                 selected ? "text-sky-100" : "text-[var(--dim)]"
               }`}
             >

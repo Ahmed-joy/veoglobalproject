@@ -2574,3 +2574,21 @@ export function buildOccupationCityCentreList(
 export function filterCentreSessionsByDate<T extends { date: string }>(sessions: T[], date: string | null): T[] {
   return date ? sessions.filter(s => s.date === date) : sessions;
 }
+
+// Probe target order/cap (2026-12-15 screenshot: 22 Dec Offices
+// Cumilla, 5 sessions, 3 resolved, 2 Not resolved). Resolved rows
+// without a kept draft also need a probe for Reserve adoption, but
+// they must never eat the cap before unresolved rows — unresolved
+// (centre unknown) first, resolved-no-draft after. Single-date run
+// cap covers every unresolved session up to 10 (zip reserve-all
+// phases, sequential creates, stop on lock/auth/limit); a shared
+// multi-date scan budget still limits scans.
+export function orderProbeTargets<T extends { resolved: boolean }>(rows: T[]): T[] {
+  return [...rows.filter(r => !r.resolved), ...rows.filter(r => r.resolved)];
+}
+export function probeCapForRun(args: { unresolvedCount: number; budgetRemaining?: number | null }): number {
+  const wanted = Math.min(10, Math.max(5, args.unresolvedCount));
+  return args.budgetRemaining === null || args.budgetRemaining === undefined
+    ? wanted
+    : Math.min(wanted, Math.max(0, args.budgetRemaining));
+}

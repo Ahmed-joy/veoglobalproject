@@ -1418,3 +1418,6 @@ known aliases (Cumilla→Brahmanbaria/Noakhali, Barishal→Madaripur). Verified
 merge, occupation+city list, admin store and reschedule stored rows all use
 search-city matching; merged-list dedupe keeps same centre+time sessions with
 different known seats as distinct rows.
+
+
+2026-12-15: 22 Dec Offices Cumilla 2 Not resolved fix — probe targets unresolved-first, single-date cap covers all unresolved max 10 (scan budget still limits), resolved-no-draft after. Qiwa login hole candidate list e add, direct booking page na, list theke Booking. Date boxes compact 72px.

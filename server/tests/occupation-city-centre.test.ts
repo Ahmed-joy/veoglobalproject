@@ -58,7 +58,7 @@ describe("manage centers section closed, exam booking focus",()=>{
  });
 });
 describe("exam booking ui: no dashboard, passport text, boxes",()=>{
- test("login direct booking, passport written click popup, centre/date/session boxes",()=>{
+ test("login candidate list, passport written click popup, centre/date/session boxes",()=>{
   const app=readFileSync(new URL("../../client/src/App.tsx",import.meta.url),"utf8");
   const boxes=readFileSync(new URL("../../client/src/bookingBoxes.tsx",import.meta.url),"utf8");
   const theme=readFileSync(new URL("../../client/src/theme.css",import.meta.url),"utf8");
@@ -191,5 +191,29 @@ describe("Brahmanbaria centre under Cumilla search (22 Dec Offices)",()=>{
   const r=mergeCentreSessions({stored,live,liveDate:"2026-12-22",city:"Cumilla"});
   expect(r.sessions).toHaveLength(2);
   expect(r.dates).toEqual([{date:"2026-12-22",count:2}]);
+ });
+});
+
+import { orderProbeTargets, probeCapForRun } from "../src/centre-search";
+describe("22 Dec Cumilla 2 not resolved + login list + compact dates",()=>{
+ test("unresolved probe first, cap covers all unresolved",()=>{
+  const rows=[{id:"r1",resolved:true},{id:"r2",resolved:true},{id:"r3",resolved:true},{id:"u1",resolved:false},{id:"u2",resolved:false},{id:"u3",resolved:false},{id:"u4",resolved:false}];
+  expect(orderProbeTargets(rows).map(r=>r.id)).toEqual(["u1","u2","u3","u4","r1","r2","r3"]);
+  expect(probeCapForRun({unresolvedCount:7})).toBe(7);
+  expect(probeCapForRun({unresolvedCount:2})).toBe(5);
+  expect(probeCapForRun({unresolvedCount:20})).toBe(10);
+  expect(probeCapForRun({unresolvedCount:7,budgetRemaining:5})).toBe(5);
+  const act=readFileSync(new URL("../src/actions.ts",import.meta.url),"utf8");
+  expect(act).toContain("orderProbeTargets(rows.filter(needsProbe))");
+ });
+ test("login list e add, direct booking na; date boxes compact",()=>{
+  const app=readFileSync(new URL("../../client/src/App.tsx",import.meta.url),"utf8");
+  const boxes=readFileSync(new URL("../../client/src/bookingBoxes.tsx",import.meta.url),"utf8");
+  expect(app).toContain("candidate niche list e add hoiche, Booking button theke booking koro");
+  expect(app).not.toContain("open booking directly, no dashboard in between");
+  expect(app).toContain("setBookingOpen(false);\n    setCandidateNotice(");
+  expect(boxes).toContain("min-h-[72px]");
+  expect(boxes).not.toContain("min-h-[104px]");
+  expect(app).not.toContain("min-h-[104px]");
  });
 });
