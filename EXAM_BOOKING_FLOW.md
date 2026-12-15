@@ -1347,3 +1347,15 @@ Occupation + city select korle stored admin-centre-store + live-learned centre s
 
 ## Exam Booking occupation+city centre-first (2026-12-14, staging, not pushed)
 Stepper: Credential -> Occupation -> City -> Test Center (stored centre sessions, sob date) -> Date filter -> Language -> Session -> Review. Occupation+city select korlei admin-centre-store/live-learned centre sessions all dates show (provenance/age/fresh), date filter kore session select korle date/centre/session set hoy, live resolve probe suppressed (checkout lock burn hoy na), placeholder Not resolved rows hidden. Reserve preview existing flow: live centre verify, mismatch/unknown hole payment/credit stop. Stored row na thakle honest Not resolved + live date path fallback. Language/credit/payment core + admin store unchanged. Mock only; live centre save ekhono unproven.
+
+## Manage Centers section closed (2026-12-15, staging, not pushed)
+User direction: Manage site dorkar nai, close kore dao — kotha
+Exam Booking system niye. Removed admin Manage Centers menu/page/
+UI only (adminCenters nav + route + CentersView manage branch:
+add/edit/activate/delete centre form). Admin Centre Store panel
+moved minimal inside admin My Exam Booking (showAdminCentreStore;
+agents never see it) so backend store still runs. Kept: Exam
+Booking occupation+city centre-first sessions + date filter,
+Reschedule Booking, agent Takamol Center, booking/payment/credit
+core, admin centre store backend actions. Mock only, no live
+call/booking/payment/credit, not pushed.

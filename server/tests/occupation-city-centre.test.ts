@@ -46,3 +46,16 @@ describe("exam booking occupation+city centre-first flow",()=>{
   expect(exam).not.toContain('"Select date first"');
  });
 });
+describe("manage centers section closed, exam booking focus",()=>{
+ test("no manage centers menu/page, admin store minimal in exam booking, takamol center + reschedule kept",()=>{
+  const app=readFileSync(new URL("../../client/src/App.tsx",import.meta.url),"utf8");
+  expect(app).not.toContain("Manage Centers");
+  expect(app).not.toContain("adminCenters");
+  expect(app).toContain("Takamol Center");
+  expect(app).toContain("Reschedule Booking");
+  const exam=app.slice(app.indexOf("function ExamBookingView"),app.indexOf("function RescheduleBookingView"));
+  expect(exam).toContain("showAdminCentreStore ? <AdminCentreStorePanel");
+  expect(app).toContain("<ExamBookingView token={token} showAdminCentreStore");
+  expect(app).toContain("Centre sessions — {occupation.name} · {city} (sob date)");
+ });
+});

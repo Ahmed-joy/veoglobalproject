@@ -808,9 +808,6 @@ function NoticesPage({ token }: { token: string }) {
 
 // ---------- centers ----------
 
-type CenterRow = ApiResponse<typeof api, "listCenters">["centers"][number];
-
-
 function AdminCentreStorePanel({ token }: { token: string }) {
   const queryClient = useQueryClient();
   const [msg, setMsg] = useState<string | null>(null);
@@ -851,85 +848,32 @@ function AdminCentreStorePanel({ token }: { token: string }) {
   );
 }
 
+// Agent Takamol Center only. The admin centre-management section
+// was closed 2026-12-15 (user direction) — centre work lives in
+// Exam Booking (occupation + city sessions); the Admin Centre
+// Store panel sits minimal inside the admin's My Exam Booking.
 function CentersView({
   token,
-  manage,
   onGoToExamBooking,
 }: {
   token: string;
-  manage: boolean;
   onGoToExamBooking: () => void;
 }) {
-  const queryClient = useQueryClient();
   // Two tabs: the finder (default — check centers for an occupation,
   // city and date) and the static center list the admin publishes.
   // The finder lives inside this Takamol Center page, not as a
   // separate menu page.
   const [tab, setTab] = useState<"finder" | "list">("finder");
-  const [name, setName] = useState("");
-  const [city, setCity] = useState("");
-  const [address, setAddress] = useState("");
-  const [editing, setEditing] = useState<CenterRow | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [ok, setOk] = useState<string | null>(null);
 
   const centers = useQuery({
     queryKey: ["centers", token],
     queryFn: () => api.listCenters({ token }),
   });
 
-  const refresh = () =>
-    void queryClient.invalidateQueries({ queryKey: ["centers"] });
-
-  const save = useMutation({
-    mutationFn: async () =>
-      editing
-        ? await api.updateCenter({
-            token,
-            id: editing.id,
-            name,
-            city,
-            address,
-            active: editing.active,
-          })
-        : await api.addCenter({ token, name, city, address }),
-    onSuccess: () => {
-      setOk(editing ? "Center updated." : "Center added.");
-      setEditing(null);
-      setName("");
-      setCity("");
-      setAddress("");
-      refresh();
-    },
-    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
-  });
-  const del = useMutation({
-    mutationFn: async (id: number) => await api.deleteCenter({ token, id }),
-    onSuccess: refresh,
-  });
-  const toggleActive = useMutation({
-    mutationFn: async (c: CenterRow) =>
-      await api.updateCenter({
-        token,
-        id: c.id,
-        name: c.name,
-        city: c.city,
-        address: c.address,
-        active: !c.active,
-      }),
-    onSuccess: refresh,
-  });
-
   return (
     <div>
-      <PageTitle
-        sub={
-          manage
-            ? "Admin Panel — add and manage the centers agents see in their dashboard."
-            : "Takamol test centers you can book work against."
-        }
-      >
-        {manage ? "Manage Centers" : "Takamol Center"}
+      <PageTitle sub="Takamol test centers you can book work against.">
+        Takamol Center
       </PageTitle>
       <div className="mb-5 flex gap-2">
         <button
@@ -955,94 +899,19 @@ function CentersView({
           Center List
         </button>
       </div>
-      {tab === "finder" ? (<>
-        {manage ? <AdminCentreStorePanel token={token} /> : null}
+      {tab === "finder" ? (
         <CenterFinderView
           token={token}
           embedded
           onGoToExamBooking={onGoToExamBooking}
-        /></>
+        />
       ) : (
         <>
-      {manage ? (
-        <form
-          className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
-          onSubmit={(ev) => {
-            ev.preventDefault();
-            setError(null);
-            setOk(null);
-            if (name.trim().length < 2) {
-              setError("Enter the center name.");
-              return;
-            }
-            save.mutate();
-          }}
-        >
-          <h3 className="mb-3 text-base font-black">
-            {editing ? "Edit Center" : "Add Center"}
-          </h3>
-          <div className="grid gap-3 sm:grid-cols-3">
-            <Field label="Center name">
-              <input
-                {...FIELDS.addCenter.name}
-                className={inputCls}
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="Center name"
-              />
-            </Field>
-            <Field label="City">
-              <input
-                {...FIELDS.addCenter.city}
-                className={inputCls}
-                value={city}
-                onChange={(e) => setCity(e.target.value)}
-                placeholder="City"
-              />
-            </Field>
-            <Field label="Address">
-              <input
-                {...FIELDS.addCenter.address}
-                className={inputCls}
-                value={address}
-                onChange={(e) => setAddress(e.target.value)}
-                placeholder="Address"
-              />
-            </Field>
-          </div>
-          <div className="mt-3 flex items-center gap-2">
-            <PrimaryButton disabled={save.isPending}>
-              {editing ? "Save Changes" : "Add Center"}
-            </PrimaryButton>
-            {editing ? (
-              <GhostButton
-                onClick={() => {
-                  setEditing(null);
-                  setName("");
-                  setCity("");
-                  setAddress("");
-                }}
-              >
-                Cancel
-              </GhostButton>
-            ) : null}
-          </div>
-          <div className="mt-2 space-y-2">
-            <FormError message={error} />
-            <FormOk message={ok} />
-          </div>
-        </form>
-      ) : null}
-
       {centers.isPending ? (
         <p className="font-semibold text-[var(--dim)]">Loading centers…</p>
       ) : (centers.data?.centers.length ?? 0) === 0 ? (
         <EmptyState
-          text={
-            manage
-              ? "No centers yet. Add the first center with the form above — it appears in every agent's dashboard."
-              : "No centers yet. Centers the admin adds in the Admin Panel appear here."
-          }
+          text="No centers yet. Centre sessions load inside Exam Booking from occupation + city."
         />
       ) : (
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
@@ -1063,26 +932,6 @@ function CentersView({
               ) : null}
               {c.address ? (
                 <p className="text-sm font-semibold text-[var(--dim)]">{c.address}</p>
-              ) : null}
-              {manage ? (
-                <div className="mt-3 flex flex-wrap gap-2">
-                  <GhostButton
-                    onClick={() => {
-                      setEditing(c);
-                      setName(c.name);
-                      setCity(c.city);
-                      setAddress(c.address);
-                    }}
-                  >
-                    Edit
-                  </GhostButton>
-                  <GhostButton onClick={() => toggleActive.mutate(c)}>
-                    {c.active ? "Deactivate" : "Activate"}
-                  </GhostButton>
-                  <GhostButton danger onClick={() => del.mutate(c.id)}>
-                    Delete
-                  </GhostButton>
-                </div>
               ) : null}
             </article>
           ))}
@@ -7544,7 +7393,6 @@ type ViewKey =
   | "adminRegistrations"
   | "adminPayments"
   | "adminTransactions"
-  | "adminCenters"
   | "adminPrices"
   | "adminTutorials"
   | "adminWorks"
@@ -7683,7 +7531,7 @@ const AGENT_NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
 
 // Admin Panel navigation — completely separate from the Agent Dashboard.
 // Everything the admin manages for agents lives here: all agents' work,
-// plus adding/managing centers, price list, tutorials, choice works,
+// plus adding/managing price list, tutorials, choice works,
 // notices, users and settings.
 const ADMIN_NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
   {
@@ -7735,12 +7583,6 @@ const ADMIN_NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
   {
     title: "Manage for Agents",
     items: [
-      {
-        key: "adminCenters",
-        label: "Manage Centers",
-        icon: <Building2 size={19} />,
-        adminOnly: true,
-      },
       {
         key: "adminPrices",
         label: "Manage Price List",
@@ -8448,7 +8290,7 @@ function PaymentPanel({
   );
 }
 
-function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToReschedule?: () => void }) {
+function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { token: string; onGoToReschedule?: () => void; showAdminCentreStore?: boolean }) {
   const queryClient = useQueryClient();
   const [credentialId, setCredentialId] = useState<number | null>(null);
   const [occupation, setOccupation] = useState<BookingOccupation | null>(
@@ -9459,6 +9301,7 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
   return (
     <div>
       <PageTitle>Exam Booking</PageTitle>
+      {showAdminCentreStore ? <AdminCentreStorePanel token={token} /> : null}
       {onGoToReschedule ? (
         <div className="mb-5">
           <GhostButton onClick={onGoToReschedule}>
@@ -12000,7 +11843,6 @@ function AgentPanel({
       ) : view === "centers" ? (
         <CentersView
           token={token}
-          manage={false}
           onGoToExamBooking={() => setView("examBooking")}
         />
       ) : view === "prices" ? (
@@ -12058,8 +11900,9 @@ function AdminRolesView({
           <p className="mt-2 text-[15px] font-semibold leading-relaxed text-[var(--dim)]">
             Works only in this Admin Panel: all agents' entries and
             registrations, payment approvals, balance adjustments, staff
-            accounts, and managing everything agents see — centers, price
-            list, tutorials, choice works and notices. The admin's own
+            accounts, and managing everything agents see — price
+            list, tutorials, choice works and notices. Centre sessions
+            live in Exam Booking (occupation + city). The admin's own
             agent work is in the My Agent Work section of this panel.
             Change who is an admin in Staff Users.
           </p>
@@ -12129,12 +11972,6 @@ function AdminPanel({
         <MonitorView token={token} user={user} adminPanel />
       ) : view === "adminTransactions" ? (
         <TransactionsView token={token} billsOnly={false} scope="all" />
-      ) : view === "adminCenters" ? (
-        <CentersView
-          token={token}
-          manage
-          onGoToExamBooking={() => setView("myExamBooking")}
-        />
       ) : view === "adminPrices" ? (
         <PricesView token={token} manage />
       ) : view === "adminTutorials" ? (
@@ -12144,7 +11981,7 @@ function AdminPanel({
       ) : view === "noticesAdmin" ? (
         <NoticesPage token={token} />
       ) : view === "myExamBooking" ? (
-        <ExamBookingView token={token} onGoToReschedule={() => setView("myRescheduleBooking")} />
+        <ExamBookingView token={token} showAdminCentreStore onGoToReschedule={() => setView("myRescheduleBooking")} />
       ) : view === "myRescheduleBooking" ? (
         <RescheduleBookingView token={token} />
       ) : view === "myRegistration" ? (
