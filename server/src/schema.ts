@@ -18,7 +18,12 @@ export const users = sqliteTable("users", {
   username: text("username").notNull().unique(),
   passwordHash: text("password_hash").notNull(),
   passwordSalt: text("password_salt").notNull(),
-  role: text("role", { enum: ["admin", "agent"] }).notNull().default("agent"),
+  role: text("role", { enum: ["admin", "agent", "sub_agent"] })
+    .notNull()
+    .default("agent"),
+  // Sub agents only: the parent agent who created (and funds) this
+  // account. Null for admin/agent accounts.
+  parentAgentId: integer("parent_agent_id"),
   status: text("status", { enum: ["active", "suspended"] })
     .notNull()
     .default("active"),
@@ -26,6 +31,20 @@ export const users = sqliteTable("users", {
   rate: integer("rate").notNull().default(0),
   loanBalance: integer("loan_balance").notNull().default(0),
   autoPaymentEnabled: integer("auto_payment_enabled").notNull().default(0),
+  createdAt: ts("created_at"),
+});
+
+// Share Balance ledger: every parent-agent -> sub-agent balance
+// transfer, with both balances after the move. The matching
+// transactions rows (sub_share_out / sub_share_in) power reports.
+export const subAgentTransfers = sqliteTable("sub_agent_transfers", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  parentAgentId: integer("parent_agent_id").notNull(),
+  subAgentId: integer("sub_agent_id").notNull(),
+  amount: integer("amount").notNull(),
+  note: text("note").notNull().default(""),
+  parentBalanceAfter: integer("parent_balance_after").notNull(),
+  subAgentBalanceAfter: integer("sub_agent_balance_after").notNull(),
   createdAt: ts("created_at"),
 });
 

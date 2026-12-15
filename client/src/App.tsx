@@ -6806,7 +6806,7 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
                       : "bg-slate-100 text-slate-600"
                   }`}
                 >
-                  {u.role === "admin" ? "Admin" : "Agent"}
+                  {u.role === "admin" ? "Admin" : u.role === "sub_agent" ? "Sub Agent" : "Agent"}
                 </span>
                 <StatusPill status={u.status} />
               </div>
@@ -6822,6 +6822,489 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
             </article>
           ))}
         </div>
+      )}
+    </div>
+  );
+}
+
+// ---------- sub management (parent agent) ----------
+// Screenshot pages: Sub Agents, Sub Agent Payments, Sub Agent Bill,
+// Sub Agent Balance, Sub Agent Report, Share Balance, Payment
+// Method, Settings. Sub agents only get Exam Booking, Reschedule
+// Booking and SVP Registration (server-enforced).
+
+type SubTab =
+  | "agents"
+  | "payments"
+  | "bill"
+  | "balance"
+  | "report"
+  | "share"
+  | "paymentMethod"
+  | "settings";
+
+const SUB_TAB_TITLES: Record<SubTab, string> = {
+  agents: "Sub Agents",
+  payments: "Sub Agent Payments",
+  bill: "Sub Agent Bill",
+  balance: "Sub Agent Balance",
+  report: "Sub Agent Report",
+  share: "Share Balance",
+  paymentMethod: "Payment Method",
+  settings: "Settings",
+};
+
+function SubManagementView({ token, tab }: { token: string; tab: SubTab }) {
+  const queryClient = useQueryClient();
+  const [error, setError] = useState<string | null>(null);
+  const [ok, setOk] = useState<string | null>(null);
+  const [name, setName] = useState("");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [rate, setRate] = useState("0");
+  const [shareSubId, setShareSubId] = useState("");
+  const [shareAmount, setShareAmount] = useState("");
+  const [shareNote, setShareNote] = useState("");
+  const [pm, setPm] = useState({
+    method: "",
+    accountName: "",
+    accountNumber: "",
+    note: "",
+  });
+  const [pmLoaded, setPmLoaded] = useState(false);
+  const [shareEnabled, setShareEnabled] = useState(true);
+  const [maxShare, setMaxShare] = useState("0");
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+
+  const q = useQuery({
+    queryKey: ["sub-management", token],
+    queryFn: () => api.getSubManagement({ token }),
+  });
+  const d = q.data;
+
+  useEffect(() => {
+    if (d && !pmLoaded) {
+      setPm(d.paymentMethod);
+      setPmLoaded(true);
+    }
+    if (d && !settingsLoaded) {
+      setShareEnabled(d.settings.shareEnabled);
+      setMaxShare(String(d.settings.maxShareAmount));
+      setSettingsLoaded(true);
+    }
+  }, [d, pmLoaded, settingsLoaded]);
+
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: ["sub-management"] });
+    void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
+  };
+  const fail = (e: unknown) =>
+    setError(e instanceof Error ? e.message : "Failed.");
+  const done = (message: string) => {
+    setError(null);
+    setOk(message);
+    refresh();
+  };
+
+  const create = useMutation({
+    mutationFn: () =>
+      api.createSubAgent({
+        token,
+        name,
+        username,
+        password,
+        rate: Number(rate) || 0,
+      }),
+    onSuccess: () => {
+      setName("");
+      setUsername("");
+      setPassword("");
+      setRate("0");
+      done("Sub agent created. They can log in right away.");
+    },
+    onError: fail,
+  });
+  const toggleStatus = useMutation({
+    mutationFn: (sub: NonNullable<typeof d>["subAgents"][number]) =>
+      api.updateSubAgent({
+        token,
+        subAgentId: sub.id,
+        name: sub.name,
+        status: sub.status === "active" ? "suspended" : "active",
+        rate: sub.rate,
+      }),
+    onSuccess: (_r, sub) =>
+      done(
+        sub.status === "active"
+          ? `${sub.name} disabled and signed out.`
+          : `${sub.name} enabled.`,
+      ),
+    onError: fail,
+  });
+  const remove = useMutation({
+    mutationFn: (subAgentId: number) =>
+      api.deleteSubAgent({ token, subAgentId }),
+    onSuccess: (r) =>
+      done(
+        r.removed === "deleted"
+          ? "Sub agent removed."
+          : "Sub agent disabled and removed from your list (work history kept).",
+      ),
+    onError: fail,
+  });
+  const share = useMutation({
+    mutationFn: () =>
+      api.shareBalanceToSubAgent({
+        token,
+        subAgentId: Number(shareSubId),
+        amount: Number(shareAmount),
+        note: shareNote,
+      }),
+    onSuccess: (r) => {
+      setShareAmount("");
+      setShareNote("");
+      done(
+        `Balance shared. Your balance ${taka(r.parentBalance)}, sub agent balance ${taka(r.subAgentBalance)}.`,
+      );
+    },
+    onError: fail,
+  });
+  const savePm = useMutation({
+    mutationFn: () => api.saveSubPaymentMethod({ token, ...pm }),
+    onSuccess: () => done("Payment method saved."),
+    onError: fail,
+  });
+  const saveSettings = useMutation({
+    mutationFn: () =>
+      api.saveSubSettings({
+        token,
+        shareEnabled,
+        maxShareAmount: Number(maxShare) || 0,
+      }),
+    onSuccess: () => done("Settings saved."),
+    onError: fail,
+  });
+
+  const cardCls =
+    "rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]";
+  const statCards = d
+    ? [
+        { label: "My Balance", value: taka(d.parentBalance) },
+        { label: "Sub Agents", value: fmt(d.totals.subAgents) },
+        { label: "Active", value: fmt(d.totals.activeSubAgents) },
+        { label: "Sub Balance Total", value: taka(d.totals.subBalanceTotal) },
+        { label: "Shared Total", value: taka(d.totals.sharedTotal) },
+        { label: "Billed Total", value: taka(d.totals.billedTotal) },
+      ]
+    : [];
+
+  return (
+    <div>
+      <PageTitle sub="Sub agents only get Exam Booking, Reschedule Booking and SVP Registration. Share your balance to them from here.">
+        {SUB_TAB_TITLES[tab]}
+      </PageTitle>
+      <div className="mb-3 space-y-2">
+        <FormError message={error} />
+        <FormOk message={ok} />
+      </div>
+      {q.isPending ? (
+        <p className="font-semibold text-[var(--dim)]">Loading…</p>
+      ) : !d ? (
+        <EmptyState text="Could not load Sub Management." />
+      ) : tab === "agents" ? (
+        <>
+          <form
+            className={`mb-5 ${cardCls}`}
+            onSubmit={(ev) => {
+              ev.preventDefault();
+              setOk(null);
+              if (name.trim().length < 2) return setError("Enter the full name.");
+              if (username.trim().length < 3)
+                return setError("Username must be at least 3 characters.");
+              if (password.length < 6)
+                return setError("Password must be at least 6 characters.");
+              create.mutate();
+            }}
+          >
+            <h3 className="mb-3 text-base font-black">Add Sub Agent</h3>
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <Field label="Full name">
+                <input className={inputCls} value={name} onChange={(e) => setName(e.target.value)} placeholder="Full name" />
+              </Field>
+              <Field label="Username">
+                <input className={inputCls} value={username} onChange={(e) => setUsername(e.target.value)} placeholder="username" />
+              </Field>
+              <Field label="Password">
+                <input className={inputCls} type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Password" />
+              </Field>
+              <Field label="Rate (BDT)">
+                <input className={inputCls} inputMode="numeric" value={rate} onChange={(e) => setRate(e.target.value)} />
+              </Field>
+            </div>
+            <div className="mt-4">
+              <PrimaryButton disabled={create.isPending}>Add Sub Agent</PrimaryButton>
+            </div>
+          </form>
+          {d.subAgents.length === 0 ? (
+            <EmptyState text="No sub agents yet. Add one above." />
+          ) : (
+            <div className="space-y-3">
+              {d.subAgents.map((sub) => (
+                <article key={sub.id} className={cardCls}>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-[16px] font-black">
+                      {sub.name}{" "}
+                      <span className="text-[13px] font-bold text-[var(--dim)]">
+                        @{sub.username}
+                      </span>
+                    </p>
+                    <StatusPill status={sub.status} />
+                    <span className="ml-auto text-[16px] font-black">
+                      {taka(sub.balance)}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
+                    Registrations {sub.registrations} · Bookings {sub.bookings} ·
+                    Billed {taka(sub.billed)} · Shared {taka(sub.sharedTotal)} ·
+                    Rate {taka(sub.rate)}
+                  </p>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <GhostButton onClick={() => toggleStatus.mutate(sub)}>
+                      {sub.status === "active" ? "Disable" : "Enable"}
+                    </GhostButton>
+                    <GhostButton
+                      danger
+                      onClick={() => {
+                        if (window.confirm(`Remove sub agent ${sub.name}?`))
+                          remove.mutate(sub.id);
+                      }}
+                    >
+                      Remove
+                    </GhostButton>
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+        </>
+      ) : tab === "share" ? (
+        <form
+          className={cardCls}
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            setOk(null);
+            if (!shareSubId) return setError("Select a sub agent.");
+            if (!(Number(shareAmount) > 0))
+              return setError("Enter an amount above zero.");
+            share.mutate();
+          }}
+        >
+          <p className="mb-4 text-[15px] font-bold">
+            My balance: <span className="font-black">{taka(d.parentBalance)}</span>
+            {!d.settings.shareEnabled ? (
+              <span className="ml-2 font-bold text-[var(--red)]">
+                Share Balance is off in Settings.
+              </span>
+            ) : null}
+          </p>
+          <div className="grid gap-3 sm:grid-cols-3">
+            <Field label="Sub agent">
+              <select className={inputCls} value={shareSubId} onChange={(e) => setShareSubId(e.target.value)}>
+                <option value="">Select sub agent</option>
+                {d.subAgents
+                  .filter((s) => s.status === "active")
+                  .map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name} (@{s.username}) — {taka(s.balance)}
+                    </option>
+                  ))}
+              </select>
+            </Field>
+            <Field label="Amount (BDT)">
+              <input className={inputCls} inputMode="numeric" value={shareAmount} onChange={(e) => setShareAmount(e.target.value)} placeholder="500" />
+            </Field>
+            <Field label="Note">
+              <input className={inputCls} value={shareNote} onChange={(e) => setShareNote(e.target.value)} placeholder="Optional note" />
+            </Field>
+          </div>
+          <div className="mt-4">
+            <PrimaryButton disabled={share.isPending}>Share Balance</PrimaryButton>
+          </div>
+          {d.transfers.length > 0 ? (
+            <div className="mt-6 space-y-2">
+              <h3 className="text-base font-black">Recent shares</h3>
+              {d.transfers.slice(0, 10).map((t) => (
+                <p key={t.id} className="text-sm font-semibold text-[var(--dim)]">
+                  {fmtDate(t.createdAt)} · {t.subAgentName} ·{" "}
+                  <span className="font-black text-[var(--text)]">{taka(t.amount)}</span>
+                  {t.note ? ` · ${t.note}` : ""}
+                </p>
+              ))}
+            </div>
+          ) : null}
+        </form>
+      ) : tab === "payments" ? (
+        d.transfers.length === 0 && d.payments.length === 0 ? (
+          <EmptyState text="No sub agent payments yet. Share Balance transfers will show here." />
+        ) : (
+          <div className="space-y-3">
+            {d.transfers.map((t) => (
+              <article key={`t-${t.id}`} className={cardCls}>
+                <p className="font-black">
+                  Share Balance → {t.subAgentName}{" "}
+                  <span className="float-right">{taka(t.amount)}</span>
+                </p>
+                <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
+                  {fmtDate(t.createdAt)}
+                  {t.note ? ` · ${t.note}` : ""} · My balance after{" "}
+                  {taka(t.parentBalanceAfter)} · Sub balance after{" "}
+                  {taka(t.subAgentBalanceAfter)}
+                </p>
+              </article>
+            ))}
+            {d.payments.map((r) => (
+              <article key={`p-${r.id}`} className={cardCls}>
+                <p className="font-black">
+                  {r.subAgentName} · {r.method}{" "}
+                  <span className="float-right">{taka(r.amount)}</span>
+                </p>
+                <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
+                  {fmtDate(r.createdAt)}
+                  {r.txnId ? ` · Txn ${r.txnId}` : ""} · {r.status}
+                </p>
+              </article>
+            ))}
+          </div>
+        )
+      ) : tab === "bill" ? (
+        d.bills.length === 0 ? (
+          <EmptyState text="No sub agent bills yet." />
+        ) : (
+          <div className="space-y-3">
+            {d.bills.map((b) => (
+              <article key={b.id} className={cardCls}>
+                <p className="font-black">
+                  {b.subAgentName} <span className="float-right">{taka(b.amount)}</span>
+                </p>
+                <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
+                  {fmtDate(b.createdAt)}
+                  {b.note ? ` · ${b.note}` : ""}
+                </p>
+              </article>
+            ))}
+          </div>
+        )
+      ) : tab === "balance" || tab === "report" ? (
+        <>
+          <div className="mb-5 grid grid-cols-2 gap-4 lg:grid-cols-3">
+            {statCards.map((s) => (
+              <div key={s.label} className={cardCls}>
+                <p className="text-[11px] font-extrabold uppercase tracking-wider text-[var(--dim)]">
+                  {s.label}
+                </p>
+                <p className="mt-1 text-[22px] font-black leading-none">{s.value}</p>
+              </div>
+            ))}
+          </div>
+          {d.subAgents.length === 0 ? (
+            <EmptyState text="No sub agents yet." />
+          ) : (
+            <div className="overflow-x-auto rounded-2xl bg-white shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
+              <table className="w-full min-w-[720px] text-left text-[15px]">
+                <thead>
+                  <tr className="border-b border-[var(--border)] text-xs uppercase tracking-wider text-[var(--dim)]">
+                    <th className="px-4 py-3 font-extrabold">Sub Agent</th>
+                    <th className="px-4 py-3 font-extrabold">Status</th>
+                    <th className="px-4 py-3 font-extrabold">Balance</th>
+                    <th className="px-4 py-3 font-extrabold">Shared</th>
+                    <th className="px-4 py-3 font-extrabold">Billed</th>
+                    <th className="px-4 py-3 font-extrabold">Registrations</th>
+                    <th className="px-4 py-3 font-extrabold">Bookings</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {d.subAgents.map((sub) => (
+                    <tr key={sub.id} className="border-b border-[var(--border)] last:border-0">
+                      <td className="px-4 py-3 font-bold">
+                        {sub.name}
+                        <span className="block text-[13px] font-semibold text-[var(--dim)]">
+                          @{sub.username}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3"><StatusPill status={sub.status} /></td>
+                      <td className="px-4 py-3 font-black">{taka(sub.balance)}</td>
+                      <td className="px-4 py-3 font-bold">{taka(sub.sharedTotal)}</td>
+                      <td className="px-4 py-3 font-bold">{taka(sub.billed)}</td>
+                      <td className="px-4 py-3 font-bold">{sub.registrations}</td>
+                      <td className="px-4 py-3 font-bold">{sub.bookings}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      ) : tab === "paymentMethod" ? (
+        <form
+          className={cardCls}
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            setOk(null);
+            savePm.mutate();
+          }}
+        >
+          <p className="mb-4 text-sm font-semibold text-[var(--dim)]">
+            The payment method your sub agents pay you with.
+          </p>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="Method (bKash / Nagad / Bank)">
+              <input className={inputCls} value={pm.method} onChange={(e) => setPm({ ...pm, method: e.target.value })} placeholder="bKash" />
+            </Field>
+            <Field label="Account name">
+              <input className={inputCls} value={pm.accountName} onChange={(e) => setPm({ ...pm, accountName: e.target.value })} />
+            </Field>
+            <Field label="Account number">
+              <input className={inputCls} value={pm.accountNumber} onChange={(e) => setPm({ ...pm, accountNumber: e.target.value })} />
+            </Field>
+            <Field label="Note">
+              <input className={inputCls} value={pm.note} onChange={(e) => setPm({ ...pm, note: e.target.value })} />
+            </Field>
+          </div>
+          <div className="mt-4">
+            <PrimaryButton disabled={savePm.isPending}>Save Payment Method</PrimaryButton>
+          </div>
+        </form>
+      ) : (
+        <form
+          className={cardCls}
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            setOk(null);
+            saveSettings.mutate();
+          }}
+        >
+          <label className="flex cursor-pointer items-center gap-3 text-[15px] font-bold">
+            <input
+              type="checkbox"
+              className="h-5 w-5 accent-[#0B2A5B]"
+              checked={shareEnabled}
+              onChange={(e) => setShareEnabled(e.target.checked)}
+            />
+            Share Balance enabled
+          </label>
+          <div className="mt-4 max-w-xs">
+            <Field label="Max share per transfer (BDT, 0 = no limit)">
+              <input className={inputCls} inputMode="numeric" value={maxShare} onChange={(e) => setMaxShare(e.target.value)} />
+            </Field>
+          </div>
+          <p className="mt-4 text-sm font-semibold text-[var(--dim)]">
+            Sub agents can only use Exam Booking, Reschedule Booking and SVP
+            Registration. Disable or remove a sub agent from Sub Agents.
+          </p>
+          <div className="mt-4">
+            <PrimaryButton disabled={saveSettings.isPending}>Save Settings</PrimaryButton>
+          </div>
+        </form>
       )}
     </div>
   );
@@ -6850,6 +7333,8 @@ function SubView({ token }: { token: string }) {
             {[
               { label: "Accounts", value: fmt(d.totalUsers) },
               { label: "Agents", value: fmt(d.totalAgents) },
+              { label: "Sub Agents", value: fmt(d.totalSubAgents) },
+              { label: "Shared Balance", value: taka(d.sharedTotalAll) },
               { label: "Pending Payments", value: fmt(d.pendingPayments) },
               { label: "Takamol Entries", value: fmt(d.totalEntries) },
               { label: "SVP Registrations", value: fmt(d.totalRegistrations) },
@@ -6889,6 +7374,11 @@ function SubView({ token }: { token: string }) {
                         {a.name}
                         <span className="block text-[13px] font-semibold text-[var(--dim)]">
                           @{a.username} · Rate {taka(a.rate)}
+                          {a.role === "sub_agent"
+                            ? ` · Sub agent of ${a.parentAgentName || "—"}`
+                            : a.subAgents > 0
+                              ? ` · ${a.subAgents} sub agent${a.subAgents === 1 ? "" : "s"}`
+                              : ""}
                         </span>
                       </td>
                       <td className="px-4 py-3">
@@ -7248,6 +7738,14 @@ type ViewKey =
   | "transactions"
   | "cards"
   | "monitor"
+  | "subAgents"
+  | "subPayments"
+  | "subBill"
+  | "subBalance"
+  | "subReport"
+  | "subShare"
+  | "subPaymentMethod"
+  | "subSettings"
   | "profile"
   // Admin Panel → My Agent Work (the admin's own agent-side work, kept
   // inside the Admin Panel — there is no switch into the Agent Panel)
@@ -7384,6 +7882,19 @@ const AGENT_NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
         icon: <MonitorSmartphone size={19} />,
         menuKey: "monitor",
       },
+    ],
+  },
+  {
+    title: "Sub Management",
+    items: [
+      { key: "subAgents", label: "Sub Agents", icon: <UserPlus size={19} />, menuKey: "sub" },
+      { key: "subPayments", label: "Sub Agent Payments", icon: <HandCoins size={19} />, menuKey: "sub" },
+      { key: "subBill", label: "Sub Agent Bill", icon: <ReceiptText size={19} />, menuKey: "sub" },
+      { key: "subBalance", label: "Sub Agent Balance", icon: <Wallet size={19} />, menuKey: "sub" },
+      { key: "subReport", label: "Sub Agent Report", icon: <ScrollText size={19} />, menuKey: "sub" },
+      { key: "subShare", label: "Share Balance", icon: <ArrowLeftRight size={19} />, menuKey: "sub" },
+      { key: "subPaymentMethod", label: "Payment Method", icon: <CreditCard size={19} />, menuKey: "sub" },
+      { key: "subSettings", label: "Settings", icon: <Settings size={19} />, menuKey: "sub" },
     ],
   },
   {
@@ -7654,7 +8165,7 @@ function PanelShell({
         className={`flex items-center gap-2.5 border-b border-white/10 ${
           collapsed ? "justify-center px-2 py-3" : "px-5 py-3"
         }`}
-        title={collapsed ? `${user.name} — ${adminPanel ? "Admin" : "Active Agent"}` : undefined}
+        title={collapsed ? `${user.name} — ${adminPanel ? "Admin" : user.role === "sub_agent" ? "Active Sub Agent" : "Active Agent"}` : undefined}
       >
         <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#0ea5e9] text-[15px] font-black text-[#0a1f45]">
           {initial(user.name)}
@@ -7666,7 +8177,7 @@ function PanelShell({
             </p>
             <p className="flex items-center gap-1.5 text-xs font-bold text-[#8fa0b8]">
               <span className="h-1.5 w-1.5 rounded-full bg-[var(--green)]" />
-              {adminPanel ? "Admin" : "Active Agent"}
+              {adminPanel ? "Admin" : user.role === "sub_agent" ? "Active Sub Agent" : "Active Agent"}
             </p>
           </div>
         )}
@@ -7827,7 +8338,7 @@ function PanelShell({
           </button>
           <span className="flex items-center gap-2 rounded-full bg-[#0b2a5b] px-3 py-1.5 text-[13px] font-black text-white shadow-sm">
             <span className="h-2 w-2 rounded-full bg-[#0ea5e9]" aria-hidden="true" />
-            {adminPanel ? "Admin Panel" : "Agent Panel"}
+            {adminPanel ? "Admin Panel" : user.role === "sub_agent" ? "Sub Agent Panel" : "Agent Panel"}
           </span>
           <div className="flex-1" />
           <span className="flex items-center gap-1.5 rounded-full bg-[var(--accent-soft)] px-3.5 py-1.5 text-sm font-black text-[#0b2a5b] ring-1 ring-[#0b2a5b]/10">
@@ -7901,15 +8412,15 @@ function PanelShell({
         </p>
       </div>
 
-      {/* Bottom NOTICE bar: orange label + scrolling admin notices.
+      {/* Bottom NOTICE bar: navy label + scrolling admin notices.
           Hover/focus pauses the scroll (theme.css). */}
       {showNoticeBar ? (
         <div
           role="region"
           aria-label="Notice"
-          className={`veo-notice-bar fixed inset-x-0 bottom-0 z-30 flex h-[calc(2.75rem+env(safe-area-inset-bottom,0px))] items-stretch border-t border-[#f3d9b8] bg-white pb-safe shadow-[0_-2px_16px_rgba(11,42,91,0.12)] ${tickerLeft}`}
+          className={`veo-notice-bar fixed inset-x-0 bottom-0 z-30 flex h-[calc(2.75rem+env(safe-area-inset-bottom,0px))] items-stretch border-t border-[#bae6fd] bg-white pb-safe shadow-[0_-2px_16px_rgba(11,42,91,0.12)] ${tickerLeft}`}
         >
-          <span className="flex shrink-0 items-center gap-1.5 rounded-r-lg bg-[#f59e0b] px-3.5 text-[13px] font-black uppercase tracking-[0.08em] text-white sm:px-5">
+          <span className="flex shrink-0 items-center gap-1.5 rounded-r-lg bg-[#0b2a5b] px-3.5 text-[13px] font-black uppercase tracking-[0.08em] text-white sm:px-5">
             <Megaphone size={15} aria-hidden="true" /> Notice
           </span>
           <div className="relative min-w-0 flex-1 overflow-hidden">
@@ -7928,7 +8439,7 @@ function PanelShell({
                   {n.text}
                   <span
                     aria-hidden="true"
-                    className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#f59e0b]"
+                    className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#0ea5e9]"
                   />
                 </span>
               ))}
@@ -11526,19 +12037,37 @@ function AgentPanel({
   onLogout: () => void;
 }) {
   const { user, stats, notices, agentMenus } = boot;
+  const isSubAgent = user.role === "sub_agent";
   const [view, setView] = useState<ViewKey>(() =>
     new URLSearchParams(window.location.search).get("paymentReturn") ===
-    "1"
+      "1" || isSubAgent
       ? "examBooking"
       : "dashboard",
   );
 
-  const sections = AGENT_NAV_SECTIONS.map((section) => ({
-    title: section.title,
-    items: section.items.filter(
-      (item) => !item.menuKey || agentMenus.includes(item.menuKey),
-    ),
-  })).filter((section) => section.items.length > 0);
+  // Sub agents only ever see Exam Booking, Reschedule Booking and
+  // SVP Registration (the server refuses every other action too).
+  const sections = (
+    isSubAgent
+      ? [
+          {
+            title: "SVP Work",
+            items: AGENT_NAV_SECTIONS.flatMap((section) =>
+              section.items.filter((item) =>
+                ["registration", "examBooking", "rescheduleBooking"].includes(
+                  item.key,
+                ),
+              ),
+            ),
+          },
+        ]
+      : AGENT_NAV_SECTIONS.map((section) => ({
+          title: section.title,
+          items: section.items.filter(
+            (item) => !item.menuKey || agentMenus.includes(item.menuKey),
+          ),
+        }))
+  ).filter((section) => section.items.length > 0);
 
   return (
     <PanelShell
@@ -11583,6 +12112,22 @@ function AgentPanel({
         <CardsView token={token} />
       ) : view === "monitor" ? (
         <MonitorView token={token} user={user} />
+      ) : view === "subAgents" ? (
+        <SubManagementView token={token} tab="agents" />
+      ) : view === "subPayments" ? (
+        <SubManagementView token={token} tab="payments" />
+      ) : view === "subBill" ? (
+        <SubManagementView token={token} tab="bill" />
+      ) : view === "subBalance" ? (
+        <SubManagementView token={token} tab="balance" />
+      ) : view === "subReport" ? (
+        <SubManagementView token={token} tab="report" />
+      ) : view === "subShare" ? (
+        <SubManagementView token={token} tab="share" />
+      ) : view === "subPaymentMethod" ? (
+        <SubManagementView token={token} tab="paymentMethod" />
+      ) : view === "subSettings" ? (
+        <SubManagementView token={token} tab="settings" />
       ) : (
         <ProfileView token={token} user={user} />
       )}

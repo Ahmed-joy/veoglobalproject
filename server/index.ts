@@ -13,6 +13,9 @@ import { fileURLToPath } from "node:url";
 import { Actions } from "./src/actions";
 import { createDb, type AppDb } from "./src/db";
 import type { Ctx } from "./src/sdk";
+import { eq } from "drizzle-orm";
+import * as schema from "./src/schema";
+import { isSubAgentAllowedAction } from "./src/sub-agent";
 
 const db: AppDb = createDb();
 const ctx: Ctx = {
@@ -92,6 +95,34 @@ const server = Bun.serve({
           return Response.json({ error: `Unknown action: ${name}` }, { status: 404 });
         }
         const args = def.request.parse(body.args ?? {});
+        // Sub-agent isolation: a sub-agent session may only call the
+        // Exam Booking / Reschedule / SVP Registration actions (plus
+        // shell basics). Everything else is refused here, before the
+        // handler runs — menu hiding alone is never the guard.
+        const callToken = (args as { token?: unknown })?.token;
+        if (typeof callToken === "string" && !isSubAgentAllowedAction(name)) {
+          const sessionRows = await db
+            .select()
+            .from(schema.sessions)
+            .where(eq(schema.sessions.token, callToken))
+            .limit(1);
+          if (sessionRows[0]) {
+            const userRows = await db
+              .select()
+              .from(schema.users)
+              .where(eq(schema.users.id, sessionRows[0].userId))
+              .limit(1);
+            if (userRows[0]?.role === "sub_agent") {
+              return Response.json(
+                {
+                  error:
+                    "Sub agent accounts can only use Exam Booking, Reschedule Booking and SVP Registration.",
+                },
+                { status: 403 },
+              );
+            }
+          }
+        }
         const data = await def.handler(ctx, args as never);
         return Response.json({ data });
       } catch (err) {

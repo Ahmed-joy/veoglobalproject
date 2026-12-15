@@ -22,10 +22,14 @@ export function hasNoticeBar(notices: readonly NoticeBarItem[]): boolean {
   return notices.some((n) => n.text.trim().length > 0);
 }
 
-/** Longer Bangla notices scroll slower so they stay readable. */
+/**
+ * Longer Bangla notices scroll slower so they stay readable — but
+ * faster than before (user 2026-12-15: "r aktu fast kore dio"):
+ * ~7 chars/sec, clamped 12–45s (was 25–90s).
+ */
 export function noticeTickerDurationSeconds(
   notices: readonly NoticeBarItem[],
 ): number {
   const chars = notices.reduce((sum, n) => sum + n.text.trim().length, 0);
-  return Math.min(90, Math.max(25, Math.round(chars / 4)));
+  return Math.min(45, Math.max(12, Math.round(chars / 7)));
 }

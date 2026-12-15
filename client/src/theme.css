@@ -105,7 +105,7 @@ input[type="submit"]:focus-visible {
   }
 }
 
-/* Bottom NOTICE bar: orange label, scrolling admin notices.
+/* Bottom NOTICE bar: navy label, scrolling admin notices.
    --veo-notice-height / --veo-sidebar-width are set by PanelShell so
    other fixed bars (price total) sit above it, never overlapping. */
 :root {
@@ -117,7 +117,7 @@ input[type="submit"]:focus-visible {
   100% { transform: translateX(-50%); }
 }
 .ticker-track {
-  animation: ticker-scroll 40s linear infinite;
+  animation: ticker-scroll 20s linear infinite;
   will-change: transform;
 }
 .veo-notice-bar:hover .ticker-track,

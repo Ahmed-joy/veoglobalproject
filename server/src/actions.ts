@@ -13,7 +13,7 @@
 // powers the Transaction Report and Bill Report.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "./sdk";
-import { and, desc, eq, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, isNull, or, sql } from "drizzle-orm";
 import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import * as schema from "./schema";
 import { runOcrImage } from "./passport-ocr";
@@ -94,6 +94,11 @@ import {
   SVP_DEFAULT_REFERENCE,
   svpGeneratePassword,
 } from "./svp-registration-method";
+import {
+  SUB_AGENT_MENUS,
+  parseSubSettings,
+  validateShareBalance,
+} from "./sub-agent";
 
 type Db = BunSQLiteDatabase<typeof schema>;
 
@@ -141,7 +146,8 @@ const userShape = z.object({
   id: z.number(),
   name: z.string(),
   username: z.string(),
-  role: z.enum(["admin", "agent"]),
+  role: z.enum(["admin", "agent", "sub_agent"]),
+  parentAgentId: z.number().nullable(),
   status: z.enum(["active", "suspended"]),
   balance: z.number(),
   rate: z.number(),
@@ -156,6 +162,7 @@ function toUser(u: UserRow): z.infer<typeof userShape> {
     name: u.name,
     username: u.username,
     role: u.role,
+    parentAgentId: u.parentAgentId ?? null,
     status: u.status,
     balance: u.balance,
     rate: u.rate,
@@ -190,6 +197,16 @@ async function requireUser(ctx: Ctx, token: string): Promise<UserRow> {
 async function requireAdmin(ctx: Ctx, token: string): Promise<UserRow> {
   const user = await requireUser(ctx, token);
   if (user.role !== "admin") throw new Error("Admin access required.");
+  return user;
+}
+
+// Sub Management belongs to a parent agent: full agents only — a
+// sub-agent can never manage (or fund) other sub-agents.
+async function requireParentAgent(ctx: Ctx, token: string): Promise<UserRow> {
+  const user = await requireUser(ctx, token);
+  if (user.role !== "agent") {
+    throw new Error("Sub Management is for agent accounts only.");
+  }
   return user;
 }
 
@@ -9111,7 +9128,10 @@ export const Actions = {
         .from(schema.notices)
         .where(eq(schema.notices.active, 1))
         .orderBy(desc(schema.notices.id));
-      const agentMenus = await getAgentMenus(db);
+      const agentMenus =
+        user.role === "sub_agent"
+          ? [...SUB_AGENT_MENUS]
+          : await getAgentMenus(db);
       return {
         user: toUser(user),
         stats,
@@ -11614,7 +11634,7 @@ export const Actions = {
       "Lists transactions for the Transaction Report / Bill Report. Scope 'mine' (default) returns the caller's own; scope 'all' (admin only) returns every agent's transactions for the Admin Panel.",
     request: z.object({
       token: tokenArg,
-      type: z.enum(["all", "bill", "payment", "loan", "adjustment", "auto_payment"]).default("all"),
+      type: z.enum(["all", "bill", "payment", "loan", "adjustment", "auto_payment", "sub_share_out", "sub_share_in"]).default("all"),
       scope: z.enum(["mine", "all"]).default("mine"),
     }),
     response: z.object({
@@ -11910,7 +11930,7 @@ export const Actions = {
       token: tokenArg,
       userId: z.number().int().positive(),
       name: z.string().trim().min(2).max(60),
-      role: z.enum(["admin", "agent"]),
+      role: z.enum(["admin", "agent", "sub_agent"]),
       status: z.enum(["active", "suspended"]),
       rate: z.number().int().min(0).max(1000000),
       loanBalance: z.number().int().min(0).max(100000000),
@@ -11925,11 +11945,26 @@ export const Actions = {
       if (args.userId === admin.id && args.role !== "admin") {
         throw new Error("You cannot remove your own admin role.");
       }
+      const targetRows = await db
+        .select()
+        .from(schema.users)
+        .where(eq(schema.users.id, args.userId))
+        .limit(1);
+      const target = targetRows[0];
+      if (!target) throw new Error("Account not found.");
+      if (args.role === "sub_agent" && target.role !== "sub_agent") {
+        throw new Error(
+          "Sub agents are created by their parent agent in Sub Management.",
+        );
+      }
       await db
         .update(schema.users)
         .set({
           name: args.name,
           role: args.role,
+          // Promoting a sub-agent to agent/admin unlinks the parent.
+          parentAgentId:
+            args.role === "sub_agent" ? target.parentAgentId : null,
           status: args.status,
           rate: args.rate,
           loanBalance: args.loanBalance,
@@ -12104,6 +12139,8 @@ export const Actions = {
     response: z.object({
       totalUsers: z.number(),
       totalAgents: z.number(),
+      totalSubAgents: z.number(),
+      sharedTotalAll: z.number(),
       pendingPayments: z.number(),
       totalRegistrations: z.number(),
       totalEntries: z.number(),
@@ -12122,6 +12159,9 @@ export const Actions = {
           registrations: z.number(),
           billed: z.number(),
           paid: z.number(),
+          role: z.string(),
+          parentAgentName: z.string(),
+          subAgents: z.number(),
         }),
       ),
     }),
@@ -12147,7 +12187,7 @@ export const Actions = {
         const paid = await sumTx(db, u.id, "payment");
         totalBilledAll += billed;
         totalPaidAll += paid;
-        if (u.role !== "agent") continue;
+        if (u.role === "admin") continue;
         const e = await db
           .select({ total: sql<number>`count(*)` })
           .from(schema.takamolEntries)
@@ -12168,11 +12208,20 @@ export const Actions = {
           registrations: r[0]?.total ?? 0,
           billed,
           paid,
+          role: u.role,
+          parentAgentName:
+            u.parentAgentId != null
+              ? (userRows.find((x) => x.id === u.parentAgentId)?.name ?? "")
+              : "",
+          subAgents: userRows.filter((x) => x.parentAgentId === u.id).length,
         });
       }
+      const transferRows = await db.select().from(schema.subAgentTransfers);
       return {
         totalUsers: userRows.length,
         totalAgents: userRows.filter((u) => u.role === "agent").length,
+        totalSubAgents: userRows.filter((u) => u.role === "sub_agent").length,
+        sharedTotalAll: transferRows.reduce((sum, t) => sum + t.amount, 0),
         pendingPayments: pending[0]?.total ?? 0,
         totalRegistrations: regCount[0]?.total ?? 0,
         totalEntries: entryCount[0]?.total ?? 0,
@@ -12182,6 +12231,566 @@ export const Actions = {
       };
     },
   }),
+  // ---------- Sub Management (parent agent) ----------
+  // A parent agent creates sub-agent accounts (Exam Booking,
+  // Reschedule Booking, SVP Registration only — enforced at dispatch
+  // in server/index.ts via SUB_AGENT_ALLOWED_ACTIONS) and shares
+  // balance to them. Every read/write below is scoped to
+  // parent_agent_id = the caller, so one agent never sees or funds
+  // another agent's sub-agents.
+
+  getSubManagement: defineAction({
+    description:
+      "Parent agent: Sub Management data — own sub-agents with balances and work counts, Share Balance ledger, sub-agent payments and bills, report totals, payment method and settings.",
+    request: z.object({ token: tokenArg }),
+    response: z.object({
+      parentBalance: z.number(),
+      subAgents: z.array(
+        z.object({
+          id: z.number(),
+          name: z.string(),
+          username: z.string(),
+          status: z.string(),
+          balance: z.number(),
+          rate: z.number(),
+          registrations: z.number(),
+          bookings: z.number(),
+          billed: z.number(),
+          sharedTotal: z.number(),
+          createdAt: z.string(),
+        }),
+      ),
+      transfers: z.array(
+        z.object({
+          id: z.number(),
+          subAgentId: z.number(),
+          subAgentName: z.string(),
+          amount: z.number(),
+          note: z.string(),
+          parentBalanceAfter: z.number(),
+          subAgentBalanceAfter: z.number(),
+          createdAt: z.string(),
+        }),
+      ),
+      payments: z.array(
+        z.object({
+          id: z.number(),
+          subAgentName: z.string(),
+          amount: z.number(),
+          method: z.string(),
+          txnId: z.string(),
+          status: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+      bills: z.array(
+        z.object({
+          id: z.number(),
+          subAgentName: z.string(),
+          amount: z.number(),
+          note: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+      totals: z.object({
+        subAgents: z.number(),
+        activeSubAgents: z.number(),
+        subBalanceTotal: z.number(),
+        sharedTotal: z.number(),
+        billedTotal: z.number(),
+        registrations: z.number(),
+        bookings: z.number(),
+      }),
+      paymentMethod: z.object({
+        method: z.string(),
+        accountName: z.string(),
+        accountNumber: z.string(),
+        note: z.string(),
+      }),
+      settings: z.object({
+        shareEnabled: z.boolean(),
+        maxShareAmount: z.number(),
+      }),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const parent = await requireParentAgent(ctx, args.token);
+      const subs = await db
+        .select()
+        .from(schema.users)
+        .where(
+          and(
+            eq(schema.users.parentAgentId, parent.id),
+            eq(schema.users.role, "sub_agent"),
+          ),
+        )
+        .orderBy(desc(schema.users.id));
+      const subIds = new Set(subs.map((u) => u.id));
+      const nameById = new Map(subs.map((u) => [u.id, u.name]));
+      const transferRows = await db
+        .select()
+        .from(schema.subAgentTransfers)
+        .where(eq(schema.subAgentTransfers.parentAgentId, parent.id))
+        .orderBy(desc(schema.subAgentTransfers.id))
+        .limit(300);
+      const paymentRows = (await db
+        .select()
+        .from(schema.paymentRequests)
+        .orderBy(desc(schema.paymentRequests.id))
+        .limit(300)).filter((r) => subIds.has(r.userId));
+      const billRows = (await db
+        .select()
+        .from(schema.transactions)
+        .where(eq(schema.transactions.type, "bill"))
+        .orderBy(desc(schema.transactions.id))
+        .limit(300)).filter((r) => subIds.has(r.userId));
+      const subAgents = [];
+      for (const u of subs) {
+        const regs = await db
+          .select({ total: sql<number>`count(*)` })
+          .from(schema.registrations)
+          .where(eq(schema.registrations.userId, u.id));
+        const books = await db
+          .select({ total: sql<number>`count(*)` })
+          .from(schema.examBookings)
+          .where(eq(schema.examBookings.veoUserId, u.id));
+        subAgents.push({
+          id: u.id,
+          name: u.name,
+          username: u.username,
+          status: u.status,
+          balance: u.balance,
+          rate: u.rate,
+          registrations: regs[0]?.total ?? 0,
+          bookings: books[0]?.total ?? 0,
+          billed: await sumTx(db, u.id, "bill"),
+          sharedTotal: transferRows
+            .filter((t) => t.subAgentId === u.id)
+            .reduce((sum, t) => sum + t.amount, 0),
+          createdAt: u.createdAt.toISOString(),
+        });
+      }
+      const settingRows = await db.select().from(schema.settings);
+      const settingMap = new Map(settingRows.map((r) => [r.key, r.value]));
+      let paymentMethod = {
+        method: "",
+        accountName: "",
+        accountNumber: "",
+        note: "",
+      };
+      try {
+        const raw = settingMap.get(`sub_payment_method:${parent.id}`);
+        if (raw) paymentMethod = { ...paymentMethod, ...JSON.parse(raw) };
+      } catch {
+        /* keep blanks */
+      }
+      return {
+        parentBalance: parent.balance,
+        subAgents,
+        transfers: transferRows.map((t) => ({
+          id: t.id,
+          subAgentId: t.subAgentId,
+          subAgentName: nameById.get(t.subAgentId) ?? "",
+          amount: t.amount,
+          note: t.note,
+          parentBalanceAfter: t.parentBalanceAfter,
+          subAgentBalanceAfter: t.subAgentBalanceAfter,
+          createdAt: t.createdAt.toISOString(),
+        })),
+        payments: paymentRows.map((r) => ({
+          id: r.id,
+          subAgentName: nameById.get(r.userId) ?? "",
+          amount: r.amount,
+          method: r.method,
+          txnId: r.txnId,
+          status: r.status,
+          createdAt: r.createdAt.toISOString(),
+        })),
+        bills: billRows.map((r) => ({
+          id: r.id,
+          subAgentName: nameById.get(r.userId) ?? "",
+          amount: r.amount,
+          note: r.note,
+          createdAt: r.createdAt.toISOString(),
+        })),
+        totals: {
+          subAgents: subAgents.length,
+          activeSubAgents: subAgents.filter((u) => u.status === "active")
+            .length,
+          subBalanceTotal: subAgents.reduce((s, u) => s + u.balance, 0),
+          sharedTotal: transferRows.reduce((s, t) => s + t.amount, 0),
+          billedTotal: subAgents.reduce((s, u) => s + u.billed, 0),
+          registrations: subAgents.reduce((s, u) => s + u.registrations, 0),
+          bookings: subAgents.reduce((s, u) => s + u.bookings, 0),
+        },
+        paymentMethod,
+        settings: parseSubSettings(
+          settingMap.get(`sub_settings:${parent.id}`),
+        ),
+      };
+    },
+  }),
+
+  createSubAgent: defineAction({
+    description:
+      "Parent agent: creates a sub-agent account under the caller. The sub-agent can only use Exam Booking, Reschedule Booking and SVP Registration.",
+    request: z.object({
+      token: tokenArg,
+      name: z.string().trim().min(2).max(60),
+      username: z
+        .string()
+        .trim()
+        .min(3)
+        .max(30)
+        .regex(/^[a-zA-Z0-9_.-]+$/, "Letters, numbers, dot, dash, underscore only"),
+      password: z.string().min(6).max(72),
+      rate: z.number().int().min(0).max(1000000),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const parent = await requireParentAgent(ctx, args.token);
+      const existing = await db
+        .select()
+        .from(schema.users)
+        .where(eq(schema.users.username, args.username))
+        .limit(1);
+      if (existing[0]) throw new Error("That username is already taken.");
+      const salt = randomHex(16);
+      const hash = await hashPassword(args.password, salt);
+      const inserted = await db
+        .insert(schema.users)
+        .values({
+          name: args.name,
+          username: args.username,
+          passwordHash: hash,
+          passwordSalt: salt,
+          role: "sub_agent",
+          parentAgentId: parent.id,
+          rate: args.rate,
+        })
+        .returning({ id: schema.users.id });
+      const row = inserted[0];
+      if (!row) throw new Error("Could not create the sub-agent account.");
+      await logActivity(
+        db,
+        parent.id,
+        "Sub agent created",
+        `${args.name} (@${args.username})`,
+      );
+      ctx.invalidateQueries();
+      return { id: row.id };
+    },
+  }),
+
+  updateSubAgent: defineAction({
+    description:
+      "Parent agent: edits own sub-agent's name, rate or status. Suspending (disable) also signs the sub-agent out everywhere.",
+    request: z.object({
+      token: tokenArg,
+      subAgentId: z.number().int().positive(),
+      name: z.string().trim().min(2).max(60),
+      status: z.enum(["active", "suspended"]),
+      rate: z.number().int().min(0).max(1000000),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      const parent = await requireParentAgent(ctx, args.token);
+      const rows = await db
+        .select()
+        .from(schema.users)
+        .where(
+          and(
+            eq(schema.users.id, args.subAgentId),
+            eq(schema.users.parentAgentId, parent.id),
+            eq(schema.users.role, "sub_agent"),
+          ),
+        )
+        .limit(1);
+      if (!rows[0]) throw new Error("Sub agent not found.");
+      await db
+        .update(schema.users)
+        .set({ name: args.name, status: args.status, rate: args.rate })
+        .where(eq(schema.users.id, args.subAgentId));
+      if (args.status === "suspended") {
+        await db
+          .delete(schema.sessions)
+          .where(eq(schema.sessions.userId, args.subAgentId));
+      }
+      await logActivity(
+        db,
+        parent.id,
+        args.status === "suspended" ? "Sub agent disabled" : "Sub agent updated",
+        rows[0].username,
+      );
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  deleteSubAgent: defineAction({
+    description:
+      "Parent agent: removes own sub-agent. Hard-deletes only when the account has no balance and no work history; otherwise disables and unlinks it so records stay intact.",
+    request: z.object({
+      token: tokenArg,
+      subAgentId: z.number().int().positive(),
+    }),
+    response: z.object({ ok: z.literal(true), removed: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const parent = await requireParentAgent(ctx, args.token);
+      const rows = await db
+        .select()
+        .from(schema.users)
+        .where(
+          and(
+            eq(schema.users.id, args.subAgentId),
+            eq(schema.users.parentAgentId, parent.id),
+            eq(schema.users.role, "sub_agent"),
+          ),
+        )
+        .limit(1);
+      const sub = rows[0];
+      if (!sub) throw new Error("Sub agent not found.");
+      if (sub.balance !== 0) {
+        throw new Error(
+          "This sub agent still has balance. Disable it instead, or share the balance back first.",
+        );
+      }
+      const regs = await db
+        .select({ total: sql<number>`count(*)` })
+        .from(schema.registrations)
+        .where(eq(schema.registrations.userId, sub.id));
+      const books = await db
+        .select({ total: sql<number>`count(*)` })
+        .from(schema.examBookings)
+        .where(eq(schema.examBookings.veoUserId, sub.id));
+      const txs = await db
+        .select({ total: sql<number>`count(*)` })
+        .from(schema.transactions)
+        .where(eq(schema.transactions.userId, sub.id));
+      const hasHistory =
+        (regs[0]?.total ?? 0) > 0 ||
+        (books[0]?.total ?? 0) > 0 ||
+        (txs[0]?.total ?? 0) > 0;
+      await db
+        .delete(schema.sessions)
+        .where(eq(schema.sessions.userId, sub.id));
+      if (hasHistory) {
+        await db
+          .update(schema.users)
+          .set({ status: "suspended", parentAgentId: null })
+          .where(eq(schema.users.id, sub.id));
+      } else {
+        await db.delete(schema.users).where(eq(schema.users.id, sub.id));
+      }
+      await logActivity(db, parent.id, "Sub agent removed", sub.username);
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        removed: hasHistory ? "disabled" : "deleted",
+      };
+    },
+  }),
+
+  resetSubAgentPassword: defineAction({
+    description: "Parent agent: sets a new password for own sub-agent.",
+    request: z.object({
+      token: tokenArg,
+      subAgentId: z.number().int().positive(),
+      newPassword: z.string().min(6).max(72),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      const parent = await requireParentAgent(ctx, args.token);
+      const rows = await db
+        .select()
+        .from(schema.users)
+        .where(
+          and(
+            eq(schema.users.id, args.subAgentId),
+            eq(schema.users.parentAgentId, parent.id),
+            eq(schema.users.role, "sub_agent"),
+          ),
+        )
+        .limit(1);
+      if (!rows[0]) throw new Error("Sub agent not found.");
+      const salt = randomHex(16);
+      const hash = await hashPassword(args.newPassword, salt);
+      await db
+        .update(schema.users)
+        .set({ passwordHash: hash, passwordSalt: salt })
+        .where(eq(schema.users.id, args.subAgentId));
+      await db
+        .delete(schema.sessions)
+        .where(eq(schema.sessions.userId, args.subAgentId));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  shareBalanceToSubAgent: defineAction({
+    description:
+      "Parent agent: transfers balance from own account to own sub-agent. Writes the Share Balance ledger plus sub_share_out/sub_share_in transactions. The parent debit is guarded so balance can never go below zero.",
+    request: z.object({
+      token: tokenArg,
+      subAgentId: z.number().int().positive(),
+      amount: z.number().int().min(1).max(10000000),
+      note: z.string().trim().max(160),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      parentBalance: z.number(),
+      subAgentBalance: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const parent = await requireParentAgent(ctx, args.token);
+      const rows = await db
+        .select()
+        .from(schema.users)
+        .where(
+          and(
+            eq(schema.users.id, args.subAgentId),
+            eq(schema.users.parentAgentId, parent.id),
+            eq(schema.users.role, "sub_agent"),
+          ),
+        )
+        .limit(1);
+      const sub = rows[0];
+      if (!sub) throw new Error("Sub agent not found.");
+      if (sub.status === "suspended") {
+        throw new Error("This sub agent is disabled. Enable it first.");
+      }
+      const settingRows = await db
+        .select()
+        .from(schema.settings)
+        .where(eq(schema.settings.key, `sub_settings:${parent.id}`))
+        .limit(1);
+      const settings = parseSubSettings(settingRows[0]?.value);
+      const problem = validateShareBalance({
+        parentBalance: parent.balance,
+        amount: args.amount,
+        settings,
+      });
+      if (problem) throw new Error(problem);
+      // Guarded debit: only succeeds while the balance still covers
+      // the amount, so a double-submit cannot overdraw the parent.
+      const debited = await db
+        .update(schema.users)
+        .set({ balance: sql`${schema.users.balance} - ${args.amount}` })
+        .where(
+          and(
+            eq(schema.users.id, parent.id),
+            gte(schema.users.balance, args.amount),
+          ),
+        )
+        .returning({ balance: schema.users.balance });
+      if (!debited[0]) {
+        throw new Error("Not enough balance. Refresh and try again.");
+      }
+      const credited = await db
+        .update(schema.users)
+        .set({ balance: sql`${schema.users.balance} + ${args.amount}` })
+        .where(eq(schema.users.id, sub.id))
+        .returning({ balance: schema.users.balance });
+      const parentBalance = debited[0].balance;
+      const subAgentBalance = credited[0]?.balance ?? sub.balance + args.amount;
+      await db.insert(schema.subAgentTransfers).values({
+        parentAgentId: parent.id,
+        subAgentId: sub.id,
+        amount: args.amount,
+        note: args.note,
+        parentBalanceAfter: parentBalance,
+        subAgentBalanceAfter: subAgentBalance,
+      });
+      await db.insert(schema.transactions).values([
+        {
+          userId: parent.id,
+          type: "sub_share_out",
+          amount: args.amount,
+          note: args.note || `Share Balance to ${sub.name}`,
+        },
+        {
+          userId: sub.id,
+          type: "sub_share_in",
+          amount: args.amount,
+          note: args.note || `Share Balance from ${parent.name}`,
+        },
+      ]);
+      await logActivity(
+        db,
+        parent.id,
+        "Share Balance",
+        `৳${args.amount} to ${sub.name} (@${sub.username})`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true as const, parentBalance, subAgentBalance };
+    },
+  }),
+
+  saveSubPaymentMethod: defineAction({
+    description:
+      "Parent agent: saves the payment method shown for own sub-agents (method, account name/number, note).",
+    request: z.object({
+      token: tokenArg,
+      method: z.string().trim().max(40),
+      accountName: z.string().trim().max(80),
+      accountNumber: z.string().trim().max(60),
+      note: z.string().trim().max(200),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      const parent = await requireParentAgent(ctx, args.token);
+      const value = JSON.stringify({
+        method: args.method,
+        accountName: args.accountName,
+        accountNumber: args.accountNumber,
+        note: args.note,
+      });
+      await db
+        .insert(schema.settings)
+        .values({ key: `sub_payment_method:${parent.id}`, value })
+        .onConflictDoUpdate({
+          target: schema.settings.key,
+          set: { value },
+        });
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  saveSubSettings: defineAction({
+    description:
+      "Parent agent: Sub Management settings — Share Balance on/off and per-transfer cap (0 = no cap).",
+    request: z.object({
+      token: tokenArg,
+      shareEnabled: z.boolean(),
+      maxShareAmount: z.number().int().min(0).max(10000000),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      const parent = await requireParentAgent(ctx, args.token);
+      const value = JSON.stringify({
+        shareEnabled: args.shareEnabled,
+        maxShareAmount: args.maxShareAmount,
+      });
+      await db
+        .insert(schema.settings)
+        .values({ key: `sub_settings:${parent.id}`, value })
+        .onConflictDoUpdate({
+          target: schema.settings.key,
+          set: { value },
+        });
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
   // ---------- Exam booking lookups (Pacco schema, migration 0007) ----------
   // Read-only lookups over the cached exam data tables. No PACC API
   // calls, no writes — the booking flow itself is not built yet.
