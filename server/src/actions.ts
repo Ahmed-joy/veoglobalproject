@@ -2468,6 +2468,7 @@ async function paccoSaveSession(
   languageCode: string | null,
   numericId: string | null,
   categoryId: number | null = null,
+  searchCity: string | null = null,
 ): Promise<void> {
   const merged = paccoSessionTestCenter(s);
   await paccoLearnCentreSession(db, {
@@ -2487,7 +2488,7 @@ async function paccoSaveSession(
     coords: paccoCoordsFromReservationShape(s),
     categoryId,
     occupationId: occupationPaccId,
-    city: merged.city,
+    city: searchCity ?? merged.city,
     date: paccoSessionDate(s),
     time: paccoSessionTime(s),
     seats: paccoAvailableSeats(s),
@@ -4427,7 +4428,10 @@ async function paccoLearnCentreSession(
         : (existing?.testCenterName ?? null),
     occupationId: args.occupationId ?? existing?.occupationId ?? null,
     categoryId: args.categoryId ?? existing?.categoryId ?? null,
-    city: args.centre?.city ?? args.city ?? existing?.city ?? null,
+    // city/searchCity = Qiwa SEARCH city (Cumilla); centre city
+    // (Brahmanbaria) lives in test_centers, display only.
+    city: args.city ?? existing?.city ?? args.centre?.city ?? null,
+    searchCity: args.city ?? existing?.searchCity ?? null,
     date: args.date ?? existing?.date ?? null,
     time: args.time ?? existing?.time ?? null,
     language: args.languageCode ?? existing?.language ?? null,
@@ -4505,7 +4509,7 @@ async function paccoScanCitySessions(
         coords: paccoCoordsFromReservationShape(s),
         categoryId: args.categoryId,
         occupationId: args.occupationId,
-        city: centre.city ?? args.city,
+        city: args.city,
         date: paccoSessionDate(s),
         time: paccoSessionTime(s),
         seats: paccoAvailableSeats(s),
@@ -4556,12 +4560,6 @@ async function paccoVerifiedDbSessions(
         occupationId: args.occupationId,
         city: args.city,
       })
-    ) {
-      continue;
-    }
-    if (
-      row.city &&
-      row.city.trim().toLowerCase() !== args.city.trim().toLowerCase()
     ) {
       continue;
     }
@@ -4639,7 +4637,6 @@ async function paccoVerifiedCentreRows(
   },
 ): Promise<z.infer<typeof paccoVerifiedCentreShape>[]> {
   const today = paccoDhakaToday();
-  const city = (args.city ?? "").trim().toLowerCase();
   const rows = await db.select().from(schema.examSessions);
   const out: z.infer<typeof paccoVerifiedCentreShape>[] = [];
   const seen = new Set<string>();
@@ -4672,12 +4669,6 @@ async function paccoVerifiedCentreRows(
       row.testCenterName!,
       { city: row.city ?? args.city ?? null },
     );
-    if (
-      city !== "" &&
-      centre.city &&
-      centre.city.trim().toLowerCase() !== city
-    )
-      continue;
     out.push({
       sessionId: row.session,
       centerName: centre.name,
@@ -4959,11 +4950,6 @@ async function paccoVerifiedMergeRows(
     const centre = await paccoCentreInfoFromDbRow(db, row.testCenterName!, {
       city: row.city ?? args.city,
     });
-    if (
-      centre.city &&
-      centre.city.trim().toLowerCase() !== args.city.trim().toLowerCase()
-    )
-      continue;
     out.push({
       sessionId: row.session,
       token: row.token ?? null,
@@ -4981,6 +4967,7 @@ async function paccoVerifiedMergeRows(
       categoryId: row.categoryId ?? null,
       occupationId: row.occupationId ?? null,
       city: row.city ?? null,
+      searchCity: row.searchCity ?? null,
     });
   }
   return out;
@@ -6274,7 +6261,7 @@ async function paccoProbeTemporaryPhase(
         coords: preview.assignedCoords,
         categoryId: state.args.categoryId,
         occupationId: state.args.occupationId,
-        city: learnedCentre.city ?? state.args.city,
+        city: state.args.city,
         date: preview.assignedDate ?? state.args.date,
         time: preview.assignedTime,
         seats: preview.assignedSeats,
@@ -6374,7 +6361,7 @@ async function paccoProbeFinishPhase(
       coords,
       categoryId: args.categoryId,
       occupationId: args.occupationId,
-      city: centre?.city ?? args.city,
+      city: args.city,
       date: args.date,
       time,
       seats,
@@ -6424,7 +6411,7 @@ async function paccoProbeFinishPhase(
           checkoutId: state.checkoutId,
           checkoutCreatedAt: state.checkoutId ? Date.now() : null,
           occupation: args.occupationId,
-          city: centre?.city ?? args.city,
+          city: args.city,
           availableDate: args.date,
           examLanguage: args.languageCode ?? "en",
           examSession: args.placeholder.id,
@@ -7017,14 +7004,14 @@ async function centerFinderRunFixSearchOnce(
             id: m.testCenterId,
             name: m.testCenterName,
             address: m.testCenterAddress,
-            city: m.testCenterCity ?? args.city,
+            city: args.city,
             latitude: null,
             longitude: null,
           },
           coords: paccoCoordsFromReservationShape(rawById.get(m.id)),
           categoryId: args.categoryId,
           occupationId: args.occupationId,
-          city: m.testCenterCity ?? args.city,
+          city: args.city,
           date: args.date,
           time: m.time,
           seats: m.availableSeats,
@@ -7113,7 +7100,7 @@ async function centerFinderRunFixSearchOnce(
                   id: row.centerId,
                   name: row.centerName,
                   address: row.centerAddress,
-                  city: row.centerCity ?? args.city,
+                  city: args.city,
                   latitude: detail.coords?.lat ?? null,
                   longitude: detail.coords?.lng ?? null,
                 }
@@ -7121,7 +7108,7 @@ async function centerFinderRunFixSearchOnce(
             coords: detail.coords,
             categoryId: args.categoryId,
             occupationId: args.occupationId,
-            city: row.centerCity ?? args.city,
+            city: args.city,
             date: args.date,
             time: row.examTime,
             seats: row.availableSeats,
@@ -7172,7 +7159,7 @@ async function centerFinderRunFixSearchOnce(
             id: r.centerId,
             name: r.centerName,
             address: r.centerAddress,
-            city: r.centerCity ?? args.city,
+            city: args.city,
             latitude: r.latitude,
             longitude: r.longitude,
           },
@@ -7182,7 +7169,7 @@ async function centerFinderRunFixSearchOnce(
               : null,
           categoryId: args.categoryId,
           occupationId: args.occupationId,
-          city: r.centerCity ?? args.city,
+          city: args.city,
           date: r.date,
           time: r.time,
           seats: r.availableSeats,
@@ -7890,7 +7877,7 @@ async function adminStoreRunOnce(db: Db, adminId: number): Promise<{ note: strin
   const resolvedIds = result.sessions.filter(r => r.resolved && r.centerName).map(r => r.sessionId);
   const rowsNow = await db.select().from(schema.examSessions);
   for (const row of rowsNow) {
-    if (row.date !== combo.date || (row.city ?? "").toLowerCase() !== combo.city.toLowerCase()) continue;
+    if (row.date !== combo.date || (row.searchCity ?? row.city ?? "").toLowerCase() !== combo.city.toLowerCase()) continue;
     if (!(row.occupationId === combo.occupationId || row.categoryId === combo.categoryId)) continue;
     if (!row.testCenterName) continue;
     await db.update(schema.examSessions).set({ source: ADMIN_CENTRE_STORE_SOURCE, updatedAt: new Date() }).where(eq(schema.examSessions.id, row.id));
@@ -13028,6 +13015,7 @@ export const Actions = {
                   args.languageCode ?? null,
                   null,
                   args.categoryId,
+                  args.city,
                 );
               } catch {
                 // Cache failures must not block the live list.
@@ -13114,7 +13102,7 @@ export const Actions = {
         // Prometric path already guards this the same way) — a
         // session that fails to save is still returned live.
         try {
-          await paccoSaveSession(db, s, id, null, args.languageCode ?? null, null, args.categoryId);
+          await paccoSaveSession(db, s, id, null, args.languageCode ?? null, null, args.categoryId, args.city);
         } catch {
           // Cache failures must not block the live list.
         }
@@ -13191,7 +13179,11 @@ export const Actions = {
     async handler(ctx, args) {
       await requireUser(ctx, args.token);
       const db = ctx.db<typeof schema>();
-      const built = buildOccupationCityCentreList(await db.select().from(schema.examSessions), args, Date.now(), paccoDhakaToday());
+      const centreRows = await db.select().from(schema.testCenters);
+      const centreCityById = new Map(centreRows.map(c => [c.id, c.city]));
+      const centreCityByName = new Map(centreRows.map(c => [(c.name ?? "").trim().toLowerCase(), c.city]));
+      const examRows = (await db.select().from(schema.examSessions)).map(r => ({ ...r, centreCity: (r.testCenterId ? centreCityById.get(r.testCenterId) : null) ?? centreCityByName.get((r.testCenterName ?? "").trim().toLowerCase()) ?? null }));
+      const built = buildOccupationCityCentreList(examRows, args, Date.now(), paccoDhakaToday());
       const selectedDate = args.date ?? null;
       return { sessions: filterCentreSessionsByDate(built.sessions, selectedDate), allSessions: built.sessions, dates: built.dates, selectedDate, note: built.note };
     },
@@ -13528,7 +13520,7 @@ export const Actions = {
         const r = await paccoCallApi("GET", `/visitor_space/test_centers?country_id=${args.countryId ?? 78}&city=${encodeURIComponent(args.city)}&per_page=100`, null, null, { retries: 0, timeoutMs: 15_000 });
         if (r.status >= 200 && r.status < 300) publicRows = parsePublicTestCenters(r.data, args.city);
       } catch { publicRows = []; }
-      const storedRows: LearnedCentreRow[] = filterAdminStoredCentres(await db.select().from(schema.examSessions), { occupationId: args.occupationId, categoryId: args.categoryId, city: args.city, date: args.date }, Date.now(), paccoDhakaToday()).map(r => ({ sessionId: r.session, token: null, learnable: true, centerId: null, centerName: r.testCenterName!, centerAddress: null, centerCity: r.city, date: r.date!, time: r.time, availableSeats: r.availableSeats, city: r.city ?? args.city, categoryId: r.categoryId, occupationId: r.occupationId, latitude: null, longitude: null, source: ADMIN_CENTRE_STORE_SOURCE }));
+      const storedRows: LearnedCentreRow[] = filterAdminStoredCentres(await db.select().from(schema.examSessions), { occupationId: args.occupationId, categoryId: args.categoryId, city: args.city, date: args.date }, Date.now(), paccoDhakaToday()).map(r => ({ sessionId: r.session, token: null, learnable: true, centerId: null, centerName: r.testCenterName!, centerAddress: null, centerCity: r.searchCity ? null : r.city, date: r.date!, time: r.time, availableSeats: r.availableSeats, city: r.searchCity ?? r.city ?? args.city, categoryId: r.categoryId, occupationId: r.occupationId, latitude: null, longitude: null, source: ADMIN_CENTRE_STORE_SOURCE }));
       const built = buildRescheduleOwnSystem({ sessions, publicCentres: mergePublicCentres(dbCentres, publicRows), availableRows, storedRows, date: args.date, city: args.city, languageCode: args.languageCode });
       return storedRows.length ? { ...built, note: `${built.note} Admin centre store theke ${storedRows.length} fresh centre row show hocche (checkout chara); credit katar age live centre verify hobe, mismatch hole credit katbe na.` } : built;
     },
@@ -14466,13 +14458,13 @@ export const Actions = {
                 id: draft.testCenterId,
                 name: draft.testCenterName,
                 address: draft.testCenterAddress,
-                city: draft.testCenterCity ?? args.city,
+                city: args.city,
                 latitude: null,
                 longitude: null,
               },
               categoryId: args.categoryId,
               occupationId: args.occupationId,
-              city: draft.testCenterCity ?? args.city,
+              city: args.city,
               date: args.date,
               time: draft.examTime
                 ? paccoSessionTime({ start_at: draft.examTime })
@@ -14560,13 +14552,13 @@ export const Actions = {
                 id: booking.testCenterId,
                 name: booking.testCenterName,
                 address: booking.testCenterAddress,
-                city: booking.testCenterCity ?? args.city,
+                city: args.city,
                 latitude: null,
                 longitude: null,
               },
               categoryId: args.categoryId,
               occupationId: args.occupationId,
-              city: booking.testCenterCity ?? args.city,
+              city: args.city,
               date: args.date,
               time: booking.examTime
                 ? paccoSessionTime({ start_at: booking.examTime })
@@ -14853,7 +14845,7 @@ export const Actions = {
             checkoutId,
             checkoutCreatedAt: checkoutId ? Date.now() : null,
             occupation: args.occupationId,
-            city: centre?.city ?? args.city,
+            city: args.city,
             availableDate: args.date,
             examLanguage: args.languageCode,
             examSession: verifiedNumericSessionId ?? args.sessionId,
@@ -14881,7 +14873,7 @@ export const Actions = {
           coords,
           categoryId: args.categoryId,
           occupationId: args.occupationId,
-          city: centre?.city ?? args.city,
+          city: args.city,
           date: args.date,
           time: details.time ?? paccoSessionTime({ start_at: examTime ?? "" }),
           seats: availableSeats,
@@ -15897,7 +15889,7 @@ export const Actions = {
             ? paccoCoordsFromReservationShape(detail)
             : null,
           occupationId: args.occupationId,
-          city: centre.city ?? booking.city,
+          city: booking.city,
           date: booking.availableDate,
           time: d?.time ?? null,
           seats:

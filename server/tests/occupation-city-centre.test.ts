@@ -154,3 +154,42 @@ describe("date select centre live resolver (collect-charai)",()=>{
   expect(actions).toContain("Zip getSessionsList fallback: dated call empty");
  });
 });
+
+import { searchCityMatchesRow, verifiedRowMatchesSearch, mergeVerifiedCentresOntoSessions } from "../src/centre-search";
+describe("Brahmanbaria centre under Cumilla search (22 Dec Offices)",()=>{
+ const q={occupationId:"2063",categoryId:160,city:"Cumilla"};
+ const base={occupationId:"2063",categoryId:160,date:"2026-12-22",language:"OFFBB",source:null,updatedAt:now-3600_000};
+ test("legacy row city=Brahmanbaria (no search_city) shows under Cumilla",()=>{
+  const r=buildOccupationCityCentreList([
+   {...base,session:"21",testCenterName:"Brahmanbaria Technical Training Centre",city:"Brahmanbaria",time:"06:30 AM - 02:30 PM",availableSeats:9},
+   {...base,session:"22",testCenterName:"Cumilla Technical Training Centre",city:"Cumilla",time:"06:30 AM - 02:30 PM",availableSeats:6},
+   {...base,session:"23",testCenterName:"Khulna Technical Training Centre",city:"Khulna",time:"06:30 AM - 02:30 PM",availableSeats:6},
+  ] as any,q,now,"2026-12-15");
+  expect(r.sessions.map(s=>s.sessionId)).toEqual(["21","22"]);
+  expect(r.sessions[0]?.city).toBe("Brahmanbaria");
+  expect(r.dates).toEqual([{date:"2026-12-22",count:2}]);
+ });
+ test("new row searchCity=Cumilla centreCity=Brahmanbaria shows, other search hidden",()=>{
+  const r=buildOccupationCityCentreList([
+   {...base,session:"31",testCenterName:"Brahmanbaria Technical Training Centre",city:"Cumilla",searchCity:"Cumilla",centreCity:"Brahmanbaria",time:"07:00 AM - 03:00 PM",availableSeats:4},
+   {...base,session:"32",testCenterName:"Brahmanbaria Technical Training Centre",city:"Chattogram",searchCity:"Chattogram",centreCity:"Brahmanbaria",time:"07:00 AM - 03:00 PM",availableSeats:4},
+  ] as any,q,now,"2026-12-15");
+  expect(r.sessions.map(s=>s.sessionId)).toEqual(["31"]);
+  expect(r.sessions[0]?.city).toBe("Brahmanbaria");
+  expect(searchCityMatchesRow({city:"Brahmanbaria",searchCity:null},"Cumilla")).toBe(true);
+  expect(verifiedRowMatchesSearch({categoryId:160,occupationId:"2063",city:"Cumilla",searchCity:"Cumilla"},q)).toBe(true);
+ });
+ test("verified merge: centre city Brahmanbaria never filters Cumilla search",()=>{
+  const sessions=[{sessionId:"ph1",resolved:false,centerName:null,centerAddress:null,centerCity:null,centerId:null,examTime:null,startAt:null,availableSeats:null,source:"unresolved"}] as any[];
+  const verified=[{sessionId:"41",centerName:"Brahmanbaria Technical Training Centre",centerAddress:null,centerCity:"Brahmanbaria",date:"2026-12-22",time:"06:30 AM - 02:30 PM",availableSeats:9,language:"OFFBB",source:null,categoryId:160,occupationId:"2063",city:"Cumilla",searchCity:"Cumilla"}] as any[];
+  const r=mergeVerifiedCentresOntoSessions(sessions,verified,"2026-12-22",q);
+  expect(r.sessions[0]).toMatchObject({resolved:true,centerName:"Brahmanbaria Technical Training Centre",centerCity:"Brahmanbaria"});
+ });
+ test("merged list: same centre+time different seats both show",()=>{
+  const stored=[{sessionId:"51",centreName:"Brahmanbaria Technical Training Centre",city:"Brahmanbaria",date:"2026-12-22",time:"06:30 AM - 02:30 PM",availableSeats:9,source:"live_learned"}];
+  const live=[{id:"x",date:"2026-12-22",time:"06:30 AM - 02:30 PM",testCenterName:"Brahmanbaria Technical Training Centre",testCenterCity:"Brahmanbaria",availableSeats:3,resolved:true,source:"verified_database"}];
+  const r=mergeCentreSessions({stored,live,liveDate:"2026-12-22",city:"Cumilla"});
+  expect(r.sessions).toHaveLength(2);
+  expect(r.dates).toEqual([{date:"2026-12-22",count:2}]);
+ });
+});

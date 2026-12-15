@@ -357,6 +357,10 @@ export const examSessions = sqliteTable("exam_sessions", {
   occupationId: text("occupation_id"),
   categoryId: integer("category_id"),
   city: text("city"),
+  // Qiwa SEARCH city that proved this session (e.g. Cumilla);
+  // the centre itself may sit in Brahmanbaria/Noakhali — centre
+  // city lives in test_centers and must never filter the row out.
+  searchCity: text("search_city"),
   date: text("date"),
   time: text("time"),
   language: text("language"),

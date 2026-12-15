@@ -386,11 +386,16 @@ export function mergeCentreSessions(args: {
       (x) => x.storedSessionId === s.id || x.liveSessionId === s.id,
     );
     if (!hit && centre && time) {
+      // Same centre+time but different known seats = distinct
+      // sessions — never hide one behind the other.
       hit = sessions.find(
         (x) =>
           x.date === liveDate &&
           normCentreKey(x.testCenterName) === centre &&
-          normTimeKey(x.time ?? x.startAt) === time,
+          normTimeKey(x.time ?? x.startAt) === time &&
+          (x.availableSeats === null ||
+            s.availableSeats === null ||
+            x.availableSeats === s.availableSeats),
       );
     }
     if (!hit && centre && !time) {

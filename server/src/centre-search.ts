@@ -65,6 +65,29 @@ export const BANGLADESH_CITIES = [
   "Sylhet",
 ];
 
+// Qiwa search cities are hubs: a Cumilla search can assign a
+// Brahmanbaria/Noakhali centre, Barishal a Madaripur centre
+// (observed live 2026-12-15). Centre city is display data, never
+// a filter against the search city. Rows learned before
+// search_city existed only carry the centre city, so those known
+// hub districts still match their hub search.
+export const SEARCH_CITY_CENTRE_ALIASES: Record<string, string[]> = {
+  cumilla: ["brahmanbaria", "noakhali"],
+  barishal: ["madaripur"],
+};
+export function searchCityMatchesRow(
+  row: { city: string | null; searchCity?: string | null },
+  wantedCity: string,
+): boolean {
+  const wanted = wantedCity.trim().toLowerCase();
+  if (!wanted) return true;
+  const searchCity = (row.searchCity ?? "").trim().toLowerCase();
+  if (searchCity) return searchCity === wanted;
+  const rowCity = (row.city ?? "").trim().toLowerCase();
+  if (!rowCity || rowCity === wanted) return true;
+  return (SEARCH_CITY_CENTRE_ALIASES[wanted] ?? []).includes(rowCity);
+}
+
 // Merge occupation options: cache wins, then learned, then
 // static fills gaps. Dedup by id, A-Z.
 export function mergeOccupationOptions(
@@ -578,6 +601,7 @@ export type VerifiedMergeRow = VerifiedCentreRow & {
   categoryId?: number | string | null;
   occupationId?: string | number | null;
   city?: string | null;
+  searchCity?: string | null;
   // Qiwa test_center id when the learned row carries one
   // (available_dates / temporary-hold rows do); applied onto the
   // session row so Reserve preview can compare centre ids too.
@@ -638,13 +662,9 @@ function mergeRowMatchesSearch(
   search: VerifiedMergeSearch | undefined,
 ): boolean {
   if (!search) return true;
-  const wantedCity = (search.city ?? "").trim().toLowerCase();
-  if (wantedCity !== "") {
-    for (const c of [v.city, v.centerCity]) {
-      const rowCity = (c ?? "").trim().toLowerCase();
-      if (rowCity !== "" && rowCity !== wantedCity) return false;
-    }
-  }
+  // Only the SEARCH city filters; centre city (e.g. Brahmanbaria
+  // centre under a Cumilla search) is display data.
+  if (!searchCityMatchesRow({ city: v.city ?? null, searchCity: v.searchCity ?? null }, search.city ?? "")) return false;
   const categoryKnown =
     v.categoryId !== null &&
     v.categoryId !== undefined &&
@@ -863,6 +883,7 @@ export function verifiedRowMatchesSearch(
     categoryId: unknown;
     occupationId: unknown;
     city: string | null;
+    searchCity?: string | null;
   },
   search: { categoryId: number; occupationId: string; city?: string },
 ): boolean {
@@ -877,10 +898,7 @@ export function verifiedRowMatchesSearch(
     rowOccupation !== "" &&
     occupationAliases(search.occupationId).includes(rowOccupation);
   if (!categoryMatch && !occupationMatch) return false;
-  const wantedCity = (search.city ?? "").trim().toLowerCase();
-  if (wantedCity === "") return true;
-  const rowCity = (row.city ?? "").trim().toLowerCase();
-  return rowCity === "" || rowCity === wantedCity;
+  return searchCityMatchesRow(row, search.city ?? "");
 }
 
 // ---------- probe language code (exam-engine, never bare ISO) ----------
@@ -2454,7 +2472,8 @@ export function buildAdminCentreStorePlan(args: {
 }
 export type AdminStoredCentreRow = {
   session: string; testCenterName: string | null; occupationId: string | null;
-  categoryId: number | null; city: string | null; date: string | null;
+  categoryId: number | null; city: string | null; searchCity?: string | null;
+  centreCity?: string | null; date: string | null;
   time: string | null; language: string | null; availableSeats: number | null;
   source: string | null; updatedAt: Date | number | null;
 };
@@ -2470,7 +2489,7 @@ export function filterAdminStoredCentres(rows: AdminStoredCentreRow[], q: { occu
   return rows.filter(r => {
     if (!adminStoredRowFresh(r, now, today)) return false;
     if (r.date !== q.date) return false;
-    if ((r.city ?? "").trim().toLowerCase() !== q.city.trim().toLowerCase()) return false;
+    if (!searchCityMatchesRow(r, q.city)) return false;
     if (!(r.occupationId === q.occupationId || r.categoryId === q.categoryId)) return false;
     if (seen.has(r.session)) return false;
     seen.add(r.session);
@@ -2524,7 +2543,7 @@ export function buildOccupationCityCentreList(
   for (const r of rows) {
     if (!/^\d+$/.test(r.session) || !r.testCenterName?.trim()) continue;
     if (!r.date || r.date < today) continue;
-    if ((r.city ?? "").trim().toLowerCase() !== q.city.trim().toLowerCase()) continue;
+    if (!searchCityMatchesRow(r, q.city)) continue;
     if (!(r.occupationId === q.occupationId || r.categoryId === q.categoryId)) continue;
     if (r.source === "verified_import" || r.source === "imported_database") continue;
     const isAdmin = r.source === ADMIN_CENTRE_STORE_SOURCE;
@@ -2534,7 +2553,8 @@ export function buildOccupationCityCentreList(
     const t = r.updatedAt instanceof Date ? r.updatedAt.getTime() : r.updatedAt;
     const ageHours = typeof t === "number" ? Math.max(0, Math.round((now - t) / 360000) / 10) : null;
     sessions.push({
-      sessionId: r.session, centreName: r.testCenterName.trim(), city: r.city ?? q.city,
+      sessionId: r.session, centreName: r.testCenterName.trim(),
+      city: r.centreCity ?? (r.searchCity ? q.city : (r.city ?? q.city)),
       date: r.date, time: r.time, availableSeats: r.availableSeats, language: r.language,
       source: isAdmin ? "admin_store" : (r.source ?? "live_learned"),
       ageHours, fresh: ageHours !== null && ageHours <= 24,

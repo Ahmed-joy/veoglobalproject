@@ -1406,3 +1406,15 @@ Mock only; not pushed.
   (checkout lock ~8-10 min after a reveal can still delay a
   second date's reveal; credit accounts still cannot payment-
   reveal, centre-after-Reserve path unchanged).
+
+
+## Search city vs centre city (2026-12-15, Brahmanbaria under Cumilla)
+Qiwa search cities are hubs: Cumilla search can assign Brahmanbaria/Noakhali
+centres, Barishal a Madaripur centre. Learned rows now store the SEARCH city
+(`exam_sessions.search_city`, migration 0020; `city` = search city) and centre
+city stays in `test_centers` as display data only — centre city never filters a
+row out of its search. Legacy rows without `search_city` match their hub via
+known aliases (Cumilla→Brahmanbaria/Noakhali, Barishal→Madaripur). Verified
+merge, occupation+city list, admin store and reschedule stored rows all use
+search-city matching; merged-list dedupe keeps same centre+time sessions with
+different known seats as distinct rows.
