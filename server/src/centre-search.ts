@@ -1315,6 +1315,7 @@ export function classifyCentreBlocker(args: {
     return "checkout_lock";
   if (note.includes("probe budget") || note.includes("probe limit"))
     return "checkout_lock";
+  if (note.includes("probing is blocked") || note.includes("probing skipped") || note.includes("already holds unpaid") || note.includes("probe reservation") && note.includes("cleanup")) return "probe_blocked";
   if (note.includes("less than 5 minutes")) return "guard_wait";
   if (note.includes("kept draft")) return "draft_holds_date";
   return "unknown";
@@ -1349,11 +1350,28 @@ export function centreStatusLine(args: {
     };
   }
   if (args.resolvedCount > 0) {
+    const left = args.totalCount - args.resolvedCount;
+    if (args.blocker === "checkout_lock" || args.blocker === "rate_limited" || args.blocker === "guard_wait") {
+      return {
+        state: args.blocker,
+        message: `${left} session er centre ekhono ashe nai — Qiwa lock ache.`,
+        nextStep: `Aro ~${wait || (args.blocker === "guard_wait" ? 5 : 10)} minute wait kore date ta abar select koro, baki session er centre ashbe.`,
+        waitMinutes: wait || (args.blocker === "guard_wait" ? 5 : 10),
+      };
+    }
+    if (args.blocker === "probe_blocked") {
+      return {
+        state: args.blocker,
+        message: `${left} session er centre ekhono ashe nai — held reservation cleanup baki.`,
+        nextStep: "Cleanup kore date ta abar select koro, baki session er centre ashbe.",
+        waitMinutes: 0,
+      };
+    }
     return {
       state: "centre_partial",
       message: `Centre shown for ${args.resolvedCount} of ${args.totalCount} session(s)${args.revealCandidateName ? ` (reveal candidate: ${args.revealCandidateName})` : ""}.`,
       nextStep:
-        "Centre wala session select kore Reserve — preview centre dao; baki gula Scan All diye pore ashbe.",
+        "Baki session er jonno date ta abar select koro — centre ashbe.",
       waitMinutes: wait,
     };
   }
@@ -2585,6 +2603,18 @@ export function filterCentreSessionsByDate<T extends { date: string }>(sessions:
 // multi-date scan budget still limits scans.
 export function orderProbeTargets<T extends { resolved: boolean }>(rows: T[]): T[] {
   return [...rows.filter(r => !r.resolved), ...rows.filter(r => r.resolved)];
+}
+// Resolved-no-draft rows must not consume a reveal run at all while
+// any session is centre-unknown: their create + parallel payment
+// checkout compete with the unresolved reveals (pending-transaction
+// / rate limit) and can leave exactly the unknown sessions Not
+// resolved (22 Dec Cumilla 5 sessions, 3 resolved, 2 not, still
+// after unresolved-first ordering). Draft-ensuring probes for
+// resolved rows run only once every session is resolved.
+export function selectProbeTargets<T extends { resolved: boolean }>(rows: T[], cap: number): T[] {
+  const unresolved = rows.filter(r => !r.resolved);
+  const pool = unresolved.length > 0 ? unresolved : rows;
+  return pool.slice(0, Math.max(0, cap));
 }
 export function probeCapForRun(args: { unresolvedCount: number; budgetRemaining?: number | null }): number {
   const wanted = Math.min(10, Math.max(5, args.unresolvedCount));

@@ -194,7 +194,7 @@ describe("Brahmanbaria centre under Cumilla search (22 Dec Offices)",()=>{
  });
 });
 
-import { orderProbeTargets, probeCapForRun } from "../src/centre-search";
+import { orderProbeTargets, probeCapForRun, selectProbeTargets, centreStatusLine, classifyCentreBlocker } from "../src/centre-search";
 describe("22 Dec Cumilla 2 not resolved + login list + compact dates",()=>{
  test("unresolved probe first, cap covers all unresolved",()=>{
   const rows=[{id:"r1",resolved:true},{id:"r2",resolved:true},{id:"r3",resolved:true},{id:"u1",resolved:false},{id:"u2",resolved:false},{id:"u3",resolved:false},{id:"u4",resolved:false}];
@@ -215,5 +215,29 @@ describe("22 Dec Cumilla 2 not resolved + login list + compact dates",()=>{
   expect(boxes).toContain("min-h-[72px]");
   expect(boxes).not.toContain("min-h-[104px]");
   expect(app).not.toContain("min-h-[104px]");
+ });
+});
+
+describe("22 Dec Cumilla 5 sessions 3 resolved 2 not — force retry",()=>{
+ test("resolved draft rows do not consume reveal run while unresolved exist",()=>{
+  const rows=[{id:"r1",resolved:true},{id:"r2",resolved:true},{id:"r3",resolved:true},{id:"u1",resolved:false},{id:"u2",resolved:false}];
+  expect(selectProbeTargets(orderProbeTargets(rows),5).map(r=>r.id)).toEqual(["u1","u2"]);
+  expect(selectProbeTargets(rows.filter(r=>r.resolved),5).map(r=>r.id)).toEqual(["r1","r2","r3"]);
+ });
+ test("lock wait message clean, no diagnostics",()=>{
+  const line=centreStatusLine({resolvedCount:3,totalCount:5,blocker:"checkout_lock",waitMinutes:10,ownCheckoutLock:true});
+  expect(line.state).toBe("checkout_lock");
+  expect(line.message).toContain("2 session");
+  expect(line.nextStep).toContain("10 minute");
+  expect(line.message+line.nextStep).not.toMatch(/diagnostic|HTTP|probe/i);
+  expect(classifyCentreBlocker({note:"Probing skipped: this Qiwa account already holds unpaid reservation"})).toBe("probe_blocked");
+ });
+ test("client force retry wiring",()=>{
+  const app=readFileSync(new URL("../../client/src/App.tsx",import.meta.url),"utf8");
+  expect(app).toContain("forceScanAll: resolveRetry > 0");
+  expect(app).toContain("setCentreStatus(r.centreStatus)");
+  expect(app).toContain("Abar try koro");
+  const act=readFileSync(new URL("../src/actions.ts",import.meta.url),"utf8");
+  expect(act).toContain("selectProbeTargets(orderProbeTargets(rows.filter(needsProbe)), probeCap)");
  });
 });

@@ -8050,6 +8050,7 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
   const [resolveError, setResolveError] = useState<string | null>(null);
   const [resolvePending, setResolvePending] = useState(false);
   const [probeBlock, setProbeBlock] = useState<ProbeBlock>(null);
+  const [centreStatus, setCentreStatus] = useState<{ state: string; message: string; nextStep: string; waitMinutes: number } | null>(null);
   // Guards resolution so a re-render never probes twice for the same
   // combo. The server cache + 5-minute guard are the durable caps;
   // this ref only stops duplicate calls from this page.
@@ -8454,10 +8455,16 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
         date,
         languageCode: language,
         countryId: cityCountryId,
+        // Retry / same-date re-select forces past the 5-minute
+        // rerun guard + cached unresolved rows, so the remaining
+        // centre-unknown sessions probe again instead of serving
+        // the same Not resolved result.
+        forceScanAll: resolveRetry > 0,
       })
       .then((r) => {
         setResolvedSessions(r.sessions);
         setProbeBlock(r.probeBlock);
+        setCentreStatus(r.centreStatus);
         setResolveError(null);
         // Resolution keeps probe reservations as draft bookings;
         // without this My Bookings kept showing Drafts (0) after a
@@ -9202,7 +9209,7 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
                       <span className={`mt-1 block text-[11px] font-extrabold ${storedDateFilter === "" ? "text-sky-100" : "text-[var(--dim)]"}`}>{mergedCentre.sessions.length} sessions</span>
                     </button>
                     <div className="min-w-[240px] flex-1">
-                      <BookingDateBoxes dates={mergedCentre.dates.map((d) => d.date)} counts={Object.fromEntries(mergedCentre.dates.map((d) => [d.date, d.count]))} selectedDate={storedDateFilter} emptyText="No sessions yet." onSelect={(nextDate) => { setStoredDateFilter(nextDate); setStoredSessionId(""); setSessionId(""); setCreditUnknownConfirmed(false); if (nextDate !== date) { setDate(nextDate); setTestCenter(null); setResolvedSessions([]); setResolveError(null); setResolveRetry(0); resolveKeyRef.current = ""; } }} />
+                      <BookingDateBoxes dates={mergedCentre.dates.map((d) => d.date)} counts={Object.fromEntries(mergedCentre.dates.map((d) => [d.date, d.count]))} selectedDate={storedDateFilter} emptyText="No sessions yet." onSelect={(nextDate) => { setStoredDateFilter(nextDate); setStoredSessionId(""); setSessionId(""); setCreditUnknownConfirmed(false); if (nextDate !== date) { setDate(nextDate); setTestCenter(null); setResolvedSessions([]); setResolveError(null); setResolveRetry(0); resolveKeyRef.current = ""; } else if (resolvedSessions.some((x) => !x.resolved)) { resolveKeyRef.current = ""; setResolveRetry((n) => n + 1); } }} />
                     </div>
                   </div>
                   <div className="mt-3">
@@ -9227,6 +9234,12 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
                       : "No available dates from Qiwa for this city."
                 }
                 onSelect={(nextDate) => {
+                  if (nextDate === date && resolvedSessions.some((x) => !x.resolved)) {
+                    setStoredDateFilter(nextDate);
+                    resolveKeyRef.current = "";
+                    setResolveRetry((n) => n + 1);
+                    return;
+                  }
                   if (selectedStored && selectedStored.date !== nextDate) setStoredSessionId("");
                   setStoredDateFilter(nextDate);
                   setDate(nextDate);
@@ -9435,6 +9448,24 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
           <p className="mt-4 text-sm font-semibold text-[var(--dim)]">
             Loading sessions…
           </p>
+        ) : null}
+        {date !== "" && !resolvePending && resolvedSessions.some((s) => !s.resolved) ? (
+          <div className="mt-3 flex flex-wrap items-center gap-3">
+            <p className="text-sm font-semibold text-[var(--dim)]">
+              {centreStatus && centreStatus.state !== "centre_shown"
+                ? `${centreStatus.message} ${centreStatus.nextStep}`
+                : "Kichu session er centre ekhono ashe nai — abar try koro."}
+            </p>
+            <GhostButton
+              onClick={() => {
+                setResolveError(null);
+                resolveKeyRef.current = "";
+                setResolveRetry((n) => n + 1);
+              }}
+            >
+              Abar try koro
+            </GhostButton>
+          </div>
         ) : null}
         {creditContext &&
         visibleBookingSessions.some((s) => !s.resolved) &&

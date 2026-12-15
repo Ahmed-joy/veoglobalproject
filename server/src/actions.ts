@@ -73,6 +73,7 @@ import {
   parseAvailableDatesItems,
   mergeBookingDates,
   orderProbeTargets,
+  selectProbeTargets,
   probeCapForRun,
   type AvailableDatesDiag,
   ADMIN_CENTRE_STORE_POPULAR, ADMIN_CENTRE_STORE_CITY, ADMIN_CENTRE_STORE_SOURCE,
@@ -7296,7 +7297,7 @@ async function centerFinderRunFixSearchOnce(
           budgetRemaining: args.probeBudget?.remaining ?? null,
         });
         const targets = probeLanguage
-          ? orderProbeTargets(rows.filter(needsProbe)).slice(0, probeCap)
+          ? selectProbeTargets(orderProbeTargets(rows.filter(needsProbe)), probeCap)
           : [];
         if (probeLanguage && targets.length > 0) {
           notes.push(probeLanguageNote(probeLanguage));

@@ -1424,3 +1424,8 @@ different known seats as distinct rows.
 
 ## Candidate SVP Booking Info (2026-12-15)
 Candidate list Booking click opens SVP Booking Info first (screenshot layout): candidate name/passport heading, New Appointment + Credits button, Back to Entries, and live Qiwa booking history cards (occupation, booking no, occupation code, status, methodology, online, test date/time, available seats, test centre, city, test result) from read-only `paccoCandidateBookingInfo` (GET exam_reservations + credit balance; local VEO rows only if Qiwa does not answer). New Appointment opens the existing booking process for that candidate. No booking/payment on the info page.
+
+
+## 2026-12-15 — 2 Not resolved force retry
+
+22 Dec Offices Cumilla 5 sessions, 3 resolved, 2 Not resolved still after unresolved-first ordering. Resolved-no-draft rows no longer consume a reveal run while any session is centre-unknown (`selectProbeTargets`: unresolved-only targets; draft-ensuring probes only once all resolved), so their create/parallel payment checkout cannot compete with unresolved reveals. Client now keeps `centreStatus`, shows one clean lock/guard wait line (no diagnostics), and Retry / same-date re-select sends `forceScanAll` past the 5-minute rerun guard and cached unresolved rows. Mock-tested only; live all-5-resolved still needs push + live check (pending checkout lock may still require ~8-10 min wait).
