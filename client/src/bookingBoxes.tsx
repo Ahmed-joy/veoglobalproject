@@ -48,7 +48,7 @@ export type BookingReviewRow = {
 };
 
 const choiceBase =
-  "group relative w-full rounded-2xl border p-4 text-left shadow-[0_1px_3px_rgba(11,42,91,0.07),0_10px_24px_rgba(11,42,91,0.05)] transition duration-200 focus:outline-none focus-visible:ring-4 focus-visible:ring-[#0ea5e9]/30";
+  "veo-choice-card group relative w-full rounded-2xl border p-4 text-left shadow-[0_1px_3px_rgba(11,42,91,0.07),0_10px_24px_rgba(11,42,91,0.05)] transition duration-200 focus:outline-none focus-visible:ring-4 focus-visible:ring-[#0ea5e9]/30";
 const choiceIdle =
   "border-[var(--border)] bg-white hover:-translate-y-0.5 hover:border-[#0ea5e9] hover:shadow-[0_4px_10px_rgba(11,42,91,0.08),0_14px_30px_rgba(11,42,91,0.08)]";
 const choiceSelected =

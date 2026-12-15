@@ -214,7 +214,7 @@ function PrimaryButton({
       type={type}
       disabled={disabled}
       onClick={onClick}
-      className="rounded-xl bg-[var(--accent)] px-4 py-2 text-[15px] font-extrabold text-white shadow-sm transition hover:brightness-110 disabled:opacity-50"
+      className="rounded-full bg-[#0b2a5b] px-6 py-2.5 text-sm font-extrabold text-white shadow-sm transition hover:bg-[#0a1f45] disabled:cursor-not-allowed disabled:opacity-50"
     >
       {children}
     </button>
@@ -240,10 +240,10 @@ function GhostButton({
       aria-label={ariaLabel}
       onClick={onClick}
       disabled={disabled}
-      className={`rounded-lg border px-3 py-1.5 text-[13px] font-bold transition hover:bg-[var(--surface-soft)] disabled:cursor-not-allowed disabled:opacity-50 ${
+      className={`rounded-full border bg-white px-6 py-2.5 text-sm font-extrabold shadow-sm transition disabled:cursor-not-allowed disabled:opacity-50 ${
         danger
-          ? "border-red-200 text-[var(--red)]"
-          : "border-[var(--border)] text-[var(--text)]"
+          ? "border-red-200 text-red-600 hover:bg-red-50"
+          : "border-slate-200 text-[#0b2a5b] hover:bg-sky-50"
       }`}
     >
       {children}
@@ -894,8 +894,8 @@ function CentersView({
           onClick={() => setTab("finder")}
           className={
             tab === "finder"
-              ? "rounded-xl bg-[#0b2a5b] px-4 py-2 text-[14px] font-extrabold text-white shadow-sm"
-              : "rounded-xl border border-[var(--border)] bg-white px-4 py-2 text-[14px] font-extrabold text-[var(--text)]"
+              ? "rounded-full bg-[#0b2a5b] px-4 py-2 text-[14px] font-extrabold text-white shadow-sm"
+              : "rounded-full border border-[var(--border)] bg-white px-4 py-2 text-[14px] font-extrabold text-[var(--text)]"
           }
         >
           Find Exam Center
@@ -905,8 +905,8 @@ function CentersView({
           onClick={() => setTab("list")}
           className={
             tab === "list"
-              ? "rounded-xl bg-[#0b2a5b] px-4 py-2 text-[14px] font-extrabold text-white shadow-sm"
-              : "rounded-xl border border-[var(--border)] bg-white px-4 py-2 text-[14px] font-extrabold text-[var(--text)]"
+              ? "rounded-full bg-[#0b2a5b] px-4 py-2 text-[14px] font-extrabold text-white shadow-sm"
+              : "rounded-full border border-[var(--border)] bg-white px-4 py-2 text-[14px] font-extrabold text-[var(--text)]"
           }
         >
           Center List
@@ -1357,7 +1357,7 @@ function TutorialView({ token }: { token: string }) {
                     href={t.link}
                     target="_blank"
                     rel="noreferrer"
-                    className="mt-3 inline-block rounded-lg bg-[var(--accent-soft)] px-3 py-1.5 text-[13px] font-extrabold text-[var(--accent)]"
+                    className="mt-3 inline-block rounded-full bg-[var(--accent-soft)] px-3 py-1.5 text-[13px] font-extrabold text-[var(--accent)]"
                   >
                     Open tutorial link
                   </a>
@@ -2344,7 +2344,7 @@ function CandidatePassportText({
       onClick={onView}
       title="Passport click kore view koro"
       aria-label={`View passport ${passportNo || ""}`.trim()}
-      className="rounded-md px-1 py-0.5 font-extrabold text-[#0b2a5b] underline decoration-[#0ea5e9] decoration-2 underline-offset-4 transition hover:bg-sky-50 hover:text-[#0ea5e9] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0ea5e9]/40"
+      className="rounded-full px-1 py-0.5 font-extrabold text-[#0b2a5b] underline decoration-[#0ea5e9] decoration-2 underline-offset-4 transition hover:bg-sky-50 hover:text-[#0ea5e9] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0ea5e9]/40"
     >
       {passportNo || "View passport"}
     </button>
@@ -2433,7 +2433,7 @@ function LaborListing({
                 }
                 setConfirmDelete(null);
               }}
-              className="rounded-lg bg-red-600 px-3 py-1.5 text-[13px] font-extrabold text-white transition hover:brightness-110 disabled:opacity-50"
+              className="rounded-full bg-red-600 px-3 py-1.5 text-[13px] font-extrabold text-white transition hover:brightness-110 disabled:opacity-50"
             >
               Confirm delete
             </button>
@@ -2527,7 +2527,7 @@ function LaborListing({
                         ) : null}
                       </td>
                       <td className="px-2.5 py-2 text-right">
-                        <div className="flex flex-nowrap items-center justify-end gap-1 [&>button]:whitespace-nowrap [&>button]:px-2.5 [&>button]:text-[13px]">
+                        <div className="flex flex-nowrap items-center justify-end gap-1 [&>button]:whitespace-nowrap [&>button]:px-3 [&>button]:py-1.5 [&>button]:text-[13px]">
                           <PrimaryButton
                             type="button"
                             disabled={c.status !== "Active" || busyId === c.id}
@@ -3006,7 +3006,7 @@ function ListModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-full p-1.5 text-[var(--dim)] hover:bg-slate-100"
+            className="rounded-full p-1.5 text-[var(--dim)] hover:bg-sky-50"
             aria-label="Close"
           >
             <X size={18} />
@@ -3234,7 +3234,7 @@ function PassportImageViewer({ src, alt }: { src: string; alt: string }) {
         <button
           type="button"
           onClick={() => setZoom((z) => Math.max(1, +(z - 0.5).toFixed(1)))}
-          className="rounded-lg border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50"
+          className="rounded-full border bg-white border-slate-200 p-1.5 text-[#0b2a5b] hover:bg-sky-50"
           aria-label="Zoom out"
         >
           <ZoomOut size={15} />
@@ -3245,7 +3245,7 @@ function PassportImageViewer({ src, alt }: { src: string; alt: string }) {
         <button
           type="button"
           onClick={() => setZoom((z) => Math.min(4, +(z + 0.5).toFixed(1)))}
-          className="rounded-lg border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50"
+          className="rounded-full border bg-white border-slate-200 p-1.5 text-[#0b2a5b] hover:bg-sky-50"
           aria-label="Zoom in"
         >
           <ZoomIn size={15} />
@@ -3253,7 +3253,7 @@ function PassportImageViewer({ src, alt }: { src: string; alt: string }) {
         <button
           type="button"
           onClick={() => setZoom(1)}
-          className="rounded-lg border border-slate-200 px-2 py-1.5 text-xs font-bold text-slate-600 hover:bg-slate-50"
+          className="rounded-full border bg-white border-slate-200 px-2 py-1.5 text-xs font-bold text-[#0b2a5b] hover:bg-sky-50"
         >
           Reset
         </button>
@@ -3578,7 +3578,7 @@ function PassportEntryModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-full p-1.5 text-slate-500 hover:bg-slate-100"
+            className="rounded-full p-1.5 text-slate-500 hover:bg-sky-50"
             aria-label="Close"
           >
             <X size={18} />
@@ -3670,7 +3670,7 @@ function PassportEntryModal({
                   <button
                     type="button"
                     onClick={() => void applyCrop()}
-                    className="flex-1 rounded-lg bg-[#0b2a5b] px-3 py-2 text-sm font-extrabold text-white hover:brightness-110"
+                    className="flex-1 rounded-full bg-[#0b2a5b] px-3 py-2 text-sm font-extrabold text-white hover:brightness-110"
                   >
                     Apply crop
                   </button>
@@ -3680,7 +3680,7 @@ function PassportEntryModal({
                       setCropMode(false);
                       setCropSel(null);
                     }}
-                    className="flex-1 rounded-lg border border-slate-200 px-3 py-2 text-sm font-bold text-slate-600 hover:bg-slate-50"
+                    className="flex-1 rounded-full border bg-white border-slate-200 px-3 py-2 text-sm font-bold text-[#0b2a5b] hover:bg-sky-50"
                   >
                     Cancel
                   </button>
@@ -3697,14 +3697,14 @@ function PassportEntryModal({
                     setCropMode(true);
                     setCropSel(null);
                   }}
-                  className="flex items-center justify-center gap-1 rounded-lg border border-slate-200 px-2 py-2 text-sm font-bold text-slate-600 hover:bg-slate-50"
+                  className="flex items-center justify-center gap-1 rounded-full border bg-white border-slate-200 px-2 py-2 text-sm font-bold text-[#0b2a5b] hover:bg-sky-50"
                 >
                   <Crop size={14} /> Crop
                 </button>
                 <button
                   type="button"
                   onClick={() => fileRef.current?.click()}
-                  className="flex items-center justify-center gap-1 rounded-lg border border-slate-200 px-2 py-2 text-sm font-bold text-slate-600 hover:bg-slate-50"
+                  className="flex items-center justify-center gap-1 rounded-full border bg-white border-slate-200 px-2 py-2 text-sm font-bold text-[#0b2a5b] hover:bg-sky-50"
                 >
                   <Repeat size={14} /> Change
                 </button>
@@ -3715,7 +3715,7 @@ function PassportEntryModal({
                     setCropMode(false);
                     setCropSel(null);
                   }}
-                  className="flex items-center justify-center gap-1 rounded-lg border border-slate-200 px-2 py-2 text-sm font-bold text-slate-600 hover:bg-slate-50"
+                  className="flex items-center justify-center gap-1 rounded-full border bg-white border-slate-200 px-2 py-2 text-sm font-bold text-[#0b2a5b] hover:bg-sky-50"
                 >
                   <RefreshCw size={14} /> Reset
                 </button>
@@ -3732,7 +3732,7 @@ function PassportEntryModal({
               type="button"
               onClick={() => void runExtract()}
               disabled={!img || extracting}
-              className={`mt-3 flex w-full items-center justify-center gap-2 rounded-lg px-3 py-2.5 text-sm font-extrabold text-white ${
+              className={`mt-3 flex w-full items-center justify-center gap-2 rounded-full px-3 py-2.5 text-sm font-extrabold text-white ${
                 !img
                   ? "cursor-not-allowed bg-[#0b2a5b]/15 text-[#0b2a5b]/50"
                   : "bg-[#0b2a5b] hover:brightness-110"
@@ -3897,7 +3897,7 @@ function PassportEntryModal({
                       <button
                         type="button"
                         onClick={() => pictureRef.current?.click()}
-                        className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                        className="flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-[#0b2a5b] hover:bg-sky-50"
                       >
                         <Upload size={13} /> Choose File
                       </button>
@@ -3961,13 +3961,13 @@ function PassportEntryModal({
           <div className="flex shrink-0 flex-wrap gap-2">
             <button type="button" onClick={launchSvp} className="rounded-full bg-[#0b2a5b] px-5 py-2.5 text-xs font-extrabold text-white shadow-sm transition hover:bg-[#0a1f45]">1-Tap Open SVP Auto-Fill</button>
             <input value={saveOtp} onChange={(e) => setSaveOtp(e.target.value)} placeholder="Login OTP (optional)" className="w-36 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-semibold outline-none" />
-            <button type="button" onClick={() => void saveCredential()} disabled={saving} className="rounded-lg border border-[#0b2a5b] px-3 py-2.5 text-xs font-extrabold text-[#0b2a5b] hover:bg-sky-50 disabled:opacity-50">Save Credential</button>
+            <button type="button" onClick={() => void saveCredential()} disabled={saving} className="rounded-full border bg-white border-[#0b2a5b] px-3 py-2.5 text-xs font-extrabold text-[#0b2a5b] hover:bg-sky-50 disabled:opacity-50">Save Credential</button>
           </div>
           <button
             type="button"
             onClick={() => void verifyCreate()}
             disabled={saving}
-            className="flex shrink-0 items-center gap-1.5 rounded-lg bg-[#0b2a5b] px-4 py-2.5 text-sm font-extrabold text-white shadow-sm hover:bg-[#0a1f45] disabled:opacity-50"
+            className="flex shrink-0 items-center gap-1.5 rounded-full bg-[#0b2a5b] px-4 py-2.5 text-sm font-extrabold text-white shadow-sm hover:bg-[#0a1f45] disabled:opacity-50"
           >
             {saving ? (
               <Loader2 size={15} className="animate-spin" />
@@ -4202,7 +4202,7 @@ function ManageRegistrationModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-full p-1.5 text-[var(--dim)] hover:bg-slate-100"
+            className="rounded-full p-1.5 text-[var(--dim)] hover:bg-sky-50"
             aria-label="Close"
           >
             <X size={18} />
@@ -4312,7 +4312,7 @@ function ManageRegistrationModal({
                 setDocKind("passport");
                 docFileRef.current?.click();
               }}
-              className="mt-2 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-bold text-slate-600 hover:bg-slate-50"
+              className="mt-2 rounded-full border bg-white border-slate-200 px-3 py-1.5 text-xs font-bold text-[#0b2a5b] hover:bg-sky-50"
             >
               {row.passportDocUrl ? "Replace passport doc" : "Attach passport doc"}
             </button>
@@ -4332,7 +4332,7 @@ function ManageRegistrationModal({
                 setDocKind("picture");
                 docFileRef.current?.click();
               }}
-              className="mt-2 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-bold text-slate-600 hover:bg-slate-50"
+              className="mt-2 rounded-full border bg-white border-slate-200 px-3 py-1.5 text-xs font-bold text-[#0b2a5b] hover:bg-sky-50"
             >
               {row.pictureDocUrl ? "Replace picture doc" : "Attach picture doc"}
             </button>
@@ -4436,7 +4436,7 @@ function ManageRegistrationModal({
                 type="button"
                 onClick={() => submitOtp.mutate()}
                 disabled={submitOtp.isPending || otpCode.length !== 6}
-                className="shrink-0 rounded-lg bg-[#0b2a5b] px-3 py-2 text-sm font-extrabold text-white hover:brightness-110 disabled:opacity-50"
+                className="shrink-0 rounded-full bg-[#0b2a5b] px-3 py-2 text-sm font-extrabold text-white hover:brightness-110 disabled:opacity-50"
               >
                 {submitOtp.isPending ? "Verifying..." : "Verify code"}
               </button>
@@ -4474,7 +4474,7 @@ function ManageRegistrationModal({
               <button
                 type="button"
                 onClick={() => void copy(row.confirmationId, "confirmation")}
-                className="flex items-center gap-1 rounded-lg border border-sky-300 px-2 py-1 text-xs font-extrabold text-[#0b2a5b] hover:bg-sky-100"
+                className="flex items-center gap-1 rounded-full border bg-white border-sky-300 px-2 py-1 text-xs font-extrabold text-[#0b2a5b] hover:bg-sky-100"
               >
                 <Copy size={12} /> {copied === "confirmation" ? "Copied!" : "Copy"}
               </button>
@@ -4488,7 +4488,7 @@ function ManageRegistrationModal({
                 type="button"
                 onClick={() => createTakamol.mutate()}
                 disabled={createTakamol.isPending}
-                className="mt-2 rounded-lg bg-[#0b2a5b] px-3 py-2 text-sm font-extrabold text-white hover:bg-[#0a1f45] disabled:opacity-50"
+                className="mt-2 rounded-full bg-[#0b2a5b] px-3 py-2 text-sm font-extrabold text-white hover:bg-[#0a1f45] disabled:opacity-50"
               >
                 {createTakamol.isPending ? "Creating..." : "Create Takamol Entry"}
               </button>
@@ -4510,7 +4510,7 @@ function ManageRegistrationModal({
                   type="button"
                   onClick={() => resetRun.mutate()}
                   disabled={resetRun.isPending}
-                  className="mt-2 rounded-lg bg-[#0b2a5b] px-3 py-2 text-sm font-extrabold text-white hover:bg-[#0a1f45] disabled:opacity-50"
+                  className="mt-2 rounded-full bg-[#0b2a5b] px-3 py-2 text-sm font-extrabold text-white hover:bg-[#0a1f45] disabled:opacity-50"
                 >
                   {resetRun.isPending ? "Resetting..." : "Reset this run"}
                 </button>
@@ -4550,7 +4550,7 @@ function ManageRegistrationModal({
                   href={QIWA_REGISTER_URL}
                   target="_blank"
                   rel="noreferrer"
-                  className="mt-2 inline-block rounded-lg bg-[#0b2a5b] px-3 py-2 text-sm font-extrabold text-white hover:brightness-110"
+                  className="mt-2 inline-block rounded-full bg-[#0b2a5b] px-3 py-2 text-sm font-extrabold text-white hover:brightness-110"
                 >
                   Open the real Qiwa register page →
                 </a>
@@ -4599,7 +4599,7 @@ function ManageRegistrationModal({
                     type="button"
                     onClick={() => recordConf.mutate()}
                     disabled={recordConf.isPending || confirmationId.trim().length < 8}
-                    className="shrink-0 rounded-lg bg-[#0b2a5b] px-3 py-2 text-sm font-extrabold text-white hover:bg-[#0a1f45] disabled:opacity-50"
+                    className="shrink-0 rounded-full bg-[#0b2a5b] px-3 py-2 text-sm font-extrabold text-white hover:bg-[#0a1f45] disabled:opacity-50"
                   >
                     {recordConf.isPending ? "Saving..." : "Record Confirmation ID"}
                   </button>
@@ -4847,7 +4847,7 @@ function RegistrationView({
             <button
               type="button"
               onClick={() => setOk(null)}
-              className="rounded-lg p-1 hover:bg-sky-100"
+              className="rounded-full p-1 hover:bg-sky-100"
               aria-label="Dismiss"
             >
               <X size={16} />
@@ -4876,7 +4876,7 @@ function RegistrationView({
             <button
               type="button"
               onClick={() => setFilterOpen((o) => !o)}
-              className="relative rounded-full p-2.5 text-slate-500 hover:bg-slate-100"
+              className="relative rounded-full p-2.5 text-slate-500 hover:bg-sky-50"
               aria-label="Filter by status"
             >
               <Filter size={18} />
@@ -4896,10 +4896,10 @@ function RegistrationView({
                       setStatusFilter(s);
                       setFilterOpen(false);
                     }}
-                    className={`flex w-full items-center justify-between px-4 py-2 text-left text-sm font-bold hover:bg-slate-50 ${
+                    className={`flex w-full items-center justify-between px-4 py-2 text-left text-sm font-bold hover:bg-sky-50 ${
                       statusFilter === s
                         ? "text-[#0b2a5b]"
-                        : "text-slate-600"
+                        : "text-[#0b2a5b]"
                     }`}
                   >
                     {s === "all"
@@ -4922,7 +4922,7 @@ function RegistrationView({
                       setStatusFilter("all");
                       setFilterOpen(false);
                     }}
-                    className="w-full border-t border-slate-100 px-4 py-2 text-left text-sm font-bold text-red-600 hover:bg-slate-50"
+                    className="w-full border-t border-slate-100 px-4 py-2 text-left text-sm font-bold text-red-600 hover:bg-sky-50"
                   >
                     Clear filters
                   </button>
@@ -4933,7 +4933,7 @@ function RegistrationView({
           <button
             type="button"
             onClick={toggleCompact}
-            className={`rounded-full p-2.5 hover:bg-slate-100 ${
+            className={`rounded-full p-2.5 hover:bg-sky-50 ${
               compact ? "text-[#0b2a5b]" : "text-slate-500"
             }`}
             aria-label="Toggle compact rows"
@@ -5059,7 +5059,7 @@ function RegistrationView({
                             onClick={() =>
                               setDocReg({ row: r, kind: "passport" })
                             }
-                            className="rounded-lg p-1 hover:bg-slate-100"
+                            className="rounded-full p-1 hover:bg-sky-50"
                             title="View passport document"
                             aria-label="View passport document"
                           >
@@ -5076,7 +5076,7 @@ function RegistrationView({
                             onClick={() =>
                               setDocReg({ row: r, kind: "picture" })
                             }
-                            className="rounded-lg p-1 hover:bg-slate-100"
+                            className="rounded-full p-1 hover:bg-sky-50"
                             title="View picture document"
                             aria-label="View picture document"
                           >
@@ -5161,7 +5161,7 @@ function RegistrationView({
                 type="button"
                 onClick={() => setPage((p) => Math.max(1, p - 1))}
                 disabled={currentPage <= 1}
-                className="rounded-lg border border-slate-200 p-2 text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+                className="rounded-full border bg-white border-slate-200 p-2 text-[#0b2a5b] hover:bg-sky-50 disabled:opacity-40"
                 aria-label="Previous page"
               >
                 <ChevronLeft size={16} />
@@ -5179,10 +5179,10 @@ function RegistrationView({
                     key={p}
                     type="button"
                     onClick={() => setPage(p)}
-                    className={`min-w-9 rounded-lg border px-2 py-1.5 text-sm font-extrabold ${
+                    className={`min-w-9 rounded-full border px-2 py-1.5 text-sm font-extrabold ${
                       p === currentPage
                         ? "border-[#0ea5e9] bg-sky-50 text-[#0b2a5b]"
-                        : "border-slate-200 text-slate-600 hover:bg-slate-50"
+                        : "border-slate-200 text-[#0b2a5b] hover:bg-sky-50"
                     }`}
                   >
                     {p}
@@ -5193,7 +5193,7 @@ function RegistrationView({
                 type="button"
                 onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
                 disabled={currentPage >= totalPages}
-                className="rounded-lg border border-slate-200 p-2 text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+                className="rounded-full border bg-white border-slate-200 p-2 text-[#0b2a5b] hover:bg-sky-50 disabled:opacity-40"
                 aria-label="Next page"
               >
                 <ChevronRight size={16} />
@@ -7620,7 +7620,7 @@ function PanelShell({
         <button
           type="button"
           aria-label="Close menu"
-          className="rounded-lg p-1.5 text-[#b8c4d8] hover:bg-white/10 hover:text-white lg:hidden"
+          className="rounded-full p-1.5 text-[#b8c4d8] hover:bg-white/10 hover:text-white lg:hidden"
           onClick={() => setDrawer(false)}
         >
           <X size={20} />
@@ -7677,7 +7677,7 @@ function PanelShell({
                         aria-current={active ? "page" : undefined}
                         title={collapsed ? item.label : undefined}
                         onClick={() => go(item.key)}
-                        className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm font-bold transition ${
+                        className={`flex w-full items-center gap-2.5 rounded-full px-3 py-2 text-left text-sm font-bold transition ${
                           collapsed ? "justify-center px-0" : ""
                         } ${
                           active
@@ -7730,7 +7730,7 @@ function PanelShell({
             type="button"
             onClick={onLogout}
             title={collapsed ? "Log Out" : undefined}
-            className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-bold text-[#f87171] transition hover:bg-white/[0.06] ${
+            className={`flex w-full items-center gap-2.5 rounded-full px-3 py-2 text-sm font-bold text-[#f87171] transition hover:bg-white/[0.06] ${
               collapsed ? "justify-center px-0" : "text-left"
             }`}
           >
@@ -7749,7 +7749,7 @@ function PanelShell({
             onClick={toggleCollapsed}
             aria-expanded={!collapsed}
             title={collapsed ? "Expand Sidebar" : "Collapse Sidebar"}
-            className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-bold text-[#b8c4d8] transition hover:bg-white/[0.06] hover:text-white ${
+            className={`flex w-full items-center gap-2.5 rounded-full px-3 py-2 text-sm font-bold text-[#b8c4d8] transition hover:bg-white/[0.06] hover:text-white ${
               collapsed ? "justify-center px-0" : "text-left"
             }`}
           >
@@ -7798,7 +7798,7 @@ function PanelShell({
           <button
             type="button"
             aria-label="Open menu"
-            className="rounded-lg p-2 text-[var(--text)] hover:bg-[var(--surface-soft)] lg:hidden"
+            className="rounded-full p-2 text-[var(--text)] hover:bg-[var(--surface-soft)] lg:hidden"
             onClick={() => setDrawer(true)}
           >
             <MenuIcon size={22} />
@@ -8007,7 +8007,7 @@ function ProbeBlockBox({
             type="button"
             disabled={busy !== null}
             onClick={() => void run("cancel")}
-            className="rounded-xl bg-[#0b2a5b] px-4 py-2 text-[14px] font-extrabold text-white shadow-sm transition hover:brightness-110 disabled:opacity-50"
+            className="rounded-full bg-[#0b2a5b] px-4 py-2 text-[14px] font-extrabold text-white shadow-sm transition hover:brightness-110 disabled:opacity-50"
           >
             {busy === "cancel"
               ? "Cancelling on Qiwa…"
@@ -8018,7 +8018,7 @@ function ProbeBlockBox({
           type="button"
           disabled={busy !== null}
           onClick={() => void run("confirm")}
-          className="rounded-xl border border-[#0b2a5b] px-4 py-2 text-[14px] font-extrabold text-[#0b2a5b] transition hover:bg-white disabled:opacity-50"
+          className="rounded-full border bg-white border-[#0b2a5b] px-4 py-2 text-[14px] font-extrabold text-[#0b2a5b] transition hover:bg-white disabled:opacity-50"
         >
           {busy === "confirm"
             ? "Confirming…"
@@ -8248,7 +8248,7 @@ function CandidateBookingInfo({ token, credentialId, data, pending, error, onNew
                     </button>
                   ) : null}
                   {b.certificateAvailable ? (
-                    <button type="button" disabled={ticketBusy === `certificate:${b.bookingNo}`} onClick={() => void downloadPdf("certificate", b.bookingNo as string)} className="rounded-full bg-emerald-600 px-4 py-2 text-sm font-extrabold text-white transition hover:brightness-125 disabled:opacity-60">
+                    <button type="button" disabled={ticketBusy === `certificate:${b.bookingNo}`} onClick={() => void downloadPdf("certificate", b.bookingNo as string)} className="rounded-full bg-[#0b2a5b] px-4 py-2 text-sm font-extrabold text-white transition hover:brightness-125 disabled:opacity-60">
                       {ticketBusy === `certificate:${b.bookingNo}` ? "Certificate load hocche…" : "Download Certificate"}
                     </button>
                   ) : null}
@@ -9429,7 +9429,7 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
                 {mergedCentre.sessions.length > 0 ? (<>
                   <span className="mb-2 mt-3 block text-[13px] font-bold text-[var(--dim)]">Date filter</span>
                   <div className="flex flex-wrap items-stretch gap-2.5">
-                    <button type="button" aria-pressed={storedDateFilter === ""} onClick={() => { setStoredDateFilter(""); setStoredSessionId(""); setSessionId(""); }} className={`min-h-[72px] rounded-xl border px-3 py-2 text-center shadow-[0_1px_3px_rgba(11,42,91,0.07),0_10px_24px_rgba(11,42,91,0.05)] transition duration-200 hover:-translate-y-0.5 hover:border-[#0ea5e9] focus:outline-none focus-visible:ring-4 focus-visible:ring-[#0ea5e9]/30 ${storedDateFilter === "" ? "border-[#0b2a5b] bg-[#0b2a5b] text-white ring-4 ring-[#0ea5e9]/25" : "border-[var(--border)] bg-white text-[var(--text)]"}`}>
+                    <button type="button" aria-pressed={storedDateFilter === ""} onClick={() => { setStoredDateFilter(""); setStoredSessionId(""); setSessionId(""); }} className={`veo-choice-card min-h-[72px] rounded-xl border px-3 py-2 text-center shadow-[0_1px_3px_rgba(11,42,91,0.07),0_10px_24px_rgba(11,42,91,0.05)] transition duration-200 hover:-translate-y-0.5 hover:border-[#0ea5e9] focus:outline-none focus-visible:ring-4 focus-visible:ring-[#0ea5e9]/30 ${storedDateFilter === "" ? "border-[#0b2a5b] bg-[#0b2a5b] text-white ring-4 ring-[#0ea5e9]/25" : "border-[var(--border)] bg-white text-[var(--text)]"}`}>
                       <span className={`block text-[11px] font-black uppercase tracking-[0.16em] ${storedDateFilter === "" ? "text-sky-200" : "text-[#0ea5e9]"}`}>All</span>
                       <span className="mt-0.5 block text-[20px] font-black leading-none">Dates</span>
                       <span className={`mt-1 block text-[11px] font-extrabold ${storedDateFilter === "" ? "text-sky-100" : "text-[var(--dim)]"}`}>{mergedCentre.sessions.length} sessions</span>
@@ -9512,7 +9512,7 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
                 <p className="text-sm font-bold text-red-600">{cleanBookingUiMessage(resolveError)}</p>
                 <button
                   type="button"
-                  className="mt-2 rounded-lg border border-[#0b2a5b] px-3 py-1.5 text-xs font-extrabold text-[#0b2a5b]"
+                  className="mt-2 rounded-full border bg-white border-[#0b2a5b] px-3 py-1.5 text-xs font-extrabold text-[#0b2a5b]"
                   onClick={() => {
                     setResolveError(null);
                     resolveKeyRef.current = "";
@@ -10205,7 +10205,7 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
                             reason: cancelReason.trim(),
                           })
                         }
-                        className="rounded-lg bg-red-600 px-3 py-1.5 text-[13px] font-extrabold text-white transition hover:brightness-110 disabled:opacity-50"
+                        className="rounded-full bg-red-600 px-3 py-1.5 text-[13px] font-extrabold text-white transition hover:brightness-110 disabled:opacity-50"
                       >
                         {cancel.isPending ? "Cancelling…" : "Confirm cancel"}
                       </button>
@@ -10695,7 +10695,7 @@ function RescheduleBookingView({ token }: { token: string }) {
                 {storedCentres.isPending ? <p className="mt-1 text-sm font-semibold text-[var(--dim)]">Loading…</p> : null}
                 {mergedCentre.sessions.length > 0 ? (<>
                   <div className="mt-3 max-w-xs"><Field label="Date filter"><select className={inputCls} value={storedDateFilter} onChange={(e)=>{const next=e.target.value; setStoredDateFilter(next); setStoredSessionId(""); setSessionId(""); if(next && next!==date){setDate(next); setSessions([]); setCentreOptions([]); setPreferredCentre("");}}}><option value="">All dates ({mergedCentre.sessions.length})</option>{mergedCentre.dates.map(d=>(<option key={d.date} value={d.date}>{d.date} ({d.count})</option>))}</select></Field></div>
-                  <div className="mt-3 grid gap-3 md:grid-cols-2">{mergedFiltered.map((x)=>(<button key={x.id} type="button" onClick={()=>{setStoredSessionId(x.storedSessionId ?? ""); setSessionId(x.id); setStoredDateFilter(x.date); if(x.date!==date){setDate(x.date); setSessions([]); setCentreOptions([]); setPreferredCentre("");}}} className={`rounded-2xl border p-4 text-left ${sessionId===x.id?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{x.testCenterName ?? "Centre after Reserve"}</b><p className="text-sm font-semibold">{x.date} · {x.time ?? "time verify hobe"}{x.testCenterCity ? ` · ${x.testCenterCity}` : ""}{x.availableSeats!==null?` · ${x.availableSeats} seats`:""}</p></button>))}</div>
+                  <div className="mt-3 grid gap-3 md:grid-cols-2">{mergedFiltered.map((x)=>(<button key={x.id} type="button" onClick={()=>{setStoredSessionId(x.storedSessionId ?? ""); setSessionId(x.id); setStoredDateFilter(x.date); if(x.date!==date){setDate(x.date); setSessions([]); setCentreOptions([]); setPreferredCentre("");}}} className={`veo-choice-card rounded-2xl border p-4 text-left ${sessionId===x.id?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{x.testCenterName ?? "Centre after Reserve"}</b><p className="text-sm font-semibold">{x.date} · {x.time ?? "time verify hobe"}{x.testCenterCity ? ` · ${x.testCenterCity}` : ""}{x.availableSeats!==null?` · ${x.availableSeats} seats`:""}</p></button>))}</div>
                   {selectedMerged ? (<div className="mt-3"><PrimaryButton type="button" disabled={!hasCredit || !language || reserveForPreview.isPending} onClick={()=>reserveForPreview.mutate({sessionId:selectedMerged.id,date:selectedMerged.date,city,centreName:selectedMerged.testCenterName ?? (preferredCentre || null),centreAddress:selectedMerged.testCenterAddress ?? centreOptions.find(c=>c.name===preferredCentre)?.address ?? null,seats:selectedMerged.availableSeats,creditUnknown:!selectedMerged.testCenterName})}>{reserveForPreview.isPending?"Reserving…":"Reserve — preview (live centre verify)"}</PrimaryButton></div>) : null}
                 </>) : null}
               </div>
@@ -10955,7 +10955,7 @@ function NoLoginCentreSearch({ token }: { token: string }) {
           <h4 className="text-[15px] font-black text-[var(--text)]">Centre sessions — sob date</h4>
           {mergedCentre.sessions.length > 0 ? (<>
             <div className="mt-3 max-w-xs"><Field label="Date filter"><select className={inputCls} value={centreDateFilter} onChange={(e)=>{setCentreDateFilter(e.target.value); setSelectedCentreSession("");}}><option value="">All dates ({mergedCentre.sessions.length})</option>{mergedCentre.dates.map(d=>(<option key={d.date} value={d.date}>{d.date} ({d.count})</option>))}</select></Field></div>
-            <div className="mt-3 grid gap-3 md:grid-cols-2">{centreFiltered.map((x)=>(<button key={x.id} type="button" onClick={()=>setSelectedCentreSession(x.id)} className={`rounded-2xl border p-4 text-left ${selectedCentreSession===x.id?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{x.testCenterName ?? "Centre after Reserve"}</b><p className="text-sm font-semibold">{x.date} · {x.time ?? "time verify hobe"}{x.testCenterCity ? ` · ${x.testCenterCity}` : ""}{x.availableSeats!==null?` · ${x.availableSeats} seats`:""}</p></button>))}</div>
+            <div className="mt-3 grid gap-3 md:grid-cols-2">{centreFiltered.map((x)=>(<button key={x.id} type="button" onClick={()=>setSelectedCentreSession(x.id)} className={`veo-choice-card rounded-2xl border p-4 text-left ${selectedCentreSession===x.id?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{x.testCenterName ?? "Centre after Reserve"}</b><p className="text-sm font-semibold">{x.date} · {x.time ?? "time verify hobe"}{x.testCenterCity ? ` · ${x.testCenterCity}` : ""}{x.availableSeats!==null?` · ${x.availableSeats} seats`:""}</p></button>))}</div>
             {selectedCentre ? (<div className="mt-3 rounded-xl border border-[var(--border)] bg-blue-50 px-4 py-3 text-sm font-semibold">Booking preview: <b>{selectedCentre.testCenterName}</b> · {selectedCentre.date} · {selectedCentre.time ?? "time verify hobe"}.</div>) : null}
           </>) : null}
         </div>
@@ -11353,7 +11353,7 @@ function CenterFinderView({
               <button
                 type="button"
                 onClick={clearAll}
-                className="rounded-xl bg-red-600 px-4 py-2 text-[15px] font-extrabold text-white shadow-sm transition hover:brightness-110"
+                className="rounded-full bg-red-600 px-4 py-2 text-[15px] font-extrabold text-white shadow-sm transition hover:brightness-110"
               >
                 Clear
               </button>
@@ -11459,7 +11459,7 @@ function CenterFinderView({
                     type="button"
                     onClick={() => void runFixSearch(r)}
                     disabled={fixSearchingKey !== null}
-                    className="rounded-xl bg-[#0b2a5b] px-4 py-2 text-[14px] font-extrabold text-white shadow-sm transition hover:brightness-110 disabled:opacity-50"
+                    className="rounded-full bg-[#0b2a5b] px-4 py-2 text-[14px] font-extrabold text-white shadow-sm transition hover:brightness-110 disabled:opacity-50"
                   >
                     {fixSearchingKey === r.key
                       ? "Live searching…"
@@ -11771,7 +11771,7 @@ export function App() {
           </p>
           <button
             type="button"
-            className="mt-4 w-full rounded-xl bg-[var(--accent)] px-4 py-3 font-black text-white"
+            className="mt-4 w-full rounded-full bg-[var(--accent)] px-4 py-3 font-black text-white"
             onClick={() => {
               try {
                 window.localStorage.removeItem(TOKEN_KEY);
