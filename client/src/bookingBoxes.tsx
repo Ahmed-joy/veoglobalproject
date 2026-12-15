@@ -340,12 +340,19 @@ export function BookingSessionBoxes({
               ? "Centre not resolved"
               : "—");
         const selectable = session.resolved || session.selectable === true;
+        // Only a positive whole seat count is a claim; 0 /
+        // negative / fractional garbage shows unknown, never
+        // "0 seats available" on a bookable session.
+        const seatCount =
+          session.availableSeats !== null &&
+          Number.isFinite(session.availableSeats) &&
+          session.availableSeats > 0
+            ? Math.floor(session.availableSeats)
+            : null;
         const seats =
-          session.availableSeats === null
+          seatCount === null
             ? "Seats: —"
-            : `${session.availableSeats} seat${
-                  session.availableSeats === 1 ? "" : "s"
-                } available`;
+            : `${seatCount} seat${seatCount === 1 ? "" : "s"} available`;
 
         return (
           <button
@@ -419,7 +426,7 @@ export function BookingSessionBoxes({
               <span className="inline-flex items-center gap-1">
                 <MapPin className="h-3.5 w-3.5 text-[#0ea5e9]" aria-hidden="true" />
                 {centreName
-                  ? (session.testCenterCity ?? city)
+                  ? (session.testCenterCity ?? "—")
                   : session.creditCentreUnknown
                     ? city
                     : "—"}

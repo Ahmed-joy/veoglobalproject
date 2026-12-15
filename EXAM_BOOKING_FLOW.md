@@ -1447,3 +1447,22 @@ fallback when Qiwa does not answer. Each confirmed card has
 Download Ticket where applicable; `paccoCandidateBookingTicket`
 re-verifies live paid/confirmed/completed before show_pdf.
 Credits/New Appointment/Back to Entries unchanged. Mock only.
+
+## 2026-12-15 — centre + seat display audit (staging, not pushed)
+Centre/seat bugs fixed: (1) search city (Cumilla) was written/shown
+as centre city for hub centres (Noakhali/Brahmanbaria) — centre
+city is now only the real centre city or unknown, stored list also
+carries centre address (unique-name directory match only).
+(2) Stored start-only time vs live time-range never deduped, so one
+session showed twice with two seat counts — merge now keys on
+centre + start minutes, live seats win, distinct same-slot sessions
+kept only when multiplicity proves them. (3) Seat counts are
+positive-whole only (0/garbage = unknown, never "0 seats
+available"), alternate seat fields parsed, stale learned seats
+(>24h) hidden while centre/time still show, re-learn bumps
+updatedAt and centre-learn without seats clears the stale count.
+(4) Live payment-detail centre/time/seats override DB-filled
+values; session time no longer formats through server (UTC)
+timezone — test-centre zone first, instants in Asia/Dhaka.
+Mock tests only; live centre/seat accuracy still needs push +
+live check with a real candidate.

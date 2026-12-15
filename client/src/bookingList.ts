@@ -115,6 +115,16 @@ export function centreDisplayName(
   return t;
 }
 
+// Seat display rule shared by every session list: only a
+// positive whole number read from live data is a seat claim.
+export function normalizeSeatCount(
+  v: number | null | undefined,
+): number | null {
+  if (v === null || v === undefined || !Number.isFinite(v) || v <= 0)
+    return null;
+  return Math.floor(v);
+}
+
 export function searchBookings<T extends BookingListRow>(
   rows: T[],
   query: string,
@@ -298,7 +308,9 @@ export function mergeRevealedSessions<T extends CurrentSessionLike>(
       testCenterCity: hit.centerCity ?? row.testCenterCity,
       time: hit.examTime ?? row.time,
       startAt: hit.startAt ?? row.startAt,
-      availableSeats: hit.availableSeats ?? row.availableSeats,
+      availableSeats:
+        normalizeSeatCount(hit.availableSeats) ??
+        normalizeSeatCount(row.availableSeats),
       reservationId: row.reservationId,
     };
   });
@@ -317,11 +329,14 @@ export function mergeRevealedSessions<T extends CurrentSessionLike>(
 export interface StoredCentreSessionLike {
   sessionId: string;
   centreName: string;
-  city: string;
+  centreAddress?: string | null;
+  // Centre city; null when unknown (never the search city).
+  city: string | null;
   date: string;
   time: string | null;
   availableSeats: number | null;
   source: string;
+  fresh?: boolean;
 }
 export interface LiveCentreSessionLike {
   id: string;
@@ -353,8 +368,30 @@ export interface MergedCentreSession {
 }
 const normCentreKey = (v: string | null | undefined) =>
   (v ?? "").trim().toLowerCase().replace(/\s+/g, " ");
-const normTimeKey = (v: string | null | undefined) =>
-  (v ?? "").toLowerCase().replace(/[^0-9a-z]/g, "");
+// Start-time key in minutes. Stored rows carry a start time
+// ("06:30 AM" / "06:30") while live rows carry a range
+// ("06:30 AM - 02:30 PM") or an ISO startAt — comparing the raw
+// strings never matched, so the same session showed twice with
+// two seat counts. Only the start instant identifies the slot.
+export function sessionStartMinutes(
+  v: string | null | undefined,
+): number | null {
+  const raw = (v ?? "").trim();
+  if (!raw) return null;
+  const m = raw.match(/(\d{1,2}):(\d{2})\s*(AM|PM)?/i);
+  if (!m) return null;
+  let h = Number(m[1]);
+  if (m[3]) {
+    h = h % 12;
+    if (m[3].toUpperCase() === "PM") h += 12;
+  }
+  if (h > 23 || Number(m[2]) > 59) return null;
+  return h * 60 + Number(m[2]);
+}
+const normTimeKey = (v: string | null | undefined) => {
+  const mins = sessionStartMinutes(v);
+  return mins === null ? "" : String(mins);
+};
 export function mergeCentreSessions(args: {
   stored: StoredCentreSessionLike[];
   live: LiveCentreSessionLike[];
@@ -366,14 +403,16 @@ export function mergeCentreSessions(args: {
     storedSessionId: x.sessionId,
     liveSessionId: null,
     date: x.date,
-    city: x.city,
+    city: args.city,
     time: x.time,
     startAt: null,
     testCenterName: x.centreName,
-    testCenterAddress: null,
+    testCenterAddress: x.centreAddress ?? null,
     testCenterCity: x.city,
-    availableSeats: x.availableSeats,
-    resolved: true,
+    // Stale stored seats are not current availability.
+    availableSeats:
+      x.fresh === false ? null : normalizeSeatCount(x.availableSeats),
+    resolved: Boolean(x.time),
     source: x.source,
     creditCentreUnknown: false,
   }));
@@ -386,17 +425,36 @@ export function mergeCentreSessions(args: {
       (x) => x.storedSessionId === s.id || x.liveSessionId === s.id,
     );
     if (!hit && centre && time) {
-      // Same centre+time but different known seats = distinct
-      // sessions — never hide one behind the other.
-      hit = sessions.find(
+      // Same centre + start time is the same slot; its seat
+      // count changes as seats fill, so a stored count that
+      // differs from the live count is staleness, not a second
+      // session. Distinct same-slot sessions are only kept
+      // separate when multiplicity proves them: more than one
+      // stored row, or more than one live row, shares the key —
+      // then match by equal seats first, else leave separate.
+      const sameKey = sessions.filter(
         (x) =>
+          x.liveSessionId === null &&
           x.date === liveDate &&
           normCentreKey(x.testCenterName) === centre &&
-          normTimeKey(x.time ?? x.startAt) === time &&
-          (x.availableSeats === null ||
-            s.availableSeats === null ||
-            x.availableSeats === s.availableSeats),
+          normTimeKey(x.time ?? x.startAt) === time,
       );
+      const liveSameKey = args.live.filter(
+        (y) =>
+          ((y.date ?? "").slice(0, 10) || args.liveDate) === liveDate &&
+          normCentreKey(y.testCenterName) === centre &&
+          normTimeKey(y.time ?? y.startAt) === time,
+      );
+      if (sameKey.length === 1 && liveSameKey.length === 1) {
+        hit = sameKey[0];
+      } else if (sameKey.length > 0) {
+        hit = sameKey.find(
+          (x) =>
+            normalizeSeatCount(x.availableSeats) !== null &&
+            normalizeSeatCount(x.availableSeats) ===
+              normalizeSeatCount(s.availableSeats),
+        );
+      }
     }
     if (!hit && centre && !time) {
       const sameCentre = sessions.filter(
@@ -412,7 +470,8 @@ export function mergeCentreSessions(args: {
       hit.testCenterName = s.testCenterName ?? hit.testCenterName;
       hit.testCenterAddress = s.testCenterAddress ?? hit.testCenterAddress;
       hit.testCenterCity = s.testCenterCity ?? hit.testCenterCity;
-      hit.availableSeats = s.availableSeats ?? hit.availableSeats;
+      hit.availableSeats =
+        normalizeSeatCount(s.availableSeats) ?? hit.availableSeats;
       hit.resolved = hit.resolved || s.resolved;
       hit.source = s.source || hit.source;
       hit.creditCentreUnknown = false;
@@ -423,13 +482,13 @@ export function mergeCentreSessions(args: {
       storedSessionId: null,
       liveSessionId: s.id,
       date: liveDate,
-      city: s.testCenterCity ?? args.city,
+      city: args.city,
       time: s.time,
       startAt: s.startAt ?? null,
       testCenterName: s.testCenterName,
       testCenterAddress: s.testCenterAddress ?? null,
       testCenterCity: s.testCenterCity ?? null,
-      availableSeats: s.availableSeats,
+      availableSeats: normalizeSeatCount(s.availableSeats),
       resolved: s.resolved,
       source: s.source,
       creditCentreUnknown: isCreditCentreUnknown(s),
@@ -439,7 +498,8 @@ export function mergeCentreSessions(args: {
     (a, b) =>
       a.date.localeCompare(b.date) ||
       Number(b.resolved) - Number(a.resolved) ||
-      (a.time ?? a.startAt ?? "").localeCompare(b.time ?? b.startAt ?? "") ||
+      (sessionStartMinutes(a.time ?? a.startAt) ?? 9999) -
+        (sessionStartMinutes(b.time ?? b.startAt) ?? 9999) ||
       (a.testCenterName ?? "").localeCompare(b.testCenterName ?? ""),
   );
   const byDate = new Map<string, number>();

@@ -88,6 +88,47 @@ export function searchCityMatchesRow(
   return (SEARCH_CITY_CENTRE_ALIASES[wanted] ?? []).includes(rowCity);
 }
 
+// Seat counts are only ever a positive whole number read from a
+// live response. Zero/negative/fractional/garbage is unknown
+// (null), never displayed as "0 seats available" or invented.
+export function normalizeAvailableSeats(v: unknown): number | null {
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    const o = v as Record<string, unknown>;
+    return (
+      normalizeAvailableSeats(o.available) ??
+      normalizeAvailableSeats(o.remaining) ??
+      normalizeAvailableSeats(o.count)
+    );
+  }
+  const n =
+    typeof v === "number"
+      ? v
+      : typeof v === "string" && v.trim() !== ""
+        ? Number(v.trim())
+        : NaN;
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.floor(n);
+}
+
+// A learned seat count older than the freshness window is stale:
+// centre/time may still show, but the seat claim must not be
+// presented as current availability.
+export const LEARNED_SEATS_FRESH_MS = 24 * 60 * 60 * 1000;
+export function freshLearnedSeats(
+  seats: number | null | undefined,
+  updatedAt: Date | number | null | undefined,
+  now: number,
+): number | null {
+  const normalized = normalizeAvailableSeats(seats);
+  if (normalized === null) return null;
+  const t = updatedAt instanceof Date ? updatedAt.getTime() : updatedAt;
+  if (typeof t !== "number" || !Number.isFinite(t)) return null;
+  const age = now - t;
+  return age >= -5 * 60 * 1000 && age <= LEARNED_SEATS_FRESH_MS
+    ? normalized
+    : null;
+}
+
 // Merge occupation options: cache wins, then learned, then
 // static fills gaps. Dedup by id, A-Z.
 export function mergeOccupationOptions(
@@ -252,10 +293,7 @@ export function toSessionCards(
 ): CentreSessionCard[] {
   return rows
     .map((r) => {
-      const seats =
-        r.availableSeats !== null && r.availableSeats > 0
-          ? r.availableSeats
-          : null;
+      const seats = normalizeAvailableSeats(r.availableSeats);
       return {
         ...r,
         availableSeats: seats,
@@ -741,7 +779,7 @@ export function mergeVerifiedCentresOntoSessions<T extends MergeableSession>(
       centerAddress: v.centerAddress ?? s.centerAddress,
       centerCity: v.centerCity ?? s.centerCity,
       examTime: time,
-      availableSeats: v.availableSeats ?? s.availableSeats,
+      availableSeats: normalizeAvailableSeats(v.availableSeats) ?? normalizeAvailableSeats(s.availableSeats),
       resolved,
       source: resolved
         ? source
@@ -1869,7 +1907,12 @@ export function learnedSessionSeats(
   s: Record<string, unknown>,
 ): number | null {
   return (
-    tpNum(s.available_seats) ?? tpNum(s.seats) ?? tpNum(s.remaining_seats)
+    normalizeAvailableSeats(s.available_seats) ??
+    normalizeAvailableSeats(s.available_seat_count) ??
+    normalizeAvailableSeats(s.seats_available) ??
+    normalizeAvailableSeats(s.seats) ??
+    normalizeAvailableSeats(s.remaining_seats) ??
+    normalizeAvailableSeats(s.remaining_seat_count)
   );
 }
 
@@ -2434,7 +2477,7 @@ export function buildRescheduleOwnSystem(args: {
     return {
       id: s.id, date: args.date, city: args.city, languageCode: args.languageCode,
       time: s.time ?? a?.time ?? null,
-      availableSeats: s.availableSeats ?? a?.availableSeats ?? null,
+      availableSeats: normalizeAvailableSeats(s.availableSeats) ?? normalizeAvailableSeats(a?.availableSeats),
       centreName: s.testCenterName ?? a?.centerName ?? null,
       centreAddress: s.testCenterAddress ?? a?.centerAddress ?? null,
       centreSource: s.testCenterName ? "session" as const : a ? (storedList.includes(a) ? "admin_store" as const : "available_dates" as const) : null,
@@ -2491,7 +2534,7 @@ export function buildAdminCentreStorePlan(args: {
 export type AdminStoredCentreRow = {
   session: string; testCenterName: string | null; occupationId: string | null;
   categoryId: number | null; city: string | null; searchCity?: string | null;
-  centreCity?: string | null; date: string | null;
+  centreCity?: string | null; centreAddress?: string | null; date: string | null;
   time: string | null; language: string | null; availableSeats: number | null;
   source: string | null; updatedAt: Date | number | null;
 };
@@ -2504,7 +2547,14 @@ export function adminStoredRowFresh(row: AdminStoredCentreRow, now: number, toda
 }
 export function filterAdminStoredCentres(rows: AdminStoredCentreRow[], q: { occupationId: string; categoryId: number; city: string; date: string }, now: number, today: string): AdminStoredCentreRow[] {
   const seen = new Set<string>();
-  return rows.filter(r => {
+  // Freshest row per session first: dedup must never keep an
+  // older centre/seat row just because DB order returned it first.
+  const freshestFirst = [...rows].sort((a, b) => {
+    const ta = a.updatedAt instanceof Date ? a.updatedAt.getTime() : (a.updatedAt ?? 0);
+    const tb = b.updatedAt instanceof Date ? b.updatedAt.getTime() : (b.updatedAt ?? 0);
+    return tb - ta;
+  });
+  return freshestFirst.filter(r => {
     if (!adminStoredRowFresh(r, now, today)) return false;
     if (r.date !== q.date) return false;
     if (!searchCityMatchesRow(r, q.city)) return false;
@@ -2512,7 +2562,8 @@ export function filterAdminStoredCentres(rows: AdminStoredCentreRow[], q: { occu
     if (seen.has(r.session)) return false;
     seen.add(r.session);
     return true;
-  }).sort((a, b) => (a.time ?? "").localeCompare(b.time ?? ""));
+  }).map(r => ({ ...r, availableSeats: freshLearnedSeats(r.availableSeats, r.updatedAt, now) }))
+    .sort((a, b) => (a.time ?? "").localeCompare(b.time ?? ""));
 }
 export type AdminStoreCandidate = { id: number; status: string; hasToken: boolean; credits: number | null; lockedUntil: number | null };
 export function pickAdminStoreCandidate(candidates: AdminStoreCandidate[], now: number, lastUsedId: number | null): { kind: "picked"; candidate: AdminStoreCandidate } | { kind: "none" | "all_locked" | "credit_or_unknown"; waitMinutes: number } {
@@ -2547,7 +2598,11 @@ export function adminStoreCounters(rows: AdminStoredCentreRow[], now: number, to
 // session never spends payment/credit: Reserve preview live-
 // verifies centre, mismatch/unknown stops before payment/credit.
 export type OccupationCityCentreSession = {
-  sessionId: string; centreName: string; city: string; date: string;
+  sessionId: string; centreName: string; centreAddress: string | null;
+  // Centre city only; null when Qiwa/DB never named it. The
+  // search city (e.g. Cumilla) must not be shown as the centre
+  // city of a Noakhali/Brahmanbaria centre.
+  city: string | null; date: string;
   time: string | null; availableSeats: number | null; language: string | null;
   source: string; ageHours: number | null; fresh: boolean;
 };
@@ -2558,7 +2613,14 @@ export function buildOccupationCityCentreList(
 ): { sessions: OccupationCityCentreSession[]; dates: { date: string; count: number }[]; note: string } {
   const seen = new Set<string>();
   const sessions: OccupationCityCentreSession[] = [];
-  for (const r of rows) {
+  // Freshest learning first so per-session dedup keeps the
+  // newest centre/time/seats, not whichever row DB order gave.
+  const freshestFirst = [...rows].sort((a, b) => {
+    const ta = a.updatedAt instanceof Date ? a.updatedAt.getTime() : (a.updatedAt ?? 0);
+    const tb = b.updatedAt instanceof Date ? b.updatedAt.getTime() : (b.updatedAt ?? 0);
+    return tb - ta;
+  });
+  for (const r of freshestFirst) {
     if (!/^\d+$/.test(r.session) || !r.testCenterName?.trim()) continue;
     if (!r.date || r.date < today) continue;
     if (!searchCityMatchesRow(r, q.city)) continue;
@@ -2572,8 +2634,12 @@ export function buildOccupationCityCentreList(
     const ageHours = typeof t === "number" ? Math.max(0, Math.round((now - t) / 360000) / 10) : null;
     sessions.push({
       sessionId: r.session, centreName: r.testCenterName.trim(),
-      city: r.centreCity ?? (r.searchCity ? q.city : (r.city ?? q.city)),
-      date: r.date, time: r.time, availableSeats: r.availableSeats, language: r.language,
+      centreAddress: r.centreAddress?.trim() || null,
+      city: r.centreCity?.trim() || (r.searchCity ? null : (r.city?.trim() || null)),
+      date: r.date, time: r.time,
+      // Stale learned seats are not current availability.
+      availableSeats: freshLearnedSeats(r.availableSeats, r.updatedAt, now),
+      language: r.language,
       source: isAdmin ? "admin_store" : (r.source ?? "live_learned"),
       ageHours, fresh: ageHours !== null && ageHours <= 24,
     });
