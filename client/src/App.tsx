@@ -7945,6 +7945,78 @@ function PaymentPanel({
   );
 }
 
+
+// Candidate SVP Booking Info (2026-12-15, screenshot layout): Booking
+// click on a candidate opens this page first — that candidate's live
+// Qiwa booking history cards. New Appointment opens the booking
+// process; Back to Entries returns to the candidate list.
+type BookingInfoData = ApiResponse<typeof api, "paccoCandidateBookingInfo">;
+function fmtBookingInfoDate(iso: string | null): string {
+  if (!iso) return "—";
+  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : iso;
+}
+function BookingInfoField({ label, value, tone }: { label: string; value: string; tone?: string }) {
+  return (
+    <div>
+      <p className="text-[11px] font-bold uppercase tracking-wide text-[var(--dim)]">{label}</p>
+      <p className={`mt-0.5 text-sm font-extrabold ${tone ?? "text-[var(--text)]"}`}>{value}</p>
+    </div>
+  );
+}
+function CandidateBookingInfo({ data, pending, error, onNewAppointment, onBack }: {
+  data: BookingInfoData | undefined; pending: boolean; error: string | null;
+  onNewAppointment: () => void; onBack: () => void;
+}) {
+  const candidate = data?.candidate;
+  return (
+    <div>
+      <p className="text-xs font-bold text-[var(--dim)]">Takamol Entries <span className="mx-1">›</span> Agent Svp Booking Info</p>
+      <div className="mt-1 flex flex-wrap items-center justify-between gap-3">
+        <h3 className="text-xl font-black text-[#0b2a5b]">
+          SVP Booking Info{candidate ? ` — ${candidate.name || "Candidate"}${candidate.passportNo ? ` : ${candidate.passportNo}` : ""}` : ""}
+        </h3>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" onClick={onNewAppointment} className="rounded-full bg-[#0b2a5b] px-4 py-2 text-sm font-extrabold text-white transition hover:brightness-125">
+            ⊕ New Appointment{data?.credits !== null && data?.credits !== undefined ? ` ✦ Credits: ${data.credits}` : ""}
+          </button>
+          <GhostButton onClick={onBack}>← Back to Entries</GhostButton>
+        </div>
+      </div>
+      {data?.note ? <p className="mt-3 text-sm font-bold text-[var(--dim)]">{data.note}</p> : null}
+      {pending ? (
+        <p className="mt-4 text-sm font-semibold text-[var(--dim)]">Booking info load hocche…</p>
+      ) : error ? (
+        <div className="mt-4"><FormError message={error} /></div>
+      ) : !data || data.bookings.length === 0 ? (
+        <div className="mt-4"><EmptyState text="Ei candidate er kono booking nai ekhono — New Appointment diye booking koro." /></div>
+      ) : (
+        <div className="mt-4 space-y-4">
+          {data.bookings.map((b, i) => (
+            <section key={`${b.bookingNo ?? "booking"}-${i}`} className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
+              <div className="grid gap-4 border-b border-[var(--border)] pb-4 md:grid-cols-3">
+                <BookingInfoField label="Occupation" value={b.occupation ?? "—"} />
+                <BookingInfoField label="Booking No." value={b.bookingNo ?? "—"} />
+              </div>
+              <div className="mt-4 grid gap-x-6 gap-y-4 md:grid-cols-3">
+                <BookingInfoField label="Occupation Code" value={b.occupationCode ?? "—"} />
+                <BookingInfoField label="Booking Status" value={b.status ? `● ${b.status}` : "—"} tone={/complete/i.test(b.status ?? "") ? "text-emerald-600" : /cancel|withdraw|fail/i.test(b.status ?? "") ? "text-[var(--dim)]" : undefined} />
+                <BookingInfoField label="Methodology" value={b.methodology ?? "—"} />
+                <BookingInfoField label="Online" value={b.online === null ? "—" : b.online ? "Yes" : "No"} />
+                <BookingInfoField label="Test Date" value={`${fmtBookingInfoDate(b.testDate)}${b.testTime ? ` | ${b.testTime}` : ""}`} />
+                <BookingInfoField label="Available Seats" value={b.availableSeats === null ? "—" : String(b.availableSeats)} tone={b.availableSeats === 0 ? "text-red-600" : "text-emerald-600"} />
+                <BookingInfoField label="Test Center" value={b.testCenter ?? "—"} />
+                <BookingInfoField label="City" value={b.city ?? "—"} />
+                <BookingInfoField label="Test Result" value={b.testResult ?? "No Result"} tone={/fail/i.test(b.testResult ?? "") ? "text-red-600" : /pass/i.test(b.testResult ?? "") ? "text-emerald-600" : undefined} />
+              </div>
+            </section>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { token: string; onGoToReschedule?: () => void; showAdminCentreStore?: boolean }) {
   const queryClient = useQueryClient();
   const [credentialId, setCredentialId] = useState<number | null>(null);
@@ -8047,6 +8119,9 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
   const [candidateNotice, setCandidateNotice] = useState<string | null>(
     null,
   );
+  // Booking click -> SVP Booking Info first; New Appointment there
+  // opens the booking process (bookingOpen).
+  const [bookingInfoOpen, setBookingInfoOpen] = useState(false);
   const creds = useQuery({
     queryKey: ["pacco-credentials", token],
     queryFn: () => api.paccoQiwaList({ token }),
@@ -8226,6 +8301,11 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
   const bookings = useQuery({
     queryKey: ["pacco-bookings", token],
     queryFn: () => api.paccoBookingList({ token }),
+  });
+  const bookingInfo = useQuery({
+    queryKey: ["pacco-candidate-booking-info", token, credentialId],
+    queryFn: () => api.paccoCandidateBookingInfo({ token, credentialId: credentialId as number }),
+    enabled: bookingInfoOpen && credentialId !== null,
   });
 
   const refreshBookings = () => {
@@ -8901,7 +8981,8 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
   const openBookingFor = (id: number) => {
     if (id !== credentialId) pickCredential(id);
     setCandidateNotice(null);
-    setBookingOpen(true);
+    setBookingOpen(false);
+    setBookingInfoOpen(true);
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
   // Successful Qiwa login: open the stepper directly for
@@ -8914,6 +8995,7 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
     // Login hole candidate list e add hobe — booking page direct
     // khulbe na, list theke Booking click kore booking.
     setBookingOpen(false);
+    setBookingInfoOpen(false);
     setCandidateNotice(
       "Candidate list e add hoiche — Booking button theke booking koro.",
     );
@@ -8931,7 +9013,7 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
         </div>
       ) : null}
 
-      <div className={bookingOpen ? "hidden" : undefined}>
+      <div className={bookingOpen || bookingInfoOpen ? "hidden" : undefined}>
         {candidateNotice ? (
           <div className="mb-5">
             <FormError message={candidateNotice} />
@@ -8947,10 +9029,21 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
               setOccupation(null);
               resetDownstream();
               setBookingOpen(false);
+              setBookingInfoOpen(false);
             }
           }}
         />
       </div>
+
+      {bookingInfoOpen && !bookingOpen ? (
+        <CandidateBookingInfo
+          data={bookingInfo.data}
+          pending={bookingInfo.isPending}
+          error={bookingInfo.error ? cleanBookingUiMessage(bookingInfo.error instanceof Error ? bookingInfo.error.message : "Booking info load hoi nai.") : null}
+          onNewAppointment={() => { setBookingInfoOpen(false); setBookingOpen(true); window.scrollTo({ top: 0, behavior: "smooth" }); }}
+          onBack={() => setBookingInfoOpen(false)}
+        />
+      ) : null}
 
       <div className={bookingOpen ? undefined : "hidden"}>
         <div className="mb-5 flex flex-wrap items-center gap-3">

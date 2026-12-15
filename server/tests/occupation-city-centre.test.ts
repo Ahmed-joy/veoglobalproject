@@ -211,7 +211,7 @@ describe("22 Dec Cumilla 2 not resolved + login list + compact dates",()=>{
   const boxes=readFileSync(new URL("../../client/src/bookingBoxes.tsx",import.meta.url),"utf8");
   expect(app).toContain("candidate niche list e add hoiche, Booking button theke booking koro");
   expect(app).not.toContain("open booking directly, no dashboard in between");
-  expect(app).toContain("setBookingOpen(false);\n    setCandidateNotice(");
+  expect(app).toContain("setBookingOpen(false);\n    setBookingInfoOpen(false);\n    setCandidateNotice(");
   expect(boxes).toContain("min-h-[72px]");
   expect(boxes).not.toContain("min-h-[104px]");
   expect(app).not.toContain("min-h-[104px]");

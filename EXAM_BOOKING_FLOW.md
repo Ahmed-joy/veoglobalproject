@@ -1421,3 +1421,6 @@ different known seats as distinct rows.
 
 
 2026-12-15: 22 Dec Offices Cumilla 2 Not resolved fix — probe targets unresolved-first, single-date cap covers all unresolved max 10 (scan budget still limits), resolved-no-draft after. Qiwa login hole candidate list e add, direct booking page na, list theke Booking. Date boxes compact 72px.
+
+## Candidate SVP Booking Info (2026-12-15)
+Candidate list Booking click opens SVP Booking Info first (screenshot layout): candidate name/passport heading, New Appointment + Credits button, Back to Entries, and live Qiwa booking history cards (occupation, booking no, occupation code, status, methodology, online, test date/time, available seats, test centre, city, test result) from read-only `paccoCandidateBookingInfo` (GET exam_reservations + credit balance; local VEO rows only if Qiwa does not answer). New Appointment opens the existing booking process for that candidate. No booking/payment on the info page.

@@ -17,6 +17,7 @@ import { and, desc, eq, isNull, or, sql } from "drizzle-orm";
 import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import * as schema from "./schema";
 import { runOcrImage } from "./passport-ocr";
+import { parseBookingInfoItem, sortBookingInfoCards } from "./booking-info";
 import {
   learnVerifiedSessions,
   parseVerifiedCentersImport,
@@ -14934,6 +14935,76 @@ export const Actions = {
       const out = [];
       for (const b of rows) out.push(await paccoBookingPublic(db, b));
       return { bookings: out };
+    },
+  }),
+
+  // Candidate SVP Booking Info (2026-12-15): Booking click on a
+  // candidate shows that candidate's live Qiwa booking history cards
+  // (completed / cancelled / pending — where they sat the exam),
+  // read-only from exam_reservations. Local VEO rows fill gaps only
+  // when Qiwa does not answer; nothing is booked/paid here.
+  paccoCandidateBookingInfo: defineAction({
+    description:
+      "Live Qiwa booking history for one saved candidate (GET exam_reservations) as Booking Info cards: occupation, booking no, code, status, methodology, online, test date/time, seats, centre, city, result, plus reservation credits. Read-only.",
+    request: z.object({ token: tokenArg, credentialId: z.number().int().positive() }),
+    response: z.object({
+      candidate: z.object({ id: z.number(), name: z.string(), passportNo: z.string() }),
+      credits: z.number().nullable(),
+      bookings: z.array(z.object({
+        bookingNo: z.string().nullable(), occupation: z.string().nullable(),
+        occupationCode: z.string().nullable(), status: z.string().nullable(),
+        methodology: z.string().nullable(), online: z.boolean().nullable(),
+        testDate: z.string().nullable(), testTime: z.string().nullable(),
+        availableSeats: z.number().nullable(), testCenter: z.string().nullable(),
+        city: z.string().nullable(), testResult: z.string().nullable(),
+      })),
+      note: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
+      const db = ctx.db<typeof schema>();
+      const [list, credit] = await Promise.all([
+        paccoFetchReservationsList(cred.token as string),
+        paccoReservationCredits(cred.token as string),
+      ]);
+      let note: string | null = null;
+      let cards = sortBookingInfoCards(list.items.map(parseBookingInfoItem));
+      // Fill occupation name from the synced occupations table when
+      // Qiwa gave only an id.
+      for (const c of cards) {
+        if (!c.occupation && c.occupationId) {
+          const occ = await db.select().from(schema.occupations)
+            .where(eq(schema.occupations.paccId, c.occupationId)).limit(1);
+          c.occupation = occ[0]?.name ?? null;
+        }
+      }
+      if (list.status < 200 || list.status >= 300) {
+        note = "Qiwa booking history load hoi nai — VEO te save kora booking gula dekhano hocche.";
+        const rows = await db.select().from(schema.examBookings)
+          .where(and(eq(schema.examBookings.veoUserId, user.id), eq(schema.examBookings.credentialId, cred.id)))
+          .orderBy(desc(schema.examBookings.id));
+        cards = [];
+        for (const b of rows) {
+          const pub = await paccoBookingPublic(db, b);
+          cards.push({
+            bookingNo: pub.bookingId, occupation: pub.occupationName ?? pub.occupation,
+            occupationId: pub.occupation, occupationCode: null,
+            status: pub.paymentStatus === "cancelled" ? "Canceled" : pub.paymentStatus,
+            methodology: "Direct Assessment", online: false,
+            testDate: pub.availableDate, testTime: pub.examTime,
+            availableSeats: pub.availableSeats, testCenter: pub.testCenterName,
+            city: pub.city ?? pub.testCenterCity, testResult: "No Result",
+          });
+        }
+        cards = sortBookingInfoCards(cards);
+      }
+      return {
+        candidate: { id: cred.id, name: cred.name, passportNo: cred.passportNo },
+        credits: credit.credits,
+        bookings: cards.map(({ occupationId: _id, ...rest }) => rest),
+        note,
+      };
     },
   }),
 
