@@ -71,7 +71,7 @@ describe("sub agent access", () => {
 
   test("parent scoping on every sub management action", () => {
     expect(actions).toContain("requireParentAgent");
-    expect(actions).toContain('if (user.role !== "agent")');
+    expect(actions).toContain('if (user.role === "sub_agent")');
     // create/update/delete/share all scope by parent_agent_id = caller
     const scopes = actions.match(
       /eq\(schema\.users\.parentAgentId, parent\.id\)/g,
@@ -162,5 +162,31 @@ describe("sub management UI + schema", () => {
     expect(actions).toContain("sharedTotalAll");
     expect(app).toContain("Sub Agents");
     expect(app).toContain("parentAgentName");
+  });
+});
+
+describe("sub agent add fix (2026-12-15)", () => {
+  test("admin (first account) can add sub agents, sub agent cannot", () => {
+    expect(actions).not.toContain("Sub Management is for agent accounts only");
+    expect(actions).toContain(
+      "Sub agent accounts cannot add or manage other sub agents.",
+    );
+    // Admin Panel has its own Sub Management section + add form render
+    const adminNav = app.slice(app.indexOf("ADMIN_NAV_SECTIONS"));
+    expect(adminNav).toContain('title: "Sub Management"');
+    expect(app).toContain('<SubManagementView token={token} tab="agents" />');
+  });
+
+  test("menus saved before Sub Management still show it", () => {
+    expect(actions).toContain('keys.push("sub")');
+    expect(actions).toContain("agent_menus_sub_seen");
+  });
+
+  test("add form clear errors + normalized username", () => {
+    expect(app).toContain("username: username.trim().toLowerCase()");
+    expect(app).toContain("Rate must be a whole number");
+    expect(app).toContain("no space");
+    expect(actions).toContain("is already taken. Try another username.");
+    expect(actions).toContain("lower(${schema.users.username})");
   });
 });

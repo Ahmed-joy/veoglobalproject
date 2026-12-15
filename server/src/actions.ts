@@ -200,12 +200,16 @@ async function requireAdmin(ctx: Ctx, token: string): Promise<UserRow> {
   return user;
 }
 
-// Sub Management belongs to a parent agent: full agents only — a
-// sub-agent can never manage (or fund) other sub-agents.
+// Sub Management belongs to a parent account: agents, and the admin
+// (whose own agent work lives in the Admin Panel — the first account
+// is admin, so blocking admin made sub-agent add impossible for the
+// owner). A sub-agent can never manage (or fund) other sub-agents.
 async function requireParentAgent(ctx: Ctx, token: string): Promise<UserRow> {
   const user = await requireUser(ctx, token);
-  if (user.role !== "agent") {
-    throw new Error("Sub Management is for agent accounts only.");
+  if (user.role === "sub_agent") {
+    throw new Error(
+      "Sub agent accounts cannot add or manage other sub agents.",
+    );
   }
   return user;
 }
@@ -341,6 +345,19 @@ async function getAgentMenus(db: Db): Promise<string[]> {
       // Booking visibility for menus saved before it existed.
       if (keys.includes("examBooking") && !keys.includes("rescheduleBooking"))
         keys.push("rescheduleBooking");
+      // Sub Management (2026-12-15) follows the same rule: menus saved
+      // before it existed have no "sub" key, which hid the whole Sub
+      // Management section (sub agent add hoi ni). Show it unless the
+      // admin has saved menus since (setAgentMenus writes the marker,
+      // so an explicit untick after that is respected).
+      if (!keys.includes("sub")) {
+        const marker = await db
+          .select()
+          .from(schema.settings)
+          .where(eq(schema.settings.key, "agent_menus_sub_seen"))
+          .limit(1);
+        if (!marker[0]) keys.push("sub");
+      }
       return keys;
     }
   } catch {
@@ -12067,6 +12084,15 @@ export const Actions = {
           target: schema.settings.key,
           set: { value: JSON.stringify(allowed) },
         });
+      // From now on the saved list is authoritative for Sub
+      // Management too (see getAgentMenus backfill).
+      await db
+        .insert(schema.settings)
+        .values({ key: "agent_menus_sub_seen", value: "1" })
+        .onConflictDoUpdate({
+          target: schema.settings.key,
+          set: { value: "1" },
+        });
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -12450,19 +12476,23 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const parent = await requireParentAgent(ctx, args.token);
+      const username = args.username.trim().toLowerCase();
       const existing = await db
         .select()
         .from(schema.users)
-        .where(eq(schema.users.username, args.username))
+        .where(sql`lower(${schema.users.username}) = ${username}`)
         .limit(1);
-      if (existing[0]) throw new Error("That username is already taken.");
+      if (existing[0])
+        throw new Error(
+          `Username "${username}" is already taken. Try another username.`,
+        );
       const salt = randomHex(16);
       const hash = await hashPassword(args.password, salt);
       const inserted = await db
         .insert(schema.users)
         .values({
           name: args.name,
-          username: args.username,
+          username,
           passwordHash: hash,
           passwordSalt: salt,
           role: "sub_agent",
@@ -12476,7 +12506,7 @@ export const Actions = {
         db,
         parent.id,
         "Sub agent created",
-        `${args.name} (@${args.username})`,
+        `${args.name} (@${username})`,
       );
       ctx.invalidateQueries();
       return { id: row.id };

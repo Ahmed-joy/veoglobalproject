@@ -6910,8 +6910,8 @@ function SubManagementView({ token, tab }: { token: string; tab: SubTab }) {
     mutationFn: () =>
       api.createSubAgent({
         token,
-        name,
-        username,
+        name: name.trim(),
+        username: username.trim().toLowerCase(),
         password,
         rate: Number(rate) || 0,
       }),
@@ -7010,7 +7010,13 @@ function SubManagementView({ token, tab }: { token: string; tab: SubTab }) {
       {q.isPending ? (
         <p className="font-semibold text-[var(--dim)]">Loading…</p>
       ) : !d ? (
-        <EmptyState text="Could not load Sub Management." />
+        <EmptyState
+          text={
+            q.error instanceof Error
+              ? q.error.message
+              : "Could not load Sub Management."
+          }
+        />
       ) : tab === "agents" ? (
         <>
           <form
@@ -7018,11 +7024,18 @@ function SubManagementView({ token, tab }: { token: string; tab: SubTab }) {
             onSubmit={(ev) => {
               ev.preventDefault();
               setOk(null);
+              setError(null);
               if (name.trim().length < 2) return setError("Enter the full name.");
               if (username.trim().length < 3)
                 return setError("Username must be at least 3 characters.");
-              if (password.length < 6)
-                return setError("Password must be at least 6 characters.");
+              if (!/^[a-zA-Z0-9_.-]+$/.test(username.trim()))
+                return setError(
+                  "Username: letters, numbers, dot, dash, underscore only (no space).",
+                );
+              if (password.length < 6 || password.length > 72)
+                return setError("Password must be 6 to 72 characters.");
+              if (!/^\d+$/.test(rate.trim() || "0"))
+                return setError("Rate must be a whole number (0 or more).");
               create.mutate();
             }}
           >
@@ -7041,8 +7054,14 @@ function SubManagementView({ token, tab }: { token: string; tab: SubTab }) {
                 <input className={inputCls} inputMode="numeric" value={rate} onChange={(e) => setRate(e.target.value)} />
               </Field>
             </div>
-            <div className="mt-4">
-              <PrimaryButton disabled={create.isPending}>Add Sub Agent</PrimaryButton>
+            <div className="mt-4 flex flex-wrap items-center gap-3">
+              <PrimaryButton disabled={create.isPending}>
+                {create.isPending ? "Adding…" : "Add Sub Agent"}
+              </PrimaryButton>
+            </div>
+            <div className="mt-2 space-y-2">
+              <FormError message={error} />
+              <FormOk message={ok} />
             </div>
           </form>
           {d.subAgents.length === 0 ? (
@@ -7987,6 +8006,19 @@ const ADMIN_NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
         icon: <Megaphone size={19} />,
         adminOnly: true,
       },
+    ],
+  },
+  {
+    title: "Sub Management",
+    items: [
+      { key: "subAgents", label: "Sub Agents", icon: <UserPlus size={19} />, adminOnly: true },
+      { key: "subPayments", label: "Sub Agent Payments", icon: <HandCoins size={19} />, adminOnly: true },
+      { key: "subBill", label: "Sub Agent Bill", icon: <ReceiptText size={19} />, adminOnly: true },
+      { key: "subBalance", label: "Sub Agent Balance", icon: <Wallet size={19} />, adminOnly: true },
+      { key: "subReport", label: "Sub Agent Report", icon: <ScrollText size={19} />, adminOnly: true },
+      { key: "subShare", label: "Share Balance", icon: <ArrowLeftRight size={19} />, adminOnly: true },
+      { key: "subPaymentMethod", label: "Payment Method", icon: <CreditCard size={19} />, adminOnly: true },
+      { key: "subSettings", label: "Settings", icon: <Settings size={19} />, adminOnly: true },
     ],
   },
   {
@@ -12249,6 +12281,22 @@ function AdminPanel({
         <PaymentsView token={token} />
       ) : view === "myTransactions" ? (
         <TransactionsView token={token} billsOnly={false} />
+      ) : view === "subAgents" ? (
+        <SubManagementView token={token} tab="agents" />
+      ) : view === "subPayments" ? (
+        <SubManagementView token={token} tab="payments" />
+      ) : view === "subBill" ? (
+        <SubManagementView token={token} tab="bill" />
+      ) : view === "subBalance" ? (
+        <SubManagementView token={token} tab="balance" />
+      ) : view === "subReport" ? (
+        <SubManagementView token={token} tab="report" />
+      ) : view === "subShare" ? (
+        <SubManagementView token={token} tab="share" />
+      ) : view === "subPaymentMethod" ? (
+        <SubManagementView token={token} tab="paymentMethod" />
+      ) : view === "subSettings" ? (
+        <SubManagementView token={token} tab="settings" />
       ) : view === "menus" ? (
         <MenuToggles
           token={token}
