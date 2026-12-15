@@ -33,3 +33,16 @@ describe("occupation+city centre date filter",()=>{
   expect(app).toContain("Admin Centre Store (backend)");
  });
 });
+describe("exam booking occupation+city centre-first flow",()=>{
+ test("stepper centre before date, stored select suppresses live resolve, reserve preview verify",()=>{
+  const app=readFileSync(new URL("../../client/src/App.tsx",import.meta.url),"utf8");
+  const exam=app.slice(app.indexOf("function ExamBookingView"),app.indexOf("function RescheduleBookingView"));
+  expect(exam.indexOf('"Test Center"')).toBeLessThan(exam.indexOf('"Date"'));
+  expect(exam).toContain("Centre sessions — {occupation.name} · {city} (sob date)");
+  expect(exam).toContain("Date filter");
+  expect(exam).toContain('storedSessionId === ""');
+  expect(exam).toContain("Stored centre session select kora ache");
+  expect(exam).toContain("admin centre store (live verify at Reserve)");
+  expect(exam).not.toContain('"Select date first"');
+ });
+});

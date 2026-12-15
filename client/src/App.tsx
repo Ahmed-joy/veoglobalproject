@@ -8207,10 +8207,17 @@ function PanelShell({
 
 // ---------- exam booking (Pacco flow) ----------
 //
-// Step order: Credential -> Occupation -> City -> Date -> Language
-// -> Test Center -> Session -> Review. For load-balancer countries
-// (Bangladesh) the dated list is placeholders; after date + language
-// the server resolves each placeholder through the shared session
+// Step order: Credential -> Occupation -> City -> Test Center
+// (stored centre sessions, all dates) -> Date filter -> Language
+// -> Session -> Review. Date-first centre dependency removed
+// (2026-12-14): occupation + city shows stored admin-centre-store /
+// live-learned centre sessions for every date, the operator filters
+// by date and selects a session; Reserve preview live-verifies the
+// centre and mismatch/unknown stops before payment/credit. The
+// live date path remains as fallback when no stored row exists.
+// For load-balancer countries (Bangladesh) the dated list is
+// placeholders; after date + language the server resolves each
+// placeholder through the shared session
 // database, scanner backfill, then brief probes (create/database/
 // payment-detail centre reveal, shared DB learning, confirmed cancel
 // release). A payment lookup creates a checkout object only; no card
@@ -8459,6 +8466,12 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
   const [language, setLanguage] = useState("");
   const [date, setDate] = useState("");
   const [sessionId, setSessionId] = useState("");
+  // Occupation + city stored centre sessions (all dates) + date
+  // filter. Selecting one sets date/centre/session directly; the
+  // live resolve probe is suppressed for that combo so viewing a
+  // stored centre never burns a checkout lock.
+  const [storedDateFilter, setStoredDateFilter] = useState("");
+  const [storedSessionId, setStoredSessionId] = useState("");
   // Load-balancer resolution result for the picked date. Rows keep
   // resolved/source so the UI can label Not resolved honestly and
   // name where centre/time/seats came from.
@@ -8677,6 +8690,14 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
     enabled:
       credentialId !== null && categoryId !== null && city !== "",
   });
+  const storedCentres = useQuery({
+    queryKey: ["occupation-city-centres", token, occupation?.id, categoryId, city],
+    queryFn: () => api.occupationCityCentreSessions({ token, occupationId: occupation?.id as string, categoryId: categoryId as number, city }),
+    enabled: occupation !== null && categoryId !== null && city !== "",
+  });
+  const storedAll = storedCentres.data?.allSessions ?? [];
+  const storedFiltered = storedDateFilter ? storedAll.filter((x) => x.date === storedDateFilter) : storedAll;
+  const selectedStored = storedAll.find((x) => x.sessionId === storedSessionId) ?? null;
   const sessions = useQuery({
     queryKey: [
       "pacco-booking-sessions",
@@ -8726,6 +8747,8 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
     setResolveNote(null);
     setResolveError(null);
     setResolveRetry(0);
+    setStoredDateFilter("");
+    setStoredSessionId("");
     resolveKeyRef.current = "";
   };
 
@@ -8754,7 +8777,26 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
         source: s.testCenterName ? "live_list" : "unresolved",
       }));
   const selectedSession =
-    bookingSessions.find((s) => s.id === sessionId) ?? null;
+    bookingSessions.find((s) => s.id === sessionId) ??
+    (selectedStored && sessionId === selectedStored.sessionId
+      ? {
+          id: selectedStored.sessionId,
+          startAt: null,
+          time: selectedStored.time,
+          date: selectedStored.date,
+          durationMinutes: null,
+          durationRaw: null,
+          availableSeats: selectedStored.availableSeats,
+          testCenterId: null,
+          testCenterName: selectedStored.centreName,
+          testCenterAddress: null,
+          testCenterCity: selectedStored.city,
+          siteId: null,
+          startDateTime: null,
+          resolved: true,
+          source: selectedStored.source,
+        }
+      : null);
   const lbCenters: BookingCenter[] = [];
   if (loadBalancer) {
     const seen = new Set<string>();
@@ -8771,6 +8813,8 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
       });
     }
   }
+  if (selectedStored && !lbCenters.some((c) => c.name.toLowerCase() === selectedStored.centreName.toLowerCase()))
+    lbCenters.unshift({ id: null, name: selectedStored.centreName, address: null, city: selectedStored.city });
   const visibleBookingSessions =
     loadBalancer && testCenter
       ? bookingSessions.filter(
@@ -8782,6 +8826,7 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
       : bookingSessions;
 
   const resolveKey =
+    storedSessionId === "" &&
     loadBalancer &&
     credentialId !== null &&
     occupation !== null &&
@@ -8933,8 +8978,12 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
                               ? "imported verified-centers response"
                       : source === "credit_centre_unknown"
                         ? "kept draft — Qiwa blocks centre reveal while credit exists"
-                        : source === "live_list"
-                          ? "Qiwa session list"
+                        : source === "admin_store"
+                          ? "admin centre store (live verify at Reserve)"
+                          : source === "live_learned"
+                            ? "live-learned centre database"
+                            : source === "live_list"
+                              ? "Qiwa session list"
                           : "not resolved";
 
   async function applyCredit(bookingId: number, occupationId: string) {
@@ -9351,9 +9400,9 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
     "Credential",
     "Occupation",
     "City",
+    "Test Center",
     "Date",
     "Language",
-    "Test Center",
     "Session",
     "Review",
   ];
@@ -9364,11 +9413,11 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
         ? 2
         : city === ""
           ? 3
-          : date === ""
+          : testCenter === null && storedSessionId === ""
             ? 4
-            : language === ""
+            : date === ""
               ? 5
-              : testCenter === null
+              : language === ""
                 ? 6
                 : sessionId === ""
                   ? 7
@@ -9581,6 +9630,8 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
                   setResolveNote(null);
                   setResolveError(null);
                   setResolveRetry(0);
+                  setStoredDateFilter("");
+                  setStoredSessionId("");
                   resolveKeyRef.current = "";
                 }}
                 disabled={!occupation || cities.isPending}
@@ -9599,6 +9650,17 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
                 ))}
               </select>
             </Field>
+            {occupation && city ? (
+              <div className="md:col-span-2">
+                <h3 className="text-[15px] font-black text-[#0b2a5b]">Centre sessions — {occupation.name} · {city} (sob date)</h3>
+                <p className="mt-1 text-sm font-semibold text-[var(--dim)]">{storedCentres.isPending ? "Centre data load hocche…" : storedCentres.data?.note}</p>
+                {storedAll.length > 0 ? (<>
+                  <div className="mt-3 max-w-xs"><Field label="Date filter"><select className={inputCls} value={storedDateFilter} onChange={(e)=>{setStoredDateFilter(e.target.value); setStoredSessionId(""); setSessionId("");}}><option value="">All dates ({storedAll.length})</option>{storedCentres.data?.dates.map(d=>(<option key={d.date} value={d.date}>{d.date} ({d.count})</option>))}</select></Field></div>
+                  <div className="mt-3 grid gap-3 md:grid-cols-2">{storedFiltered.map((x)=>(<button key={x.sessionId} type="button" onClick={()=>{setStoredSessionId(x.sessionId); setSessionId(x.sessionId); setDate(x.date); setStoredDateFilter(x.date); setTestCenter({id:null,name:x.centreName,address:null,city:x.city}); setResolvedSessions([]); setResolveNote(null); setResolveError(null); resolveKeyRef.current="";}} className={`rounded-2xl border p-4 text-left ${storedSessionId===x.sessionId?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{x.centreName}</b><p className="text-sm font-semibold">{x.date} · {x.time ?? "time verify hobe"} · {x.city}{x.availableSeats!==null?` · ${x.availableSeats} seats`:""}</p><p className="text-xs font-bold text-[var(--dim)]">{x.source}{x.ageHours!==null?` · ${x.ageHours}h age collect`:""}{x.fresh?" · fresh":""}</p></button>))}</div>
+                  {selectedStored ? <p className="mt-2 text-xs font-semibold text-[var(--dim)]">Session select hoiche — language select kore niche Review theke Reserve preview dao. Live centre verify hobe; mismatch/unknown hole payment/credit katbe na.</p> : null}
+                </>) : null}
+              </div>
+            ) : null}
             <div className="md:col-span-2">
               <span className="mb-2 block text-[13px] font-bold text-[var(--dim)]">
                 Date*
@@ -9615,6 +9677,7 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
                       : "No available dates from Qiwa for this city."
                 }
                 onSelect={(nextDate) => {
+                  if (selectedStored && selectedStored.date !== nextDate) setStoredSessionId("");
                   setDate(nextDate);
                   // The center list depends on the date — clear it
                   // so it reloads for the new date.
@@ -9634,8 +9697,7 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
                 value={language}
                 onChange={(e) => {
                   setLanguage(e.target.value);
-                  setTestCenter(null);
-                  setSessionId("");
+                  if (storedSessionId === "") { setTestCenter(null); setSessionId(""); }
                   setResolvedSessions([]);
                   setResolveNote(null);
                   setResolveError(null);
@@ -9674,7 +9736,7 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
                     }
                     emptyText={
                       !date
-                        ? "Select date first"
+                        ? "Occupation + city centre select koro, ba date diye live search"
                         : language === ""
                           ? "Select language first"
                           : resolvePending
@@ -9719,7 +9781,7 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
                   disabled={!date || centers.isPending}
                   emptyText={
                     !date
-                      ? "Select date first"
+                      ? "Occupation + city centre select koro, ba date diye live search"
                       : centers.isPending
                         ? "Loading test centers from Qiwa…"
                         : "No test centers from Qiwa for this date."
@@ -9812,7 +9874,9 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
           </div>
         ) : null}
 
-        {sessions.data && sessions.data.sessions.length > 0 ? (
+        {storedSessionId !== "" ? (
+          <p className="mt-4 text-sm font-semibold text-[var(--dim)]">Stored centre session select kora ache — live placeholder session dekhano hocche na. Review theke Reserve preview dao, live centre verify hobe.</p>
+        ) : sessions.data && sessions.data.sessions.length > 0 ? (
           <div className="mt-4">
             <h4 className="text-[15px] font-black text-[var(--text)]">
               Sessions — {sessions.data.sessions.length} on {date}
@@ -10529,7 +10593,7 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
                           >
                             <option value="">
                               {newDate === ""
-                                ? "Select date first"
+                                ? "Occupation + city centre select koro, ba date diye live search"
                                 : reschedSessions.isPending
                                   ? "Loading sessions…"
                                   : "Select session"}
