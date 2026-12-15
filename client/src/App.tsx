@@ -3006,7 +3006,7 @@ function ListModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-[var(--dim)] hover:bg-slate-100"
+            className="rounded-full p-1.5 text-[var(--dim)] hover:bg-slate-100"
             aria-label="Close"
           >
             <X size={18} />
@@ -3018,15 +3018,70 @@ function ListModal({
   );
 }
 
+
+
+function RegPrimaryButton({
+  children,
+  disabled,
+  type = "button",
+  onClick,
+}: {
+  children: ReactNode;
+  disabled?: boolean;
+  type?: "submit" | "button";
+  onClick?: () => void;
+}) {
+  return (
+    <button
+      type={type}
+      disabled={disabled}
+      onClick={onClick}
+      className="rounded-full bg-[#0b2a5b] px-6 py-2.5 text-sm font-extrabold text-white shadow-sm transition hover:bg-[#0a1f45] disabled:cursor-not-allowed disabled:opacity-50"
+    >
+      {children}
+    </button>
+  );
+}
+
+function RegGhostButton({
+  children,
+  onClick,
+  danger,
+  ariaLabel,
+  disabled,
+}: {
+  children: ReactNode;
+  onClick: () => void;
+  danger?: boolean;
+  ariaLabel?: string;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={ariaLabel}
+      onClick={onClick}
+      disabled={disabled}
+      className={`rounded-full border bg-white px-6 py-2.5 text-sm font-extrabold shadow-sm transition disabled:cursor-not-allowed disabled:opacity-50 ${
+        danger
+          ? "border-red-200 text-red-600 hover:bg-red-50"
+          : "border-slate-200 text-[#0b2a5b] hover:bg-sky-50"
+      }`}
+    >
+      {children}
+    </button>
+  );
+}
+
 // ---------- Passport Info modal (SVP Registration) ----------
 //
 // Matches the user's screenshots: two-pane Passport Info modal — left
 // the passport image (drag & drop, circular zoom magnifier, Crop /
 // Change / Reset, Upload & Extract OCR), right the extracted form with
-// OCR confidence and green checks, or the same form empty in Manual
-// Entry. Verify & Create (green) saves the entry. Colours here are
-// VEO blue only (navy #0b2a5b / sky #0ea5e9) plus the green of the
-// screenshots' Verify & Create button, checks and confidence bar.
+// OCR confidence and blue checks, or the same form empty in Manual
+// Entry. Verify & Create (navy) saves the entry. Colours here are
+// VEO blue only (navy #0b2a5b / sky #0ea5e9) with no green/yellow/orange
+// registration colours; checks and confidence use sky blue.
 //
 // Extraction runs SERVER-SIDE (api.extractPassportOcr) — the browser
 // only shrinks the image first (Qiwa's 2MB limit) and shows the zoom
@@ -3502,7 +3557,7 @@ function PassportEntryModal({
         />
       )}
       {value ? (
-        <CheckCircle2 size={16} className="text-green-600" />
+        <CheckCircle2 size={16} className="text-[#0ea5e9]" />
       ) : (
         <span />
       )}
@@ -3523,7 +3578,7 @@ function PassportEntryModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
+            className="rounded-full p-1.5 text-slate-500 hover:bg-slate-100"
             aria-label="Close"
           >
             <X size={18} />
@@ -3701,7 +3756,7 @@ function PassportEntryModal({
               </p>
             ) : null}
             {extracted ? (
-              <p className="mt-2 text-center text-xs font-bold text-green-600">
+              <p className="mt-2 text-center text-xs font-bold text-[#0ea5e9]">
                 Extraction complete. Review and correct below.
               </p>
             ) : null}
@@ -3768,7 +3823,7 @@ function PassportEntryModal({
                     </div>
                     <div className="mt-1 h-2 overflow-hidden rounded-full bg-slate-200">
                       <div
-                        className="h-full rounded-full bg-green-600 transition-all"
+                        className="h-full rounded-full bg-[#0b2a5b] transition-all"
                         style={{ width: `${confidence}%` }}
                       />
                     </div>
@@ -3870,7 +3925,7 @@ function PassportEntryModal({
                       />
                     </div>
                     {picture ? (
-                      <CheckCircle2 size={16} className="text-green-600" />
+                      <CheckCircle2 size={16} className="text-[#0ea5e9]" />
                     ) : (
                       <span />
                     )}
@@ -3896,7 +3951,7 @@ function PassportEntryModal({
                 {error}
               </p>
             ) : saveNote ? (
-              <p className="text-xs font-bold text-green-700">{saveNote}</p>
+              <p className="text-xs font-bold text-[#0b2a5b]">{saveNote}</p>
             ) : (
               <p className="text-xs font-semibold text-slate-400">
                 Nationality / residence defaults to {nationality || "Bangladesh"}.
@@ -3904,7 +3959,7 @@ function PassportEntryModal({
             )}
           </div>
           <div className="flex shrink-0 flex-wrap gap-2">
-            <button type="button" onClick={launchSvp} className="rounded-lg bg-[#0b2a5b] px-3 py-2.5 text-xs font-extrabold text-white hover:bg-[#0a1f45]">1-Tap Open SVP Auto-Fill</button>
+            <button type="button" onClick={launchSvp} className="rounded-full bg-[#0b2a5b] px-5 py-2.5 text-xs font-extrabold text-white shadow-sm transition hover:bg-[#0a1f45]">1-Tap Open SVP Auto-Fill</button>
             <input value={saveOtp} onChange={(e) => setSaveOtp(e.target.value)} placeholder="Login OTP (optional)" className="w-36 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-semibold outline-none" />
             <button type="button" onClick={() => void saveCredential()} disabled={saving} className="rounded-lg border border-[#0b2a5b] px-3 py-2.5 text-xs font-extrabold text-[#0b2a5b] hover:bg-sky-50 disabled:opacity-50">Save Credential</button>
           </div>
@@ -3912,7 +3967,7 @@ function PassportEntryModal({
             type="button"
             onClick={() => void verifyCreate()}
             disabled={saving}
-            className="flex shrink-0 items-center gap-1.5 rounded-lg bg-green-600 px-4 py-2.5 text-sm font-extrabold text-white shadow-sm hover:bg-green-700 disabled:opacity-50"
+            className="flex shrink-0 items-center gap-1.5 rounded-lg bg-[#0b2a5b] px-4 py-2.5 text-sm font-extrabold text-white shadow-sm hover:bg-[#0a1f45] disabled:opacity-50"
           >
             {saving ? (
               <Loader2 size={15} className="animate-spin" />
@@ -4147,7 +4202,7 @@ function ManageRegistrationModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-[var(--dim)] hover:bg-slate-100"
+            className="rounded-full p-1.5 text-[var(--dim)] hover:bg-slate-100"
             aria-label="Close"
           >
             <X size={18} />
@@ -4234,9 +4289,9 @@ function ManageRegistrationModal({
           </button>
         </p>
         <div className="mt-3 flex justify-end">
-          <PrimaryButton onClick={() => saveDetails.mutate()} disabled={saveDetails.isPending}>
+          <RegPrimaryButton onClick={() => saveDetails.mutate()} disabled={saveDetails.isPending}>
             {saveDetails.isPending ? "Saving..." : "Save Details"}
-          </PrimaryButton>
+          </RegPrimaryButton>
         </div>
 
         {/* Documents */}
@@ -4317,7 +4372,7 @@ function ManageRegistrationModal({
                 key={s.n}
                 className={`flex items-center gap-3 rounded-xl px-3 py-2 text-sm ${
                   done
-                    ? "bg-green-50 font-bold text-green-800"
+                    ? "bg-sky-50 font-bold text-[#0b2a5b]"
                     : current
                       ? "bg-sky-50 font-bold text-[#0b2a5b]"
                       : "bg-slate-50 font-semibold text-slate-500"
@@ -4326,7 +4381,7 @@ function ManageRegistrationModal({
                 <span
                   className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-black ${
                     done
-                      ? "bg-green-600 text-white"
+                      ? "bg-[#0b2a5b] text-white"
                       : current
                         ? "bg-[#0ea5e9] text-white"
                         : "bg-slate-200 text-slate-500"
@@ -4410,22 +4465,22 @@ function ManageRegistrationModal({
 
         {runState === "success" && row.confirmationId ? (
           UUID_RE.test(row.confirmationId) ? (
-          <div className="mt-3 rounded-xl border border-green-200 bg-green-50 px-4 py-3">
-            <p className="text-sm font-black text-green-800">
+          <div className="mt-3 rounded-xl border border-sky-200 bg-sky-50 px-4 py-3">
+            <p className="text-sm font-black text-[#0b2a5b]">
               SVP Registration Status: Success
             </p>
-            <p className="mt-1 flex flex-wrap items-center gap-2 text-sm font-bold text-green-800">
+            <p className="mt-1 flex flex-wrap items-center gap-2 text-sm font-bold text-[#0b2a5b]">
               Confirmation ID: {row.confirmationId}
               <button
                 type="button"
                 onClick={() => void copy(row.confirmationId, "confirmation")}
-                className="flex items-center gap-1 rounded-lg border border-green-300 px-2 py-1 text-xs font-extrabold text-green-800 hover:bg-green-100"
+                className="flex items-center gap-1 rounded-lg border border-sky-300 px-2 py-1 text-xs font-extrabold text-[#0b2a5b] hover:bg-sky-100"
               >
                 <Copy size={12} /> {copied === "confirmation" ? "Copied!" : "Copy"}
               </button>
             </p>
             {row.takamolEntryCreated === 1 ? (
-              <p className="mt-2 text-xs font-bold text-green-700">
+              <p className="mt-2 text-xs font-bold text-[#0b2a5b]">
                 Takamol entry created.
               </p>
             ) : (
@@ -4433,18 +4488,18 @@ function ManageRegistrationModal({
                 type="button"
                 onClick={() => createTakamol.mutate()}
                 disabled={createTakamol.isPending}
-                className="mt-2 rounded-lg bg-green-600 px-3 py-2 text-sm font-extrabold text-white hover:bg-green-700 disabled:opacity-50"
+                className="mt-2 rounded-lg bg-[#0b2a5b] px-3 py-2 text-sm font-extrabold text-white hover:bg-[#0a1f45] disabled:opacity-50"
               >
                 {createTakamol.isPending ? "Creating..." : "Create Takamol Entry"}
               </button>
             )}
           </div>
           ) : (
-            <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3">
-              <p className="text-sm font-black text-amber-800">
+            <div className="mt-3 rounded-xl border border-sky-200 bg-sky-50 px-4 py-3">
+              <p className="text-sm font-black text-[#0b2a5b]">
                 This Success is not verified
               </p>
-              <p className="mt-1 text-sm font-bold text-amber-800">
+              <p className="mt-1 text-sm font-bold text-[#0b2a5b]">
                 The stored Confirmation ID does not look like one Qiwa
                 issued (it should be a UUID) — no account was created
                 on the main Qiwa site from this run. Ask an admin to
@@ -4455,7 +4510,7 @@ function ManageRegistrationModal({
                   type="button"
                   onClick={() => resetRun.mutate()}
                   disabled={resetRun.isPending}
-                  className="mt-2 rounded-lg bg-amber-600 px-3 py-2 text-sm font-extrabold text-white hover:bg-amber-700 disabled:opacity-50"
+                  className="mt-2 rounded-lg bg-[#0b2a5b] px-3 py-2 text-sm font-extrabold text-white hover:bg-[#0a1f45] disabled:opacity-50"
                 >
                   {resetRun.isPending ? "Resetting..." : "Reset this run"}
                 </button>
@@ -4465,17 +4520,17 @@ function ManageRegistrationModal({
         ) : (
           <>
             <div className="mt-3 flex flex-wrap gap-2">
-              <PrimaryButton
+              <RegPrimaryButton
                 onClick={() => makeReg.mutate()}
                 disabled={makeReg.isPending || runState === "success"}
               >
                 {makeReg.isPending ? "Running..." : "Make Registration"}
-              </PrimaryButton>
+              </RegPrimaryButton>
               {runState === "failed" || runState === "blocked" ? (
                 <>
-                  <GhostButton onClick={() => resetRun.mutate()} disabled={resetRun.isPending}>
+                  <RegGhostButton onClick={() => resetRun.mutate()} disabled={resetRun.isPending}>
                     Reset run
-                  </GhostButton>
+                  </RegGhostButton>
                   {onDeleteRequest ? (
                     <button
                       type="button"
@@ -4544,7 +4599,7 @@ function ManageRegistrationModal({
                     type="button"
                     onClick={() => recordConf.mutate()}
                     disabled={recordConf.isPending || confirmationId.trim().length < 8}
-                    className="shrink-0 rounded-lg bg-green-600 px-3 py-2 text-sm font-extrabold text-white hover:bg-green-700 disabled:opacity-50"
+                    className="shrink-0 rounded-lg bg-[#0b2a5b] px-3 py-2 text-sm font-extrabold text-white hover:bg-[#0a1f45] disabled:opacity-50"
                   >
                     {recordConf.isPending ? "Saving..." : "Record Confirmation ID"}
                   </button>
@@ -4676,14 +4731,14 @@ function RegistrationView({
   ): { key: string; label: string; cls: string } => {
     const st = r.runState;
     if (st === "success")
-      return { key: "success", label: "Success", cls: "bg-green-100 text-green-700" };
+      return { key: "success", label: "Success", cls: "bg-sky-100 text-[#0b2a5b]" };
     if (st === "failed" || st === "blocked")
       return { key: "failed", label: "Failed", cls: "bg-red-100 text-red-600" };
     if (st === "validating" || st === "awaiting_otp")
       return {
         key: "processing",
         label: "Processing",
-        cls: "bg-amber-100 text-amber-700",
+        cls: "bg-sky-100 text-[#0b2a5b]",
       };
     return { key: "ready", label: "Ready", cls: "bg-sky-100 text-sky-700" };
   };
@@ -4749,13 +4804,13 @@ function RegistrationView({
   const cellPad = compact ? "px-4 py-2" : "px-4 py-3.5";
 
   return (
-    <div className="-mx-4 -my-6 min-h-[75vh] bg-[#e9f5f0] px-4 py-6 sm:-mx-6 sm:px-6 lg:-mx-8 lg:px-8">
+    <div className="-mx-4 -my-6 min-h-[75vh] bg-[#eaf4fb] px-4 py-6 sm:-mx-6 sm:px-6 lg:-mx-8 lg:px-8">
       <nav className="text-sm font-semibold text-slate-500">
         SVP Registration <span className="mx-1 text-slate-400">›</span> List
       </nav>
       <div className="mt-1 flex flex-wrap items-center justify-between gap-3">
         <h2 className="text-[28px] font-black leading-tight text-[#0b2a5b]">
-          <span className="bg-[linear-gradient(transparent_62%,#fde047_62%)] px-0.5">
+          <span className="bg-[linear-gradient(transparent_62%,#bae6fd_62%)] px-0.5">
             SVP Registration
           </span>
         </h2>
@@ -4766,7 +4821,7 @@ function RegistrationView({
               setError(null);
               setEntryOpen(true);
             }}
-            className="flex items-center gap-1.5 rounded-full bg-[#f5a623] px-4 py-2 text-sm font-extrabold text-[#1f2937] shadow-sm hover:bg-[#e8960f]"
+            className="flex items-center gap-1.5 rounded-full bg-[#0b2a5b] px-5 py-2.5 text-sm font-extrabold text-white shadow-sm transition hover:bg-[#0a1f45]"
           >
             <Plus size={16} /> New Passport Entry
           </button>
@@ -4777,7 +4832,7 @@ function RegistrationView({
               setSettingsPerPage(perPage);
               setSettingsOpen(true);
             }}
-            className="flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-4 py-2 text-sm font-extrabold text-[#0b2a5b] shadow-sm hover:bg-slate-50"
+            className="flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-5 py-2.5 text-sm font-extrabold text-[#0b2a5b] shadow-sm transition hover:bg-sky-50"
           >
             <Settings size={16} /> Setting
           </button>
@@ -4787,12 +4842,12 @@ function RegistrationView({
       <div className="mt-4 space-y-2">
         <FormError message={error} />
         {ok ? (
-          <div className="flex items-start justify-between gap-3 rounded-2xl border border-green-200 bg-green-50 px-4 py-3 text-sm font-bold text-green-800">
+          <div className="flex items-start justify-between gap-3 rounded-2xl border border-sky-200 bg-sky-50 px-4 py-3 text-sm font-bold text-[#0b2a5b]">
             <span>{ok}</span>
             <button
               type="button"
               onClick={() => setOk(null)}
-              className="rounded-lg p-1 hover:bg-green-100"
+              className="rounded-lg p-1 hover:bg-sky-100"
               aria-label="Dismiss"
             >
               <X size={16} />
@@ -4921,7 +4976,7 @@ function RegistrationView({
           <div className="overflow-x-auto">
             <table className="w-full min-w-[820px] text-left text-sm">
               <thead>
-                <tr className="bg-[#eef4f6] text-[#0b2a5b]">
+                <tr className="bg-[#eaf4fb] text-[#0b2a5b]">
                   <th className="px-4 py-3 font-extrabold">Entry</th>
                   <th className="px-4 py-3 font-extrabold">
                     <button
@@ -5008,7 +5063,7 @@ function RegistrationView({
                             title="View passport document"
                             aria-label="View passport document"
                           >
-                            <Paperclip size={18} className="text-[#e8960f]" />
+                            <Paperclip size={18} className="text-[#0ea5e9]" />
                           </button>
                         ) : (
                           <span className="text-slate-300">—</span>
@@ -5025,7 +5080,7 @@ function RegistrationView({
                             title="View picture document"
                             aria-label="View picture document"
                           >
-                            <Paperclip size={18} className="text-[#e8960f]" />
+                            <Paperclip size={18} className="text-[#0ea5e9]" />
                           </button>
                         ) : (
                           <span className="text-slate-300">—</span>
@@ -5051,7 +5106,7 @@ function RegistrationView({
                           <button
                             type="button"
                             onClick={() => setInfoReg(r)}
-                            className="flex items-center gap-1 font-bold text-[#c77f0a] hover:underline"
+                            className="flex items-center gap-1 font-bold text-[#0ea5e9] hover:underline"
                           >
                             <FileText size={14} /> View Info
                           </button>
@@ -5126,7 +5181,7 @@ function RegistrationView({
                     onClick={() => setPage(p)}
                     className={`min-w-9 rounded-lg border px-2 py-1.5 text-sm font-extrabold ${
                       p === currentPage
-                        ? "border-[#f5a623] text-[#b45309]"
+                        ? "border-[#0ea5e9] bg-sky-50 text-[#0b2a5b]"
                         : "border-slate-200 text-slate-600 hover:bg-slate-50"
                     }`}
                   >
@@ -5225,10 +5280,10 @@ function RegistrationView({
               Saved in this browser and applied to the list.
             </p>
             <div className="flex justify-end gap-2">
-              <GhostButton onClick={() => setSettingsOpen(false)}>
-                Cancel
-              </GhostButton>
-              <PrimaryButton onClick={saveSettings}>Save Settings</PrimaryButton>
+              <RegGhostButton onClick={() => setSettingsOpen(false)}>
+                Back
+              </RegGhostButton>
+              <RegPrimaryButton onClick={saveSettings}>Save</RegPrimaryButton>
             </div>
           </div>
         </ListModal>
@@ -5276,7 +5331,7 @@ function RegistrationView({
                   className={`inline-block rounded-full px-2.5 py-0.5 text-xs font-extrabold ${
                     infoReg.ocrStatus === "failed"
                       ? "bg-red-100 text-red-600"
-                      : "bg-green-100 text-green-700"
+                      : "bg-sky-100 text-[#0b2a5b]"
                   }`}
                 >
                   {infoReg.ocrStatus === "failed" ? "Failed" : "Success"}
@@ -5315,7 +5370,7 @@ function RegistrationView({
               <div className="flex flex-wrap gap-2">
                 {(["processing", "ready", "completed", "rejected"] as const).map(
                   (s) => (
-                    <GhostButton
+                    <RegGhostButton
                       key={s}
                       onClick={() => {
                         if (
@@ -5335,7 +5390,7 @@ function RegistrationView({
                       }}
                     >
                       Mark {s}
-                    </GhostButton>
+                    </RegGhostButton>
                   ),
                 )}
               </div>
@@ -5356,7 +5411,7 @@ function RegistrationView({
               className={`inline-block rounded-full px-2.5 py-0.5 text-xs font-extrabold ${
                 ocrReg.ocrStatus === "failed"
                   ? "bg-red-100 text-red-600"
-                  : "bg-green-100 text-green-700"
+                  : "bg-sky-100 text-[#0b2a5b]"
               }`}
             >
               {ocrReg.ocrStatus === "failed" ? "Failed" : "Success"}
@@ -5457,9 +5512,9 @@ function RegistrationView({
           </p>
           <FormError message={error} />
           <div className="mt-4 flex justify-end gap-2">
-            <GhostButton onClick={() => setDeleteReg(null)}>
+            <RegGhostButton onClick={() => setDeleteReg(null)}>
               Cancel
-            </GhostButton>
+            </RegGhostButton>
             <button
               type="button"
               onClick={() => removeReg.mutate(deleteReg.id)}
