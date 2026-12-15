@@ -105,16 +105,45 @@ input[type="submit"]:focus-visible {
   }
 }
 
-/* Notice ticker */
+/* Bottom NOTICE bar: orange label, scrolling admin notices.
+   --veo-notice-height / --veo-sidebar-width are set by PanelShell so
+   other fixed bars (price total) sit above it, never overlapping. */
+:root {
+  --veo-notice-height: 0px;
+  --veo-sidebar-width: 0px;
+}
 @keyframes ticker-scroll {
   0% { transform: translateX(0); }
   100% { transform: translateX(-50%); }
 }
 .ticker-track {
   animation: ticker-scroll 40s linear infinite;
+  will-change: transform;
+}
+.veo-notice-bar:hover .ticker-track,
+.veo-notice-bar:focus-within .ticker-track {
+  animation-play-state: paused;
 }
 @media (prefers-reduced-motion: reduce) {
   .ticker-track { animation: none; }
+}
+
+/* Price list total bar: above the NOTICE bar, clear of the sidebar. */
+.veo-price-total-bar {
+  left: 0.75rem;
+  right: 0.75rem;
+  bottom: calc(var(--veo-notice-height) + 0.75rem);
+}
+@media (min-width: 640px) {
+  .veo-price-total-bar {
+    left: 1.5rem;
+    right: 1.5rem;
+  }
+}
+@media (min-width: 1024px) {
+  .veo-price-total-bar {
+    left: calc(var(--veo-sidebar-width) + 1.5rem);
+  }
 }
 
 /* Smooth popup (passport view etc.): backdrop fade + gentle pop. */

@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import {
 useMutation,
 useQuery,
@@ -73,6 +80,11 @@ import {
   type PriceService,
 } from "./priceList";
 import { FIELDS } from "./fields";
+import {
+  hasNoticeBar,
+  noticeTickerDurationSeconds,
+  noticeTickerItems,
+} from "./noticeBar";
 import {
   BOOKING_FILTERS,
   bookingActions,
@@ -1248,7 +1260,7 @@ function PricesView({ token, manage }: { token: string; manage: boolean }) {
         </div>
       )}
 
-      <div className="fixed inset-x-3 bottom-3 z-40 mx-auto max-w-5xl rounded-[22px] bg-[#0b2a5b] px-5 py-3.5 text-white shadow-[0_18px_40px_rgba(11,42,91,0.35)] sm:inset-x-6">
+      <div className="veo-price-total-bar fixed z-40 mx-auto max-w-5xl rounded-[22px] bg-[#0b2a5b] px-5 py-3.5 text-white shadow-[0_18px_40px_rgba(11,42,91,0.35)]">
         {showDetails && selectedServices.length > 0 ? (
           <ul className="mb-3 space-y-1.5 border-b border-white/15 pb-3 text-sm font-semibold">
             {selectedServices.map((s) => (
@@ -7591,6 +7603,16 @@ function PanelShell({
   const sideW = collapsed ? "w-[76px]" : "w-[280px]";
   const contentPl = collapsed ? "lg:pl-[76px]" : "lg:pl-[280px]";
   const tickerLeft = collapsed ? "lg:left-[76px]" : "lg:left-[280px]";
+  // Bottom NOTICE bar: active admin Notice Manager rows only (bootstrap).
+  // No active notice = no bar, nothing invented.
+  const showNoticeBar = hasNoticeBar(notices);
+  const tickerItems = noticeTickerItems(notices);
+  const shellStyle = {
+    "--veo-sidebar-width": collapsed ? "76px" : "280px",
+    "--veo-notice-height": showNoticeBar
+      ? "calc(2.75rem + env(safe-area-inset-bottom, 0px))"
+      : "0px",
+  } as CSSProperties;
 
   const go = (key: ViewKey) => {
     onNavigate(key);
@@ -7771,7 +7793,7 @@ function PanelShell({
   );
 
   return (
-    <div className="min-h-screen bg-[var(--bg)]">
+    <div className="min-h-screen bg-[var(--bg)]" style={shellStyle}>
       {/* desktop sidebar — Muse-style dark, collapsible to an icon rail */}
       <aside
         className={`veo-sidebar fixed inset-y-0 left-0 z-30 hidden border-r border-white/10 lg:block ${sideW}`}
@@ -7863,32 +7885,51 @@ function PanelShell({
             view === "examBooking" || view === "myExamBooking"
               ? "max-w-[1440px] lg:px-6"
               : "max-w-6xl lg:px-8"
-          } ${notices.length > 0 ? "pb-20" : "pb-10"}`}
+          } ${showNoticeBar ? "pb-24" : "pb-10"}`}
         >
           {children}
         </main>
 
-        <p className="pb-6 text-center text-[13px] font-bold text-[var(--dim)]">
+        <p
+          className={`text-center text-[13px] font-bold text-[var(--dim)] ${
+            showNoticeBar ? "pb-20" : "pb-6"
+          }`}
+        >
           {adminPanel
             ? "VEO GLOBAL — Admin Panel"
             : "VEO GLOBAL — Agent Panel"}
         </p>
       </div>
 
-      {/* notice ticker */}
-      {notices.length > 0 ? (
-        <div className={`fixed inset-x-0 bottom-0 z-30 flex items-stretch bg-white shadow-[0_-2px_16px_rgba(11,42,91,0.12)] ${tickerLeft}`}>
-          <span className="flex shrink-0 items-center gap-1.5 bg-[#0b2a5b] px-3 py-2.5 text-[13px] font-black uppercase tracking-wide text-white">
-            <Megaphone size={15} /> Notice
+      {/* Bottom NOTICE bar: orange label + scrolling admin notices.
+          Hover/focus pauses the scroll (theme.css). */}
+      {showNoticeBar ? (
+        <div
+          role="region"
+          aria-label="Notice"
+          className={`veo-notice-bar fixed inset-x-0 bottom-0 z-30 flex h-[calc(2.75rem+env(safe-area-inset-bottom,0px))] items-stretch border-t border-[#f3d9b8] bg-white pb-safe shadow-[0_-2px_16px_rgba(11,42,91,0.12)] ${tickerLeft}`}
+        >
+          <span className="flex shrink-0 items-center gap-1.5 rounded-r-lg bg-[#f59e0b] px-3.5 text-[13px] font-black uppercase tracking-[0.08em] text-white sm:px-5">
+            <Megaphone size={15} aria-hidden="true" /> Notice
           </span>
-          <div className="relative flex-1 overflow-hidden">
-            <div className="ticker-track flex h-full w-max items-center gap-10 whitespace-nowrap px-4">
-              {[...notices, ...notices].map((n, i) => (
+          <div className="relative min-w-0 flex-1 overflow-hidden">
+            <div
+              className="ticker-track flex h-full w-max items-center gap-10 whitespace-nowrap px-5"
+              style={{
+                animationDuration: `${noticeTickerDurationSeconds(notices)}s`,
+              }}
+            >
+              {tickerItems.map((n, i) => (
                 <span
                   key={`${n.id}-${i}`}
-                  className="text-sm font-bold text-[var(--red)]"
+                  aria-hidden={i >= tickerItems.length / 2 ? true : undefined}
+                  className="flex items-center gap-10 text-sm font-bold text-[#0a1f45]"
                 >
-                  ⚠ {n.text}
+                  {n.text}
+                  <span
+                    aria-hidden="true"
+                    className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#f59e0b]"
+                  />
                 </span>
               ))}
             </div>
