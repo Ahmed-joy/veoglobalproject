@@ -83,7 +83,6 @@ import {
   type BookingFilter,
 } from "./bookingList";
 import {
-  BookingCentreBoxes,
   BookingDateBoxes,
   BookingReviewBox,
   BookingSelectField,
@@ -8389,25 +8388,6 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
   const mergedFiltered = storedDateFilter
     ? mergedCentre.sessions.filter((x) => x.date === storedDateFilter)
     : mergedCentre.sessions;
-  const lbCenters: BookingCenter[] = [];
-  {
-    const seen = new Set<string>();
-    const centreRows = mergedCentre.sessions.filter(
-      (x) => !date || x.date === date,
-    );
-    for (const s of centreRows) {
-      if (!s.resolved || !s.testCenterName) continue;
-      const key = s.testCenterName.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      lbCenters.push({
-        id: null,
-        name: s.testCenterName,
-        address: s.testCenterAddress,
-        city: s.testCenterCity,
-      });
-    }
-  }
   const visibleBookingSessions = bookingSessions;
 
   // Auto-run the live zip resolver when a date is selected —
@@ -9281,90 +9261,22 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
                 ))}
               </select>
             </Field>
-            <div className="md:col-span-2">
-              <span className="mb-2 block text-[13px] font-bold text-[var(--dim)]">
-                Test center*
-              </span>
-              {loadBalancer ? (
-                <div>
-                  <BookingCentreBoxes
-                    centres={lbCenters}
-                    selectedName={testCenter?.name ?? ""}
-                    disabled={
-                      !date ||
-                      language === "" ||
-                      resolvePending ||
-                      lbCenters.length === 0
-                    }
-                    emptyText={
-                      !date
-                        ? "Date select koro — centre load hobe"
-                        : language === ""
-                          ? "Select language first"
-                          : resolvePending
-                            ? "Resolving centres from Qiwa…"
-                            : resolvedSessions.some((s) =>
-                                  isCreditCentreUnknown(s),
-                                )
-                              ? "Centre not shown by Qiwa while reservation credit is available — pick a session below"
-                              : "No resolved test centre yet"
-                    }
-                    onSelect={(centre) => {
-                      const picked =
-                        lbCenters.find((x) => x.name === centre.name) ??
-                        null;
-                      setTestCenter(picked);
-                      if (
-                        selectedSession?.testCenterName &&
-                        selectedSession.testCenterName.toLowerCase() !==
-                          centre.name.toLowerCase()
-                      ) {
-                        setSessionId("");
-                        setStoredSessionId("");
-                      }
-                    }}
-                  />
-                  {resolveError ? (
-                    <div className="mt-2">
-                      <p className="text-sm font-bold text-red-600">{cleanBookingUiMessage(resolveError)}</p>
-                      <button
-                        type="button"
-                        className="mt-2 rounded-lg border border-[#0b2a5b] px-3 py-1.5 text-xs font-extrabold text-[#0b2a5b]"
-                        onClick={() => {
-                          setResolveError(null);
-                          resolveKeyRef.current = "";
-                          setResolveRetry((n) => n + 1);
-                        }}
-                      >
-                        Retry resolving
-                      </button>
-                    </div>
-) : null}
-                </div>
-              ) : (
-                <BookingCentreBoxes
-                  centres={centers.data?.centers ?? []}
-                  selectedName={testCenter?.name ?? ""}
-                  disabled={!date || centers.isPending}
-                  emptyText={
-                    !date
-                      ? "Date select koro — centre load hobe"
-                      : centers.isPending
-                        ? "Loading test centers from Qiwa…"
-                        : "No test centers from Qiwa for this date."
-                  }
-                  onSelect={(centre) => {
-                    const picked =
-                      centers.data?.centers.find(
-                        (x) => x.name === centre.name,
-                      ) ?? null;
-                    setTestCenter(picked);
-                    // The date stays — the center comes after it.
-                    setSessionId("");
+            {resolveError ? (
+              <div className="md:col-span-2">
+                <p className="text-sm font-bold text-red-600">{cleanBookingUiMessage(resolveError)}</p>
+                <button
+                  type="button"
+                  className="mt-2 rounded-lg border border-[#0b2a5b] px-3 py-1.5 text-xs font-extrabold text-[#0b2a5b]"
+                  onClick={() => {
+                    setResolveError(null);
+                    resolveKeyRef.current = "";
+                    setResolveRetry((n) => n + 1);
                   }}
-                />
-              )}
-            </div>
+                >
+                  Retry resolving
+                </button>
+              </div>
+            ) : null}
                         <p className="self-end text-xs font-semibold text-[var(--dim)]">
               {languages.data?.fromDefaults
                 ? "Qiwa listed no exam languages for this occupation, so these are the usual set — they are not registered exam codes and booking may answer 'Exam engine code not found'. Try another occupation or reboot the credential."

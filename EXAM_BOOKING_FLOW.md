@@ -1429,3 +1429,11 @@ Candidate list Booking click opens SVP Booking Info first (screenshot layout): c
 ## 2026-12-15 — 2 Not resolved force retry
 
 22 Dec Offices Cumilla 5 sessions, 3 resolved, 2 Not resolved still after unresolved-first ordering. Resolved-no-draft rows no longer consume a reveal run while any session is centre-unknown (`selectProbeTargets`: unresolved-only targets; draft-ensuring probes only once all resolved), so their create/parallel payment checkout cannot compete with unresolved reveals. Client now keeps `centreStatus`, shows one clean lock/guard wait line (no diagnostics), and Retry / same-date re-select sends `forceScanAll` past the 5-minute rerun guard and cached unresolved rows. Mock-tested only; live all-5-resolved still needs push + live check (pending checkout lock may still require ~8-10 min wait).
+
+## 2026-12-15 — duplicate session list removed (staging)
+Exam Booking shows centre sessions in ONE list only (occupation +
+city Centre sessions, date filter, session boxes). The duplicate
+lower "Test center*" centre-box section under Date/language was
+removed; selecting a session in the single list still sets the
+test centre/date and Reserve/review flow is unchanged. Resolve
+error + Retry resolving kept compact. Mock only, not pushed.

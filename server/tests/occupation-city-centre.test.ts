@@ -74,7 +74,11 @@ describe("exam booking ui: no dashboard, passport text, boxes",()=>{
   expect(exam).toContain("Centre sessions — {occupation.name} · {city} (sob date)");
   expect(exam).toContain("<BookingDateBoxes dates={mergedCentre.dates.map");
   expect(exam).toContain("<BookingSessionBoxes sessions={mergedFiltered.map");
-  expect(exam).toContain("<BookingCentreBoxes");
+  // Single centre sessions list only: no duplicate lower Test
+  // center/session section under Date/language.
+  expect(exam).not.toContain("<BookingCentreBoxes");
+  expect(exam).not.toContain("Test center*");
+  expect(exam.split("Centre sessions — {occupation.name} · {city} (sob date)").length - 1).toBe(1);
   expect(boxes).toContain("dateLabel");
  });
 });
