@@ -1379,3 +1379,30 @@ Mock only; not pushed.
 - Occupation + city centre list is one merged list: stored rows (sob date) + live rows for the selected date, deduped only on same session id or same date+centre+time. Credit-unknown live rows stay visible as honest centre-after-Reserve rows; centre selection never hides other resolved sessions; duplicate lower Sessions lists removed in Exam Booking/Reschedule.
 - Date filter counts are computed from the merged list (e.g. 3 stored + 4 live on 22 Dec with 3 exact matches = 4 rows, count 4), date boxes show session counts, and date filter / Date step stay in sync.
 - Booking/Reschedule/Finder UI renders no diagnostics/all-data notes, source labels, resolved-count or explanation paragraphs; operator messages are cleaned of diagnostic segments before display. Mock tests only, not pushed in this step.
+
+## 2026-12-15 date select centre, collect-charai zip way (staging)
+- User: date select korlei centre show korbe; collect thakle asbe
+  emon na — zip file er moto live resolver. Flow kept: occupation
+  + city -> date boxes -> date select -> centre/time/seats session
+  boxes auto-load, date filter kore session select.
+- Dates (zip getAvailableDates + live available_dates union):
+  paccoBookingDates always runs both live sources and merges
+  (mergeBookingDates, future-only, sorted); either answering
+  empty/failing never blanks the other; country_id defaults 78
+  like the zip. No stored/collected data needed for dates.
+- Sessions: dated exam_sessions empty -> zip getSessionsList
+  undated category+city fallback filtered to the picked date.
+- Date select auto-runs the existing live resolver
+  (paccoBookingResolveSessions: dated sessions -> DB enrichment
+  -> scanner/detail -> batch probe reserve-all -> payment-detail
+  reveal -> merge; probes only as existing resolver, drafts kept
+  for Reserve adoption) even when the dated list is empty/errored
+  or missed the load-balancer flag; skipped only when the list
+  already resolved every session. Resolved rows show centre/
+  time/seats in clean boxes, no diagnostics/collect text.
+- Mock only: 33 tests pass, typecheck/build clean, bundle
+  main-vezqc0ct.js. Not pushed; live centre after date select
+  unproven until pushed and checked with a real candidate
+  (checkout lock ~8-10 min after a reveal can still delay a
+  second date's reveal; credit accounts still cannot payment-
+  reveal, centre-after-Reserve path unchanged).

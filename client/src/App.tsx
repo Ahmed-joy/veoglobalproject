@@ -8268,7 +8268,12 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
     setOk(null);
   };
 
-  const loadBalancer = sessions.data?.loadBalancer ?? false;
+  // Date select -> centre show (collect-charai zip resolver):
+  // resolved rows from the live resolver count as load-balancer
+  // sessions even when the dated list call missed the flag
+  // (empty/errored list), so centre/time/seats still show.
+  const loadBalancer =
+    (sessions.data?.loadBalancer ?? false) || resolvedSessions.length > 0;
   const bookingSessions: ResolvedBookingSession[] = loadBalancer
     ? resolvedSessions
     : (sessions.data?.sessions ?? []).map((s) => ({
@@ -8330,9 +8335,19 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
   }
   const visibleBookingSessions = bookingSessions;
 
+  // Auto-run the live zip resolver when a date is selected —
+  // centre shows from Qiwa live data, no collect/store needed.
+  // Skip only when the dated list already resolved every session
+  // (non-load-balancer); empty/errored/placeholder lists resolve.
+  const listAlreadyResolved =
+    sessions.isSuccess &&
+    !sessions.data.loadBalancer &&
+    sessions.data.sessions.length > 0 &&
+    sessions.data.sessions.every((x) => x.testCenterName && (x.time || x.startAt));
   const resolveKey =
     storedSessionId === "" &&
-    loadBalancer &&
+    (sessions.isSuccess || sessions.isError) &&
+    !listAlreadyResolved &&
     credentialId !== null &&
     occupation !== null &&
     categoryId !== null &&
@@ -9126,7 +9141,7 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
                 Date*
               </span>
               <BookingDateBoxes
-                dates={dates.data?.dates ?? []}
+                dates={[...new Set([...(dates.data?.dates ?? []), ...mergedCentre.dates.map((d) => d.date)])].sort()}
                 selectedDate={date}
                 disabled={!city || dates.isPending}
                 emptyText={
@@ -9195,7 +9210,7 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
                     }
                     emptyText={
                       !date
-                        ? "Occupation + city centre select koro, ba date diye live search"
+                        ? "Date select koro — centre load hobe"
                         : language === ""
                           ? "Select language first"
                           : resolvePending
@@ -9245,7 +9260,7 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
                   disabled={!date || centers.isPending}
                   emptyText={
                     !date
-                      ? "Occupation + city centre select koro, ba date diye live search"
+                      ? "Date select koro — centre load hobe"
                       : centers.isPending
                         ? "Loading test centers from Qiwa…"
                         : "No test centers from Qiwa for this date."
@@ -9985,7 +10000,7 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
                           >
                             <option value="">
                               {newDate === ""
-                                ? "Occupation + city centre select koro, ba date diye live search"
+                                ? "Date select koro — centre load hobe"
                                 : reschedSessions.isPending
                                   ? "Loading sessions…"
                                   : "Select session"}

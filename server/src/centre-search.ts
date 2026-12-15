@@ -1942,6 +1942,27 @@ export function parseAvailableDatesItems(
     proven: itemsSeen > 0 && cityMatched > 0 && sorted.length > 0,
   };
 }
+// Booking date list, zip way (Pacco getAvailableDates): dates
+// come from the live exam_sessions list for category + city
+// (bare shape, no exam_date), unioned with the live site's
+// available_dates dates. Either source alone can answer empty
+// for a city that does have sessions (available_dates items may
+// carry no city match; the sessions list may be placeholder-only
+// with dates) — the union is what the operator picks from, then
+// date select runs the live resolver for centre/time/seats.
+// No collected/stored data is needed for the date list.
+export function mergeBookingDates(args: {
+  availableDates: string[];
+  sessionDates: (string | null | undefined)[];
+  today: string;
+}): string[] {
+  const out = new Set<string>();
+  for (const raw of [...args.availableDates, ...args.sessionDates]) {
+    const d = normalizeAvailableDateValue(raw);
+    if (d && d >= args.today) out.add(d);
+  }
+  return [...out].sort();
+}
 export type AvailableDatesCentreParse = {
   rows: LearnedCentreRow[];
   itemsSeen: number;

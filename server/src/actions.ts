@@ -70,6 +70,7 @@ import {
   toSessionCards,
   verifiedRowMatchesSearch,
   parseAvailableDatesItems,
+  mergeBookingDates,
   type AvailableDatesDiag,
   ADMIN_CENTRE_STORE_POPULAR, ADMIN_CENTRE_STORE_CITY, ADMIN_CENTRE_STORE_SOURCE,
   ADMIN_CENTRE_STORE_LOCK_MS, buildAdminCentreStorePlan, filterAdminStoredCentres,
@@ -12789,17 +12790,13 @@ export const Actions = {
 
   paccoBookingDates: defineAction({
     description:
-      "Available dates for one occupation + city, from the live site's own endpoint GET /individual_labor_space/exam_sessions/available_dates (BookingAppointment fetchAvailableDatesForCity: category_id, country_id, start_at_date_from today, available_seats greater_than::0, status scheduled). Dates come from the available_dates items filtered to this city, so only dates with seats show. Falls back to deriving dates from exam_sessions only if available_dates answers empty.",
+      "Available dates for one occupation + city, collect-charai zip way: union of (1) the live site's GET /individual_labor_space/exam_sessions/available_dates (category_id, country_id, start_at_date_from today, available_seats greater_than::0, status scheduled, items filtered to this city) and (2) Pacco getAvailableDates — GET /individual_labor_space/exam_sessions bare category_id + city (3 pages), dates read off the sessions themselves. Either source alone can answer empty for a city that has sessions, so both always run and merge; one failing never blanks the other. No stored/collected data is needed. The operator picks a date and the live resolver then shows centre/time/seats for that date.",
     request: z.object({
-      token: tokenArg,
+      token: z.string().min(1),
       credentialId: z.number().int().positive(),
       categoryId: z.number().int(),
       city: z.string().trim().min(1).max(100),
       countryId: z.number().int().nullable().optional(),
-      // The chosen test center (from paccoBookingCenters): only dates
-      // at that center are listed. Items with no center info pass
-      // through — only a named center that is NOT the chosen one is
-      // skipped.
       testCenterName: z.string().trim().min(1).max(200).optional(),
     }),
     response: z.object({ dates: z.array(z.string()) }),
@@ -12807,61 +12804,54 @@ export const Actions = {
       const user = await requireUser(ctx, args.token);
       const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
       const today = paccoDhakaToday();
-      const params: Record<string, string | number> = {
-        category_id: args.categoryId,
-        start_at_date_from: today,
-        available_seats: "greater_than::0",
-        status: "scheduled",
-      };
-      if (args.countryId !== null && args.countryId !== undefined) {
-        params.country_id = args.countryId;
-      }
-      let dates = new Set<string>();
+      const token = cred.token as string;
+      const centreOk = (name: string | null) =>
+        !args.testCenterName || !name ||
+        name.toLowerCase() === args.testCenterName.toLowerCase();
+      let firstError: Error | null = null;
+      // 1. Live-site available_dates, city-filtered.
+      let availableDates: string[] = [];
       try {
-        const items = await paccoFetchAvailableDates(
-          cred.token as string,
-          params,
-        );
-        if (args.testCenterName) {
-          for (const item of items) {
-            const tc = paccoTestCenterOf(item);
-            const itemTcName = tc
-              ? (paccStr(tc.name) ?? paccStr(tc.test_center_name))
-              : paccStr(item.test_center_name);
-            if (itemTcName && itemTcName.toLowerCase() !== args.testCenterName.toLowerCase()) continue;
-            const one = parseAvailableDatesItems([item], { city: args.city, today });
-            for (const d of one.dates) dates.add(d);
-          }
-        } else {
-          // Robust city/date parsing: city may
-          // be nested/localized, date ISO/datetime/DD-MM-YYYY.
-          for (const d of parseAvailableDatesItems(items, { city: args.city, today }).dates)
-            dates.add(d);
-        }
-      } catch {
-        dates = new Set<string>();
-      }
-      if (dates.size === 0) {
-        // Fallback: derive from sessions like Pacco's getAvailableDates.
-        const sessions = await paccoFetchSessions(cred.token as string, {
+        const params: Record<string, string | number> = {
           category_id: args.categoryId,
-          city: args.city,
-        });
-        for (const s of sessions) {
-          if (args.testCenterName) {
-            const tc = paccoSessionTestCenter(s);
-            if (
-              tc.name &&
-              tc.name.toLowerCase() !== args.testCenterName.toLowerCase()
-            ) {
-              continue;
-            }
-          }
-          const d = paccoSessionDate(s);
-          if (d) dates.add(d);
-        }
+          start_at_date_from: today,
+          available_seats: "greater_than::0",
+          status: "scheduled",
+          // Zip hardcodes Bangladesh (country_id 78); a city picked
+          // from a fallback list may carry no country_id.
+          country_id: args.countryId ?? 78,
+        };
+        const items = await paccoFetchAvailableDates(token, params);
+        const kept = args.testCenterName
+          ? items.filter((item) => {
+              const tc = paccoTestCenterOf(item);
+              return centreOk(tc ? (paccStr(tc.name) ?? paccStr(tc.test_center_name)) : paccStr(item.test_center_name));
+            })
+          : items;
+        availableDates = parseAvailableDatesItems(kept, { city: args.city, today }).dates;
+      } catch (e) {
+        firstError = e instanceof Error ? e : new Error("available_dates failed");
       }
-      return { dates: [...dates].sort() };
+      // 2. Zip getAvailableDates: bare category + city sessions,
+      // dates off the sessions (placeholder rows carry the date).
+      let sessionDates: (string | null)[] = [];
+      try {
+        const { sessions } = await paccoFetchSessionsResilient(
+          token,
+          { category_id: args.categoryId, city: args.city, methodology: "in_person", country_id: args.countryId ?? 78 },
+          { maxPages: 3, maxSessions: 300, retryEmpty: true },
+        );
+        sessionDates = sessions
+          .filter((s) => centreOk(paccoSessionTestCenter(s).name))
+          .map((s) => paccoSessionDate(s));
+      } catch (e) {
+        if (!firstError) firstError = e instanceof Error ? e : new Error("exam_sessions failed");
+      }
+      const dates = mergeBookingDates({ availableDates, sessionDates, today });
+      // Both live sources failed: surface Qiwa's real reason
+      // instead of a blank "no dates" step.
+      if (dates.length === 0 && firstError && availableDates.length === 0 && sessionDates.length === 0) throw firstError;
+      return { dates };
     },
   }),
 
@@ -13099,7 +13089,23 @@ export const Actions = {
           retryEmpty: loadBalancer || targeted === true,
         },
       );
-      const sessions = fetched.sessions;
+      let sessions = fetched.sessions;
+      // Zip getSessionsList fallback: dated call empty -> undated
+      // category + city fetch, filtered to the picked date in code.
+      // Without it a date the operator picked from the date list
+      // could show zero sessions and the centre resolver never ran.
+      if (sessions.length === 0) {
+        try {
+          const undated = await paccoFetchSessionsResilient(
+            token,
+            { category_id: args.categoryId, city: args.city, methodology: "in_person", country_id: args.countryId ?? 78 },
+            { maxPages: 2, maxSessions: 200, retryEmpty: true },
+          );
+          sessions = undated.sessions.filter((s) => paccoSessionDate(s)?.slice(0, 10) === args.date);
+        } catch {
+          sessions = [];
+        }
+      }
       const out: PaccoSessionOut[] = [];
       for (const s of sessions) {
         const id = paccIdStr(s.id);

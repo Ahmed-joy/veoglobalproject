@@ -5,6 +5,7 @@ import {
   buildAvailableDatesParams,
   normalizeAvailableDateValue,
   parseAvailableDatesItems,
+  mergeBookingDates,
 } from "../src/centre-search";
 
 describe("available_dates parsing", () => {
@@ -64,5 +65,17 @@ describe("available_dates parsing", () => {
     expect(missingOnly.dates).toEqual([]);
     expect(missingOnly.proven).toBe(false);
     expect(normalizeAvailableDateValue("31-02-2026")).toBeNull();
+  });
+});
+
+describe("booking dates zip union (collect-charai)", () => {
+  const today = "2026-12-15";
+  test("available_dates empty, session dates still show (Cumilla case)", () => {
+    expect(mergeBookingDates({ availableDates: [], sessionDates: ["2026-12-22", "2026-12-20", null], today }))
+      .toEqual(["2026-12-20", "2026-12-22"]);
+  });
+  test("union dedupes, drops past/bad, sorts", () => {
+    expect(mergeBookingDates({ availableDates: ["2026-12-28", "2026-12-01"], sessionDates: ["2026-12-28", "bad", "29-12-2026"], today }))
+      .toEqual(["2026-12-28", "2026-12-29"]);
   });
 });

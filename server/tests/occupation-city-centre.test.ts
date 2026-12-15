@@ -142,3 +142,15 @@ describe("merged stored + live sessions, diagnostics removed",()=>{
   expect(app).not.toContain("resolved · ${r.unresolvedCount}");
  });
 });
+
+describe("date select centre live resolver (collect-charai)",()=>{
+ test("date select auto-resolves, no collect text in booking UI",()=>{
+  const app=readFileSync(new URL("../../client/src/App.tsx",import.meta.url),"utf8");
+  const actions=readFileSync(new URL("../src/actions.ts",import.meta.url),"utf8");
+  expect(app).toContain("listAlreadyResolved");
+  expect(app).toContain("Date select koro — centre load hobe");
+  expect(app).not.toContain("Admin Centre Store collect hole");
+  expect(actions).toContain("mergeBookingDates({ availableDates, sessionDates, today })");
+  expect(actions).toContain("Zip getSessionsList fallback: dated call empty");
+ });
+});
