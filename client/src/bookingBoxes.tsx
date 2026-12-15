@@ -35,6 +35,10 @@ export type BookingSessionBoxData = {
   testCenterCity?: string | null;
   availableSeats: number | null;
   source: string;
+  // Stored centre sessions (occupation+city, sob date): show the
+  // session date + collect age on the box itself.
+  dateLabel?: string | null;
+  ageLabel?: string | null;
 };
 
 export type BookingReviewRow = {
@@ -380,7 +384,14 @@ export function BookingSessionBoxes({
                 <Users className="h-3.5 w-3.5 text-[#0ea5e9]" aria-hidden="true" />
                 {seats}
               </span>
+              {session.dateLabel ? (
+                <span className="inline-flex items-center gap-1">
+                  <CalendarDays className="h-3.5 w-3.5 text-[#0ea5e9]" aria-hidden="true" />
+                  {session.dateLabel}
+                </span>
+              ) : null}
               <span>Source: {sourceLabel(session.source)}</span>
+              {session.ageLabel ? <span>{session.ageLabel}</span> : null}
             </span>
           </button>
         );

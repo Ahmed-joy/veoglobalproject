@@ -1359,3 +1359,8 @@ Booking occupation+city centre-first sessions + date filter,
 Reschedule Booking, agent Takamol Center, booking/payment/credit
 core, admin centre store backend actions. Mock only, no live
 call/booking/payment/credit, not pushed.
+
+## Exam Booking UI cleanup (2026-12-15, staging)
+- Qiwa dashboard clone after login removed: saved login goes directly to Exam Booking stepper; unsaved/manual login stays with candidate list below.
+- Candidate passport is written text only (no copy thumbnail inline); clicking the passport number smoothly opens the passport image popup.
+- Exam Booking old process kept: occupation + city auto-loads stored centre sessions for all dates, date filter boxes, centre/session beautiful boxes, Reserve preview live verify.

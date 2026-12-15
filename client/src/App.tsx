@@ -1396,7 +1396,7 @@ function TutorialsAdmin({ token }: { token: string }) {
 // ---------- qiwa login clone (inside Exam Booking) ----------
 //
 // Clone of the real Qiwa SVP labour login flow, verified live 2026-12-05:
-// Email + Password -> 6-digit email OTP -> Account Dashboard (no
+// Email + Password -> 6-digit email OTP -> candidate list / booking direct (no
 // reCAPTCHA box on VEO — Google only allows Qiwa's key on Qiwa's own
 // domain; if Qiwa demands the check, a one-line error at that moment
 // points to "Send OTP via Qiwa" on the real site). Sign in really
@@ -1405,142 +1405,6 @@ function TutorialsAdmin({ token }: { token: string }) {
 // the code to the email and returns a pending token kept server-side.
 // The OTP step only appears when the API says a code was sent; a wrong
 // email/password (401) shows an error and no OTP step.
-
-const QIWA_STEPS = [
-  "Select your occupation",
-  "Enter your data",
-  "Review and confirm your information",
-  "Pay for the verification",
-];
-
-// Booking flow opened by the signed-in dashboard's Start Booking button.
-// It walks the same 4 steps as the real Qiwa site, using the signed-in
-// candidate's own data — but it never places a booking or takes a payment
-// here: booking and payment happen on the real Qiwa site.
-function QiwaBookingFlow({
-  name,
-  passportNo,
-  email,
-  roleLabel,
-}: {
-  name: string;
-  passportNo: string;
-  email: string;
-  roleLabel: string;
-}) {
-  const [step, setStep] = useState(1);
-  const [occupation, setOccupation] = useState("");
-  const occupations = [
-    "Car Driver",
-    "Offices and Facilities Cleaning Worker",
-    "Farm Worker",
-    "Welder",
-    "Plumber",
-    "Electrician",
-    "Mason",
-    "Cook",
-    "Vehicle Cleaner",
-  ];
-  return (
-    <div className="mt-3 rounded-xl border border-[var(--border)] bg-white p-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h4 className="text-[16px] font-black text-[var(--accent)]">
-          Start Booking — Verification
-        </h4>
-        <span className="text-sm font-bold text-[var(--dim)]">
-          Step {step} of 4
-        </span>
-      </div>
-      <ol className="mt-3 flex flex-wrap gap-2">
-        {QIWA_STEPS.map((s, i) => (
-          <li key={s}>
-            <button
-              type="button"
-              onClick={() => setStep(i + 1)}
-              className={`rounded-full px-3 py-1.5 text-xs font-extrabold ${
-                step === i + 1
-                  ? "bg-[#0b2a5b] text-white"
-                  : "bg-[var(--surface-soft)] text-[var(--text)] ring-1 ring-[var(--border)]"
-              }`}
-            >
-              {i + 1}. {s}
-            </button>
-          </li>
-        ))}
-      </ol>
-      {step === 1 ? (
-        <div className="mt-3">
-          <Field label="Occupation*">
-            <select
-              className={inputCls}
-              value={occupation}
-              onChange={(e) => setOccupation(e.target.value)}
-            >
-              <option value="">Select your occupation</option>
-              {occupations.map((o) => (
-                <option key={o} value={o}>
-                  {o}
-                </option>
-              ))}
-            </select>
-          </Field>
-        </div>
-      ) : null}
-      {step === 2 ? (
-        <p className="mt-3 truncate text-[15px] font-black text-[var(--text)]">
-          {name} — Passport: {passportNo.trim() || "—"}
-          <span className="block truncate text-sm font-bold text-[var(--dim)]">
-            {email} · {roleLabel}
-          </span>
-        </p>
-      ) : null}
-      {step === 3 ? (
-        <p className="mt-3 text-sm font-semibold text-[var(--dim)]">
-          Review: {name} — Passport: {passportNo.trim() || "—"} ·{" "}
-          {occupation || "No occupation selected yet"} · {email} ·{" "}
-          {roleLabel}. Check the details, then continue to pay on the real
-          Qiwa site.
-        </p>
-      ) : null}
-      {step === 4 ? (
-        <p className="mt-3 text-sm font-semibold text-[var(--dim)]">
-          Payment happens on the real Qiwa site — no payment is taken here.
-        </p>
-      ) : null}
-      <div className="mt-3 flex flex-wrap items-center gap-3">
-        {step > 1 ? (
-          <GhostButton onClick={() => setStep(step - 1)}>Back</GhostButton>
-        ) : null}
-        {step < 4 ? (
-          <PrimaryButton
-            type="button"
-            disabled={step === 1 && occupation === ""}
-            onClick={() => setStep(step + 1)}
-          >
-            Next
-          </PrimaryButton>
-        ) : (
-          <PrimaryButton
-            type="button"
-            onClick={() =>
-              window.open(
-                "https://svp-international.qiwa.sa/labor/account-dashboard",
-                "_blank",
-                "noopener,noreferrer",
-              )
-            }
-          >
-            Continue booking on Qiwa site
-          </PrimaryButton>
-        )}
-      </div>
-      <p className="mt-2 text-xs font-semibold text-[var(--dim)]">
-        This is a clone — it does not place a booking or take a payment.
-        Booking and payment happen on the real Qiwa site.
-      </p>
-    </div>
-  );
-}
 
 function QiwaLoginPanel({
   token,
@@ -1559,15 +1423,13 @@ function QiwaLoginPanel({
     savedOnServer?: boolean;
   }) => void;
   onCredentialsChanged?: () => void;
-  // Exam Booking: Start Booking opens the booking stepper for the
-  // signed-in saved credential instead of the old in-panel 4-step clone.
+  // Exam Booking: successful login opens the booking stepper directly
+  // for the signed-in saved credential (no Qiwa dashboard clone).
   onStartBooking?: (credentialId: number | null, email: string) => void;
 }) {
-  const [step, setStep] = useState<"login" | "otp" | "dashboard">("login");
+  const [step, setStep] = useState<"login" | "otp">("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [passportNo, setPassportNo] = useState("");
-  const [bookingOpen, setBookingOpen] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [otp, setOtp] = useState("");
   const [secondsLeft, setSecondsLeft] = useState(120);
@@ -1581,11 +1443,6 @@ function QiwaLoginPanel({
   // (paccoQiwaManualOtp) and the credential saved on success.
   const [apiRejected, setApiRejected] = useState(false);
   const [manualOtp, setManualOtp] = useState(false);
-  // "Continue without saving" (OTP step, manual mode only): the
-  // operator explicitly chose to view the dashboard without the code
-  // being verified or the account saved. Never the default, and the
-  // dashboard says so plainly.
-  const [manualUnsaved, setManualUnsaved] = useState(false);
   // Real Qiwa API: true when the OTP step was opened by Qiwa's own API
   // (POST /sessions/login) instead of the SVP panel API. The code is
   // then verified with POST /sessions/otp and resent with
@@ -1597,22 +1454,29 @@ function QiwaLoginPanel({
   // is then verified with paccoQiwaOtp, which saves the credential
   // (token + encrypted password) on the server.
   const [paccoLogin, setPaccoLogin] = useState(false);
-  // Saved credential row created/refreshed by the Pacco login that is
-  // currently signed in. Signing out of the panel does NOT clear it —
-  // the credential stays saved in the candidate list for reuse.
-  const [loggedInCredId, setLoggedInCredId] = useState<number | null>(null);
-  const [dashTab, setDashTab] = useState<"dashboard" | "transactions">(
-    "dashboard",
-  );
-  const [bookingsTab, setBookingsTab] = useState<"bookings" | "requests">(
-    "bookings",
-  );
+  const [loginNotice, setLoginNotice] = useState<string | null>(null);
 
   const displayName =
     (email.split("@")[0] ?? "")
       .replace(/[._-]+/g, " ")
       .trim()
       .toUpperCase() || "LABOR";
+
+  // Login success: no dashboard clone — saved candidate goes straight
+  // to Exam Booking; unsaved/manual stays with the candidate list.
+  const finishLogin = (credentialId: number | null) => {
+    setStep("login");
+    setPassword("");
+    setOtp("");
+    setError(null);
+    if (credentialId !== null && onStartBooking) {
+      onStartBooking(credentialId, email.trim());
+      return;
+    }
+    setLoginNotice(
+      "Login hoiche — candidate niche list e ache, Booking button theke booking koro.",
+    );
+  };
 
   // Reboot from the candidate list: the server asks Qiwa for a fresh
   // code for the saved credential (decrypted password, POST
@@ -1791,7 +1655,6 @@ function QiwaLoginPanel({
     setSecondsLeft(120);
     setResendCooldown(0);
     setManualOtp(true);
-    setManualUnsaved(false);
     setRealLogin(false);
     setError(null);
     setStep("otp");
@@ -1802,10 +1665,8 @@ function QiwaLoginPanel({
     setError(null);
     setApiRejected(false);
     setManualOtp(false);
-    setManualUnsaved(false);
     setRealLogin(false);
     setPaccoLogin(false);
-    setLoggedInCredId(null);
     if (!/^\S+@\S+\.\S+$/.test(email.trim())) {
       setError("Enter the candidate's Qiwa email address.");
       return;
@@ -1866,8 +1727,6 @@ function QiwaLoginPanel({
           setError(r.message);
           return;
         }
-        if (r.passport) setPassportNo(r.passport);
-        setLoggedInCredId(r.credentialId);
         onLoginSuccess?.({
           email: email.trim(),
           name: r.name || displayName,
@@ -1876,8 +1735,7 @@ function QiwaLoginPanel({
         onCredentialsChanged?.();
         setPaccoLogin(true);
         setManualOtp(false);
-        setManualUnsaved(false);
-        setStep("dashboard");
+        finishLogin(r.credentialId);
       } catch (e) {
         setError(
           e instanceof Error
@@ -1905,15 +1763,13 @@ function QiwaLoginPanel({
           setError(r.message);
           return;
         }
-        if (r.passport) setPassportNo(r.passport);
-        setLoggedInCredId(r.credentialId);
         onLoginSuccess?.({
           email: email.trim(),
           name: r.name || displayName,
           savedOnServer: true,
         });
         onCredentialsChanged?.();
-        setStep("dashboard");
+        finishLogin(r.credentialId);
       } catch (e) {
         setError(
           e instanceof Error
@@ -1943,15 +1799,13 @@ function QiwaLoginPanel({
           setError(r.message);
           return;
         }
-        if (r.passport) setPassportNo(r.passport);
-        setLoggedInCredId(r.credentialId);
         onLoginSuccess?.({
           email: email.trim(),
           name: r.name || displayName,
           savedOnServer: true,
         });
         onCredentialsChanged?.();
-        setStep("dashboard");
+        finishLogin(r.credentialId);
         return;
       }
       const r = await api.qiwaSvpOtp({
@@ -1964,7 +1818,7 @@ function QiwaLoginPanel({
         return;
       }
       onLoginSuccess?.({ email: email.trim(), name: displayName });
-      setStep("dashboard");
+      finishLogin(null);
     } catch (e) {
       setError(
         e instanceof Error
@@ -2051,28 +1905,6 @@ function QiwaLoginPanel({
     }
   };
 
-  const signOut = () => {
-    void api.qiwaSvpLogout({ token }).catch(() => undefined);
-    void api.qiwaRealLogout({ token }).catch(() => undefined);
-    // The saved Pacco credential is NOT cleared here — its token stays
-    // in the Labor Listing so it can be reused (or rebooted). Clearing
-    // a saved token is the candidate list's own "Log out" button instead.
-    setStep("login");
-    setPassword("");
-    setPassportNo("");
-    setBookingOpen(false);
-    setOtp("");
-    setError(null);
-    setManualOtp(false);
-    setManualUnsaved(false);
-    setRealLogin(false);
-    setPaccoLogin(false);
-    setLoggedInCredId(null);
-    setApiRejected(false);
-    setDashTab("dashboard");
-    setBookingsTab("bookings");
-  };
-
   return (
     <section className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
       <div className="flex flex-wrap items-start justify-between gap-2">
@@ -2086,6 +1918,11 @@ function QiwaLoginPanel({
         </span>
       </div>
 
+      {loginNotice ? (
+        <p className="mt-4 rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
+          {loginNotice}
+        </p>
+      ) : null}
       {step === "login" ? (
         <form className="mt-4 space-y-3" onSubmit={signIn}>
           <div className="grid gap-3 sm:grid-cols-2">
@@ -2246,16 +2083,18 @@ function QiwaLoginPanel({
             {manualOtp ? (
               <GhostButton
                 onClick={() => {
-                  // Explicit opt-in only: view the dashboard WITHOUT
-                  // the code being verified and WITHOUT saving the
-                  // account. It will NOT appear in the candidate list
-                  // and cannot be used for booking.
+                  // Explicit opt-in only: continue WITHOUT the code
+                  // being verified and WITHOUT saving the account.
+                  // It appears as a manual candidate below and
+                  // cannot be used for booking.
                   onLoginSuccess?.({
                     email: email.trim(),
                     name: displayName,
                   });
-                  setManualUnsaved(true);
-                  setStep("dashboard");
+                  setStep("login");
+                  setLoginNotice(
+                    "Manual candidate niche list e ache — saved na bole booking hobe na, login kore save koro.",
+                  );
                 }}
               >
                 Continue without saving
@@ -2266,183 +2105,6 @@ function QiwaLoginPanel({
         </form>
       ) : null}
 
-      {step === "dashboard" ? (
-        <div className="mt-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-soft)] px-3 py-2">
-            <div className="flex items-center gap-2">
-              <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[#0b2a5b] text-sm font-black text-white">
-                {initial(displayName)}
-              </span>
-              <span className="text-[15px] font-black text-[var(--text)]">
-                {displayName} <span className="font-bold text-[var(--dim)]">/ Labor</span>
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              <span className="text-sm font-bold text-[var(--dim)]">العربية</span>
-              <span className="relative rounded-full border border-[var(--border)] bg-white p-2">
-                <Bell size={16} />
-                <span className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-[#0ea5e9] text-[10px] font-black text-white">
-                  2
-                </span>
-              </span>
-              <GhostButton onClick={signOut}>Log out</GhostButton>
-            </div>
-          </div>
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-white px-3 py-2">
-            <span className="truncate text-[15px] font-black text-[var(--text)]">
-              {displayName} — Passport: {passportNo.trim() || "—"}
-            </span>
-            <span className="flex flex-wrap items-center gap-2 text-sm font-bold text-[var(--dim)]">
-              ID: {email.trim()}
-              <span>
-                Status:{" "}
-                <span className="rounded-full bg-emerald-100 px-2.5 py-1 text-xs font-extrabold text-emerald-700">
-                  Active
-                </span>
-              </span>
-            </span>
-          </div>
-          {manualOtp && manualUnsaved ? (
-            <p className="mt-3 rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
-              Viewed without saving — the code was not verified here and
-              this account is not saved, so it cannot be used for booking.
-              Sign in again to save it.
-            </p>
-          ) : null}
-
-          <div className="mt-3 flex flex-wrap gap-2">
-            {(
-              [
-                ["dashboard", "Account Dashboard"],
-                ["transactions", "Transactions History"],
-              ] as const
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setDashTab(key)}
-                className={`rounded-full px-4 py-2 text-sm font-extrabold ${
-                  dashTab === key
-                    ? "bg-[#0b2a5b] text-white"
-                    : "bg-white text-[var(--text)] ring-1 ring-[var(--border)]"
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
-          {dashTab === "dashboard" ? (
-            <div className="mt-3">
-              <div className="rounded-xl bg-[#0b2a5b] p-4 text-white">
-                <p className="text-[16px] font-black">
-                  Advance your career through professional accreditation
-                </p>
-                <p className="mt-1 text-sm font-semibold text-white/80">
-                  Start Verification — 4 steps
-                </p>
-                <ol className="mt-3 space-y-1 text-sm font-bold">
-                  {QIWA_STEPS.map((s, i) => (
-                    <li key={s}>
-                      <span className="mr-2 inline-flex h-5 w-5 items-center justify-center rounded-full bg-[#0ea5e9] text-xs font-black">
-                        {i + 1}
-                      </span>
-                      {s}
-                    </li>
-                  ))}
-                </ol>
-                <div className="mt-3">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (onStartBooking) {
-                        onStartBooking(loggedInCredId, email.trim());
-                        return;
-                      }
-                      setBookingOpen((v) => !v);
-                    }}
-                    className="rounded-xl bg-[#0ea5e9] px-4 py-2 text-sm font-extrabold text-white"
-                  >
-                    {bookingOpen ? "Close booking" : "Start Booking"}
-                  </button>
-                </div>
-              </div>
-              {bookingOpen ? (
-                <QiwaBookingFlow
-                  name={displayName}
-                  passportNo={passportNo}
-                  email={email.trim()}
-                  roleLabel="Labor"
-                />
-              ) : null}
-
-              <div className="mt-3 flex gap-2">
-                {(
-                  [
-                    ["bookings", "Bookings"],
-                    ["requests", "Requests"],
-                  ] as const
-                ).map(([key, label]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    onClick={() => setBookingsTab(key)}
-                    className={`rounded-full px-4 py-2 text-sm font-extrabold ${
-                      bookingsTab === key
-                        ? "bg-[#0b2a5b] text-white"
-                        : "bg-white text-[var(--text)] ring-1 ring-[var(--border)]"
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-
-              {bookingsTab === "bookings" ? (
-                <div className="mt-3 overflow-x-auto rounded-xl border border-[var(--border)] bg-white">
-                  <table className="w-full min-w-[720px] text-left text-sm">
-                    <thead>
-                      <tr className="border-b border-[var(--border)] text-[var(--dim)]">
-                        {[
-                          "Occupation",
-                          "Booking No.",
-                          "Occupation Code",
-                          "Booking Status",
-                          "Methodology",
-                          "Online",
-                          "Test Date",
-                          "",
-                        ].map((h) => (
-                          <th key={h} className="px-3 py-2 font-extrabold">
-                            {h}
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      <tr>
-                        <td
-                          colSpan={8}
-                          className="px-3 py-6 text-center font-semibold text-[var(--dim)]"
-                        >
-                          No bookings yet for this account. Bookings from the
-                          real Qiwa account show here after verification.
-                        </td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-              ) : (
-                <EmptyState text="No requests available at the moment." />
-              )}
-            </div>
-          ) : (
-            <div className="mt-3">
-              <EmptyState text="You don't have any transactions yet." />
-            </div>
-          )}
-        </div>
-      ) : null}
     </section>
   );
 }
@@ -2518,31 +2180,29 @@ function CandidateAvatar({
   );
 }
 
-// Passport image thumbnail from the Qiwa profile (passport_url).
-// Renders nothing when Qiwa gave no passport image.
-function CandidatePassportThumb({
+// Passport shown as written text only (no copy thumbnail inline);
+// clicking the number smoothly opens the passport image popup.
+function CandidatePassportText({
+  passportNo,
   passportUrl,
   onView,
 }: {
+  passportNo: string;
   passportUrl: string;
   onView: () => void;
 }) {
-  const [failed, setFailed] = useState(false);
-  if (!passportUrl || failed) return null;
+  if (!passportUrl) {
+    return <span>{passportNo || "—"}</span>;
+  }
   return (
     <button
       type="button"
       onClick={onView}
-      title="View passport image"
-      className="shrink-0 overflow-hidden rounded-md ring-1 ring-[var(--border)]"
+      title="Passport click kore view koro"
+      aria-label={`View passport ${passportNo || ""}`.trim()}
+      className="rounded-md px-1 py-0.5 font-extrabold text-[#0b2a5b] underline decoration-[#0ea5e9] decoration-2 underline-offset-4 transition hover:bg-sky-50 hover:text-[#0ea5e9] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0ea5e9]/40"
     >
-      <img
-        src={passportUrl}
-        alt=""
-        className="h-9 w-14 object-cover"
-        loading="lazy"
-        onError={() => setFailed(true)}
-      />
+      {passportNo || "View passport"}
     </button>
   );
 }
@@ -2692,18 +2352,16 @@ function LaborListing({
                         {c.email}
                       </td>
                       <td className="whitespace-nowrap px-2.5 py-2 font-semibold text-[var(--dim)]">
-                        <span className="flex items-center gap-2">
-                          <CandidatePassportThumb
-                            passportUrl={c.passportUrl}
-                            onView={() =>
-                              setViewImage({
-                                title: "Passport image",
-                                url: c.passportUrl,
-                              })
-                            }
-                          />
-                          {c.passportNo || "—"}
-                        </span>
+                        <CandidatePassportText
+                          passportNo={c.passportNo}
+                          passportUrl={c.passportUrl}
+                          onView={() =>
+                            setViewImage({
+                              title: "Passport",
+                              url: c.passportUrl,
+                            })
+                          }
+                        />
                       </td>
                       <td className="px-2.5 py-2 font-semibold text-[var(--dim)]">
                         {c.lastLoginAt ? fmtDate(c.lastLoginAt) : "—"}
@@ -3192,11 +2850,11 @@ function ListModal({
 }) {
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+      className="veo-modal-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
       onClick={onClose}
     >
       <div
-        className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-white p-5 shadow-xl"
+        className="veo-modal-pop max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-white p-5 shadow-xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-4 flex items-center justify-between gap-3">
@@ -9273,20 +8931,22 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
     setBookingOpen(true);
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
-  // Start Booking on the Qiwa login dashboard: open the stepper for
+  // Successful Qiwa login: open the stepper directly for
   // that signed-in candidate. An unsaved/manual login has no saved
   // credential to book with — say so and stay on the candidates.
   const startBookingFromLogin = (
     credId: number | null,
     email: string,
   ) => {
-    const match =
-      (credId !== null
-        ? savedCreds.find((c) => c.id === credId)
-        : undefined) ??
-      savedCreds.find(
-        (c) => c.email.toLowerCase() === email.toLowerCase(),
-      );
+    // Fresh login: credential id is known before the candidate list
+    // refresh lands — open booking directly, no dashboard in between.
+    if (credId !== null) {
+      openBookingFor(credId);
+      return;
+    }
+    const match = savedCreds.find(
+      (c) => c.email.toLowerCase() === email.toLowerCase(),
+    );
     if (match && match.status === "Active") {
       openBookingFor(match.id);
       return;
@@ -9498,8 +9158,20 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
                 <h3 className="text-[15px] font-black text-[#0b2a5b]">Centre sessions — {occupation.name} · {city} (sob date)</h3>
                 <p className="mt-1 text-sm font-semibold text-[var(--dim)]">{storedCentres.isPending ? "Centre data load hocche…" : storedCentres.data?.note}</p>
                 {storedAll.length > 0 ? (<>
-                  <div className="mt-3 max-w-xs"><Field label="Date filter"><select className={inputCls} value={storedDateFilter} onChange={(e)=>{setStoredDateFilter(e.target.value); setStoredSessionId(""); setSessionId("");}}><option value="">All dates ({storedAll.length})</option>{storedCentres.data?.dates.map(d=>(<option key={d.date} value={d.date}>{d.date} ({d.count})</option>))}</select></Field></div>
-                  <div className="mt-3 grid gap-3 md:grid-cols-2">{storedFiltered.map((x)=>(<button key={x.sessionId} type="button" onClick={()=>{setStoredSessionId(x.sessionId); setSessionId(x.sessionId); setDate(x.date); setStoredDateFilter(x.date); setTestCenter({id:null,name:x.centreName,address:null,city:x.city}); setResolvedSessions([]); setResolveNote(null); setResolveError(null); resolveKeyRef.current="";}} className={`rounded-2xl border p-4 text-left ${storedSessionId===x.sessionId?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{x.centreName}</b><p className="text-sm font-semibold">{x.date} · {x.time ?? "time verify hobe"} · {x.city}{x.availableSeats!==null?` · ${x.availableSeats} seats`:""}</p><p className="text-xs font-bold text-[var(--dim)]">{x.source}{x.ageHours!==null?` · ${x.ageHours}h age collect`:""}{x.fresh?" · fresh":""}</p></button>))}</div>
+                  <span className="mb-2 mt-3 block text-[13px] font-bold text-[var(--dim)]">Date filter</span>
+                  <div className="flex flex-wrap items-stretch gap-2.5">
+                    <button type="button" aria-pressed={storedDateFilter === ""} onClick={() => { setStoredDateFilter(""); setStoredSessionId(""); setSessionId(""); }} className={`min-h-[104px] rounded-2xl border px-4 py-3 text-center shadow-[0_1px_3px_rgba(11,42,91,0.07),0_10px_24px_rgba(11,42,91,0.05)] transition duration-200 hover:-translate-y-0.5 hover:border-[#0ea5e9] focus:outline-none focus-visible:ring-4 focus-visible:ring-[#0ea5e9]/30 ${storedDateFilter === "" ? "border-[#0b2a5b] bg-[#0b2a5b] text-white ring-4 ring-[#0ea5e9]/25" : "border-[var(--border)] bg-white text-[var(--text)]"}`}>
+                      <span className={`block text-[11px] font-black uppercase tracking-[0.16em] ${storedDateFilter === "" ? "text-sky-200" : "text-[#0ea5e9]"}`}>All</span>
+                      <span className="mt-1 block text-[26px] font-black leading-none">Dates</span>
+                      <span className={`mt-2 block text-xs font-extrabold ${storedDateFilter === "" ? "text-sky-100" : "text-[var(--dim)]"}`}>{storedAll.length} sessions</span>
+                    </button>
+                    <div className="min-w-[240px] flex-1">
+                      <BookingDateBoxes dates={(storedCentres.data?.dates ?? []).map((d) => d.date)} selectedDate={storedDateFilter} emptyText="No stored dates yet." onSelect={(nextDate) => { setStoredDateFilter(nextDate); setStoredSessionId(""); setSessionId(""); }} />
+                    </div>
+                  </div>
+                  <div className="mt-3">
+                    <BookingSessionBoxes sessions={storedFiltered.map((x) => ({ id: x.sessionId, resolved: true, time: x.time, testCenterName: x.centreName, testCenterCity: x.city, availableSeats: x.availableSeats, source: x.source, dateLabel: x.date, ageLabel: `${x.ageHours !== null ? `${x.ageHours}h age collect` : "collect time unknown"}${x.fresh ? " · fresh" : ""}` }))} selectedId={storedSessionId} city={city} date={storedDateFilter} sourceLabel={sourceLabel} onSelect={(id) => { const x = storedFiltered.find((y) => y.sessionId === id); if (!x) return; setStoredSessionId(x.sessionId); setSessionId(x.sessionId); setDate(x.date); setStoredDateFilter(x.date); setTestCenter({ id: null, name: x.centreName, address: null, city: x.city }); setResolvedSessions([]); setResolveNote(null); setResolveError(null); resolveKeyRef.current = ""; }} />
+                  </div>
                   {selectedStored ? <p className="mt-2 text-xs font-semibold text-[var(--dim)]">Session select hoiche — language select kore niche Review theke Reserve preview dao. Live centre verify hobe; mismatch/unknown hole payment/credit katbe na.</p> : null}
                 </>) : null}
               </div>

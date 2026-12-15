@@ -59,3 +59,24 @@ describe("manage centers section closed, exam booking focus",()=>{
   expect(app).toContain("Centre sessions — {occupation.name} · {city} (sob date)");
  });
 });
+describe("exam booking ui: no dashboard, passport text, boxes",()=>{
+ test("login direct booking, passport written click popup, centre/date/session boxes",()=>{
+  const app=readFileSync(new URL("../../client/src/App.tsx",import.meta.url),"utf8");
+  const boxes=readFileSync(new URL("../../client/src/bookingBoxes.tsx",import.meta.url),"utf8");
+  const theme=readFileSync(new URL("../../client/src/theme.css",import.meta.url),"utf8");
+  expect(app).not.toContain("Account Dashboard");
+  expect(app).not.toContain("Advance your career");
+  expect(app).not.toContain("CandidatePassportThumb");
+  expect(app).toContain("finishLogin(r.credentialId)");
+  expect(app).toContain("CandidatePassportText");
+  expect(app).toContain("Passport click kore view koro");
+  expect(app).toContain("veo-modal-pop");
+  expect(theme).toContain("@keyframes veo-modal-pop");
+  const exam=app.slice(app.indexOf("function ExamBookingView"),app.indexOf("function RescheduleBookingView"));
+  expect(exam).toContain("Centre sessions — {occupation.name} · {city} (sob date)");
+  expect(exam).toContain("<BookingDateBoxes dates={(storedCentres.data?.dates");
+  expect(exam).toContain("<BookingSessionBoxes sessions={storedFiltered.map");
+  expect(exam).toContain("<BookingCentreBoxes");
+  expect(boxes).toContain("dateLabel");
+ });
+});
