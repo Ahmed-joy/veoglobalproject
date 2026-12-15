@@ -1483,3 +1483,10 @@ evidence. Bare reserved draft and pending-unpaid stay hidden.
 Reservations list now sends locale=en like the zip. Manual-entry
 long OTP text removed from the login panel. Mock only, not pushed;
 live dashboard card + ticket still needs push + real candidate.
+
+## 2026-12-15 — centre status long text removed (staging)
+Unresolved centre sessions no longer render the long centre-status
+explanation in booking/reschedule UI. `centreStatusLine` is now
+state/wait only (message/nextStep empty); Exam Booking shows just
+the "Abar try koro" button while sessions stay unresolved.
+Mock only, not pushed.

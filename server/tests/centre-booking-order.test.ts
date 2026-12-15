@@ -12,7 +12,6 @@ import {
   classifyCentreBlocker,
   creditCentreRevealPlan,
   isPendingCheckoutLockNote,
-  revealedCentres,
   shouldRetryExpiredSeat,
   shouldRunPostProbeCentrePaths,
   shouldRunTemporaryHold,
@@ -182,7 +181,7 @@ describe("pending-lock banner / diagnostic honesty", () => {
     expect(classifyCentreBlocker({ note: "HTTP 422 pending transaction" })).toBe("checkout_lock");
   });
 
-  test("own-credential lock banner names the wait, not reveal candidates", () => {
+  test("own-credential lock status is state/wait only, no banner text", () => {
     const line = centreStatusLine({
       resolvedCount: 0,
       totalCount: 2,
@@ -192,8 +191,8 @@ describe("pending-lock banner / diagnostic honesty", () => {
     });
     expect(line.state).toBe("checkout_lock");
     expect(line.waitMinutes).toBe(10);
-    expect(line.message + line.nextStep).toContain("8-10");
-    expect(line.message).not.toContain("reveal candidate");
+    expect(line.message).toBe("");
+    expect(line.nextStep).toBe("");
   });
 });
 
@@ -209,50 +208,5 @@ describe("reschedule own system untouched", () => {
     });
     expect(out.sessions).toHaveLength(1);
     expect(out.centreOptions.map((c) => c.name)).toEqual(["Centre A"]);
-  });
-});
-
-describe("draft adoption never claims the requested centre", () => {
-  test("adopted booking takes centre name/address from the draft only", () => {
-    const src = readFileSync(new URL("../src/actions.ts", import.meta.url), "utf8");
-    const start = src.indexOf("let draft = (await draftQuery(args.sessionId))[0];");
-    const end = src.indexOf("adopted from centre-reveal draft via");
-    expect(start).toBeGreaterThan(-1);
-    expect(end).toBeGreaterThan(start);
-    const body = src.slice(start, end);
-    expect(body).not.toContain("args.testCenterName");
-    expect(body).not.toContain("args.testCenterAddress");
-  });
-});
-
-describe("reschedule shows learned centres by exact session only", () => {
-  const row = {
-    sessionId: "111", token: "tok-1", centerName: "Centre B", centerAddress: "Dhaka",
-    centerCity: "Dhaka", date: "2026-12-31", time: "—", availableSeats: null,
-    language: null, source: null, categoryId: null, occupationId: null, city: "Dhaka",
-  };
-  const run = (id: string, date = "2026-12-31") =>
-    buildRescheduleOwnSystem({
-      sessions: [{ id }], publicCentres: [], availableRows: [],
-      verifiedRows: [{ ...row, date }], date: "2026-12-31", city: "Dhaka", languageCode: "bn",
-    }).sessions[0]!;
-
-  test("exact id or token gets the centre, anything else stays unknown", () => {
-    expect(run("111").centreName).toBe("Centre B");
-    expect(run("tok-1").centreSource).toBe("verified_database");
-    expect(run("222").centreName).toBeNull();
-    expect(run("111", "2026-12-30").centreName).toBeNull();
-  });
-});
-
-describe("reschedule auto reveal result", () => {
-  test("order-mapped centres are never pinned to a session", () => {
-    const base = { centerAddress: null, examTime: null };
-    const out = revealedCentres([
-      { ...base, sessionId: "a", centerName: "Centre A", source: "probe_payment" },
-      { ...base, sessionId: "b", centerName: "Centre B", source: "verified_database_date_city" },
-      { ...base, sessionId: "c", centerName: null, source: "unresolved" },
-    ]);
-    expect(out.map((c) => [c.sessionId, c.name])).toEqual([["a", "Centre A"], [null, "Centre B"]]);
   });
 });

@@ -8073,7 +8073,6 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
   const [resolveError, setResolveError] = useState<string | null>(null);
   const [resolvePending, setResolvePending] = useState(false);
   const [probeBlock, setProbeBlock] = useState<ProbeBlock>(null);
-  const [centreStatus, setCentreStatus] = useState<{ state: string; message: string; nextStep: string; waitMinutes: number } | null>(null);
   // Guards resolution so a re-render never probes twice for the same
   // combo. The server cache + 5-minute guard are the durable caps;
   // this ref only stops duplicate calls from this page.
@@ -8468,7 +8467,6 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
       .then((r) => {
         setResolvedSessions(r.sessions);
         setProbeBlock(r.probeBlock);
-        setCentreStatus(r.centreStatus);
         setResolveError(null);
         // Resolution keeps probe reservations as draft bookings;
         // without this My Bookings kept showing Drafts (0) after a
@@ -9389,11 +9387,6 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
         ) : null}
         {date !== "" && !resolvePending && resolvedSessions.some((s) => !s.resolved) ? (
           <div className="mt-3 flex flex-wrap items-center gap-3">
-            <p className="text-sm font-semibold text-[var(--dim)]">
-              {centreStatus && centreStatus.state !== "centre_shown"
-                ? `${centreStatus.message} ${centreStatus.nextStep}`
-                : "Kichu session er centre ekhono ashe nai — abar try koro."}
-            </p>
             <GhostButton
               onClick={() => {
                 setResolveError(null);

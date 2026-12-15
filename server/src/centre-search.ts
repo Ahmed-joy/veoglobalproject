@@ -1366,147 +1366,53 @@ export function centreStatusLine(args: {
   waitMinutes?: number;
   revealCandidateName?: string | null;
   lockedCandidateNames?: string | null;
-  // Session rows already carrying a centre name (e.g. learned
-  // from available_dates) even when not fully resolved (time
-  // missing). A learned centre must never banner as the
-  // credit-charai-candidate error.
   namedCentreCount?: number;
-  // The pending checkout lock is on the operator's OWN booking
-  // credential (Exam Booking probe answered HTTP 422 pending
-  // transaction), not on a reschedule reveal candidate. The
-  // banner must say so honestly instead of blaming reveal
-  // candidates the operator never used.
   ownCheckoutLock?: boolean;
 }): { state: string; message: string; nextStep: string; waitMinutes: number } {
+  // Centre status is state-only for the UI: unresolved sessions show
+  // just the retry button, no explanatory status text.
   const wait = Math.max(0, args.waitMinutes ?? 0);
+  const line = (state: string, waitMinutes: number) => ({
+    state,
+    message: "",
+    nextStep: "",
+    waitMinutes,
+  });
   if (args.totalCount > 0 && args.resolvedCount >= args.totalCount) {
-    return {
-      state: "centre_shown",
-      message: `Centre shown for all ${args.totalCount} session(s) — live Qiwa data${args.revealCandidateName ? ` (reveal candidate: ${args.revealCandidateName})` : ""}.`,
-      nextStep: "Centre dekhe session select kore Reserve — preview centre dao.",
-      waitMinutes: 0,
-    };
+    return line("centre_shown", 0);
   }
   if (args.resolvedCount > 0) {
-    const left = args.totalCount - args.resolvedCount;
-    if (args.blocker === "checkout_lock" || args.blocker === "rate_limited" || args.blocker === "guard_wait") {
-      return {
-        state: args.blocker,
-        message: `${left} session er centre ekhono ashe nai — Qiwa lock ache.`,
-        nextStep: `Aro ~${wait || (args.blocker === "guard_wait" ? 5 : 10)} minute wait kore date ta abar select koro, baki session er centre ashbe.`,
-        waitMinutes: wait || (args.blocker === "guard_wait" ? 5 : 10),
-      };
+    if (
+      args.blocker === "checkout_lock" ||
+      args.blocker === "rate_limited" ||
+      args.blocker === "guard_wait"
+    ) {
+      return line(
+        args.blocker,
+        wait || (args.blocker === "guard_wait" ? 5 : 10),
+      );
     }
-    if (args.blocker === "probe_blocked") {
-      return {
-        state: args.blocker,
-        message: `${left} session er centre ekhono ashe nai — held reservation cleanup baki.`,
-        nextStep: "Cleanup kore date ta abar select koro, baki session er centre ashbe.",
-        waitMinutes: 0,
-      };
-    }
-    return {
-      state: "centre_partial",
-      message: `Centre shown for ${args.resolvedCount} of ${args.totalCount} session(s)${args.revealCandidateName ? ` (reveal candidate: ${args.revealCandidateName})` : ""}.`,
-      nextStep:
-        "Baki session er jonno date ta abar select koro — centre ashbe.",
-      waitMinutes: wait,
-    };
+    if (args.blocker === "probe_blocked") return line(args.blocker, 0);
+    return line("centre_partial", wait);
   }
   if ((args.namedCentreCount ?? 0) > 0) {
-    return {
-      state: "centre_partial",
-      message: `Centre shown for ${args.namedCentreCount} of ${args.totalCount} session(s) — live Qiwa data.`,
-      nextStep:
-        "Centre wala session select kore Reserve — preview centre dao; credit chara candidate lagbe na.",
-      waitMinutes: wait,
-    };
+    return line("centre_partial", wait);
   }
-  const who = args.revealCandidateName
-    ? ` (${args.revealCandidateName})`
-    : "";
   switch (args.blocker) {
+    case "checkout_lock":
+      return line(args.blocker, wait || 10);
+    case "rate_limited":
+      return line(args.blocker, wait || 2);
+    case "guard_wait":
+      return line(args.blocker, wait || 5);
     case "no_zero_credit_candidate":
     case "all_credit":
-      // Primary truth (live 2026-12-14): Qiwa itself does not
-      // send the centre name before booking completes on a
-      // credit account (available_dates city-only, payment
-      // reveal refused). The missing zero-credit candidate is
-      // only the fallback reveal path — never blame it as the
-      // main cause in the banner.
-      return {
-        state: args.blocker,
-        message:
-          "Centre ashe nai: Qiwa booking complete korar age centre name dey nai (credit account e centre reveal kore na).",
-        nextStep:
-          "Scan All Sessions dao fresh session diye abar try korte; centre na ashle session select kore booking complete korlei centre verify hobe, credit tokhoni katbe.",
-        waitMinutes: 0,
-      };
     case "probe_blocked":
-      return {
-        state: args.blocker,
-        message: `Centre ashe nai: reveal candidate${who} probe-blocked (held reservation cleanup baki).`,
-        nextStep:
-          "Exam Booking e held reservation cleanup koro, tarpor Scan All Sessions dao.",
-        waitMinutes: 0,
-      };
     case "candidate_unconfirmed":
-      return {
-        state: args.blocker,
-        message: `Centre ashe nai: reveal candidate${who} credit-free confirm hoy nai (token expire hote pare).`,
-        nextStep:
-          "Exam Booking e candidate ta Reboot kore Active koro, tarpor Scan All Sessions dao.",
-        waitMinutes: 0,
-      };
-    case "checkout_lock":
-      if (args.ownCheckoutLock) {
-        return {
-          state: args.blocker,
-          message:
-            "Centre ashe nai: ei Qiwa account ei category te pending payment checkout lock ache (Qiwa HTTP 422 pending transaction). Payment-cancel endpoint nai, tai lock nije sesh howa porjonto probe hobe na.",
-          nextStep: `Aro ~${wait || 10} minute (motamuti 8-10 minute) wait kore Load Sessions / Scan All Sessions ekbar dao — lock sesh hole zip order e probe + payment reveal diye centre ashbe. Bar bar click korle rate limit barbe.`,
-          waitMinutes: wait || 10,
-        };
-      }
-      return {
-        state: args.blocker,
-        message: `Centre ashe nai: sob reveal candidate${args.lockedCandidateNames ? ` (${args.lockedCandidateNames})` : who} er category te pending checkout lock ache.`,
-        nextStep: `Aro ~${wait || 10} minute wait kore Scan All Sessions dao — lock sesh hole centre ashbe. Credit chara arekta candidate login thakle reveal rotate kore oitay cholto.`,
-        waitMinutes: wait || 10,
-      };
-    case "rate_limited":
-      return {
-        state: args.blocker,
-        message: "Centre ashe nai: Qiwa rate limit (HTTP 429) dicche.",
-        nextStep:
-          "2-10 minute wait kore Scan All Sessions ekbar dao; bar bar click korle limit barbe.",
-        waitMinutes: wait || 2,
-      };
-    case "guard_wait":
-      return {
-        state: args.blocker,
-        message: "Centre reveal kichukhon agei cholce.",
-        nextStep: `Aro ~${wait || 5} minute por Scan All Sessions dao.`,
-        waitMinutes: wait || 5,
-      };
     case "draft_holds_date":
-      return {
-        state: args.blocker,
-        message:
-          "Centre ashe nai: reveal candidate er ei date e kept draft ache, tai scan probe kore nai.",
-        nextStep:
-          "Exam Booking My Bookings theke draft ta cancel koro ba onno date select kore Scan All dao.",
-        waitMinutes: 0,
-      };
+      return line(args.blocker, 0);
     default:
-      return {
-        state: "unknown",
-        message:
-          "Centre ekhono ashe nai — Qiwa centre name dey nai, live reveal complete hoy nai.",
-        nextStep:
-          "Scan All Sessions dao; centre na ashle session select kore booking complete korlei centre verify hobe, credit tokhoni katbe.",
-        waitMinutes: wait,
-      };
+      return line("unknown", wait);
   }
 }
 

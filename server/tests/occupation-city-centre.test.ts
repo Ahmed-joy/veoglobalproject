@@ -229,18 +229,22 @@ describe("22 Dec Cumilla 5 sessions 3 resolved 2 not — force retry",()=>{
   expect(selectProbeTargets(orderProbeTargets(rows),5).map(r=>r.id)).toEqual(["u1","u2"]);
   expect(selectProbeTargets(rows.filter(r=>r.resolved),5).map(r=>r.id)).toEqual(["r1","r2","r3"]);
  });
- test("lock wait message clean, no diagnostics",()=>{
+ test("centre status text removed, state/wait only",()=>{
   const line=centreStatusLine({resolvedCount:3,totalCount:5,blocker:"checkout_lock",waitMinutes:10,ownCheckoutLock:true});
   expect(line.state).toBe("checkout_lock");
-  expect(line.message).toContain("2 session");
-  expect(line.nextStep).toContain("10 minute");
-  expect(line.message+line.nextStep).not.toMatch(/diagnostic|HTTP|probe/i);
+  expect(line.waitMinutes).toBe(10);
+  expect(line.message).toBe("");
+  expect(line.nextStep).toBe("");
+  const unknown=centreStatusLine({resolvedCount:0,totalCount:2,blocker:"unknown"});
+  expect(unknown).toMatchObject({state:"unknown",message:"",nextStep:""});
   expect(classifyCentreBlocker({note:"Probing skipped: this Qiwa account already holds unpaid reservation"})).toBe("probe_blocked");
  });
  test("client force retry wiring",()=>{
   const app=readFileSync(new URL("../../client/src/App.tsx",import.meta.url),"utf8");
   expect(app).toContain("forceScanAll: resolveRetry > 0");
-  expect(app).toContain("setCentreStatus(r.centreStatus)");
+  expect(app).not.toContain("centreStatus");
+  expect(app).not.toContain("Centre ekhono ashe nai");
+  expect(app).not.toContain("Kichu session er centre ekhono ashe nai");
   expect(app).toContain("Abar try koro");
   const act=readFileSync(new URL("../src/actions.ts",import.meta.url),"utf8");
   expect(act).toContain("selectProbeTargets(orderProbeTargets(rows.filter(needsProbe)), probeCap)");
