@@ -2,8 +2,13 @@
 // Pure parser for live Qiwa exam_reservations list items — several
 // nested shapes are read, missing fields stay null (never invented).
 // Only main-dashboard confirmed bookings are shown: a card needs
-// paid/confirmed/completed evidence from Qiwa itself. Draft,
-// pending-unpaid, cancelled and transaction-history rows are hidden.
+// paid/confirmed/completed evidence from Qiwa itself. Qiwa's live
+// dashboard booking usually carries reservation_status "reserved"
+// (zip active statuses: reserved/confirmed/booked/scheduled), so
+// reserved/booked/scheduled + paid/ticket/result evidence counts as
+// confirmed — a bare reserved row is an unpaid draft and stays
+// hidden. Draft, pending-unpaid, cancelled and transaction-history
+// rows are hidden.
 
 export interface BookingInfoCard {
   bookingNo: string | null;
@@ -152,16 +157,22 @@ export function parseBookingInfoItem(item: unknown): BookingInfoCard {
 
   const passed =
     reservation.passed ?? reservation.is_passed ?? resultObj.passed ?? resultObj.is_passed;
+  const examResultObj =
+    obj(reservation.examination_result) ?? obj(root.examination_result) ?? {};
   const testResult =
     title(
       first(
         typeof reservation.test_result === "string" ? reservation.test_result : null,
         typeof reservation.exam_result === "string" ? reservation.exam_result : null,
+        typeof reservation.final_result === "string" ? reservation.final_result : null,
+        typeof root.final_result === "string" ? root.final_result : null,
         typeof reservation.result === "string" ? reservation.result : null,
         reservation.result_status,
         resultObj.status,
         resultObj.name,
         resultObj.result,
+        examResultObj.result,
+        examResultObj.status,
       ),
     ) ??
     (passed === true ? "Passed" : passed === false ? "Failed" : "No Result");
@@ -185,17 +196,52 @@ export function parseBookingInfoItem(item: unknown): BookingInfoCard {
       root.payment_status,
     ) ?? ""
   ).toLowerCase();
+  const truthy = (v: unknown): boolean =>
+    v === true || v === 1 || (typeof v === "string" && /^(true|yes|1|paid)$/i.test(v.trim()));
+  const ticketObj = obj(reservation.ticket) ?? obj(root.ticket) ?? {};
+  const certificateObj =
+    obj(reservation.certificate) ?? obj(root.certificate) ?? {};
+  const hasTicket = Boolean(
+    first(
+      ticketObj.id,
+      reservation.ticket_id,
+      root.ticket_id,
+      certificateObj.certificate_number,
+      certificateObj.id,
+    ),
+  );
+  const hasResult =
+    /^(passed|failed|pass|fail)$/i.test(testResult) ||
+    passed === true ||
+    passed === false ||
+    num(examResultObj.total_score) !== null;
   const paid =
-    reservation.paid === true ||
-    reservation.is_paid === true ||
-    root.paid === true ||
+    truthy(reservation.paid) ||
+    truthy(reservation.is_paid) ||
+    truthy(reservation.payment_paid) ||
+    truthy(root.paid) ||
+    truthy(root.is_paid) ||
     Boolean(first(reservation.paid_at, reservation.payment_completed_at, payment.paid_at)) ||
-    ["successful", "success", "paid", "completed"].includes(paymentStatus);
-  const hiddenStatus =
-    /cancel|withdraw|expired|rejected|failed|declined|draft|pending|unpaid/.test(statusRaw);
+    ["successful", "success", "paid", "completed", "credit", "reservation_credit"].includes(
+      paymentStatus,
+    );
+  // Hard-hide only rows Qiwa itself ended/withdrew. "failed" as a
+  // reservation status is a completed exam result on the dashboard,
+  // not a failed payment, so it never hides a card by itself.
+  const hardHidden = /cancel|withdraw|expired|rejected|draft/.test(statusRaw);
+  const activeStatus = ["reserved", "confirmed", "booked", "scheduled"].includes(statusRaw);
+  const completedStatus = ["completed", "complete", "passed", "failed"].includes(statusRaw);
   const confirmed =
-    !hiddenStatus &&
-    (paid || ["confirmed", "paid", "completed"].includes(statusRaw));
+    !hardHidden &&
+    (completedStatus ||
+      hasResult ||
+      statusRaw === "confirmed" ||
+      statusRaw === "paid" ||
+      (activeStatus && (paid || hasTicket)) ||
+      // Pending only shows with hard paid/ticket evidence (a paid
+      // booking whose status has not flipped yet); pending-unpaid
+      // transaction rows stay hidden.
+      ((paid || hasTicket) && !/unpaid/.test(statusRaw)));
   const bookingNo = first(
     reservation.id,
     reservation.reservation_id,
@@ -206,6 +252,7 @@ export function parseBookingInfoItem(item: unknown): BookingInfoCard {
   return {
     bookingNo,
     occupation: first(
+      occupation.english_name,
       occupation.name,
       occupation.text,
       occupation.title,

@@ -1466,3 +1466,20 @@ values; session time no longer formats through server (UTC)
 timezone — test-centre zone first, instants in Asia/Dhaka.
 Mock tests only; live centre/seat accuracy still needs push +
 live check with a real candidate.
+
+## 2026-12-15 — Booking Info missing confirmed booking fix (staging)
+Confirmed dashboard booking was missing from SVP Booking Info:
+Qiwa's live booking keeps reservation_status "reserved" (zip
+active statuses reserved/confirmed/booked/scheduled), and the
+filter only accepted paid-boolean/confirmed/completed, so a
+reserved dashboard booking (incl. credit-paid, paid flag false,
+ticket issued) was hidden; final_result/examination_result and
+occupation english_name were not read either. Filter now: hard-hide
+cancel/withdraw/expired/rejected/draft only; completed/passed/
+failed status or passed/failed result shows; reserved/booked/
+scheduled shows with paid (bool/1/"true")/ticket/certificate/
+credit-payment evidence; pending shows only with paid/ticket
+evidence. Bare reserved draft and pending-unpaid stay hidden.
+Reservations list now sends locale=en like the zip. Manual-entry
+long OTP text removed from the login panel. Mock only, not pushed;
+live dashboard card + ticket still needs push + real candidate.

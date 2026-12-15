@@ -2011,17 +2011,7 @@ function QiwaLoginPanel({
             </span>
             {secondsLeft <= 0 ? " — expired, ask for a new code below." : ""}
           </p>
-          {manualOtp ? (
-            <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
-              Manual entry — the SVP server does not know this Qiwa labor
-              account, so it could not send the code. You signed in on the
-              real Qiwa site and Qiwa sent the code to your email. Enter
-              that 6-digit code here — it is checked against Qiwa, and
-              when it checks out the account is saved in the Labor
-              Listing below with its token, so it can be rebooted later
-              without the password.
-            </p>
-          ) : paccoLogin ? (
+          {manualOtp ? null : paccoLogin ? (
             <p className="rounded-xl bg-sky-50 px-3 py-2 text-sm font-bold text-[var(--accent)]">
               The code was sent to your email by Qiwa (Pacco login). Enter
               the 6-digit code here — when it checks out, this account is

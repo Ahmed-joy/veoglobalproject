@@ -74,10 +74,37 @@ describe("candidate SVP Booking Info", () => {
       { id: 9, reservation_status: "pending", payment_status: "successful" },
     ].map(parseBookingInfoItem);
     const kept = filterConfirmedBookingInfoCards(cards);
-    expect(kept.map((c) => c.bookingNo)).toEqual(["1", "2", "3", "4"]);
+    // 9 = pending status but payment successful: paid dashboard
+    // booking whose status has not flipped yet, so it shows.
+    expect(kept.map((c) => c.bookingNo)).toEqual(["1", "2", "3", "4", "9"]);
     expect(kept.every((c) => c.confirmed && c.ticketAvailable)).toBe(true);
     expect(kept[1]?.testResult).toBe("Failed");
     expect(kept[2]?.testResult).toBe("Passed");
+  });
+
+  test("dashboard shapes: reserved+paid/ticket, final_result, credit payment show", () => {
+    const cards = [
+      // Live dashboard booking: status stays "reserved", paid flag set.
+      { id: 11, reservation_status: "reserved", paid: true,
+        occupation: { english_name: "Offices and Facilities Cleaning Worker" } },
+      // Credit-paid booking: paid flag false, ticket issued.
+      { id: 12, reservation_status: "reserved", paid: false, ticket: { id: 900 } },
+      { id: 13, reservation_status: "booked", payment_status: "reservation_credit" },
+      { id: 14, reservation_status: "scheduled", paid: "true" },
+      { id: 15, reservation_status: "completed", final_result: "failed" },
+      { id: 16, reservation_status: "failed", final_result: "failed" },
+      { id: 17, reservation_status: "pending", ticket_id: 901 },
+      // Still hidden: bare reserved draft, pending-unpaid, cancelled+ticket.
+      { id: 18, reservation_status: "reserved", paid: false },
+      { id: 19, reservation_status: "pending", paid: false },
+      { id: 20, reservation_status: "canceled", ticket: { id: 902 } },
+      { id: 21, reservation_status: "draft", paid: true },
+    ].map(parseBookingInfoItem);
+    const kept = filterConfirmedBookingInfoCards(cards);
+    expect(kept.map((c) => c.bookingNo)).toEqual(["11", "12", "13", "14", "15", "16", "17"]);
+    expect(kept[0]?.occupation).toBe("Offices and Facilities Cleaning Worker");
+    expect(kept[4]?.testResult).toBe("Failed");
+    expect(kept.every((c) => c.ticketAvailable)).toBe(true);
   });
 
   test("wiring: Booking click info first, New Appointment booking, Back to Entries", () => {
@@ -92,6 +119,7 @@ describe("candidate SVP Booking Info", () => {
     expect(act).toContain("filterConfirmedBookingInfoCards");
     expect(act).toContain("paccoCandidateBookingTicket");
     expect(act).not.toContain("VEO te save kora booking gula dekhano hocche");
+    expect(app).not.toContain("Manual entry — the SVP server does not know");
     expect(app).toContain("Download Ticket");
     expect(app).toContain("ticketAvailable");
     expect(app).toContain("setBookingInfoOpen(true)");

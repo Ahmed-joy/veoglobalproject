@@ -5390,7 +5390,7 @@ async function paccoFetchReservationsList(
   for (let page = 1; page <= 5; page++) {
     const r = await paccoCallApi(
       "GET",
-      `/individual_labor_space/exam_reservations?per_page=100&page=${page}`,
+      `/individual_labor_space/exam_reservations?per_page=100&page=${page}&locale=en`,
       null,
       token,
       { retries: 0, timeoutMs: 15_000 },
