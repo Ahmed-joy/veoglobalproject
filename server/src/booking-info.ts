@@ -1,6 +1,9 @@
 // Candidate SVP Booking Info cards (screenshot layout, 2026-12-15).
 // Pure parser for live Qiwa exam_reservations list items — several
 // nested shapes are read, missing fields stay null (never invented).
+// Only main-dashboard confirmed bookings are shown: a card needs
+// paid/confirmed/completed evidence from Qiwa itself. Draft,
+// pending-unpaid, cancelled and transaction-history rows are hidden.
 
 export interface BookingInfoCard {
   bookingNo: string | null;
@@ -16,6 +19,9 @@ export interface BookingInfoCard {
   testCenter: string | null;
   city: string | null;
   testResult: string | null;
+  paid: boolean;
+  confirmed: boolean;
+  ticketAvailable: boolean;
 }
 
 type Obj = Record<string, unknown>;
@@ -160,8 +166,45 @@ export function parseBookingInfoItem(item: unknown): BookingInfoCard {
     ) ??
     (passed === true ? "Passed" : passed === false ? "Failed" : "No Result");
 
+  const statusRaw = (
+    first(
+      reservation.reservation_status,
+      reservation.status,
+      reservation.booking_status,
+      root.reservation_status,
+      root.status,
+    ) ?? ""
+  ).toLowerCase();
+  const payment = obj(reservation.payment) ?? obj(root.payment) ?? {};
+  const paymentStatus = (
+    first(
+      reservation.payment_status,
+      reservation.transaction_status,
+      payment.transaction_status,
+      payment.status,
+      root.payment_status,
+    ) ?? ""
+  ).toLowerCase();
+  const paid =
+    reservation.paid === true ||
+    reservation.is_paid === true ||
+    root.paid === true ||
+    Boolean(first(reservation.paid_at, reservation.payment_completed_at, payment.paid_at)) ||
+    ["successful", "success", "paid", "completed"].includes(paymentStatus);
+  const hiddenStatus =
+    /cancel|withdraw|expired|rejected|failed|declined|draft|pending|unpaid/.test(statusRaw);
+  const confirmed =
+    !hiddenStatus &&
+    (paid || ["confirmed", "paid", "completed"].includes(statusRaw));
+  const bookingNo = first(
+    reservation.id,
+    reservation.reservation_id,
+    root.id,
+    root.reservation_id,
+  );
+
   return {
-    bookingNo: first(reservation.id, reservation.reservation_id, root.id, root.reservation_id),
+    bookingNo,
     occupation: first(
       occupation.name,
       occupation.text,
@@ -179,15 +222,7 @@ export function parseBookingInfoItem(item: unknown): BookingInfoCard {
       reservation.occupation_key,
       session.occupation_code,
     ),
-    status: title(
-      first(
-        reservation.reservation_status,
-        reservation.status,
-        reservation.booking_status,
-        root.reservation_status,
-        root.status,
-      ),
-    ),
+    status: title(statusRaw || null),
     methodology,
     online,
     testDate: dateRaw ? dateRaw.slice(0, 10) : null,
@@ -215,7 +250,16 @@ export function parseBookingInfoItem(item: unknown): BookingInfoCard {
       session.test_center_city,
     ),
     testResult,
+    paid,
+    confirmed,
+    ticketAvailable: confirmed && Boolean(bookingNo),
   };
+}
+
+export function filterConfirmedBookingInfoCards(
+  cards: BookingInfoCard[],
+): BookingInfoCard[] {
+  return cards.filter((c) => c.confirmed);
 }
 
 export function sortBookingInfoCards(cards: BookingInfoCard[]): BookingInfoCard[] {

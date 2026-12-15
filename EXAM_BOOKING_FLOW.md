@@ -1437,3 +1437,13 @@ lower "Test center*" centre-box section under Date/language was
 removed; selecting a session in the single list still sets the
 test centre/date and Reserve/review flow is unchanged. Resolve
 error + Retry resolving kept compact. Mock only, not pushed.
+
+## 2026-12-15 — Booking Info confirmed-only + ticket
+SVP Booking Info now shows only main-Qiwa-dashboard confirmed
+bookings for that candidate: paid/confirmed plus completed
+failed/pass cards. Draft, pending-unpaid, cancelled and
+transaction-history rows are hidden, and there is no local VEO
+fallback when Qiwa does not answer. Each confirmed card has
+Download Ticket where applicable; `paccoCandidateBookingTicket`
+re-verifies live paid/confirmed/completed before show_pdf.
+Credits/New Appointment/Back to Entries unchanged. Mock only.

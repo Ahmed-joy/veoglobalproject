@@ -17,7 +17,11 @@ import { and, desc, eq, isNull, or, sql } from "drizzle-orm";
 import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import * as schema from "./schema";
 import { runOcrImage } from "./passport-ocr";
-import { parseBookingInfoItem, sortBookingInfoCards } from "./booking-info";
+import {
+  filterConfirmedBookingInfoCards,
+  parseBookingInfoItem,
+  sortBookingInfoCards,
+} from "./booking-info";
 import {
   learnVerifiedSessions,
   parseVerifiedCentersImport,
@@ -2879,6 +2883,66 @@ async function paccoFetchReservation(
   );
   if (r.status < 200 || r.status >= 300) return null;
   return paccObj(r.data);
+}
+
+// Ticket PDF for an already paid/confirmed reservation: detail
+// ticket.id (fallback tickets list), then show_pdf. Callers verify
+// paid/confirmed first — this never starts a checkout or charges.
+async function paccoTicketPdf(
+  token: string,
+  reservationId: string,
+): Promise<{ filename: string; contentType: string; pdfBase64: string }> {
+  const detail = await paccoFetchReservation(token, reservationId);
+  if (!detail) {
+    throw new Error(
+      "Could not fetch the reservation from Qiwa to find its ticket — try again.",
+    );
+  }
+  const root = paccoReservationRoot(detail);
+  let ticketId =
+    paccIdStr(paccObj(root.ticket)?.id) ??
+    paccIdStr(root.ticket_id) ??
+    paccIdStr(paccObj(detail.ticket)?.id) ??
+    paccIdStr(detail.ticket_id);
+  if (!ticketId) {
+    const list = await paccoCallApi(
+      "GET",
+      `/individual_labor_space/tickets?reservation_id=${encodeURIComponent(reservationId)}`,
+      null,
+      token,
+      { retries: 0, timeoutMs: 20_000 },
+    );
+    if (list.status >= 200 && list.status < 300) {
+      const first = paccObj(paccArr(paccObj(list.data)?.data)[0]);
+      ticketId = paccIdStr(first?.id);
+    }
+    ticketId = ticketId ?? paccIdStr(root.id);
+  }
+  if (!ticketId) {
+    throw new Error(
+      "Qiwa returned no ticket id for this reservation yet — check again shortly after payment.",
+    );
+  }
+  const pdf = await paccoCallApiBinary(
+    `/individual_labor_space/tickets/${encodeURIComponent(ticketId)}/show_pdf`,
+    token,
+  );
+  const isPdf =
+    pdf.bytes.length > 4 &&
+    pdf.bytes[0] === 0x25 &&
+    pdf.bytes[1] === 0x50 &&
+    pdf.bytes[2] === 0x44 &&
+    pdf.bytes[3] === 0x46;
+  if (pdf.status < 200 || pdf.status >= 300 || !isPdf) {
+    throw new Error(
+      `Qiwa did not return the slip PDF (HTTP ${pdf.status}) — try again shortly.`,
+    );
+  }
+  return {
+    filename: `ticket_${reservationId}.pdf`,
+    contentType: "application/pdf",
+    pdfBase64: Buffer.from(pdf.bytes).toString("base64"),
+  };
 }
 
 // Pull the test-center / session details Pacco saves from a reservation
@@ -14939,14 +15003,14 @@ export const Actions = {
     },
   }),
 
-  // Candidate SVP Booking Info (2026-12-15): Booking click on a
-  // candidate shows that candidate's live Qiwa booking history cards
-  // (completed / cancelled / pending — where they sat the exam),
-  // read-only from exam_reservations. Local VEO rows fill gaps only
-  // when Qiwa does not answer; nothing is booked/paid here.
+  // Candidate SVP Booking Info (2026-12-15): Booking click shows
+  // only that candidate's main-Qiwa-dashboard confirmed bookings
+  // (paid/confirmed, plus completed failed/pass) from live
+  // exam_reservations. Draft, pending-unpaid, cancelled and
+  // transaction-history rows never show; no local VEO fallback.
   paccoCandidateBookingInfo: defineAction({
     description:
-      "Live Qiwa booking history for one saved candidate (GET exam_reservations) as Booking Info cards: occupation, booking no, code, status, methodology, online, test date/time, seats, centre, city, result, plus reservation credits. Read-only.",
+      "Confirmed Qiwa dashboard bookings for one saved candidate (GET exam_reservations, paid/confirmed/completed only; draft/pending-unpaid/cancelled hidden) as Booking Info cards with ticket availability, plus reservation credits. Read-only.",
     request: z.object({ token: tokenArg, credentialId: z.number().int().positive() }),
     response: z.object({
       candidate: z.object({ id: z.number(), name: z.string(), passportNo: z.string() }),
@@ -14958,6 +15022,7 @@ export const Actions = {
         testDate: z.string().nullable(), testTime: z.string().nullable(),
         availableSeats: z.number().nullable(), testCenter: z.string().nullable(),
         city: z.string().nullable(), testResult: z.string().nullable(),
+        paid: z.boolean(), confirmed: z.boolean(), ticketAvailable: z.boolean(),
       })),
       note: z.string().nullable(),
     }),
@@ -14970,7 +15035,9 @@ export const Actions = {
         paccoReservationCredits(cred.token as string),
       ]);
       let note: string | null = null;
-      let cards = sortBookingInfoCards(list.items.map(parseBookingInfoItem));
+      let cards = sortBookingInfoCards(
+        filterConfirmedBookingInfoCards(list.items.map(parseBookingInfoItem)),
+      );
       // Fill occupation name from the synced occupations table when
       // Qiwa gave only an id.
       for (const c of cards) {
@@ -14981,24 +15048,10 @@ export const Actions = {
         }
       }
       if (list.status < 200 || list.status >= 300) {
-        note = "Qiwa booking history load hoi nai — VEO te save kora booking gula dekhano hocche.";
-        const rows = await db.select().from(schema.examBookings)
-          .where(and(eq(schema.examBookings.veoUserId, user.id), eq(schema.examBookings.credentialId, cred.id)))
-          .orderBy(desc(schema.examBookings.id));
+        // Main dashboard data only — never substitute local
+        // draft/pending/transaction rows when Qiwa does not answer.
+        note = "Qiwa dashboard booking load hoi nai — abar try koro.";
         cards = [];
-        for (const b of rows) {
-          const pub = await paccoBookingPublic(db, b);
-          cards.push({
-            bookingNo: pub.bookingId, occupation: pub.occupationName ?? pub.occupation,
-            occupationId: pub.occupation, occupationCode: null,
-            status: pub.paymentStatus === "cancelled" ? "Canceled" : pub.paymentStatus,
-            methodology: "Direct Assessment", online: false,
-            testDate: pub.availableDate, testTime: pub.examTime,
-            availableSeats: pub.availableSeats, testCenter: pub.testCenterName,
-            city: pub.city ?? pub.testCenterCity, testResult: "No Result",
-          });
-        }
-        cards = sortBookingInfoCards(cards);
       }
       return {
         candidate: { id: cred.id, name: cred.name, passportNo: cred.passportNo },
@@ -15006,6 +15059,47 @@ export const Actions = {
         bookings: cards.map(({ occupationId: _id, ...rest }) => rest),
         note,
       };
+    },
+  }),
+
+  paccoCandidateBookingTicket: defineAction({
+    description:
+      "Ticket PDF for one confirmed dashboard booking on a saved candidate: verify live paid/confirmed/completed (payment-state fallback), then show_pdf. Draft/pending-unpaid/cancelled refused. Read-only, never charges.",
+    request: z.object({
+      token: tokenArg,
+      credentialId: z.number().int().positive(),
+      reservationId: z.string().trim().regex(/^\d+$/),
+    }),
+    response: z.object({
+      filename: z.string(),
+      contentType: z.string(),
+      pdfBase64: z.string(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
+      const detail = await paccoFetchReservation(
+        cred.token as string,
+        args.reservationId,
+      );
+      if (!detail) throw new Error("Booking not found on Qiwa — try again.");
+      const card = parseBookingInfoItem(detail);
+      if (!card.confirmed) {
+        const s = await paccoPaymentStateForBooking(
+          cred.token as string,
+          args.reservationId,
+        );
+        const status = (card.status ?? "").toLowerCase();
+        if (
+          s.state !== "paid" ||
+          /cancel|withdraw|expired|rejected|draft/.test(status)
+        ) {
+          throw new Error(
+            "Ticket sudhu confirmed booking er jonno — ei booking ekhono confirmed na.",
+          );
+        }
+      }
+      return paccoTicketPdf(cred.token as string, args.reservationId);
     },
   }),
 
@@ -16290,58 +16384,7 @@ export const Actions = {
           );
         }
       }
-      const detail = await paccoFetchReservation(cred.token, remoteId);
-      if (!detail) {
-        throw new Error(
-          "Could not fetch the reservation from Qiwa to find its ticket — try again.",
-        );
-      }
-      const root = paccoReservationRoot(detail);
-      let ticketId =
-        paccIdStr(paccObj(root.ticket)?.id) ??
-        paccIdStr(root.ticket_id) ??
-        paccIdStr(paccObj(detail.ticket)?.id) ??
-        paccIdStr(detail.ticket_id);
-      if (!ticketId) {
-        const list = await paccoCallApi(
-          "GET",
-          `/individual_labor_space/tickets?reservation_id=${encodeURIComponent(remoteId)}`,
-          null,
-          cred.token,
-          { retries: 0, timeoutMs: 20_000 },
-        );
-        if (list.status >= 200 && list.status < 300) {
-          const first = paccObj(paccArr(paccObj(list.data)?.data)[0]);
-          ticketId = paccIdStr(first?.id);
-        }
-        // Pacco's last resort: the reservation id itself.
-        ticketId = ticketId ?? paccIdStr(root.id);
-      }
-      if (!ticketId) {
-        throw new Error(
-          "Qiwa returned no ticket id for this reservation yet — check again shortly after payment.",
-        );
-      }
-      const pdf = await paccoCallApiBinary(
-        `/individual_labor_space/tickets/${encodeURIComponent(ticketId)}/show_pdf`,
-        cred.token,
-      );
-      const isPdf =
-        pdf.bytes.length > 4 &&
-        pdf.bytes[0] === 0x25 && // %
-        pdf.bytes[1] === 0x50 && // P
-        pdf.bytes[2] === 0x44 && // D
-        pdf.bytes[3] === 0x46; // F
-      if (pdf.status < 200 || pdf.status >= 300 || !isPdf) {
-        throw new Error(
-          `Qiwa did not return the slip PDF (HTTP ${pdf.status}) — try again shortly.`,
-        );
-      }
-      return {
-        filename: `ticket_${remoteId}.pdf`,
-        contentType: "application/pdf",
-        pdfBase64: Buffer.from(pdf.bytes).toString("base64"),
-      };
+      return paccoTicketPdf(cred.token, remoteId);
     },
   }),
 } satisfies ActionsModule;

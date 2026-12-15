@@ -7946,9 +7946,11 @@ function PaymentPanel({
 
 
 // Candidate SVP Booking Info (2026-12-15, screenshot layout): Booking
-// click on a candidate opens this page first — that candidate's live
-// Qiwa booking history cards. New Appointment opens the booking
-// process; Back to Entries returns to the candidate list.
+// click opens only that candidate's main-Qiwa-dashboard confirmed
+// bookings (paid/confirmed + completed failed/pass), each with
+// ticket download where applicable. Draft/pending-unpaid/cancelled
+// and transaction rows never show. New Appointment opens booking;
+// Back to Entries returns to the candidate list.
 type BookingInfoData = ApiResponse<typeof api, "paccoCandidateBookingInfo">;
 function fmtBookingInfoDate(iso: string | null): string {
   if (!iso) return "—";
@@ -7963,11 +7965,35 @@ function BookingInfoField({ label, value, tone }: { label: string; value: string
     </div>
   );
 }
-function CandidateBookingInfo({ data, pending, error, onNewAppointment, onBack }: {
+function CandidateBookingInfo({ token, credentialId, data, pending, error, onNewAppointment, onBack }: {
+  token: string; credentialId: number | null;
   data: BookingInfoData | undefined; pending: boolean; error: string | null;
   onNewAppointment: () => void; onBack: () => void;
 }) {
   const candidate = data?.candidate;
+  const [ticketBusy, setTicketBusy] = useState<string | null>(null);
+  const [ticketError, setTicketError] = useState<string | null>(null);
+  const downloadTicket = async (reservationId: string) => {
+    if (credentialId === null) return;
+    setTicketBusy(reservationId);
+    setTicketError(null);
+    try {
+      const r = await api.paccoCandidateBookingTicket({ token, credentialId, reservationId });
+      const bytes = Uint8Array.from(atob(r.pdfBase64), (c) => c.charCodeAt(0));
+      const url = URL.createObjectURL(new Blob([bytes], { type: r.contentType }));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = r.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+    } catch (e) {
+      setTicketError(e instanceof Error ? e.message : "Ticket download hoi nai.");
+    } finally {
+      setTicketBusy(null);
+    }
+  };
   return (
     <div>
       <p className="text-xs font-bold text-[var(--dim)]">Takamol Entries <span className="mx-1">›</span> Agent Svp Booking Info</p>
@@ -7983,12 +8009,13 @@ function CandidateBookingInfo({ data, pending, error, onNewAppointment, onBack }
         </div>
       </div>
       {data?.note ? <p className="mt-3 text-sm font-bold text-[var(--dim)]">{data.note}</p> : null}
+      {ticketError ? <div className="mt-3"><FormError message={ticketError} /></div> : null}
       {pending ? (
         <p className="mt-4 text-sm font-semibold text-[var(--dim)]">Booking info load hocche…</p>
       ) : error ? (
         <div className="mt-4"><FormError message={error} /></div>
       ) : !data || data.bookings.length === 0 ? (
-        <div className="mt-4"><EmptyState text="Ei candidate er kono booking nai ekhono — New Appointment diye booking koro." /></div>
+        <div className="mt-4"><EmptyState text="Ei candidate er kono confirmed booking nai ekhono — New Appointment diye booking koro." /></div>
       ) : (
         <div className="mt-4 space-y-4">
           {data.bookings.map((b, i) => (
@@ -8008,6 +8035,13 @@ function CandidateBookingInfo({ data, pending, error, onNewAppointment, onBack }
                 <BookingInfoField label="City" value={b.city ?? "—"} />
                 <BookingInfoField label="Test Result" value={b.testResult ?? "No Result"} tone={/fail/i.test(b.testResult ?? "") ? "text-red-600" : /pass/i.test(b.testResult ?? "") ? "text-emerald-600" : undefined} />
               </div>
+              {b.ticketAvailable && b.bookingNo ? (
+                <div className="mt-4">
+                  <button type="button" disabled={ticketBusy === b.bookingNo} onClick={() => void downloadTicket(b.bookingNo as string)} className="rounded-full bg-[#0b2a5b] px-4 py-2 text-sm font-extrabold text-white transition hover:brightness-125 disabled:opacity-60">
+                    {ticketBusy === b.bookingNo ? "Ticket load hocche…" : "Download Ticket"}
+                  </button>
+                </div>
+              ) : null}
             </section>
           ))}
         </div>
@@ -9024,6 +9058,8 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
 
       {bookingInfoOpen && !bookingOpen ? (
         <CandidateBookingInfo
+          token={token}
+          credentialId={credentialId}
           data={bookingInfo.data}
           pending={bookingInfo.isPending}
           error={bookingInfo.error ? cleanBookingUiMessage(bookingInfo.error instanceof Error ? bookingInfo.error.message : "Booking info load hoi nai.") : null}

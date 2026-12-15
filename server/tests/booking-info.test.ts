@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { parseBookingInfoItem, sortBookingInfoCards } from "../src/booking-info";
+import {
+  filterConfirmedBookingInfoCards,
+  parseBookingInfoItem,
+  sortBookingInfoCards,
+} from "../src/booking-info";
 
 describe("candidate SVP Booking Info", () => {
   test("live reservation card: all screenshot fields, search city kept", () => {
@@ -57,6 +61,25 @@ describe("candidate SVP Booking Info", () => {
     expect(sorted.map((x) => x.bookingNo)).toEqual(["2", "1"]);
   });
 
+  test("filter: confirmed + completed failed/pass keep, draft/pending/cancelled hide", () => {
+    const cards = [
+      { id: 1, reservation_status: "confirmed" },
+      { id: 2, reservation_status: "completed", test_result: "failed" },
+      { id: 3, reservation_status: "completed", test_result: "passed" },
+      { id: 4, reservation_status: "reserved", paid: true },
+      { id: 5, reservation_status: "draft" },
+      { id: 6, reservation_status: "pending" },
+      { id: 7, reservation_status: "reserved", paid: false },
+      { id: 8, reservation_status: "canceled", paid: true },
+      { id: 9, reservation_status: "pending", payment_status: "successful" },
+    ].map(parseBookingInfoItem);
+    const kept = filterConfirmedBookingInfoCards(cards);
+    expect(kept.map((c) => c.bookingNo)).toEqual(["1", "2", "3", "4"]);
+    expect(kept.every((c) => c.confirmed && c.ticketAvailable)).toBe(true);
+    expect(kept[1]?.testResult).toBe("Failed");
+    expect(kept[2]?.testResult).toBe("Passed");
+  });
+
   test("wiring: Booking click info first, New Appointment booking, Back to Entries", () => {
     const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
     const act = readFileSync(new URL("../src/actions.ts", import.meta.url), "utf8");
@@ -66,6 +89,11 @@ describe("candidate SVP Booking Info", () => {
     expect(app).toContain("New Appointment");
     expect(app).toContain("Credits:");
     expect(app).toContain("Back to Entries");
+    expect(act).toContain("filterConfirmedBookingInfoCards");
+    expect(act).toContain("paccoCandidateBookingTicket");
+    expect(act).not.toContain("VEO te save kora booking gula dekhano hocche");
+    expect(app).toContain("Download Ticket");
+    expect(app).toContain("ticketAvailable");
     expect(app).toContain("setBookingInfoOpen(true)");
     expect(app).toContain("onNewAppointment={() => { setBookingInfoOpen(false); setBookingOpen(true);");
     for (const label of ["Occupation Code", "Booking Status", "Methodology", "Available Seats", "Test Center", "Test Result"])
