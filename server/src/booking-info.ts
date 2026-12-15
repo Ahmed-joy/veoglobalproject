@@ -27,6 +27,10 @@ export interface BookingInfoCard {
   paid: boolean;
   confirmed: boolean;
   ticketAvailable: boolean;
+  // Pass holei certificate download (user 2026-12-15); failed card
+  // e ticket thakbe, certificate na. Server re-verifies the live
+  // passed result + active certificate before show_pdf.
+  certificateAvailable: boolean;
 }
 
 type Obj = Record<string, unknown>;
@@ -58,6 +62,69 @@ const title = (s: string | null): string | null =>
         .replace(/\b\w/g, (c) => c.toUpperCase())
     : null;
 
+// Name/city values arrive as a plain string or a localized /
+// nested object ({name}, {english_name}, {en}, {city:{name}}...),
+// same shapes centre-search tpNameValue reads.
+function nameValue(v: unknown): string | null {
+  const direct = str(v);
+  if (direct) return direct;
+  const o = obj(v);
+  if (!o) return null;
+  return (
+    str(o.name) ??
+    str(o.english_name) ??
+    str(o.title) ??
+    str(o.label) ??
+    str(o.display_name) ??
+    str(o.en) ??
+    str(o.name_en) ??
+    nameValue(o.data) ??
+    nameValue(o.attributes)
+  );
+}
+const firstName = (...vals: unknown[]): string | null => {
+  for (const v of vals) {
+    const s = nameValue(v);
+    if (s) return s;
+  }
+  return null;
+};
+const validCentreName = (s: string | null): string | null =>
+  s &&
+  !/^(unknown|no name found|n\/a|test center unknown|test centre unknown|pending auto-reserve|-+)$/i.test(
+    s.trim(),
+  )
+    ? s.trim()
+    : null;
+
+// Every centre-bearing object on a holder, unwrapped
+// ({test_center:{data:{name}}}, {test_centre:{...}}, site/...).
+// A holder can carry an EMPTY or city-only test_center while the
+// real centre sits on another holder (zip reads
+// res.test_center ?? exam_session.test_center) — collect them all
+// and pick the first real name/city across every candidate,
+// never just the first object.
+function centreCandidates(holders: Obj[]): Obj[] {
+  const out: Obj[] = [];
+  for (const h of holders) {
+    for (const key of ["test_center", "test_centre", "centre", "center", "site", "location", "venue"]) {
+      const raw = obj(h[key]);
+      if (!raw) continue;
+      const unwrapped =
+        obj(raw.test_center) ??
+        obj(raw.test_centre) ??
+        obj(raw.centre) ??
+        obj(raw.center) ??
+        obj(raw.data) ??
+        obj(raw.attributes) ??
+        raw;
+      out.push(unwrapped);
+      if (unwrapped !== raw) out.push(raw);
+    }
+  }
+  return out;
+}
+
 function fmtTime(v: string | null): string | null {
   if (!v) return null;
   const bare = v.match(/^(\d{1,2}):(\d{2})/);
@@ -70,9 +137,17 @@ function fmtTime(v: string | null): string | null {
 
 export function parseBookingInfoItem(item: unknown): BookingInfoCard {
   const root = obj(item) ?? {};
-  const reservation = obj(root.reservation) ?? obj(root.data) ?? root;
+  const dataObj = obj(root.data) ?? {};
+  const reservation = obj(root.reservation) ?? obj(dataObj.reservation) ?? obj(root.data) ?? root;
+  const ticketEarly =
+    obj(reservation.ticket) ?? obj(root.ticket) ?? obj(dataObj.ticket) ?? {};
   const session =
-    obj(reservation.exam_session) ?? obj(root.exam_session) ?? {};
+    obj(reservation.exam_session) ??
+    obj(root.exam_session) ??
+    obj(dataObj.exam_session) ??
+    obj(ticketEarly.exam_session) ??
+    obj(obj(reservation.data)?.exam_session) ??
+    {};
   const occupation =
     obj(reservation.occupation) ??
     obj(session.occupation) ??
@@ -80,11 +155,11 @@ export function parseBookingInfoItem(item: unknown): BookingInfoCard {
     {};
   const category =
     obj(occupation.category) ?? obj(session.category) ?? obj(reservation.category) ?? {};
-  const centre =
-    obj(session.test_center) ??
-    obj(reservation.test_center) ??
-    obj(root.test_center) ??
-    {};
+  // Zip order: reservation centre first, then session — merged
+  // across every holder so an empty/city-only object on one
+  // holder never hides the named centre on another.
+  const centreHolders = [reservation, session, root, dataObj, ticketEarly];
+  const centres = centreCandidates(centreHolders);
   const resultObj =
     obj(reservation.test_result) ??
     obj(reservation.exam_result) ??
@@ -279,28 +354,92 @@ export function parseBookingInfoItem(item: unknown): BookingInfoCard {
       num(session.seats) ??
       num(session.remaining_seats) ??
       num(reservation.available_seats),
-    testCenter: first(
-      centre.name,
-      centre.test_center_name,
-      session.test_center_name,
-      reservation.test_center_name,
-    ),
+    testCenter: [
+        ...centreHolders.flatMap((h) => [h.test_center, h.test_centre, h.centre, h.center, h.site]),
+        // Named centre object on any holder (empty/city-only
+        // objects are skipped by validCentreName/firstName order:
+        // every candidate is tried, not just the first object).
+        ...centres.flatMap((c) => [
+          c.name, c.english_name, c.test_center_name, c.test_centre_name,
+          c.centre_name, c.center_name, c.site_name, c.title, c.label,
+          c.display_name,
+        ]),
+        // Flat fields on session/reservation/root/ticket.
+        ...centreHolders.flatMap((h) => [
+          h.test_center_name, h.test_centre_name, h.centre_name,
+          h.center_name, h.site_name, h.venue_name, h.location_name,
+        ]),
+      ]
+        .map(nameValue)
+        .map(validCentreName)
+        .find((v): v is string => Boolean(v)) ?? null,
     // Search city first: a Cumilla booking can sit in a Brahmanbaria
-    // centre, and the card City stays Cumilla (screenshot).
-    city: first(
+    // centre, and the card City stays Cumilla (screenshot). Only
+    // when no search city was sent does the centre's own city
+    // (incl. address locality) fill the card — never invented.
+    city: firstName(
       reservation.city,
       session.city,
       reservation.search_city,
       session.search_city,
-      centre.city,
-      centre.test_center_city,
-      session.test_center_city,
+      root.city,
+      ...centres.flatMap((c) => [
+        c.city, c.test_center_city, c.test_centre_city, c.city_name,
+      ]),
+      // Address locality only after every real city field, so a
+      // locality (Kotbari) never beats the centre city (Cumilla).
+      ...centres.flatMap((c) => [
+        obj(c.address)?.city, obj(c.address)?.locality, obj(c.address)?.name,
+      ]),
+      ...centreHolders.flatMap((h) => [
+        h.test_center_city, h.test_centre_city, h.site_city, h.city_name,
+      ]),
     ),
     testResult,
     paid,
     confirmed,
     ticketAvailable: confirmed && Boolean(bookingNo),
+    certificateAvailable:
+      confirmed && Boolean(bookingNo) && /^pass(ed)?$/i.test(testResult),
   };
+}
+
+// Fill only the fields the list item did not carry from a
+// read-only detail/ticket read of the SAME reservation. Existing
+// dashboard values always win; nothing is borrowed from another
+// booking/date/city.
+export function mergeBookingInfoCard(
+  base: BookingInfoCard,
+  extra: BookingInfoCard,
+): BookingInfoCard {
+  const merged: BookingInfoCard = {
+    ...base,
+    occupation: base.occupation ?? extra.occupation,
+    occupationId: base.occupationId ?? extra.occupationId,
+    occupationCode: base.occupationCode ?? extra.occupationCode,
+    status: base.status ?? extra.status,
+    methodology: base.methodology ?? extra.methodology,
+    online: base.online ?? extra.online,
+    testDate: base.testDate ?? extra.testDate,
+    testTime: base.testTime ?? extra.testTime,
+    availableSeats: base.availableSeats ?? extra.availableSeats,
+    testCenter: base.testCenter ?? extra.testCenter,
+    city: base.city ?? extra.city,
+    testResult:
+      base.testResult && base.testResult !== "No Result"
+        ? base.testResult
+        : extra.testResult,
+    paid: base.paid || extra.paid,
+    confirmed: base.confirmed || extra.confirmed,
+    ticketAvailable: false,
+    certificateAvailable: false,
+  };
+  merged.ticketAvailable = merged.confirmed && Boolean(merged.bookingNo);
+  merged.certificateAvailable =
+    merged.confirmed &&
+    Boolean(merged.bookingNo) &&
+    /^pass(ed)?$/i.test(merged.testResult ?? "");
+  return merged;
 }
 
 export function filterConfirmedBookingInfoCards(

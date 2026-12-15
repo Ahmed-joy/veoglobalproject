@@ -1490,3 +1490,27 @@ explanation in booking/reschedule UI. `centreStatusLine` is now
 state/wait only (message/nextStep empty); Exam Booking shows just
 the "Abar try koro" button while sessions stay unresolved.
 Mock only, not pushed.
+
+## 2026-12-15 — Booking Info centre/city + certificate (staging)
+Completed card showed Test Center/City "—": the parser took the
+first centre object (exam_session.test_center) even when empty or
+city-only and never fell through to reservation.test_center (zip
+reads res.test_center first), and Booking Info never read the
+reservation detail. Parser now merges centre candidates across
+reservation/session/root/data/ticket holders (test_center/
+test_centre/centre/center/site/location/venue, string centre,
+localized {en}/{english_name} names, flat site_* fields; unknown
+placeholders skipped, never invented); city is search city first,
+then centre city fields, address locality last. Cards still
+missing centre/city get bounded sequential read-only fallback:
+GET exam_reservations/{id} detail (max 10), then GET
+tickets?reservation_id= (max 10), merging only missing fields of
+the same booking. Downloads: booking thakle Download Ticket
+(failed eo ticket ache), pass thakle Download Certificate
+(certificateAvailable = confirmed + passed; failed e certificate
+na). New paccoCandidateBookingCertificate re-verifies live passed
+result + active certificate on the detail (zip
+downloadCertificate), then certificates/{id}/show_pdf or the
+same-host pdf_url only (candidate token never sent to an
+arbitrary host), %PDF checked. Mock only, not pushed; live
+centre/city + certificate PDF needs push + real candidate.

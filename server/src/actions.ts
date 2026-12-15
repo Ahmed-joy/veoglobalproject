@@ -19,6 +19,7 @@ import * as schema from "./schema";
 import { runOcrImage } from "./passport-ocr";
 import {
   filterConfirmedBookingInfoCards,
+  mergeBookingInfoCard,
   parseBookingInfoItem,
   sortBookingInfoCards,
 } from "./booking-info";
@@ -15055,7 +15056,7 @@ export const Actions = {
         testDate: z.string().nullable(), testTime: z.string().nullable(),
         availableSeats: z.number().nullable(), testCenter: z.string().nullable(),
         city: z.string().nullable(), testResult: z.string().nullable(),
-        paid: z.boolean(), confirmed: z.boolean(), ticketAvailable: z.boolean(),
+        paid: z.boolean(), confirmed: z.boolean(), ticketAvailable: z.boolean(), certificateAvailable: z.boolean(),
       })),
       note: z.string().nullable(),
     }),
@@ -15071,6 +15072,49 @@ export const Actions = {
       let cards = sortBookingInfoCards(
         filterConfirmedBookingInfoCards(list.items.map(parseBookingInfoItem)),
       );
+      // Centre/city fallback (2026-12-15 screenshot: completed
+      // card showed Test Center/City "—"): the list item can omit
+      // the centre (or carry an empty/city-only test_center) while
+      // the reservation detail / ticket read of the SAME booking
+      // carries it (zip downloadCertificate/downloadTicket read
+      // GET exam_reservations/{id}). Bounded sequential read-only
+      // detail reads, then ticket-list reads, merging only fields
+      // the list did not carry — never another booking's centre.
+      if (list.status >= 200 && list.status < 300) {
+        let detailReads = 0;
+        for (let i = 0; i < cards.length && detailReads < 10; i++) {
+          const c = cards[i]!;
+          if ((c.testCenter && c.city) || !c.bookingNo) continue;
+          detailReads++;
+          const detail = await paccoFetchReservation(
+            cred.token as string,
+            c.bookingNo,
+          );
+          if (detail) cards[i] = mergeBookingInfoCard(c, parseBookingInfoItem(detail));
+        }
+        let ticketReads = 0;
+        for (let i = 0; i < cards.length && ticketReads < 10; i++) {
+          const c = cards[i]!;
+          if ((c.testCenter && c.city) || !c.bookingNo) continue;
+          ticketReads++;
+          const t = await paccoCallApi(
+            "GET",
+            `/individual_labor_space/tickets?reservation_id=${encodeURIComponent(c.bookingNo)}`,
+            null,
+            cred.token as string,
+            { retries: 0, timeoutMs: 15_000 },
+          );
+          if (t.status < 200 || t.status >= 300) continue;
+          const items = [
+            ...paccArr(paccObj(t.data)?.tickets),
+            ...paccArr(paccObj(t.data)?.data),
+          ];
+          for (const item of items) {
+            cards[i] = mergeBookingInfoCard(cards[i]!, parseBookingInfoItem(item));
+            if (cards[i]!.testCenter && cards[i]!.city) break;
+          }
+        }
+      }
       // Fill occupation name from the synced occupations table when
       // Qiwa gave only an id.
       for (const c of cards) {
@@ -15133,6 +15177,79 @@ export const Actions = {
         }
       }
       return paccoTicketPdf(cred.token as string, args.reservationId);
+    },
+  }),
+
+  // Certificate download (user 2026-12-15): pass thakle
+  // Certificate, booking thakle Ticket; failed e ticket ache,
+  // certificate na. Zip downloadCertificate: GET
+  // exam_reservations/{id}?locale=en -> certificate{status:active,
+  // pdf_url|id} -> certificates/{id}/show_pdf. Read-only.
+  paccoCandidateBookingCertificate: defineAction({
+    description:
+      "Certificate PDF for one PASSED dashboard booking on a saved candidate: verify live passed result + active certificate on the reservation detail, then certificates/{id}/show_pdf (or the same-host pdf_url Qiwa sent). Failed/no-result refused. Read-only, never charges.",
+    request: z.object({
+      token: tokenArg,
+      credentialId: z.number().int().positive(),
+      reservationId: z.string().trim().regex(/^\d+$/),
+    }),
+    response: z.object({
+      filename: z.string(),
+      contentType: z.string(),
+      pdfBase64: z.string(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
+      const detail = await paccoFetchReservation(
+        cred.token as string,
+        args.reservationId,
+      );
+      if (!detail) throw new Error("Booking not found on Qiwa — try again.");
+      const card = parseBookingInfoItem(detail);
+      if (!/^pass(ed)?$/i.test(card.testResult ?? "")) {
+        throw new Error(
+          "Certificate sudhu pass korle pawa jay — ei booking e pass result nai.",
+        );
+      }
+      const root = paccoReservationRoot(detail);
+      const cert =
+        paccObj(root.certificate) ?? paccObj(detail.certificate) ?? null;
+      const certStatus = (paccStr(cert?.status) ?? "").toLowerCase();
+      if (!cert || (certStatus && certStatus !== "active")) {
+        throw new Error("Certificate ekhono available na — pore abar try koro.");
+      }
+      // pdf_url only when it points back at the Qiwa API itself;
+      // never send the candidate token to an arbitrary host.
+      let path: string | null = null;
+      const pdfUrl = paccStr(cert.pdf_url);
+      if (pdfUrl && pdfUrl.startsWith(QIWA_API_BASE)) {
+        path = pdfUrl.slice(QIWA_API_BASE.length) || null;
+      }
+      if (!path) {
+        const certId = paccIdStr(cert.id);
+        if (certId) {
+          path = `/individual_labor_space/certificates/${encodeURIComponent(certId)}/show_pdf`;
+        }
+      }
+      if (!path) {
+        throw new Error("Certificate ekhono available na — pore abar try koro.");
+      }
+      const pdf = await paccoCallApiBinary(path, cred.token as string);
+      const isPdf =
+        pdf.bytes.length > 4 &&
+        pdf.bytes[0] === 0x25 && pdf.bytes[1] === 0x50 &&
+        pdf.bytes[2] === 0x44 && pdf.bytes[3] === 0x46;
+      if (pdf.status < 200 || pdf.status >= 300 || !isPdf) {
+        throw new Error(
+          `Qiwa did not return the certificate PDF (HTTP ${pdf.status}) — try again shortly.`,
+        );
+      }
+      return {
+        filename: `certificate_${args.reservationId}.pdf`,
+        contentType: "application/pdf",
+        pdfBase64: Buffer.from(pdf.bytes).toString("base64"),
+      };
     },
   }),
 

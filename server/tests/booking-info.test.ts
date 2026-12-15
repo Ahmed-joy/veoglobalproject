@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
   filterConfirmedBookingInfoCards,
+  mergeBookingInfoCard,
   parseBookingInfoItem,
   sortBookingInfoCards,
 } from "../src/booking-info";
@@ -107,6 +108,82 @@ describe("candidate SVP Booking Info", () => {
     expect(kept.every((c) => c.ticketAvailable)).toBe(true);
   });
 
+
+  test("centre/city shapes: empty session centre never hides reservation centre", () => {
+    // Screenshot shape: completed/failed, date/time/result present,
+    // exam_session.test_center empty or city-only, real centre on
+    // the reservation (zip reads res.test_center first).
+    const a = parseBookingInfoItem({
+      id: 31, reservation_status: "completed", final_result: "failed",
+      occupation: { english_name: "Load and Unload Worker", occupation_key: "933301" },
+      test_center: { name: "Bangladesh German TTC", city: "Dhaka" },
+      exam_session: { test_date: "2026-12-06", test_time: "10:00", test_center: {} },
+    });
+    expect(a.testCenter).toBe("Bangladesh German TTC");
+    expect(a.city).toBe("Dhaka");
+    expect(a.certificateAvailable).toBe(false);
+    expect(a.ticketAvailable).toBe(true);
+
+    const b = parseBookingInfoItem({
+      id: 32, reservation_status: "completed", final_result: "passed",
+      exam_session: {
+        test_date: "2026-12-06",
+        test_center: { city: { name: "Cumilla" } },
+      },
+      test_centre: { english_name: "Cumilla Technical Training Centre", address: { locality: "Kotbari" } },
+    });
+    expect(b.testCenter).toBe("Cumilla Technical Training Centre");
+    expect(b.city).toBe("Cumilla");
+    expect(b.certificateAvailable).toBe(true);
+
+    // Localized / string / flat / site shapes.
+    const c = parseBookingInfoItem({
+      id: 33, reservation_status: "reserved", paid: true,
+      exam_session: { test_date: "2026-12-20", site_name: "Noakhali Technical Training Centre", site_city: "Cumilla" },
+    });
+    expect(c.testCenter).toBe("Noakhali Technical Training Centre");
+    expect(c.city).toBe("Cumilla");
+    const d = parseBookingInfoItem({
+      id: 34, reservation_status: "completed", final_result: "failed",
+      test_center: "Unknown",
+      exam_session: { test_date: "2026-12-06", test_center: { name: { en: "Barishal TTC" }, city: "Barishal" } },
+    });
+    expect(d.testCenter).toBe("Barishal TTC");
+    expect(d.city).toBe("Barishal");
+    // No centre anywhere: honest null, never invented.
+    const e = parseBookingInfoItem({
+      id: 35, reservation_status: "completed", final_result: "failed",
+      exam_session: { test_date: "2026-12-06", test_time: "10:00" },
+    });
+    expect(e.testCenter).toBeNull();
+    expect(e.city).toBeNull();
+  });
+
+  test("merge: detail/ticket fills missing centre/city, list values win", () => {
+    const base = parseBookingInfoItem({
+      id: 41, reservation_status: "completed", final_result: "failed",
+      exam_session: { test_date: "2026-12-06", test_time: "10:00" },
+    });
+    const detail = parseBookingInfoItem({
+      reservation: {
+        id: 41, reservation_status: "completed", final_result: "failed", city: "Dhaka",
+        exam_session: { test_date: "2026-12-06", test_center: { name: "Bangladesh German TTC", city: "Dhaka" } },
+      },
+    });
+    const merged = mergeBookingInfoCard(base, detail);
+    expect(merged.testCenter).toBe("Bangladesh German TTC");
+    expect(merged.city).toBe("Dhaka");
+    expect(merged.testResult).toBe("Failed");
+    expect(merged.certificateAvailable).toBe(false);
+    expect(merged.ticketAvailable).toBe(true);
+    // Passed merge turns certificate on; failed never does.
+    const passed = mergeBookingInfoCard(
+      parseBookingInfoItem({ id: 42, reservation_status: "completed" }),
+      parseBookingInfoItem({ id: 42, reservation_status: "completed", final_result: "passed" }),
+    );
+    expect(passed.certificateAvailable).toBe(true);
+  });
+
   test("wiring: Booking click info first, New Appointment booking, Back to Entries", () => {
     const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
     const act = readFileSync(new URL("../src/actions.ts", import.meta.url), "utf8");
@@ -118,6 +195,12 @@ describe("candidate SVP Booking Info", () => {
     expect(app).toContain("Back to Entries");
     expect(act).toContain("filterConfirmedBookingInfoCards");
     expect(act).toContain("paccoCandidateBookingTicket");
+    expect(act).toContain("paccoCandidateBookingCertificate");
+    expect(act).toContain("mergeBookingInfoCard(c, parseBookingInfoItem(detail))");
+    expect(act).toContain("/individual_labor_space/tickets?reservation_id=");
+    expect(act).toContain("/individual_labor_space/certificates/");
+    expect(app).toContain("Download Certificate");
+    expect(app).toContain("certificateAvailable");
     expect(act).not.toContain("VEO te save kora booking gula dekhano hocche");
     expect(app).not.toContain("Manual entry — the SVP server does not know");
     expect(app).toContain("Download Ticket");

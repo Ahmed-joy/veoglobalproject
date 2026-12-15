@@ -5,7 +5,9 @@ useQuery,
 useQueryClient,
 } from "@tanstack/react-query";
 import {
+AlertTriangle,
 ArrowLeftRight,
+Award,
 Bell,
 Briefcase,
 Building2,
@@ -39,11 +41,13 @@ Mail,
 Megaphone,
 Menu as MenuIcon,
 MonitorSmartphone,
+Smartphone,
 Paperclip,
 PlayCircle,
 Plus,
 ReceiptText,
 RefreshCw,
+RotateCcw,
 Repeat,
 ScanSearch,
 ScrollText,
@@ -61,6 +65,13 @@ ZoomIn,
 ZoomOut,
 } from "lucide-react";
 import { api, type ApiResponse } from "./api";
+import {
+  filterPriceServices,
+  mergePriceServices,
+  priceTotal,
+  type PriceFilter,
+  type PriceService,
+} from "./priceList";
 import { FIELDS } from "./fields";
 import {
   BOOKING_FILTERS,
@@ -947,15 +958,33 @@ function CentersView({
 
 // ---------- price list ----------
 
-type PriceRow = ApiResponse<typeof api, "listPrices">["items"][number];
+function priceServiceIcon(service: string) {
+  const name = service.toLowerCase();
+  const cls = "h-5 w-5";
+  if (name.includes("reservation")) return <CalendarCheck className={cls} />;
+  if (name.includes("registration")) return <UserPlus className={cls} />;
+  if (name.includes("ocr") || name.includes("passport")) return <ScanSearch className={cls} />;
+  if (name.includes("auto payment") || name.includes("card")) return <CreditCard className={cls} />;
+  if (name.includes("marksheet") || name.includes("result")) return <FileText className={cls} />;
+  if (name.includes("certificate")) return <Award className={cls} />;
+  if (name.includes("apppayment") || name.includes("app payment")) return <Smartphone className={cls} />;
+  if (name.includes("failed")) return <AlertTriangle className={cls} />;
+  if (name.includes("reset")) return <RotateCcw className={cls} />;
+  if (name.includes("takamol") || name.includes("work")) return <Briefcase className={cls} />;
+  return <Tags className={cls} />;
+}
 
 function PricesView({ token, manage }: { token: string; manage: boolean }) {
   const queryClient = useQueryClient();
   const [service, setService] = useState("");
   const [price, setPrice] = useState("");
   const [note, setNote] = useState("");
-  const [editing, setEditing] = useState<PriceRow | null>(null);
+  const [editing, setEditing] = useState<PriceService | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [search, setSearch] = useState("");
+  const [filter, setFilter] = useState<PriceFilter>("all");
+  const [selected, setSelected] = useState<string[]>([]);
+  const [showDetails, setShowDetails] = useState(false);
 
   const prices = useQuery({
     queryKey: ["prices", token],
@@ -967,14 +996,10 @@ function PricesView({ token, manage }: { token: string; manage: boolean }) {
   const save = useMutation({
     mutationFn: async () => {
       const amount = Number(price);
-      return editing
-        ? await api.updatePrice({
-            token,
-            id: editing.id,
-            service,
-            price: amount,
-            note,
-          })
+      // Editing a catalogue-only service saves an admin row that then
+      // overrides the catalogue price/note (mergePriceServices).
+      return editing?.dbId
+        ? await api.updatePrice({ token, id: editing.dbId, service, price: amount, note })
         : await api.addPrice({ token, service, price: amount, note });
     },
     onSuccess: () => {
@@ -991,20 +1016,55 @@ function PricesView({ token, manage }: { token: string; manage: boolean }) {
     onSuccess: refresh,
   });
 
+  const services = mergePriceServices(prices.data?.items ?? []);
+  const visible = filterPriceServices(services, filter, search);
+  const total = priceTotal(services, selected);
+  const selectedServices = services.filter(
+    (s) => selected.includes(s.key) && s.status === "available",
+  );
+  const toggleSelected = (item: PriceService) => {
+    if (item.status !== "available") return;
+    setSelected((prev) =>
+      prev.includes(item.key) ? prev.filter((k) => k !== item.key) : [...prev, item.key],
+    );
+  };
+
   return (
-    <div>
-      <PageTitle
-        sub={
-          manage
-            ? "Admin Panel — add and manage the rates agents see in their Price List."
-            : "Service rates for your work."
-        }
-      >
-        {manage ? "Manage Price List" : "Price List"}
-      </PageTitle>
+    <div className="pb-28">
+      <div className="mb-4 flex items-center justify-between gap-3">
+        <p className="text-xl font-black tracking-tight text-[#0b2a5b]">
+          VEO <span className="text-[#0ea5e9]">GLOBAL</span>
+        </p>
+        <button
+          type="button"
+          className="inline-flex items-center gap-2 rounded-full bg-[#0b2a5b] px-5 py-2.5 text-sm font-extrabold text-white shadow-[0_8px_20px_rgba(11,42,91,0.25)] transition hover:bg-[#0a1f45]"
+        >
+          <span className="h-2 w-2 rounded-full bg-[#0ea5e9]" />
+          Contact Us
+        </button>
+      </div>
+
+      <section className="rounded-[28px] bg-[#e3f0fb] px-5 py-10 text-center sm:px-10 sm:py-14">
+        <h2 className="mx-auto max-w-2xl text-4xl font-black leading-[1.08] tracking-tight text-[#0b2a5b] sm:text-6xl">
+          Find your service. <span className="text-[#0284c7]">See the price.</span>
+        </h2>
+        <p className="mx-auto mt-4 max-w-md text-[15px] font-semibold leading-relaxed text-[#33506e]">
+          Search the VEO GLOBAL price list and add services to get your total.
+        </p>
+        <label className="relative mx-auto mt-7 block max-w-xl">
+          <Search className="pointer-events-none absolute left-5 top-1/2 h-5 w-5 -translate-y-1/2 text-[#7d97b5]" />
+          <input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search a service, e.g. Certificate"
+            className="w-full rounded-full border-2 border-[#0b2a5b] bg-white py-3.5 pl-12 pr-5 text-[15px] font-semibold text-[#0b2a5b] outline-none placeholder:text-[#8aa3bd] focus:ring-4 focus:ring-[#0ea5e9]/25"
+          />
+        </label>
+      </section>
+
       {manage ? (
         <form
-          className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
+          className="mt-5 rounded-3xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
           onSubmit={(ev) => {
             ev.preventDefault();
             setError(null);
@@ -1020,7 +1080,7 @@ function PricesView({ token, manage }: { token: string; manage: boolean }) {
           }}
         >
           <h3 className="mb-3 text-base font-black">
-            {editing ? "Edit Price Item" : "Add Price Item"}
+            {editing ? "Edit Price Item" : "Manage Price List — Add Price Item"}
           </h3>
           <div className="grid gap-3 sm:grid-cols-3">
             <Field label="Service">
@@ -1048,7 +1108,7 @@ function PricesView({ token, manage }: { token: string; manage: boolean }) {
                 className={inputCls}
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
-                placeholder="Note"
+                placeholder="Enabled / Disabled / Choice Work Free"
               />
             </Field>
           </div>
@@ -1075,62 +1135,160 @@ function PricesView({ token, manage }: { token: string; manage: boolean }) {
         </form>
       ) : null}
 
+      <div className="mt-7 flex flex-wrap justify-center gap-2.5">
+        {(
+          [
+            ["all", "All services"],
+            ["available", "Available"],
+            ["disabled", "Disabled"],
+          ] as [PriceFilter, string][]
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => setFilter(key)}
+            className={
+              filter === key
+                ? "rounded-full bg-[#0b2a5b] px-6 py-2.5 text-sm font-extrabold text-white shadow-[0_8px_20px_rgba(11,42,91,0.25)]"
+                : "rounded-full border-2 border-[#0b2a5b] bg-white px-6 py-2.5 text-sm font-extrabold text-[#0b2a5b] transition hover:bg-[#e3f0fb]"
+            }
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
       {prices.isPending ? (
-        <p className="font-semibold text-[var(--dim)]">Loading price list…</p>
-      ) : (prices.data?.items.length ?? 0) === 0 ? (
-        <EmptyState
-          text={
-            manage
-              ? "The price list is empty. Add the first service and rate with the form above."
-              : "The price list is empty. Prices the admin adds in the Admin Panel appear here."
-          }
-        />
+        <p className="mt-8 text-center font-semibold text-[var(--dim)]">Loading price list…</p>
+      ) : visible.length === 0 ? (
+        <div className="mt-8">
+          <EmptyState text="No service matches your search." />
+        </div>
       ) : (
-        <div className="overflow-hidden rounded-2xl bg-white shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
-          <table className="w-full text-left text-[15px]">
-            <thead>
-              <tr className="border-b border-[var(--border)] text-xs uppercase tracking-wider text-[var(--dim)]">
-                <th className="px-4 py-3 font-extrabold">Service</th>
-                <th className="px-4 py-3 font-extrabold">Price</th>
-                <th className="hidden px-4 py-3 font-extrabold sm:table-cell">Note</th>
-                {manage ? <th className="px-4 py-3 font-extrabold">Action</th> : null}
-              </tr>
-            </thead>
-            <tbody>
-              {prices.data?.items.map((p) => (
-                <tr key={p.id} className="border-b border-[var(--border)] last:border-0">
-                  <td className="px-4 py-3 font-bold">{p.service}</td>
-                  <td className="px-4 py-3 font-black text-[var(--accent)]">
-                    {taka(p.price)}
-                  </td>
-                  <td className="hidden px-4 py-3 font-semibold text-[var(--dim)] sm:table-cell">
-                    {p.note || "—"}
-                  </td>
-                  {manage ? (
-                    <td className="px-4 py-3">
-                      <div className="flex gap-2">
-                        <GhostButton
-                          onClick={() => {
-                            setEditing(p);
-                            setService(p.service);
-                            setPrice(String(p.price));
-                            setNote(p.note);
-                          }}
-                        >
-                          Edit
-                        </GhostButton>
-                        <GhostButton danger onClick={() => del.mutate(p.id)}>
-                          Delete
-                        </GhostButton>
-                      </div>
-                    </td>
+        <div className="mt-6 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+          {visible.map((item) => {
+            const disabled = item.status === "disabled";
+            const isSelected = selected.includes(item.key);
+            return (
+              <article
+                key={item.key}
+                className={
+                  disabled
+                    ? "rounded-3xl border-2 border-dashed border-[#c7d7ea] bg-[#f4f8fc] p-5"
+                    : `rounded-3xl border-2 bg-white p-5 shadow-[0_2px_10px_rgba(11,42,91,0.06)] transition ${
+                        isSelected ? "border-[#0ea5e9] ring-4 ring-[#0ea5e9]/15" : "border-[#d7e5f3]"
+                      }`
+                }
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <span className="grid h-11 w-11 place-items-center rounded-2xl bg-[#0b2a5b] text-[#38bdf8]">
+                    {priceServiceIcon(item.service)}
+                  </span>
+                  {item.badge ? (
+                    <span
+                      className={
+                        disabled
+                          ? "rounded-full bg-[#fee2e2] px-2.5 py-1 text-[11px] font-extrabold text-[#dc2626]"
+                          : item.badge === "Enabled"
+                            ? "rounded-full bg-[#dcfce7] px-2.5 py-1 text-[11px] font-extrabold text-[#16a34a]"
+                            : "rounded-full bg-[#e0f2fe] px-2.5 py-1 text-[11px] font-extrabold text-[#0284c7]"
+                      }
+                    >
+                      {item.badge}
+                    </span>
                   ) : null}
-                </tr>
-              ))}
-            </tbody>
-          </table>
+                </div>
+                <h3 className="mt-4 text-[17px] font-extrabold text-[#0b2a5b]">{item.service}</h3>
+                <p className="mt-2 text-[34px] font-black leading-none tracking-tight text-[#0b2a5b]">
+                  {item.price === 0 ? "Free" : taka(item.price)}
+                </p>
+                {disabled ? (
+                  <button
+                    type="button"
+                    disabled
+                    className="mt-5 w-full cursor-not-allowed rounded-full bg-[#e8eef5] py-3 text-sm font-extrabold text-[#7d97b5]"
+                  >
+                    Unavailable
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => toggleSelected(item)}
+                    className={
+                      isSelected
+                        ? "mt-5 w-full rounded-full bg-[#0b2a5b] py-3 text-sm font-extrabold text-white transition hover:bg-[#0a1f45]"
+                        : "mt-5 w-full rounded-full bg-[#0ea5e9] py-3 text-sm font-extrabold text-white transition hover:bg-[#0284c7]"
+                    }
+                  >
+                    {isSelected ? "✓ Added — tap to remove" : "+ Add to total"}
+                  </button>
+                )}
+                {manage ? (
+                  <div className="mt-3 flex gap-2">
+                    <GhostButton
+                      onClick={() => {
+                        setEditing(item);
+                        setService(item.service);
+                        setPrice(String(item.price));
+                        setNote(item.note);
+                      }}
+                    >
+                      Edit
+                    </GhostButton>
+                    {item.dbId ? (
+                      <GhostButton danger onClick={() => del.mutate(item.dbId as number)}>
+                        Delete
+                      </GhostButton>
+                    ) : null}
+                  </div>
+                ) : null}
+              </article>
+            );
+          })}
         </div>
       )}
+
+      <div className="fixed inset-x-3 bottom-3 z-40 mx-auto max-w-5xl rounded-[22px] bg-[#0b2a5b] px-5 py-3.5 text-white shadow-[0_18px_40px_rgba(11,42,91,0.35)] sm:inset-x-6">
+        {showDetails && selectedServices.length > 0 ? (
+          <ul className="mb-3 space-y-1.5 border-b border-white/15 pb-3 text-sm font-semibold">
+            {selectedServices.map((s) => (
+              <li key={s.key} className="flex items-center justify-between gap-3">
+                <span>{s.service}</span>
+                <span className="font-extrabold">{s.price === 0 ? "Free" : taka(s.price)}</span>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="text-sm font-semibold text-[#bcd6f2]">
+            {selectedServices.length === 0
+              ? "Add a service · Total"
+              : `${selectedServices.length} service${selectedServices.length === 1 ? "" : "s"} · Total`}{" "}
+            <span className="ml-1 align-middle text-[26px] font-black text-[#38bdf8]">
+              {taka(total)}
+            </span>
+          </p>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => setShowDetails((v) => !v)}
+              className="rounded-full bg-white px-5 py-2.5 text-sm font-extrabold text-[#0b2a5b] transition hover:bg-[#e3f0fb]"
+            >
+              Details
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSelected([]);
+                setShowDetails(false);
+              }}
+              className="rounded-full border border-white/40 px-5 py-2.5 text-sm font-extrabold text-white transition hover:bg-white/10"
+            >
+              Clear
+            </button>
+          </div>
+        </div>
+      </div>
     </div>
   );
 }
@@ -7963,12 +8121,14 @@ function CandidateBookingInfo({ token, credentialId, data, pending, error, onNew
   const candidate = data?.candidate;
   const [ticketBusy, setTicketBusy] = useState<string | null>(null);
   const [ticketError, setTicketError] = useState<string | null>(null);
-  const downloadTicket = async (reservationId: string) => {
+  const downloadPdf = async (kind: "ticket" | "certificate", reservationId: string) => {
     if (credentialId === null) return;
-    setTicketBusy(reservationId);
+    setTicketBusy(`${kind}:${reservationId}`);
     setTicketError(null);
     try {
-      const r = await api.paccoCandidateBookingTicket({ token, credentialId, reservationId });
+      const r = kind === "certificate"
+        ? await api.paccoCandidateBookingCertificate({ token, credentialId, reservationId })
+        : await api.paccoCandidateBookingTicket({ token, credentialId, reservationId });
       const bytes = Uint8Array.from(atob(r.pdfBase64), (c) => c.charCodeAt(0));
       const url = URL.createObjectURL(new Blob([bytes], { type: r.contentType }));
       const a = document.createElement("a");
@@ -7979,7 +8139,7 @@ function CandidateBookingInfo({ token, credentialId, data, pending, error, onNew
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 5000);
     } catch (e) {
-      setTicketError(e instanceof Error ? e.message : "Ticket download hoi nai.");
+      setTicketError(e instanceof Error ? e.message : "Download hoi nai.");
     } finally {
       setTicketBusy(null);
     }
@@ -8025,11 +8185,18 @@ function CandidateBookingInfo({ token, credentialId, data, pending, error, onNew
                 <BookingInfoField label="City" value={b.city ?? "—"} />
                 <BookingInfoField label="Test Result" value={b.testResult ?? "No Result"} tone={/fail/i.test(b.testResult ?? "") ? "text-red-600" : /pass/i.test(b.testResult ?? "") ? "text-emerald-600" : undefined} />
               </div>
-              {b.ticketAvailable && b.bookingNo ? (
-                <div className="mt-4">
-                  <button type="button" disabled={ticketBusy === b.bookingNo} onClick={() => void downloadTicket(b.bookingNo as string)} className="rounded-full bg-[#0b2a5b] px-4 py-2 text-sm font-extrabold text-white transition hover:brightness-125 disabled:opacity-60">
-                    {ticketBusy === b.bookingNo ? "Ticket load hocche…" : "Download Ticket"}
-                  </button>
+              {b.bookingNo && (b.ticketAvailable || b.certificateAvailable) ? (
+                <div className="mt-4 flex flex-wrap gap-2">
+                  {b.ticketAvailable ? (
+                    <button type="button" disabled={ticketBusy === `ticket:${b.bookingNo}`} onClick={() => void downloadPdf("ticket", b.bookingNo as string)} className="rounded-full bg-[#0b2a5b] px-4 py-2 text-sm font-extrabold text-white transition hover:brightness-125 disabled:opacity-60">
+                      {ticketBusy === `ticket:${b.bookingNo}` ? "Ticket load hocche…" : "Download Ticket"}
+                    </button>
+                  ) : null}
+                  {b.certificateAvailable ? (
+                    <button type="button" disabled={ticketBusy === `certificate:${b.bookingNo}`} onClick={() => void downloadPdf("certificate", b.bookingNo as string)} className="rounded-full bg-emerald-600 px-4 py-2 text-sm font-extrabold text-white transition hover:brightness-125 disabled:opacity-60">
+                      {ticketBusy === `certificate:${b.bookingNo}` ? "Certificate load hocche…" : "Download Certificate"}
+                    </button>
+                  ) : null}
                 </div>
               ) : null}
             </section>
