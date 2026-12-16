@@ -22,6 +22,8 @@ export interface Ctx {
   db: <T>() => BunSQLiteDatabase<any> & { __schema?: T };
   /** No-op on the standalone server; the client invalidates its own cache. */
   invalidateQueries: () => void;
+  /** Best-effort client address for public-action rate limiting only. */
+  clientIp?: string;
 }
 
 export interface ActionDef<

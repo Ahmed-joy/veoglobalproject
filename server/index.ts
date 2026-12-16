@@ -18,10 +18,18 @@ import * as schema from "./src/schema";
 import { isSubAgentAllowedAction } from "./src/sub-agent";
 
 const db: AppDb = createDb();
-const ctx: Ctx = {
+const baseCtx: Ctx = {
   db: (() => db) as Ctx["db"],
   invalidateQueries: () => {},
 };
+
+function clientIp(req: Request, server: { requestIP: (r: Request) => { address: string } | null }): string | undefined {
+  // Railway terminates the public connection, so the first forwarded
+  // address is the useful rate-limit bucket. This value is never used
+  // for authorization — only to slow repeated recovery guesses.
+  const forwarded = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  return forwarded || server.requestIP(req)?.address;
+}
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -79,7 +87,7 @@ async function serveStatic(pathname: string): Promise<Response> {
 
 const server = Bun.serve({
   port: Number(process.env.PORT ?? 3000),
-  async fetch(req) {
+  async fetch(req, server) {
     const url = new URL(req.url);
 
     if (url.pathname === "/health") {
@@ -123,7 +131,7 @@ const server = Bun.serve({
             }
           }
         }
-        const data = await def.handler(ctx, args as never);
+        const data = await def.handler({ ...baseCtx, clientIp: clientIp(req, server) }, args as never);
         return Response.json({ data });
       } catch (err) {
         // Zod validation failures come back as a JSON blob of issues —

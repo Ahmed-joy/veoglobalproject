@@ -24,7 +24,7 @@ Standalone (Railway-ready) build of the VEO GLOBAL Dashboard, published from Mus
    - Build: `bun install && bun run build`
    - Start: `bun run start`
    - Healthcheck: `GET /health`
-3. No environment variables are required. Data is stored in a SQLite file at
+3. No environment variables are required for normal use. Data is stored in a SQLite file at
    `./data/app.db` inside the service (created on first start; migrations in
    `drizzle/*.sql` run automatically). Set `DATABASE_PATH` to use a different
    SQLite file location. Note: Railway's filesystem is ephemeral — redeploys
@@ -32,6 +32,18 @@ Standalone (Railway-ready) build of the VEO GLOBAL Dashboard, published from Mus
    point `DATABASE_PATH` at it (e.g. `/data/app.db`).
 4. Open the Railway URL, create the first account — it becomes the admin —
    then add centers, prices and agents.
+
+### Forgot admin password
+
+The login page has **Forgot admin password?** for recovering the existing
+admin account without deleting candidates, bookings, registrations or
+collect data. It is deliberately not a username-only reset. In Railway
+Variables, the owner sets `VEO_ADMIN_RECOVERY_SECRET` to a private random
+value of at least 32 characters and redeploys. Then, on the login page,
+enter the existing admin username, a new password, and that same recovery
+secret. Recovery updates only that admin row, revokes that admin's old
+sessions, and writes an activity-log entry without the secret or password.
+Never send the recovery secret or new password through chat.
 
 ## Run locally
 

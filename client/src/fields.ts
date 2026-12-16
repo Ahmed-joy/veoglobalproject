@@ -34,6 +34,11 @@ export const FIELDS = {
     username: text("username", 1, 30),
     password: text("password", 1, 72),
   },
+  recoverAdminPassword: {
+    username: text("username", 1, 30),
+    recoverySecret: text("recoverySecret", 32, 256),
+    newPassword: text("newPassword", 6, 72),
+  },
   changePassword: {
     currentPassword: text("currentPassword", 1, 72),
     newPassword: text("newPassword", 6, 72),

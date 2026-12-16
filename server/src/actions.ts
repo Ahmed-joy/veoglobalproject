@@ -101,12 +101,25 @@ import {
   type CollectScope,
 } from "./session-collect";
 import {
+  ADMIN_RECOVERY_GLOBAL_MAX_FAILURES,
+  ADMIN_RECOVERY_GLOBAL_RATE_LIMIT_KEY,
+  AdminRecoveryRateLimiter,
+  adminRecoveryRateLimitKey,
+  configuredAdminRecoverySecret,
+  recoverySecretMatches,
+} from "./admin-recovery";
+import {
   SUB_AGENT_MENUS,
   parseSubSettings,
   validateShareBalance,
 } from "./sub-agent";
 
 type Db = BunSQLiteDatabase<typeof schema>;
+
+const adminRecoveryLimiter = new AdminRecoveryRateLimiter();
+const adminRecoveryGlobalLimiter = new AdminRecoveryRateLimiter(
+  ADMIN_RECOVERY_GLOBAL_MAX_FAILURES,
+);
 
 // ---------- helpers ----------
 
@@ -8224,6 +8237,90 @@ export const Actions = {
       await db.insert(schema.sessions).values({ token, userId: user.id });
       await logActivity(db, user.id, "Logged in", "");
       return { token, user: toUser(user) };
+    },
+  }),
+
+  recoverAdminPassword: defineAction({
+    description:
+      "Recovers an existing active admin account when its password is forgotten. Requires the long deployment recovery secret configured only in the VEO_ADMIN_RECOVERY_SECRET server environment variable. Updates that same admin row and revokes its sessions; candidate, booking and collect data are not touched. The recovery secret and new password are never stored in plain text or logged.",
+    request: z.object({
+      username: z.string().trim().min(1).max(30),
+      recoverySecret: z.string().min(1).max(256),
+      newPassword: z.string().min(6).max(72),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const configuredSecret = configuredAdminRecoverySecret();
+      if (!configuredSecret) {
+        throw new Error(
+          "Admin recovery is not configured on the server. Set a long VEO_ADMIN_RECOVERY_SECRET variable in Railway, redeploy, then try again.",
+        );
+      }
+
+      const rateLimitKey = adminRecoveryRateLimitKey(
+        ctx.clientIp,
+        args.username,
+      );
+      if (
+        adminRecoveryLimiter.isLimited(rateLimitKey) ||
+        adminRecoveryGlobalLimiter.isLimited(
+          ADMIN_RECOVERY_GLOBAL_RATE_LIMIT_KEY,
+        )
+      ) {
+        throw new Error(
+          "Too many recovery attempts. Wait 15 minutes and try again.",
+        );
+      }
+
+      const fail = (): never => {
+        adminRecoveryLimiter.recordFailure(rateLimitKey);
+        adminRecoveryGlobalLimiter.recordFailure(
+          ADMIN_RECOVERY_GLOBAL_RATE_LIMIT_KEY,
+        );
+        // One generic answer for a wrong username, a non-admin or
+        // suspended account, and a wrong recovery secret.
+        throw new Error(
+          "Admin recovery failed. Check the admin username and recovery secret.",
+        );
+      };
+
+      if (!recoverySecretMatches(args.recoverySecret, configuredSecret)) {
+        fail();
+      }
+
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.users)
+        .where(eq(schema.users.username, args.username))
+        .limit(1);
+      const admin = rows[0];
+      if (!admin || admin.role !== "admin" || admin.status !== "active") {
+        return fail();
+      }
+
+      const salt = randomHex(16);
+      const hash = await hashPassword(args.newPassword, salt);
+      await db
+        .update(schema.users)
+        .set({ passwordHash: hash, passwordSalt: salt })
+        .where(eq(schema.users.id, admin.id));
+      // A recovered password must not leave older browser sessions
+      // signed in. Only this admin's sessions are removed; saved
+      // candidates, bookings, registrations and collect rows stay.
+      await db
+        .delete(schema.sessions)
+        .where(eq(schema.sessions.userId, admin.id));
+      await logActivity(
+        db,
+        admin.id,
+        "Admin password recovered",
+        "Deployment recovery secret",
+      );
+      adminRecoveryLimiter.clear(rateLimitKey);
+      adminRecoveryGlobalLimiter.clear(ADMIN_RECOVERY_GLOBAL_RATE_LIMIT_KEY);
+      ctx.invalidateQueries();
+      return { ok: true };
     },
   }),
 
