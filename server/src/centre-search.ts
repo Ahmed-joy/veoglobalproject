@@ -2439,6 +2439,9 @@ export function buildAdminCentreStorePlan(args: {
 }
 export type AdminStoredCentreRow = {
   session: string; testCenterName: string | null; occupationId: string | null;
+  // Collected rows (source pacc_collect) may carry only the
+  // occupation name when no Qiwa id/category is proven.
+  occupationName?: string | null;
   categoryId: number | null; city: string | null; searchCity?: string | null;
   centreCity?: string | null; centreAddress?: string | null; date: string | null;
   time: string | null; language: string | null; availableSeats: number | null;
@@ -2499,7 +2502,7 @@ export function adminStoreCounters(rows: AdminStoredCentreRow[], now: number, to
 // ---------- occupation + city centre list, date filter ----------
 // User 2026-12-14: occupation + city dile centre data asbe,
 // date filter kore session dhore booking. Reads live-learned /
-// admin-stored rows only (provenance kept); no seeded/imported
+// admin-stored / collected rows only (provenance kept); no seeded/imported
 // rows, past/stale admin rows hidden, age shown. Selecting a
 // session never spends payment/credit: Reserve preview live-
 // verifies centre, mismatch/unknown stops before payment/credit.
@@ -2512,25 +2515,44 @@ export type OccupationCityCentreSession = {
   time: string | null; availableSeats: number | null; language: string | null;
   source: string; ageHours: number | null; fresh: boolean;
 };
+// Start-of-session key for dedup: "09:00 AM" and the live
+// "09:00 AM - 05:00 PM" range are the same session start.
+function centreSessionStartKey(r: AdminStoredCentreRow): string {
+  const start = (r.time ?? "").split("-")[0]!.trim().toLowerCase().replace(/^0/, "");
+  return `${(r.testCenterName ?? "").trim().toLowerCase()}|${r.date}|${start}`;
+}
 export function buildOccupationCityCentreList(
   rows: AdminStoredCentreRow[],
-  q: { occupationId: string; categoryId: number; city: string },
+  q: { occupationId: string; categoryId: number | null; city: string; occupationName?: string | null },
   now: number, today: string,
 ): { sessions: OccupationCityCentreSession[]; dates: { date: string; count: number }[]; note: string } {
   const seen = new Set<string>();
+  const seenStart = new Set<string>();
   const sessions: OccupationCityCentreSession[] = [];
-  // Freshest learning first so per-session dedup keeps the
-  // newest centre/time/seats, not whichever row DB order gave.
+  // Live/admin-learned rows first (freshest first), collected
+  // pacc_collect rows last: when both describe the same
+  // centre+date+start, the live row and its seat count win and
+  // the collected copy never duplicates or overrides it.
   const freshestFirst = [...rows].sort((a, b) => {
+    const ca = a.source === "pacc_collect" ? 1 : 0;
+    const cb = b.source === "pacc_collect" ? 1 : 0;
+    if (ca !== cb) return ca - cb;
     const ta = a.updatedAt instanceof Date ? a.updatedAt.getTime() : (a.updatedAt ?? 0);
     const tb = b.updatedAt instanceof Date ? b.updatedAt.getTime() : (b.updatedAt ?? 0);
     return tb - ta;
   });
   for (const r of freshestFirst) {
-    if (!/^\d+$/.test(r.session) || !r.testCenterName?.trim()) continue;
+    const isCollected = r.source === "pacc_collect";
+    // Numeric Qiwa session id required — except collected rows,
+    // whose session key is a non-numeric pacc-collect:<hash>
+    // (no Qiwa id was collected; none is invented).
+    if (!r.testCenterName?.trim()) continue;
+    if (!/^\d+$/.test(r.session) && !(isCollected && r.session.startsWith("pacc-collect:"))) continue;
     if (!r.date || r.date < today) continue;
     if (!searchCityMatchesRow(r, q.city)) continue;
-    if (!(r.occupationId === q.occupationId || r.categoryId === q.categoryId)) continue;
+    const nameMatch = !!r.occupationName && !!q.occupationName &&
+      r.occupationName.trim().toLowerCase() === q.occupationName.trim().toLowerCase();
+    if (!(r.occupationId === q.occupationId || (q.categoryId !== null && r.categoryId === q.categoryId) || nameMatch)) continue;
     if (r.source === "verified_import" || r.source === "imported_database") continue;
     const isAdmin = r.source === ADMIN_CENTRE_STORE_SOURCE;
     // Collected rows stay visible in candidate-free search even
@@ -2538,7 +2560,13 @@ export function buildOccupationCityCentreList(
     // fresh=false + stale seats hidden, and booking/reschedule
     // still live-verifies before payment/credit.
     if (seen.has(r.session)) continue;
+    // Start-key dedup only suppresses a collected copy of a
+    // session already shown (live/admin first); live rows among
+    // themselves keep their existing per-session behaviour.
+    const startKey = centreSessionStartKey(r);
+    if (isCollected && seenStart.has(startKey)) continue;
     seen.add(r.session);
+    seenStart.add(startKey);
     const t = r.updatedAt instanceof Date ? r.updatedAt.getTime() : r.updatedAt;
     const ageHours = typeof t === "number" ? Math.max(0, Math.round((now - t) / 360000) / 10) : null;
     sessions.push({
@@ -2553,14 +2581,21 @@ export function buildOccupationCityCentreList(
       ageHours, fresh: ageHours !== null && ageHours <= 24,
     });
   }
-  sessions.sort((a, b) => a.date.localeCompare(b.date) || (a.time ?? "").localeCompare(b.time ?? "") || a.centreName.localeCompare(b.centreName));
+  const startMins = (t: string | null) => {
+    const m = (t ?? "").match(/(\d{1,2}):(\d{2})\s*(AM|PM)?/i);
+    if (!m) return 9999;
+    let h = Number(m[1]);
+    if (m[3]) { h = h % 12; if (m[3].toUpperCase() === "PM") h += 12; }
+    return h * 60 + Number(m[2]);
+  };
+  sessions.sort((a, b) => a.date.localeCompare(b.date) || startMins(a.time) - startMins(b.time) || a.centreName.localeCompare(b.centreName));
   const byDate = new Map<string, number>();
   for (const s of sessions) byDate.set(s.date, (byDate.get(s.date) ?? 0) + 1);
   const dates = [...byDate.entries()].sort().map(([date, count]) => ({ date, count }));
   return {
     sessions, dates,
     note: sessions.length
-      ? `Occupation + city centre data: ${sessions.length} session, ${dates.length} date. Date filter kore session select koro; Reserve preview te live centre verify hobe, mismatch hole payment/credit katbe na.`
+      ? `Occupation + city centre data: ${sessions.length} session, ${dates.length} date. Date filter kore session select koro; Reserve preview te live centre verify hobe, mismatch hole payment/credit katbe na.${sessions.some((x) => x.source === "pacc_collect") ? " Collected session ache — booking/payment/credit er age live verify hobe; main server e seat komle live seat tai show korbe, collected seat na." : ""}`
       : "Ei occupation + city te stored/live centre session ekhono nai — Not resolved. Admin Centre Store collect hole ekhane date onujayi show korbe; onno date/city theke centre ana hobe na.",
   };
 }

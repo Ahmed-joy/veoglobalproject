@@ -85,8 +85,12 @@ import {
   ADMIN_CENTRE_STORE_LOCK_MS, filterAdminStoredCentres,
   adminStoredRowFresh, adminStoreCounters, pickAdminStoreCandidate, adminStoreCreditGate,
   buildOccupationCityCentreList, filterCentreSessionsByDate,
-  normalizeAvailableSeats, freshLearnedSeats,
+  normalizeAvailableSeats, freshLearnedSeats, STATIC_CENTRE_SEARCH_OCCUPATIONS,
 } from "./centre-search";
+import {
+  collectedCentreRows, collectedOccupationNames,
+  mergeCollectedOccupationOptions,
+} from "./collected-sessions";
 import {
   SVP_DEFAULT_EDUCATION,
   SVP_DEFAULT_EXPERIENCE,
@@ -14100,8 +14104,8 @@ export const Actions = {
   // No credential is read, no probe/booking/payment happens.
 
   occupationCityCentreSessions: defineAction({
-    description: "Occupation + city centre sessions all dates (stored admin centre store + live-learned rows, provenance + age), optional date filter. DB read only, no Qiwa call/checkout/booking/payment/credit. Session select then Reserve preview live-verifies centre; mismatch/unknown stops before payment/credit.",
-    request: z.object({ token: z.string().min(1), occupationId: z.string().trim().min(1).max(50), categoryId: z.number().int(), city: z.string().trim().min(1).max(100), date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional() }),
+    description: "Occupation + city centre sessions all dates (stored admin centre store + live-learned + collected pacc_collect rows, provenance + age), optional date filter. DB read only, no Qiwa call/checkout/booking/payment/credit. Collected rows carry no Qiwa session id and match by occupation name when id/category is unproven; stale collected seats are hidden. Session select then Reserve preview live-verifies centre; mismatch/unknown stops before payment/credit.",
+    request: z.object({ token: z.string().min(1), occupationId: z.string().trim().min(1).max(50), categoryId: z.number().int().nullable(), city: z.string().trim().min(1).max(100), date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional() }),
     response: z.object({
       sessions: z.array(z.object({ sessionId: z.string(), centreName: z.string(), centreAddress: z.string().nullable(), city: z.string().nullable(), date: z.string(), time: z.string().nullable(), availableSeats: z.number().nullable(), language: z.string().nullable(), source: z.string(), ageHours: z.number().nullable(), fresh: z.boolean() })),
       allSessions: z.array(z.object({ sessionId: z.string(), centreName: z.string(), centreAddress: z.string().nullable(), city: z.string().nullable(), date: z.string(), time: z.string().nullable(), availableSeats: z.number().nullable(), language: z.string().nullable(), source: z.string(), ageHours: z.number().nullable(), fresh: z.boolean() })),
@@ -14126,7 +14130,21 @@ export const Actions = {
         const centre = (r.testCenterId ? centreById.get(r.testCenterId) : null) ?? centreByUniqueName.get((r.testCenterName ?? "").trim().toLowerCase()) ?? null;
         return { ...r, centreCity: centre?.city?.trim() || null, centreAddress: centre?.address?.trim() || null };
       });
-      const built = buildOccupationCityCentreList(examRows, args, Date.now(), paccoDhakaToday());
+      // Occupation name for collected-row matching: cache first,
+      // then static mapping, then a collected-only dropdown id.
+      const cachedOcc = (await db.select().from(schema.occupations))
+        .find((o) => o.paccId === args.occupationId);
+      const occupationName = cachedOcc?.name
+        ?? STATIC_CENTRE_SEARCH_OCCUPATIONS.find((o) => o.id === args.occupationId)?.name
+        ?? collectedOccupationNames().find(
+          (n) => `collected:${n.toLowerCase().replace(/[^a-z0-9]+/g, "-")}` === args.occupationId,
+        )
+        ?? null;
+      const built = buildOccupationCityCentreList(
+        [...examRows, ...collectedCentreRows()],
+        { ...args, occupationName },
+        Date.now(), paccoDhakaToday(),
+      );
       const selectedDate = args.date ?? null;
       const queueRows = (await db.select().from(schema.sessionCollectQueue)).filter(r =>
         r.occupationId === args.occupationId && r.city.toLowerCase() === args.city.trim().toLowerCase() && (!selectedDate || r.examDate === selectedDate));
@@ -14154,7 +14172,7 @@ export const Actions = {
           id: z.string(),
           name: z.string(),
           categoryId: z.number().nullable(),
-          source: z.enum(["cache", "learned", "static"]),
+          source: z.enum(["cache", "learned", "static", "collected"]),
         }),
       ),
       cities: z.array(z.string()),
@@ -14166,7 +14184,7 @@ export const Actions = {
       const learned = await db.select().from(schema.examSessions);
       const centres = await db.select().from(schema.testCenters);
       return {
-        occupations: mergeOccupationOptions(
+        occupations: mergeCollectedOccupationOptions(mergeOccupationOptions(
           cached
             .filter((r) => r.paccId && r.name)
             .map((r) => ({
@@ -14178,7 +14196,7 @@ export const Actions = {
             occupationId: r.occupationId,
             categoryId: r.categoryId,
           })),
-        ),
+        )),
         cities: mergeCityOptions([
           ...centres.map((c) => c.city),
           ...learned.map((r) => r.city),
@@ -15223,6 +15241,13 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
+      // Collected rows have no Qiwa session id: their
+      // pacc-collect:<hash> key must never reach Qiwa. Live
+      // verify first (date select resolver / Load Sessions),
+      // then Reserve the live session row.
+      if (args.sessionId.startsWith("pacc-collect:")) {
+        throw new Error("Collected session — age live verify koro (date select / Load Sessions), tarpor live session select kore Reserve koro. Booking/payment/credit hoi nai.");
+      }
       const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
       const token = cred.token as string;
       const db = ctx.db<typeof schema>();

@@ -10128,7 +10128,7 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
                     </div>
                   </div>
                   <div className="mt-3">
-                    <BookingSessionBoxes sessions={mergedFiltered.map((x) => ({ ...x, selectable: sessionSelectable(x, creditContext), dateLabel: x.date }))} selectedId={sessionId} city={city} date={storedDateFilter || date} onSelect={(id) => { const x = mergedFiltered.find((y) => y.id === id); if (!x) return; setStoredSessionId(x.storedSessionId ?? ""); setSessionId(x.id); setCreditUnknownConfirmed(false); setStoredDateFilter(x.date); setTestCenter(x.testCenterName ? { id: null, name: x.testCenterName, address: x.testCenterAddress, city: x.testCenterCity } : null); if (x.date !== date) { setDate(x.date); setResolvedSessions([]); setResolveError(null); resolveKeyRef.current = ""; } }} />
+                    <BookingSessionBoxes sessions={mergedFiltered.map((x) => ({ ...x, selectable: sessionSelectable(x, creditContext), dateLabel: x.date }))} selectedId={sessionId} city={city} date={storedDateFilter || date} onSelect={(id) => { const x = mergedFiltered.find((y) => y.id === id); if (!x) return; const collectedOnly = x.source === "pacc_collect" && !x.liveSessionId; setStoredSessionId(collectedOnly ? "" : (x.storedSessionId ?? "")); setSessionId(collectedOnly ? "" : x.id); setCreditUnknownConfirmed(false); setStoredDateFilter(x.date); setTestCenter(x.testCenterName ? { id: null, name: x.testCenterName, address: x.testCenterAddress, city: x.testCenterCity } : null); if (x.date !== date || collectedOnly) { setDate(x.date); setResolvedSessions([]); setResolveError(null); resolveKeyRef.current = ""; } }} />
                   </div>
                 </>) : null}
               </div>
@@ -11384,7 +11384,7 @@ function RescheduleBookingView({ token }: { token: string }) {
                 {storedCentres.isPending ? <p className="mt-1 text-sm font-semibold text-[var(--dim)]">Loading…</p> : null}
                 {mergedCentre.sessions.length > 0 ? (<>
                   <div className="mt-3 max-w-xs"><Field label="Date filter"><select className={inputCls} value={storedDateFilter} onChange={(e)=>{const next=e.target.value; setStoredDateFilter(next); setStoredSessionId(""); setSessionId(""); if(next && next!==date){setDate(next); setSessions([]); setCentreOptions([]); setPreferredCentre("");}}}><option value="">All dates ({mergedCentre.sessions.length})</option>{mergedCentre.dates.map(d=>(<option key={d.date} value={d.date}>{d.date} ({d.count})</option>))}</select></Field></div>
-                  <div className="mt-3 grid gap-3 md:grid-cols-2">{mergedFiltered.map((x)=>(<button key={x.id} type="button" onClick={()=>{setStoredSessionId(x.storedSessionId ?? ""); setSessionId(x.id); setStoredDateFilter(x.date); if(x.date!==date){setDate(x.date); setSessions([]); setCentreOptions([]); setPreferredCentre("");}}} className={`veo-choice-card rounded-2xl border p-4 text-left ${sessionId===x.id?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{x.testCenterName ?? "Centre after Reserve"}</b><p className="text-sm font-semibold">{x.date} · {x.time ?? "time verify hobe"}{x.testCenterCity ? ` · ${x.testCenterCity}` : ""}{x.availableSeats!==null?` · ${x.availableSeats} seats`:""}</p></button>))}</div>
+                  <div className="mt-3 grid gap-3 md:grid-cols-2">{mergedFiltered.map((x)=>(<button key={x.id} type="button" onClick={()=>{const collectedOnly=x.source==="pacc_collect"&&!x.liveSessionId; setStoredSessionId(collectedOnly?"":(x.storedSessionId ?? "")); setSessionId(collectedOnly?"":x.id); setStoredDateFilter(x.date); if(x.testCenterName) setPreferredCentre(x.testCenterName); if(x.date!==date){setDate(x.date); setSessions([]); setCentreOptions([]);}}} className={`veo-choice-card rounded-2xl border p-4 text-left ${sessionId===x.id?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{x.testCenterName ?? "Centre after Reserve"}</b><p className="text-sm font-semibold">{x.date} · {x.time ?? "time verify hobe"}{x.testCenterCity ? ` · ${x.testCenterCity}` : ""}{x.availableSeats!==null?` · ${x.availableSeats} seats`:""}</p></button>))}</div>
                   {selectedMerged ? (<div className="mt-3"><PrimaryButton type="button" disabled={!hasCredit || !language || reserveForPreview.isPending} onClick={()=>reserveForPreview.mutate({sessionId:selectedMerged.id,date:selectedMerged.date,city,centreName:selectedMerged.testCenterName ?? (preferredCentre || null),centreAddress:selectedMerged.testCenterAddress ?? centreOptions.find(c=>c.name===preferredCentre)?.address ?? null,seats:selectedMerged.availableSeats,creditUnknown:!selectedMerged.testCenterName})}>{reserveForPreview.isPending?"Reserving…":"Reserve — preview (live centre verify)"}</PrimaryButton></div>) : null}
                 </>) : null}
               </div>
@@ -11553,7 +11553,10 @@ function NoLoginCentreSearch({ token }: { token: string }) {
   };
 
   const showCentres = async () => {
-    if (!occupation || occupation.categoryId === null || city === "") return;
+    // Collected-only occupations have no proven category yet:
+    // stored centre list still works by name; live Search below
+    // stays disabled until a real category is known.
+    if (!occupation || city === "") return;
     setBusy(true); setError(null);
     try {
       const res = await api.occupationCityCentreSessions({ token, occupationId: occupation.id, categoryId: occupation.categoryId, city });
@@ -11631,7 +11634,7 @@ function NoLoginCentreSearch({ token }: { token: string }) {
       </div>
       <div className="mt-4">
         <div className="flex flex-wrap gap-2">
-        <PrimaryButton type="button" onClick={() => void showCentres()} disabled={!occupation || occupation.categoryId === null || city === "" || busy}>
+        <PrimaryButton type="button" onClick={() => void showCentres()} disabled={!occupation || city === "" || busy}>
           {busy ? "Wait koro…" : "Show Centres (occupation + city)"}
         </PrimaryButton>
         <PrimaryButton type="button" onClick={() => void search()} disabled={!canSearch}>
