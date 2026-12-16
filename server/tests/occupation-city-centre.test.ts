@@ -11,9 +11,10 @@ describe("occupation+city centre date filter",()=>{
   expect(filterCentreSessionsByDate(r.sessions,"2026-12-29").map(s=>s.centreName)).toEqual(["Arkan"]);
   expect(r.sessions[0]).toMatchObject({source:"admin_store",ageHours:1,fresh:true});
  });
- test("past stale imported other city/occupation hidden, empty honest",()=>{
+ test("past imported other hidden, stale collected shows fresh false",()=>{
   const r=buildOccupationCityCentreList([row({date:"2026-12-13"}),row({session:"2",updatedAt:now-25*3600_000}),row({session:"3",source:"verified_import"}),row({session:"4",city:"Khulna"}),row({session:"5",occupationId:"9999",categoryId:999})],{occupationId:"2061",categoryId:159,city:"Dhaka"},now,today);
-  expect(r.sessions).toEqual([]); expect(r.note).toContain("Not resolved");
+  expect(r.sessions.map(x=>x.sessionId)).toEqual(["2"]);
+  expect(r.sessions[0]).toMatchObject({fresh:false,availableSeats:null});
  });
  test("live learned row shows, gate mismatch/unknown stops",()=>{
   const r=buildOccupationCityCentreList([row({source:null})],{occupationId:"2061",categoryId:159,city:"dhaka"},now,today);

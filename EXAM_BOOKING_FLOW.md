@@ -1514,3 +1514,10 @@ downloadCertificate), then certificates/{id}/show_pdf or the
 same-host pdf_url only (candidate token never sent to an
 arbitrary host), %PDF checked. Mock only, not pushed; live
 centre/city + certificate PDF needs push + real candidate.
+
+## All-session collect (2026-12-16, staging)
+- Admin backend queue `session_collect_queue` (migration 0022): available dates first; small popular/Dhaka phase cap 24 proves rows, then all occupations × Bangladesh cities × available dates.
+- Sequential paced runs rotate selected credit-less admin candidates; checkout lock rest 10m, rate limit retry 30m, no-session 6h, failed 1h, fresh done refresh 24h.
+- Every combo records expected/saved/missing; partial/missing combos stay retryable and counters show in Admin Centre Store + candidate-free search.
+- Collected live rows: `exam_sessions.source=admin_centre_store`, searchCity separate from centre city, language/seats/updatedAt provenance. Search shows all future collected rows; stale rows fresh=false with seats hidden. Booking/reschedule live-verifies before payment/credit.
+- Exam Booking date-select live resolver unchanged, never gated on collect.

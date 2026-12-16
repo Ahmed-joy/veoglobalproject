@@ -1,0 +1,247 @@
+// All-session collect queue planning (2026-12-16).
+// Pure helpers only: actions.ts wires DB + Qiwa. Collection is
+// backend/admin only and never gates Exam Booking's date-select
+// live resolver; collected rows power candidate-free centre
+// search and only enrich booking/reschedule.
+//
+// Order is deliberate: prove a small set first (popular
+// occupations, Dhaka, Qiwa available dates only), then expand
+// to every occupation/city/date Qiwa says is available. A combo
+// enters the queue only from an available-dates/session-date
+// read — never from a guessed calendar.
+
+import {
+  ADMIN_CENTRE_STORE_POPULAR,
+  BANGLADESH_CITIES,
+} from "./centre-search";
+
+export type CollectScope = "small" | "all";
+export type CollectQueueStatus =
+  | "pending"
+  | "running"
+  | "done"
+  | "no_session"
+  | "lock"
+  | "rate_limit"
+  | "failed"
+  | "skipped_fresh";
+
+export type CollectOccupation = {
+  id: string;
+  name: string;
+  categoryId: number | null;
+};
+
+export type CollectCombo = {
+  occupationId: string;
+  occupationName: string;
+  categoryId: number;
+  city: string;
+  date: string;
+  phase: 1 | 2;
+  priority: number;
+};
+
+export const COLLECT_SMALL_MAX_COMBOS = 24;
+export const COLLECT_FRESH_MS = 24 * 60 * 60 * 1000;
+export const COLLECT_LOCK_RETRY_MS = 10 * 60 * 1000;
+export const COLLECT_RATE_RETRY_MS = 30 * 60 * 1000;
+export const COLLECT_NO_SESSION_RETRY_MS = 6 * 60 * 60 * 1000;
+export const COLLECT_FAILED_RETRY_MS = 60 * 60 * 1000;
+export const COLLECT_PACE_MS = 20_000;
+
+export function collectOccupationsForScope(
+  occupations: CollectOccupation[],
+  scope: CollectScope,
+): CollectOccupation[] {
+  const usable = occupations.filter(
+    (o) => o.id.trim() && o.name.trim() && o.categoryId !== null,
+  );
+  if (scope === "all") return usable;
+  const popularIds = new Set(ADMIN_CENTRE_STORE_POPULAR.map((o) => o.id));
+  const picked = usable.filter((o) => popularIds.has(o.id));
+  // Fresh DB before an occupations sync: the static popular
+  // mapping is still a real occupation list, not session data.
+  return picked.length
+    ? picked
+    : ADMIN_CENTRE_STORE_POPULAR.map((o) => ({ ...o }));
+}
+
+export function collectCitiesForScope(scope: CollectScope): string[] {
+  return scope === "small" ? ["Dhaka"] : [...BANGLADESH_CITIES];
+}
+
+export function collectAvailableKey(
+  occupationId: string,
+  city: string,
+): string {
+  return `${occupationId}|${city.trim().toLowerCase()}`;
+}
+
+// Build queue combos from available dates actually read from
+// Qiwa. Small scope is capped; all scope keeps every available
+// combo, ordered popular-first, nearest date, then city/name so
+// expansion still proves useful rows before the long tail.
+export function buildCollectPlan(args: {
+  occupations: CollectOccupation[];
+  cities: string[];
+  availableDates: Record<string, string[]>;
+  today: string;
+  scope: CollectScope;
+}): CollectCombo[] {
+  const popularRank = new Map(
+    ADMIN_CENTRE_STORE_POPULAR.map((o, i) => [o.id, i]),
+  );
+  const combos: CollectCombo[] = [];
+  const seen = new Set<string>();
+  for (const occ of collectOccupationsForScope(args.occupations, args.scope)) {
+    if (occ.categoryId === null) continue;
+    for (const city of args.cities) {
+      const dates = [
+        ...new Set(
+          args.availableDates[collectAvailableKey(occ.id, city)] ?? [],
+        ),
+      ]
+        .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d) && d > args.today)
+        .sort();
+      for (const date of dates) {
+        const key = `${occ.id}|${city.toLowerCase()}|${date}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        combos.push({
+          occupationId: occ.id,
+          occupationName: occ.name,
+          categoryId: occ.categoryId,
+          city,
+          date,
+          phase: args.scope === "small" ? 1 : 2,
+          priority: 0,
+        });
+      }
+    }
+  }
+  combos.sort((a, b) => {
+    const pa = popularRank.get(a.occupationId) ?? 999;
+    const pb = popularRank.get(b.occupationId) ?? 999;
+    return (
+      pa - pb ||
+      a.date.localeCompare(b.date) ||
+      a.city.localeCompare(b.city) ||
+      a.occupationName.localeCompare(b.occupationName)
+    );
+  });
+  const capped =
+    args.scope === "small"
+      ? combos.slice(0, COLLECT_SMALL_MAX_COMBOS)
+      : combos;
+  return capped.map((c, i) => ({ ...c, priority: i }));
+}
+
+export type CollectQueueRowLike = {
+  status: string;
+  phase: number;
+  priority: number;
+  nextRunAt: number | null;
+  savedCount: number;
+  expectedCount?: number;
+  missingCount?: number;
+  collectedAt: number | null;
+  date: string;
+};
+
+export function collectQueueCounters(
+  rows: CollectQueueRowLike[],
+  now: number,
+): {
+  queueTotal: number;
+  queuePending: number;
+  queueDone: number;
+  queueNoSession: number;
+  queueLock: number;
+  queueRateLimit: number;
+  queueFailed: number;
+  queueSkippedFresh: number;
+  queueSaved: number;
+  queueExpected: number;
+  queueMissing: number;
+  queueMissingCombos: number;
+  queueDue: number;
+} {
+  const count = (s: CollectQueueStatus) =>
+    rows.filter((r) => r.status === s).length;
+  return {
+    queueTotal: rows.length,
+    queuePending: count("pending") + count("running"),
+    queueDone: count("done"),
+    queueNoSession: count("no_session"),
+    queueLock: count("lock"),
+    queueRateLimit: count("rate_limit"),
+    queueFailed: count("failed"),
+    queueSkippedFresh: count("skipped_fresh"),
+    queueSaved: rows.reduce((n, r) => n + Math.max(0, r.savedCount || 0), 0),
+    queueExpected: rows.reduce((n, r) => n + Math.max(0, r.expectedCount || 0), 0),
+    queueMissing: rows.reduce((n, r) => n + Math.max(0, r.missingCount || 0), 0),
+    queueMissingCombos: rows.filter((r) => (r.missingCount || 0) > 0).length,
+    queueDue: rows.filter((r) => collectRowDue(r, now)).length,
+  };
+}
+
+export function collectRowDue(row: CollectQueueRowLike, now: number): boolean {
+  if (row.status === "running") return false;
+  if (row.status === "done" || row.status === "skipped_fresh") {
+    return (
+      row.collectedAt !== null && now - row.collectedAt >= COLLECT_FRESH_MS
+    );
+  }
+  return row.nextRunAt === null || row.nextRunAt <= now;
+}
+
+export function pickNextCollectRow<T extends CollectQueueRowLike>(
+  rows: T[],
+  now: number,
+  today: string,
+): T | null {
+  const due = rows
+    .filter((r) => r.date > today && collectRowDue(r, now))
+    .sort(
+      (a, b) =>
+        a.phase - b.phase ||
+        a.priority - b.priority ||
+        a.date.localeCompare(b.date),
+    );
+  return due[0] ?? null;
+}
+
+export function classifyCollectOutcome(args: {
+  saved: number;
+  expected?: number;
+  note: string | null | undefined;
+}): { status: CollectQueueStatus; retryMs: number; missing: number } {
+  const note = (args.note ?? "").toLowerCase();
+  const missing = Math.max(0, (args.expected ?? args.saved) - args.saved);
+  if (args.saved > 0 && missing === 0)
+    return { status: "done", retryMs: COLLECT_FRESH_MS, missing };
+  if (
+    /429|rate.?limit|too many|wait 10|try again in \d+ minute/.test(note)
+  )
+    return { status: "rate_limit", retryMs: COLLECT_RATE_RETRY_MS, missing };
+  if (
+    /pending.*(checkout|transaction)|checkout lock|lock ache|temporary.*hold|hold limit|seat reservation expired/.test(
+      note,
+    )
+  )
+    return { status: "lock", retryMs: COLLECT_LOCK_RETRY_MS, missing };
+  if (
+    /no session|no available|not resolved|centre save hoi nai|0 session|no centre/.test(
+      note,
+    )
+  )
+    return { status: "no_session", retryMs: COLLECT_NO_SESSION_RETRY_MS, missing };
+  return { status: missing > 0 ? "pending" : "failed", retryMs: COLLECT_FAILED_RETRY_MS, missing };
+}
+
+export function collectWaitMinutes(status: CollectQueueStatus): number {
+  if (status === "lock") return COLLECT_LOCK_RETRY_MS / 60000;
+  if (status === "rate_limit") return COLLECT_RATE_RETRY_MS / 60000;
+  return 0;
+}

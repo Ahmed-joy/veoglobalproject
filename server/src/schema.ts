@@ -392,6 +392,30 @@ export const examSessions = sqliteTable("exam_sessions", {
   updatedAt: ts("updated_at"),
 });
 
+// Persistent all-session collect queue. One row per occupation +
+// search city + available date; expected/saved/missing counters
+// make incomplete combos visible and retryable.
+export const sessionCollectQueue = sqliteTable("session_collect_queue", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  occupationId: text("occupation_id").notNull(),
+  occupationName: text("occupation_name").notNull(),
+  categoryId: integer("category_id").notNull(),
+  city: text("city").notNull(),
+  examDate: text("exam_date").notNull(),
+  phase: integer("phase").notNull().default(2),
+  priority: integer("priority").notNull().default(0),
+  status: text("status").notNull().default("pending"),
+  attempts: integer("attempts").notNull().default(0),
+  expectedCount: integer("expected_count").notNull().default(0),
+  savedCount: integer("saved_count").notNull().default(0),
+  missingCount: integer("missing_count").notNull().default(0),
+  lastError: text("last_error").notNull().default(""),
+  nextRunAt: integer("next_run_at"),
+  collectedAt: integer("collected_at"),
+  createdAt: ts("created_at"),
+  updatedAt: ts("updated_at"),
+});
+
 // Per-combo result/run cache for Find Exam Center and Exam Booking.
 // This is not the source of truth: shared learned sessions live in
 // exam_sessions/test_centers above. `resolved` is 1 only when centre

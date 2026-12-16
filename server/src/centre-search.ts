@@ -2533,7 +2533,10 @@ export function buildOccupationCityCentreList(
     if (!(r.occupationId === q.occupationId || r.categoryId === q.categoryId)) continue;
     if (r.source === "verified_import" || r.source === "imported_database") continue;
     const isAdmin = r.source === ADMIN_CENTRE_STORE_SOURCE;
-    if (isAdmin && !adminStoredRowFresh(r, now, today)) continue;
+    // Collected rows stay visible in candidate-free search even
+    // after the 24h freshness window (user: sob session show);
+    // fresh=false + stale seats hidden, and booking/reschedule
+    // still live-verifies before payment/credit.
     if (seen.has(r.session)) continue;
     seen.add(r.session);
     const t = r.updatedAt instanceof Date ? r.updatedAt.getTime() : r.updatedAt;

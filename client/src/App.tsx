@@ -849,9 +849,9 @@ function AdminCentreStorePanel({ token }: { token: string }) {
   return (
     <div className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08)]">
       <h3 className="text-[17px] font-black text-[var(--text)]">Admin Centre Store (backend)</h3>
-      <p className="mt-1 text-sm font-bold text-[var(--dim)]">Admin candidate id backend checkout kore fresh centre store korbe — user/Reschedule checkout chara dekhbe. Popular occupation + Dhaka + available date sudhu. Credit/card katbe na.</p>
+      <p className="mt-1 text-sm font-bold text-[var(--dim)]">Sob occupation/city/available date collect — age small prove, tarpor all. Candidate-charai search e sob saved session show, missing combo retry. Credit/card katbe na.</p>
       {d ? <>
-        <p className="mt-2 text-sm font-bold text-[var(--dim)]">Stored fresh {d.storedFresh} · stale {d.storedStale} · total {d.storedTotal} · {d.running ? "cholche" : "bondho"} · processed {d.processed}{d.currentCombo ? ` · ekhon: ${d.currentCombo}` : ""}</p>
+        <p className="mt-2 text-sm font-bold text-[var(--dim)]">Queue {d.queueTotal} · pending {d.queuePending} · done {d.queueDone} · no session {d.queueNoSession} · lock {d.queueLock} · rate {d.queueRateLimit} · failed {d.queueFailed} · expected {d.queueExpected} · saved {d.queueSaved} · missing {d.queueMissing} ({d.queueMissingCombos} combo) · stored fresh {d.storedFresh}/stale {d.storedStale} · {d.running ? `cholche (${d.scope})` : "bondho"}{d.currentCombo ? ` · ekhon: ${d.currentCombo}` : ""}</p>
         <div className="mt-3 grid gap-2">
           {d.candidates.length === 0 ? <p className="text-sm font-bold text-[var(--dim)]">Admin candidate nai — Exam Booking e candidate login kore Active koro, tarpor ekhane select koro.</p> :
             d.candidates.map(c => (
@@ -864,7 +864,9 @@ function AdminCentreStorePanel({ token }: { token: string }) {
               </label>))}
         </div>
         <div className="mt-4 flex flex-wrap gap-2">
-          <PrimaryButton type="button" disabled={busy} onClick={() => void act(() => api.adminCentreStoreStart({ token, running: !d.running }))}>{d.running ? "Pause Centre Store" : "Start Centre Store"}</PrimaryButton>
+          <PrimaryButton type="button" disabled={busy} onClick={() => void act(() => api.adminCentreStorePrepare({ token, scope: "small" }))}>Prepare Small</PrimaryButton>
+          <PrimaryButton type="button" disabled={busy} onClick={() => void act(() => api.adminCentreStorePrepare({ token, scope: "all" }))}>Prepare All</PrimaryButton>
+          <PrimaryButton type="button" disabled={busy} onClick={() => void act(() => api.adminCentreStoreStart({ token, running: !d.running, scope: "all" }))}>{d.running ? "Pause Collect" : "Start All Collect"}</PrimaryButton>
           <PrimaryButton type="button" disabled={busy} onClick={() => void act(() => api.adminCentreStoreRunOnce({ token }))}>Run 1 Combo</PrimaryButton>
         </div>
         {msg || d.lastNote ? <p className="mt-2 text-sm font-semibold text-[var(--dim)]">{msg || d.lastNote}</p> : null}
@@ -11524,6 +11526,7 @@ function NoLoginCentreSearch({ token }: { token: string }) {
       {centreList || mergedCentre.sessions.length > 0 ? (
         <div className="mt-5">
           <h4 className="text-[15px] font-black text-[var(--text)]">Centre sessions — sob date</h4>
+          {centreList?.counters ? <p className="mt-1 text-sm font-bold text-[var(--dim)]">Shown {centreList.counters.shown} · expected {centreList.counters.expected} · saved {centreList.counters.saved} · missing {centreList.counters.missing}{centreList.counters.missing ? " — missing combo collect retry te ache" : ""}</p> : null}
           {mergedCentre.sessions.length > 0 ? (<>
             <div className="mt-3 max-w-xs"><Field label="Date filter"><select className={inputCls} value={centreDateFilter} onChange={(e)=>{setCentreDateFilter(e.target.value); setSelectedCentreSession("");}}><option value="">All dates ({mergedCentre.sessions.length})</option>{mergedCentre.dates.map(d=>(<option key={d.date} value={d.date}>{d.date} ({d.count})</option>))}</select></Field></div>
             <div className="mt-3 grid gap-3 md:grid-cols-2">{centreFiltered.map((x)=>(<button key={x.id} type="button" onClick={()=>setSelectedCentreSession(x.id)} className={`veo-choice-card rounded-2xl border p-4 text-left ${selectedCentreSession===x.id?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{x.testCenterName ?? "Centre after Reserve"}</b><p className="text-sm font-semibold">{x.date} · {x.time ?? "time verify hobe"}{x.testCenterCity ? ` · ${x.testCenterCity}` : ""}{x.availableSeats!==null?` · ${x.availableSeats} seats`:""}</p></button>))}</div>
