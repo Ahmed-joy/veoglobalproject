@@ -606,7 +606,7 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
                   ? FIELDS.register.phoneNumber
                   : FIELDS.login.phoneNumber)}
                 name="veo-account-mobile"
-                className={authInputCls}
+                className={`${authInputCls} placeholder:translate-x-1`}
                 value={phoneNumber}
                 onChange={(e) => setPhoneNumber(e.target.value)}
                 placeholder="01XXXXXXXXX or +8801XXXXXXXXX"
@@ -6223,6 +6223,11 @@ function PaymentsView({ token }: { token: string }) {
                   {fmtDate(r.createdAt)}
                   {r.note ? ` · ${r.note}` : ""}
                 </p>
+                {r.status === "rejected" && r.rejectionReason ? (
+                  <p className="mt-1 text-[13px] font-bold text-red-600">
+                    Reason: {r.rejectionReason}
+                  </p>
+                ) : null}
               </div>
               <StatusPill status={r.status} />
             </article>
@@ -6512,19 +6517,32 @@ function MonitorView({
   const queryClient = useQueryClient();
   const isAdmin = adminPanel && user.role === "admin";
   const [error, setError] = useState<string | null>(null);
+  const [rejecting, setRejecting] = useState<{
+    id: number;
+    amount: number;
+    agentName: string;
+  } | null>(null);
+  const [rejectionReason, setRejectionReason] = useState("");
   const requests = useQuery({
     queryKey: ["monitor-payments", token, adminPanel ? "all" : "mine"],
     queryFn: () =>
       api.listPaymentRequests({ token, scope: adminPanel ? "all" : "mine" }),
   });
   const decide = useMutation({
-    mutationFn: async (v: { id: number; decision: "approved" | "rejected" }) =>
+    mutationFn: async (v: {
+      id: number;
+      decision: "approved" | "rejected";
+      rejectionReason?: string;
+    }) =>
       await api.decidePaymentRequest({
         token,
         id: v.id,
         decision: v.decision,
+        rejectionReason: v.rejectionReason,
       }),
     onSuccess: () => {
+      setRejecting(null);
+      setRejectionReason("");
       void queryClient.invalidateQueries({ queryKey: ["monitor-payments"] });
       void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
       void queryClient.invalidateQueries({ queryKey: ["admin-overview"] });
@@ -6553,6 +6571,11 @@ function MonitorView({
           {fmtDate(r.createdAt)}
           {r.note ? ` · ${r.note}` : ""}
         </p>
+        {r.status === "rejected" && r.rejectionReason ? (
+          <p className="mt-1 text-[13px] font-bold text-red-600">
+            Reason: {r.rejectionReason}
+          </p>
+        ) : null}
       </div>
       <div className="flex items-center gap-2">
         <StatusPill status={r.status} />
@@ -6565,7 +6588,15 @@ function MonitorView({
             </GhostButton>
             <GhostButton
               danger
-              onClick={() => decide.mutate({ id: r.id, decision: "rejected" })}
+              onClick={() => {
+                setError(null);
+                setRejectionReason("");
+                setRejecting({
+                  id: r.id,
+                  amount: r.amount,
+                  agentName: r.agentName,
+                });
+              }}
             >
               Reject
             </GhostButton>
@@ -6617,6 +6648,59 @@ function MonitorView({
           ) : null}
         </div>
       )}
+      {rejecting ? (
+        <ListModal
+          title="Reject payment?"
+          onClose={() => {
+            if (!decide.isPending) setRejecting(null);
+          }}
+        >
+          <form
+            onSubmit={(ev) => {
+              ev.preventDefault();
+              const reason = rejectionReason.trim();
+              if (!reason) {
+                setError("Reject korar reason likho.");
+                return;
+              }
+              setError(null);
+              decide.mutate({
+                id: rejecting.id,
+                decision: "rejected",
+                rejectionReason: reason,
+              });
+            }}
+          >
+            <p className="mb-3 text-sm font-semibold text-[var(--dim)]">
+              {taka(rejecting.amount)}
+              {rejecting.agentName ? ` · ${rejecting.agentName}` : ""} — agent
+              ei reason ta dekhte parbe.
+            </p>
+            <Field label="Rejection reason">
+              <textarea
+                {...FIELDS.decidePaymentRequest.rejectionReason}
+                className={`${inputCls} min-h-24 resize-y`}
+                value={rejectionReason}
+                onChange={(e) => setRejectionReason(e.target.value)}
+                placeholder="Reason likho — e.g. Txn ID vul / payment pawa jayni"
+                autoFocus
+              />
+            </Field>
+            <div className="mt-4 flex flex-wrap gap-2">
+              <PrimaryButton
+                disabled={decide.isPending || !rejectionReason.trim()}
+              >
+                Reject Payment
+              </PrimaryButton>
+              <GhostButton
+                onClick={() => setRejecting(null)}
+              >
+                Cancel
+              </GhostButton>
+            </div>
+          </form>
+        </ListModal>
+      ) : null}
     </div>
   );
 }
@@ -6780,7 +6864,7 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
             <input
               {...FIELDS.createStaffUser.phoneNumber}
               name="veo-staff-mobile"
-              className={inputCls}
+              className={`${inputCls} placeholder:translate-x-1`}
               value={phoneNumber}
               onChange={(e) => setPhoneNumber(e.target.value)}
               placeholder="01XXXXXXXXX or +8801XXXXXXXXX"
@@ -7336,7 +7420,7 @@ function SubManagementView({ token, tab }: { token: string; tab: SubTab }) {
                 <input name="veo-sub-display-name" className={inputCls} value={name} onChange={(e) => setName(e.target.value)} placeholder="Full name" autoComplete="off" {...subNameAutofill.props} />
               </Field>
               <Field label="Mobile number">
-                <input name="veo-sub-mobile" className={inputCls} value={phoneNumber} onChange={(e) => setPhoneNumber(e.target.value)} placeholder="01XXXXXXXXX or +8801XXXXXXXXX" autoComplete="off" inputMode="tel" type="tel" {...subMobileAutofill.props} />
+                <input name="veo-sub-mobile" className={`${inputCls} placeholder:translate-x-1`} value={phoneNumber} onChange={(e) => setPhoneNumber(e.target.value)} placeholder="01XXXXXXXXX or +8801XXXXXXXXX" autoComplete="off" inputMode="tel" type="tel" {...subMobileAutofill.props} />
               </Field>
               <Field label="Password">
                 <input name="veo-sub-secret" className={inputCls} type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Password" autoComplete="new-password" {...subPasswordAutofill.props} />
@@ -7482,6 +7566,11 @@ function SubManagementView({ token, tab }: { token: string; tab: SubTab }) {
                   {fmtDate(r.createdAt)}
                   {r.txnId ? ` · Txn ${r.txnId}` : ""} · {r.status}
                 </p>
+                {r.status === "rejected" && r.rejectionReason ? (
+                  <p className="mt-1 text-sm font-bold text-red-600">
+                    Reason: {r.rejectionReason}
+                  </p>
+                ) : null}
               </article>
             ))}
           </div>
@@ -7640,16 +7729,21 @@ function SubView({ token }: { token: string }) {
       ) : (
         <>
           <div className="mb-5 grid grid-cols-2 gap-4 lg:grid-cols-3 xl:grid-cols-6">
-            {[
+            {([
               { label: "Accounts", value: fmt(d.totalUsers) },
               { label: "Agents", value: fmt(d.totalAgents) },
               { label: "Sub Agents", value: fmt(d.totalSubAgents) },
               { label: "Shared Balance", value: taka(d.sharedTotalAll) },
               { label: "Pending Payments", value: fmt(d.pendingPayments) },
+              {
+                label: "Approved Payments Total",
+                value: taka(d.approvedPaymentsTotal),
+                detail: `${fmt(d.approvedPayments)} approved`,
+              },
               { label: "Takamol Entries", value: fmt(d.totalEntries) },
               { label: "SVP Registrations", value: fmt(d.totalRegistrations) },
               { label: "Billed / Paid", value: `${fmt(d.totalBilledAll)} / ${fmt(d.totalPaidAll)}` },
-            ].map((s) => (
+            ] as { label: string; value: string; detail?: string }[]).map((s) => (
               <div
                 key={s.label}
                 className="rounded-2xl border border-[var(--border)] bg-white p-4 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
@@ -7658,6 +7752,9 @@ function SubView({ token }: { token: string }) {
                   {s.label}
                 </p>
                 <p className="mt-1 text-[22px] font-black leading-none">{s.value}</p>
+                {s.detail ? (
+                  <p className="mt-1 text-xs font-bold text-[var(--dim)]">{s.detail}</p>
+                ) : null}
               </div>
             ))}
           </div>

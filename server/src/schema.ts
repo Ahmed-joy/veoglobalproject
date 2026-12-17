@@ -182,6 +182,7 @@ export const paymentRequests = sqliteTable("payment_requests", {
   method: text("method").notNull().default("bKash"),
   txnId: text("txn_id").notNull().default(""),
   note: text("note").notNull().default(""),
+  rejectionReason: text("rejection_reason").notNull().default(""),
   status: text("status", { enum: ["pending", "approved", "rejected"] })
     .notNull()
     .default("pending"),

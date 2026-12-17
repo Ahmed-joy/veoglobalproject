@@ -85,6 +85,9 @@ export const FIELDS = {
     txnId: text("txnId", undefined, 40),
     note: text("note", undefined, 160),
   },
+  decidePaymentRequest: {
+    rejectionReason: text("rejectionReason", 1, 300),
+  },
   addWork: {
     title: text("title", 2, 80),
     center: text("center", undefined, 80),

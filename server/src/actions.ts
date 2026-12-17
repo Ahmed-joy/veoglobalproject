@@ -12159,6 +12159,7 @@ export const Actions = {
           method: z.string(),
           txnId: z.string(),
           note: z.string(),
+          rejectionReason: z.string(),
           status: z.string(),
           createdAt: z.string(),
         }),
@@ -12190,6 +12191,7 @@ export const Actions = {
           method: r.method,
           txnId: r.txnId,
           note: r.note,
+          rejectionReason: r.rejectionReason,
           status: r.status,
           createdAt: r.createdAt.toISOString(),
         })),
@@ -12199,11 +12201,12 @@ export const Actions = {
 
   decidePaymentRequest: defineAction({
     description:
-      "Admin: approves a payment request (credits the agent's balance and records a payment transaction) or rejects it.",
+      "Admin: approves a payment request (credits the agent's balance and records a payment transaction) or rejects it with a required reason shown to the agent.",
     request: z.object({
       token: tokenArg,
       id: z.number().int().positive(),
       decision: z.enum(["approved", "rejected"]),
+      rejectionReason: z.string().trim().max(300).optional(),
     }),
     response: z.object({ ok: z.literal(true) }),
     handler: async (ctx, args): Promise<{ ok: true }> => {
@@ -12219,9 +12222,16 @@ export const Actions = {
       if (req.status !== "pending") {
         throw new Error("This request was already decided.");
       }
+      const rejectionReason = args.rejectionReason?.trim() ?? "";
+      if (args.decision === "rejected" && !rejectionReason) {
+        throw new Error("Reject korar reason likho.");
+      }
       await db
         .update(schema.paymentRequests)
-        .set({ status: args.decision })
+        .set({
+          status: args.decision,
+          rejectionReason: args.decision === "rejected" ? rejectionReason : "",
+        })
         .where(eq(schema.paymentRequests.id, args.id));
       if (args.decision === "approved") {
         const owners = await db
@@ -12247,7 +12257,7 @@ export const Actions = {
         db,
         admin.id,
         `Payment ${args.decision}`,
-        `Request #${req.id} — ৳${req.amount}`,
+        `Request #${req.id} — ৳${req.amount}${args.decision === "rejected" ? ` — Reason: ${rejectionReason}` : ""}`,
       );
       ctx.invalidateQueries();
       return { ok: true };
@@ -12797,6 +12807,8 @@ export const Actions = {
       totalSubAgents: z.number(),
       sharedTotalAll: z.number(),
       pendingPayments: z.number(),
+      approvedPayments: z.number(),
+      approvedPaymentsTotal: z.number(),
       totalRegistrations: z.number(),
       totalEntries: z.number(),
       totalBilledAll: z.number(),
@@ -12828,6 +12840,13 @@ export const Actions = {
         .select({ total: sql<number>`count(*)` })
         .from(schema.paymentRequests)
         .where(eq(schema.paymentRequests.status, "pending"));
+      const approved = await db
+        .select({
+          total: sql<number>`count(*)`,
+          amount: sql<number>`coalesce(sum(${schema.paymentRequests.amount}), 0)`,
+        })
+        .from(schema.paymentRequests)
+        .where(eq(schema.paymentRequests.status, "approved"));
       const regCount = await db
         .select({ total: sql<number>`count(*)` })
         .from(schema.registrations);
@@ -12878,6 +12897,8 @@ export const Actions = {
         totalSubAgents: userRows.filter((u) => u.role === "sub_agent").length,
         sharedTotalAll: transferRows.reduce((sum, t) => sum + t.amount, 0),
         pendingPayments: pending[0]?.total ?? 0,
+        approvedPayments: approved[0]?.total ?? 0,
+        approvedPaymentsTotal: approved[0]?.amount ?? 0,
         totalRegistrations: regCount[0]?.total ?? 0,
         totalEntries: entryCount[0]?.total ?? 0,
         totalBilledAll,
@@ -12934,6 +12955,7 @@ export const Actions = {
           amount: z.number(),
           method: z.string(),
           txnId: z.string(),
+          rejectionReason: z.string(),
           status: z.string(),
           createdAt: z.string(),
         }),
@@ -13058,6 +13080,7 @@ export const Actions = {
           amount: r.amount,
           method: r.method,
           txnId: r.txnId,
+          rejectionReason: r.rejectionReason,
           status: r.status,
           createdAt: r.createdAt.toISOString(),
         })),
