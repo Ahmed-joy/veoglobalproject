@@ -3297,9 +3297,11 @@ function insufficientFundFromError(e: unknown): InsufficientFund | null {
 function InsufficientFundModal({
   fund,
   onClose,
+  onPaymentRequest,
 }: {
   fund: InsufficientFund | null;
   onClose: () => void;
+  onPaymentRequest?: () => void;
 }) {
   if (!fund) return null;
   return (
@@ -3318,8 +3320,18 @@ function InsufficientFundModal({
       <p className="mt-3 text-sm font-semibold text-[var(--dim)]">
         Balance top up kore abar try koro. Booking confirm / payment success holei balance theke fee katbe.
       </p>
-      <div className="mt-4">
+      <div className="mt-4 flex flex-wrap gap-2">
         <PrimaryButton type="button" onClick={onClose}>OK</PrimaryButton>
+        {onPaymentRequest ? (
+          <GhostButton
+            onClick={() => {
+              onClose();
+              onPaymentRequest();
+            }}
+          >
+            Payment Request
+          </GhostButton>
+        ) : null}
       </div>
     </ListModal>
   );
@@ -9315,7 +9327,7 @@ function CandidateBookingInfo({ token, credentialId, data, pending, error, expec
   );
 }
 
-function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmedTargetConsumed }: { token: string; onGoToReschedule?: () => void; confirmedTarget?: ConfirmedBookingTarget | null; onConfirmedTargetConsumed?: () => void }) {
+function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confirmedTarget, onConfirmedTargetConsumed }: { token: string; onGoToReschedule?: () => void; onGoToPaymentRequest?: () => void; confirmedTarget?: ConfirmedBookingTarget | null; onConfirmedTargetConsumed?: () => void }) {
   const queryClient = useQueryClient();
   const balanceGate = useBookingBalanceGate(token);
   const [credentialId, setCredentialId] = useState<number | null>(confirmedTarget?.credentialId ?? null);
@@ -10241,7 +10253,7 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
 
   return (
     <div>
-      <InsufficientFundModal fund={balanceGate.fund} onClose={() => balanceGate.setFund(null)} />
+      <InsufficientFundModal fund={balanceGate.fund} onClose={() => balanceGate.setFund(null)} onPaymentRequest={onGoToPaymentRequest} />
       <PageTitle>Exam Booking</PageTitle>
       {onGoToReschedule ? (
         <div className="mb-5">
@@ -10901,7 +10913,7 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
 // auto reveal stays internal. Credit is spent only on the preview
 // Confirm, never on viewing/loading sessions.
 
-function RescheduleBookingView({ token, onConfirmedBooking }: { token: string; onConfirmedBooking?: (target: ConfirmedBookingTarget) => void }) {
+function RescheduleBookingView({ token, onConfirmedBooking, onGoToPaymentRequest }: { token: string; onConfirmedBooking?: (target: ConfirmedBookingTarget) => void; onGoToPaymentRequest?: () => void }) {
   const queryClient = useQueryClient();
   const balanceGate = useBookingBalanceGate(token);
   useEffect(() => {
@@ -11191,7 +11203,7 @@ function RescheduleBookingView({ token, onConfirmedBooking }: { token: string; o
 
   return (
     <div>
-      <InsufficientFundModal fund={balanceGate.fund} onClose={() => balanceGate.setFund(null)} />
+      <InsufficientFundModal fund={balanceGate.fund} onClose={() => balanceGate.setFund(null)} onPaymentRequest={onGoToPaymentRequest} />
       <PageTitle>Reschedule Booking</PageTitle>
       {creditWatch ? (
         <div className="mb-5 rounded-xl border border-[#0ea5e9] bg-[var(--accent-soft)] p-3">
@@ -12078,9 +12090,9 @@ function AgentPanel({
       ) : view === "tutorial" ? (
         <TutorialView token={token} />
       ) : view === "examBooking" ? (
-        <ExamBookingView token={token} onGoToReschedule={() => setView("rescheduleBooking")} confirmedTarget={confirmedTarget} onConfirmedTargetConsumed={() => setConfirmedTarget(null)} />
+        <ExamBookingView token={token} onGoToReschedule={() => setView("rescheduleBooking")} onGoToPaymentRequest={isSubAgent ? undefined : () => setView("payments")} confirmedTarget={confirmedTarget} onConfirmedTargetConsumed={() => setConfirmedTarget(null)} />
       ) : view === "rescheduleBooking" ? (
-        <RescheduleBookingView token={token} onConfirmedBooking={(target) => { setConfirmedTarget(target); setView("examBooking"); }} />
+        <RescheduleBookingView token={token} onGoToPaymentRequest={isSubAgent ? undefined : () => setView("payments")} onConfirmedBooking={(target) => { setConfirmedTarget(target); setView("examBooking"); }} />
       ) : view === "registration" ? (
         <RegistrationView token={token} user={user} />
       ) : view === "logs" ? (
@@ -12228,9 +12240,9 @@ function AdminPanel({
       ) : view === "noticesAdmin" ? (
         <NoticesPage token={token} />
       ) : view === "myExamBooking" ? (
-        <ExamBookingView token={token} onGoToReschedule={() => setView("myRescheduleBooking")} confirmedTarget={confirmedTarget} onConfirmedTargetConsumed={() => setConfirmedTarget(null)} />
+        <ExamBookingView token={token} onGoToReschedule={() => setView("myRescheduleBooking")} onGoToPaymentRequest={() => setView("myPayments")} confirmedTarget={confirmedTarget} onConfirmedTargetConsumed={() => setConfirmedTarget(null)} />
       ) : view === "myRescheduleBooking" ? (
-        <RescheduleBookingView token={token} onConfirmedBooking={(target) => { setConfirmedTarget(target); setView("myExamBooking"); }} />
+        <RescheduleBookingView token={token} onGoToPaymentRequest={() => setView("myPayments")} onConfirmedBooking={(target) => { setConfirmedTarget(target); setView("myExamBooking"); }} />
       ) : view === "myRegistration" ? (
         <RegistrationView token={token} user={user} />
       ) : view === "myPayments" ? (

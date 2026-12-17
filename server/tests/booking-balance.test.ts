@@ -151,5 +151,14 @@ describe("balance gate wiring", () => {
       openBookingFor.indexOf("setBookingInfoOpen(true)"),
     );
     expect(openBookingFor).toContain("if (!(await balanceGate.check");
+    // Payment Request sits beside OK, closes the popup first, then
+    // opens the existing Payments Request page (agent: payments,
+    // admin: myPayments). Sub-agents have no payment-request access
+    // (server allowlist), so they get no button.
+    expect(app).toContain("Payment Request");
+    expect(app).toContain("onClose();\n              onPaymentRequest();");
+    expect(app).toContain('onGoToPaymentRequest={isSubAgent ? undefined : () => setView("payments")}');
+    expect(app).toContain('onGoToPaymentRequest={() => setView("myPayments")}');
+    expect(app.match(/onPaymentRequest=\{onGoToPaymentRequest\}/g)?.length).toBe(2);
   });
 });
