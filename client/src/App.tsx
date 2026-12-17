@@ -92,7 +92,10 @@ import {
   bookingInfoHasConfirmedBooking,
   bookingInfoSyncDelayed,
   bookingInfoSyncShouldPoll,
+  paymentConfirmationDelayed,
+  paymentConfirmationShouldPoll,
   BOOKING_INFO_SYNC_INTERVAL_MS,
+  PAYMENT_CONFIRM_POLL_INTERVAL_MS,
   centreDisplayName,
   CREDIT_CENTRE_UNKNOWN_LABEL,
   creditContextFor,
@@ -3273,7 +3276,7 @@ function ListModal({
 
 
 
-// SVP Reservation balance gate popup (2026-12-17): agent/sub-agent
+// SVP Reservation balance gate popup (2026-12-17): every account
 // balance must cover the Price List fee before booking/reschedule
 // starts; the fee deducts once on confirm/payment success.
 type InsufficientFund = { required: number; balance: number; message: string };
@@ -9410,6 +9413,13 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
     confirmedTarget ? { ...confirmedTarget, startedAt: Date.now() } : null,
   );
   const [bookingInfoNow, setBookingInfoNow] = useState(() => Date.now());
+  // Payment/credit confirmation watcher: a first pending read
+  // (HyperPay return, panel check, credit apply) must not strand
+  // the operator — poll read-only status until Qiwa proves paid,
+  // then open Booking Info. Server charges balance on that same
+  // paid proof, even if dashboard data is still delayed.
+  const [paymentWatch, setPaymentWatch] = useState<(ConfirmedBookingTarget & { bookingId: number; startedAt: number; state: "pending" | "unknown" }) | null>(null);
+  const paymentWatchBusyRef = useRef(false);
   useEffect(() => {
     if (confirmedTarget) onConfirmedTargetConsumed?.();
     // Consume the cross-page target once; local state keeps it.
@@ -9595,8 +9605,8 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
     enabled: credentialId !== null && occupation !== null && categoryId !== null && city !== "" && date !== "" && language !== "",
   });
   const bookingInfo = useQuery({
-    queryKey: ["pacco-candidate-booking-info", token, credentialId],
-    queryFn: () => api.paccoCandidateBookingInfo({ token, credentialId: credentialId as number }),
+    queryKey: ["pacco-candidate-booking-info", token, credentialId, confirmedBooking?.reservationId ?? null],
+    queryFn: () => api.paccoCandidateBookingInfo({ token, credentialId: credentialId as number, expectedReservationId: confirmedBooking?.reservationId ?? null }),
     enabled: bookingInfoOpen && credentialId !== null,
     staleTime: 0,
     refetchInterval: (query) =>
@@ -9658,6 +9668,7 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
     const cred = targetCredentialId ?? credentialId;
     if (cred === null) return false;
     setCredentialId(cred);
+    setPaymentWatch(null);
     setConfirmedBooking({ credentialId: cred, reservationId, bookingId: target.bookingId, startedAt: Date.now() });
     setBookingInfoNow(Date.now());
     setPaymentPanel(null);
@@ -9668,6 +9679,13 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
     void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
     window.scrollTo({ top: 0, behavior: "smooth" });
     return true;
+  };
+  const startPaymentWatch = (target: ConfirmedBookingTarget & { bookingId: number }) => {
+    setPaymentWatch((prev) =>
+      prev && prev.bookingId === target.bookingId
+        ? { ...prev, reservationId: target.reservationId ?? prev.reservationId, credentialId: target.credentialId ?? prev.credentialId }
+        : { ...target, startedAt: Date.now(), state: "pending" },
+    );
   };
   const resetDownstream = () => {
     setCity("");
@@ -9912,8 +9930,16 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
         setUseCredit(false);
         await openConfirmedBookingInfo({
           bookingId,
-          reservationId: target?.reservationId ?? null,
-          credentialId: target?.credentialId ?? credentialId,
+          reservationId: r.booking.bookingId ?? target?.reservationId ?? null,
+          credentialId: r.booking.credentialId ?? target?.credentialId ?? credentialId,
+        });
+      } else {
+        // Credit accepted but Qiwa payment proof lagging: keep
+        // checking; paid proof charges balance + opens Booking Info.
+        startPaymentWatch({
+          bookingId,
+          reservationId: r.booking.bookingId ?? target?.reservationId ?? null,
+          credentialId: r.booking.credentialId ?? target?.credentialId ?? credentialId,
         });
       }
     } catch (e) {
@@ -10031,6 +10057,11 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
         checkoutId: r.checkoutId,
         hyperpayUrl: r.hyperpayUrl,
       });
+      startPaymentWatch({
+        bookingId,
+        reservationId: r.booking.bookingId ?? null,
+        credentialId: r.booking.credentialId ?? credentialId,
+      });
       setError(null);
     } catch (e) {
       if (balanceGate.showError(e)) return;
@@ -10049,14 +10080,70 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
         setOk("Payment confirmed paid — opening Exam Booking Booking Info for ticket download.");
         setError(null);
         refreshBookings();
-        await openConfirmedBookingInfo({ bookingId: id, reservationId: null, credentialId: null });
+        await openConfirmedBookingInfo({
+          bookingId: id,
+          reservationId: r.booking.bookingId ?? null,
+          credentialId: r.booking.credentialId ?? credentialId,
+        });
+      } else if (r.state === "failed") {
+        setPaymentWatch((prev) => (prev?.bookingId === id ? null : prev));
+      } else {
+        startPaymentWatch({
+          bookingId: id,
+          reservationId: r.booking.bookingId ?? null,
+          credentialId: r.booking.credentialId ?? credentialId,
+        });
+        setPaymentWatch((prev) =>
+          prev?.bookingId === id ? { ...prev, state: r.state === "unknown" ? "unknown" as const : "pending" as const } : prev,
+        );
       }
       return r.state;
     } catch (e) {
+      // Transient status-read failure: watcher retries bounded.
+      startPaymentWatch({ bookingId: id, reservationId: null, credentialId });
+      setPaymentWatch((prev) =>
+        prev?.bookingId === id ? { ...prev, state: "unknown" } : prev,
+      );
       setError(e instanceof Error ? e.message : "Could not check payment.");
       return "unknown" as const;
     }
   };
+
+  // Poll payment/credit confirmation until proven paid/failed or
+  // the bounded timeout. This is the missing link after My
+  // Bookings/pending-card removal: one pending read no longer
+  // strands a confirmed booking outside Exam Booking.
+  useEffect(() => {
+    if (!paymentWatch) return;
+    if (
+      paymentConfirmationDelayed({
+        state: paymentWatch.state,
+        startedAt: paymentWatch.startedAt,
+        now: Date.now(),
+      })
+    ) return;
+    const t = window.setInterval(() => {
+      if (paymentWatchBusyRef.current) return;
+      if (
+        !paymentConfirmationShouldPoll({
+          state: paymentWatch.state,
+          startedAt: paymentWatch.startedAt,
+          now: Date.now(),
+        })
+      ) {
+        window.clearInterval(t);
+        return;
+      }
+      paymentWatchBusyRef.current = true;
+      void checkPayment(paymentWatch.bookingId).finally(() => {
+        paymentWatchBusyRef.current = false;
+      });
+    }, PAYMENT_CONFIRM_POLL_INTERVAL_MS);
+    return () => window.clearInterval(t);
+    // checkPayment identity changes per render; watch target is
+    // the dependency that matters.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [paymentWatch?.bookingId, paymentWatch?.startedAt]);
 
   // Return from the HyperPay payment page: check the live payment
   // state; when paid, Exam Booking opens candidate SVP Booking Info
@@ -10092,7 +10179,7 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
         );
       } else {
         setOk(
-          "Payment is still pending on Qiwa. Booking Info opens once Qiwa confirms paid.",
+          "Payment confirmation Qiwa theke asha porjonto check hocche — confirm holei Exam Booking Booking Info automatic khulbe.",
         );
       }
     })();
@@ -10161,6 +10248,22 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
           <GhostButton onClick={onGoToReschedule}>
             Cancelled booking with credit? Open Reschedule Booking →
           </GhostButton>
+        </div>
+      ) : null}
+      {paymentWatch && !bookingInfoOpen ? (
+        <div className="mb-5 rounded-xl border border-[#0ea5e9] bg-[var(--accent-soft)] p-3">
+          <p className="text-sm font-extrabold text-[#0b2a5b]">
+            {paymentConfirmationDelayed({ state: paymentWatch.state, startedAt: paymentWatch.startedAt, now: Date.now() })
+              ? "Payment confirm hote deri hocche — Qiwa theke ekhono paid proof ashe nai. Abar try koro; fake confirm dekhano hocche na."
+              : `Payment confirmation check hocche${paymentWatch.reservationId ? ` (reservation ${paymentWatch.reservationId})` : ""} — confirm holei Booking Info automatic khulbe, balance tokhoni katbe.`}
+          </p>
+          {paymentConfirmationDelayed({ state: paymentWatch.state, startedAt: paymentWatch.startedAt, now: Date.now() }) ? (
+            <div className="mt-2">
+              <GhostButton onClick={() => { setPaymentWatch({ ...paymentWatch, startedAt: Date.now() }); void checkPayment(paymentWatch.bookingId); }}>
+                Abar try koro
+              </GhostButton>
+            </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -10830,6 +10933,8 @@ function RescheduleBookingView({ token, onConfirmedBooking }: { token: string; o
   } | null>(null);
   const [previewChecked, setPreviewChecked] = useState(false);
   const [creditBusy, setCreditBusy] = useState(false);
+  const [creditWatch, setCreditWatch] = useState<(ConfirmedBookingTarget & { bookingId: number; startedAt: number; state: "pending" | "unknown" }) | null>(null);
+  const creditWatchBusyRef = useRef(false);
 
   const creds = useQuery({
     queryKey: ["pacco-credentials", token],
@@ -11017,12 +11122,62 @@ function RescheduleBookingView({ token, onConfirmedBooking }: { token: string; o
       void queryClient.invalidateQueries({ queryKey: ["pacco-bookings"] });
       void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
       if (r.paidVerified) {
-        onConfirmedBooking?.({ bookingId: preview.bookingId, reservationId: preview.reservationId, credentialId });
+        setCreditWatch(null);
+        onConfirmedBooking?.({ bookingId: preview.bookingId, reservationId: r.booking.bookingId ?? preview.reservationId, credentialId: r.booking.credentialId ?? credentialId });
+      } else {
+        // Credit accepted, paid proof lagging: poll status; paid
+        // proof charges balance once + opens Exam Booking Info.
+        setCreditWatch({
+          bookingId: preview.bookingId,
+          reservationId: r.booking.bookingId ?? preview.reservationId,
+          credentialId: r.booking.credentialId ?? credentialId,
+          startedAt: Date.now(),
+          state: "pending",
+        });
       }
     } catch (e) {
       if (!balanceGate.showError(e)) setError(e instanceof Error ? e.message : "Credit could not be applied.");
     } finally { setCreditBusy(false); }
   }
+  const checkCreditWatch = async (watch: NonNullable<typeof creditWatch>) => {
+    try {
+      const r = await api.paccoBookingPaymentStatus({ token, bookingId: watch.bookingId });
+      if (r.state === "paid") {
+        setCreditWatch(null);
+        void queryClient.invalidateQueries({ queryKey: ["pacco-bookings"] });
+        void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
+        onConfirmedBooking?.({
+          bookingId: watch.bookingId,
+          reservationId: r.booking.bookingId ?? watch.reservationId,
+          credentialId: r.booking.credentialId ?? watch.credentialId,
+        });
+      } else if (r.state === "failed") {
+        setCreditWatch(null);
+        setError("Payment did not complete.");
+      } else {
+        setCreditWatch((prev) => prev?.bookingId === watch.bookingId ? { ...prev, state: r.state === "unknown" ? "unknown" as const : "pending" as const, reservationId: r.booking.bookingId ?? prev.reservationId, credentialId: r.booking.credentialId ?? prev.credentialId } : prev);
+      }
+      return r.state;
+    } catch {
+      setCreditWatch((prev) => prev?.bookingId === watch.bookingId ? { ...prev, state: "unknown" } : prev);
+      return "unknown" as const;
+    }
+  };
+  useEffect(() => {
+    if (!creditWatch) return;
+    if (paymentConfirmationDelayed({ state: creditWatch.state, startedAt: creditWatch.startedAt, now: Date.now() })) return;
+    const t = window.setInterval(() => {
+      if (creditWatchBusyRef.current) return;
+      if (!paymentConfirmationShouldPoll({ state: creditWatch.state, startedAt: creditWatch.startedAt, now: Date.now() })) {
+        window.clearInterval(t);
+        return;
+      }
+      creditWatchBusyRef.current = true;
+      void checkCreditWatch(creditWatch).finally(() => { creditWatchBusyRef.current = false; });
+    }, PAYMENT_CONFIRM_POLL_INTERVAL_MS);
+    return () => window.clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [creditWatch?.bookingId, creditWatch?.startedAt]);
   const cancelPreview = useMutation({
     mutationFn: async (bookingId: number) =>
       await api.paccoBookingCancel({ token, bookingId, reason: "Reschedule preview cancelled by operator" }),
@@ -11038,6 +11193,22 @@ function RescheduleBookingView({ token, onConfirmedBooking }: { token: string; o
     <div>
       <InsufficientFundModal fund={balanceGate.fund} onClose={() => balanceGate.setFund(null)} />
       <PageTitle>Reschedule Booking</PageTitle>
+      {creditWatch ? (
+        <div className="mb-5 rounded-xl border border-[#0ea5e9] bg-[var(--accent-soft)] p-3">
+          <p className="text-sm font-extrabold text-[#0b2a5b]">
+            {paymentConfirmationDelayed({ state: creditWatch.state, startedAt: creditWatch.startedAt, now: Date.now() })
+              ? "Credit booking confirm hote deri hocche — Qiwa theke ekhono paid proof ashe nai. Abar try koro; fake confirm dekhano hocche na."
+              : `Credit booking confirmation check hocche${creditWatch.reservationId ? ` (reservation ${creditWatch.reservationId})` : ""} — confirm holei Exam Booking Booking Info automatic khulbe, balance tokhoni katbe.`}
+          </p>
+          {paymentConfirmationDelayed({ state: creditWatch.state, startedAt: creditWatch.startedAt, now: Date.now() }) ? (
+            <div className="mt-2">
+              <GhostButton onClick={() => { const next = { ...creditWatch, startedAt: Date.now() }; setCreditWatch(next); void checkCreditWatch(next); }}>
+                Abar try koro
+              </GhostButton>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
       <div className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
         {savedCreds.length === 0 ? (
           <EmptyState text="No Qiwa account saved yet — log in a Qiwa account in Exam Booking first, then come back here for reschedule." />

@@ -1,4 +1,4 @@
-// Agent balance gate for Exam Booking / Reschedule Booking
+// Balance gate for Exam Booking / Reschedule Booking
 // (2026-12-17): the SVP Reservation price-list service is the fee.
 // Admin edits that price in Manage Price List; the catalogue value
 // is only the fallback when no DB row exists yet. Balance is checked
@@ -68,10 +68,12 @@ export interface BookingBalanceGate {
   balance: number;
   service: string;
   enabled: boolean;
-  /** Admin own booking is exempt: the admin account is not funded
-   *  through agent top-ups, so gating it would break admin booking. */
+  /** Kept for response compatibility; nobody is exempt — admin
+   *  booking deducts from the admin balance like an agent's
+   *  (user live test 2026-12-17: admin booking showed no gate
+   *  and no deduction, which read as the system not working). */
   exempt: boolean;
-  reason: "ok" | "insufficient" | "disabled" | "admin";
+  reason: "ok" | "insufficient" | "disabled";
 }
 
 export function bookingBalanceGate(args: {
@@ -85,9 +87,7 @@ export function bookingBalanceGate(args: {
     service: args.price.service,
     enabled: args.price.enabled,
   };
-  if (args.role === "admin") {
-    return { ...base, allowed: true, exempt: true, reason: "admin" };
-  }
+  void args.role;
   if (!args.price.enabled) {
     return { ...base, allowed: false, exempt: false, reason: "disabled" };
   }

@@ -30,16 +30,35 @@ describe("SVP Reservation balance price", () => {
     ).toBe(150);
   });
 
-  test("disabled service blocks agent/sub-agent, admin exempt", () => {
+  test("disabled service blocks agent/sub-agent/admin alike", () => {
     const price = resolveBookingPrice([
       { service: "SVP Reservation", price: 150, enabled: 0 },
     ]);
     expect(bookingBalanceGate({ role: "agent", balance: 500, price }).allowed).toBe(false);
     expect(bookingBalanceGate({ role: "sub_agent", balance: 500, price }).reason).toBe("disabled");
-    expect(bookingBalanceGate({ role: "admin", balance: 0, price })).toMatchObject({
-      allowed: true,
-      exempt: true,
+    expect(bookingBalanceGate({ role: "admin", balance: 500, price })).toMatchObject({
+      allowed: false,
+      exempt: false,
+      reason: "disabled",
     });
+  });
+
+  test("admin booking gates and deducts like agent (live-test regression)", () => {
+    const price = resolveBookingPrice([
+      { service: "SVP Reservation", price: 150, enabled: 1 },
+    ]);
+    expect(bookingBalanceGate({ role: "admin", balance: 0, price })).toMatchObject({
+      allowed: false,
+      exempt: false,
+      reason: "insufficient",
+      required: 150,
+      balance: 0,
+    });
+    expect(bookingBalanceGate({ role: "admin", balance: 150, price }).allowed).toBe(true);
+    // Charge path must not skip admin.
+    expect(actions).not.toContain('user.role === "admin") return null');
+    expect(actions).toContain("if (!reservationId) return null;");
+    expect(actions).not.toContain("Admin booking — balance gate nai");
   });
 
   test("insufficient fund message carries required and current balance", () => {
@@ -87,9 +106,12 @@ describe("balance gate wiring", () => {
   test("deduction only on success paths", () => {
     // Reserve already-paid, proven-paid draft, native confirm,
     // credit paid-verified/already-paid, payment status, ticket.
-    expect(actions.match(/chargeBookingBalance\(db/g)?.length).toBeGreaterThanOrEqual(7);
+    expect(actions.match(/await chargeBookingBalance\(/g)?.length).toBeGreaterThanOrEqual(10);
     expect(actions).toContain("if (paidVerified) {\n        await chargeBookingBalance");
     expect(actions).toContain('if (s.state === "paid") {\n        await chargeBookingBalance');
+    // Dashboard-delayed / ticket-download discovery also charges once.
+    expect(actions).toContain("Deduction is tied to proven payment success");
+    expect(actions).toContain("dashboard-only bookings made outside VEO");
   });
 
   test("UI popup on Booking/New Appointment/Reschedule", () => {

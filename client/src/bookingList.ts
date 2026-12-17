@@ -879,7 +879,9 @@ export interface BookingInfoCardLike {
 }
 
 export const BOOKING_INFO_SYNC_INTERVAL_MS = 3000;
-export const BOOKING_INFO_SYNC_TIMEOUT_MS = 60_000;
+export const BOOKING_INFO_SYNC_TIMEOUT_MS = 180_000;
+export const PAYMENT_CONFIRM_POLL_INTERVAL_MS = 5_000;
+export const PAYMENT_CONFIRM_TIMEOUT_MS = 180_000;
 
 /**
  * True only when the dashboard list carries the exact confirmed
@@ -924,5 +926,35 @@ export function bookingInfoSyncDelayed(args: {
   return (
     !bookingInfoHasConfirmedBooking(args.bookings, args.reservationId) &&
     args.now - args.startedAt >= BOOKING_INFO_SYNC_TIMEOUT_MS
+  );
+}
+
+
+/**
+ * Payment/credit confirmation can lag Qiwa's dashboard by a
+ * little: HyperPay return, panel check-status and credit apply
+ * used to read the state exactly once, so a first "pending"
+ * stranded the operator even after Qiwa confirmed. Poll the
+ * read-only status until paid/failed or the bounded timeout;
+ * only a proven paid state may navigate to Booking Info.
+ */
+export function paymentConfirmationShouldPoll(args: {
+  state: "paid" | "pending" | "failed" | "unknown";
+  startedAt: number;
+  now: number;
+}): boolean {
+  if (args.state === "paid" || args.state === "failed") return false;
+  return args.now - args.startedAt < PAYMENT_CONFIRM_TIMEOUT_MS;
+}
+
+export function paymentConfirmationDelayed(args: {
+  state: "paid" | "pending" | "failed" | "unknown";
+  startedAt: number;
+  now: number;
+}): boolean {
+  return (
+    args.state !== "paid" &&
+    args.state !== "failed" &&
+    args.now - args.startedAt >= PAYMENT_CONFIRM_TIMEOUT_MS
   );
 }

@@ -33,6 +33,8 @@ import {
   bookingInfoNextPage,
   bookingInfoPaginationState,
   bookingInfoPaidReservationIds,
+  bookingInfoDetailPaidEvidence,
+  bookingPaymentStateFromPayments,
   dedupeBookingInfoCards,
   filterConfirmedBookingInfoCards,
   mergeBookingInfoCard,
@@ -629,12 +631,13 @@ async function logPaymentSuccess(
 }
 
 // ---------- SVP Reservation balance gate + fee (2026-12-17) ----------
-// Agent/sub-agent balance must cover the Price List SVP Reservation
+// Every account balance (admin included) must cover the Price List SVP Reservation
 // price before booking/reschedule starts (popup in UI, enforced
 // here at Reserve/confirm). The fee deducts exactly once when the
 // booking is confirmed / payment succeeds / slip is ready, keyed
 // by user + reservation + flow in booking_balance_charges. Admin
-// own booking is exempt (admin is not funded by agent top-ups).
+// booking gates/deducts the same way (admin has a balance field;
+// exempting it made the live admin test show no deduction).
 
 async function bookingBalanceState(
   db: Db,
@@ -679,7 +682,7 @@ async function chargeBookingBalance(
   reservationId: string | null,
   flow: BookingBalanceFlow,
 ): Promise<{ charged: boolean; amount: number; balance: number } | null> {
-  if (!reservationId || user.role === "admin") return null;
+  if (!reservationId) return null;
   const key = `${user.id}:${reservationId}`;
   const run = async () => {
     const gate = await bookingBalanceState(db, user);
@@ -3298,49 +3301,34 @@ async function paccoPaymentStateForBooking(
   token: string,
   reservationId: string,
 ): Promise<PaccoPaymentState> {
-  const r = await paccoCallApi(
-    "GET",
-    "/individual_labor_space/payments?per_page=100",
-    null,
-    token,
-    { retries: 0, timeoutMs: 20_000 },
-  );
-  let found = false;
-  let paymentId: string | null = null;
-  let amount: number | null = null;
-  let transactionStatus: string | null = null;
-  let reservationStatus: string | null = null;
-  let paidFlag: boolean | null = null;
-  let state: PaccoPaymentState["state"] = "unknown";
-  if (r.status >= 200 && r.status < 300) {
-    const payments = paccArr(paccObj(r.data)?.payments);
-    for (const p of payments) {
-      const po = paccObj(p);
-      if (!po) continue;
-      const res = paccObj(po.reservation) ?? {};
-      const resId = paccIdStr(res.id) ?? paccIdStr(po.payable_id);
-      if (resId !== reservationId) continue;
-      found = true;
-      paymentId = paccIdStr(po.id);
-      amount = paccNum(po.amount);
-      transactionStatus =
-        paccStr(po.transaction_status) ?? paccStr(po.status);
-      reservationStatus = paccStr(res.reservation_status);
-      paidFlag = typeof res.paid === "boolean" ? res.paid : null;
-      const tx = (transactionStatus ?? "").toLowerCase();
-      if (["successful", "success", "paid", "completed"].includes(tx)) {
-        state = "paid";
-      } else if (
-        ["failed", "declined", "error", "cancelled", "canceled"].includes(tx)
-      ) {
-        state = "failed";
-      } else {
-        state = "pending";
-      }
-      break;
-    }
-    if (!found) state = "pending";
+  // Payments can paginate and one reservation can carry several
+  // attempts; scan bounded pages and every matching row, paid
+  // evidence wins (see bookingPaymentStateFromPayments). The old
+  // first-page/first-match read could miss the successful payment
+  // and leave a confirmed booking "pending" forever.
+  let best = bookingPaymentStateFromPayments(null, reservationId);
+  let listStatus = 0;
+  const rank = { unknown: 0, failed: 1, pending: 2, paid: 3 } as const;
+  for (let page = 1; page <= 5; page++) {
+    const r = await paccoCallApi(
+      "GET",
+      `/individual_labor_space/payments?per_page=100&page=${page}`,
+      null,
+      token,
+      { retries: 0, timeoutMs: 20_000 },
+    );
+    listStatus = r.status;
+    if (r.status < 200 || r.status >= 300) break;
+    const candidate = bookingPaymentStateFromPayments(r.data, reservationId);
+    if (rank[candidate.state] > rank[best.state]) best = candidate;
+    if (best.state === "paid") break;
+    const pageCount = bookingInfoListItems(r.data).length;
+    const paymentsRoot = paccObj(r.data);
+    const paymentsCount = paccArr(paymentsRoot?.payments).length;
+    if (Math.max(pageCount, paymentsCount) < 100) break;
   }
+  let { state, found, paymentId, amount, transactionStatus, reservationStatus, paid: paidFlag } = best;
+  if (listStatus >= 200 && listStatus < 300 && !found) state = "pending";
   if (state !== "paid") {
     const detail = await paccoFetchReservation(token, reservationId);
     if (detail) {
@@ -3359,7 +3347,8 @@ async function paccoPaymentStateForBooking(
       }
       if (
         root.paid === true ||
-        ["confirmed", "paid", "completed"].includes(rStatus)
+        ["confirmed", "booked", "scheduled", "paid", "completed"].includes(rStatus) ||
+        bookingInfoDetailPaidEvidence(detail)
       ) {
         state = "paid";
         found = true;
@@ -3377,7 +3366,7 @@ async function paccoPaymentStateForBooking(
     transactionStatus,
     reservationStatus,
     paid: paidFlag,
-    listStatus: r.status,
+    listStatus,
   };
 }
 
@@ -3471,6 +3460,7 @@ async function paccoFetchReservation(
 async function paccoTicketPdf(
   token: string,
   reservationId: string,
+  fallbackCandidate?: { name?: string | null; passportNo?: string | null },
 ): Promise<{ filename: string; contentType: string; pdfBase64: string }> {
   const detail = await paccoFetchReservation(token, reservationId);
   if (!detail) {
@@ -3479,8 +3469,27 @@ async function paccoTicketPdf(
     );
   }
   const root = paccoReservationRoot(detail);
-  // Qiwa ticket title/filename candidates (2026-12-17): the slip
-  // downloads under Qiwa's own ticket title, not a VEO name.
+  // Original Qiwa/Pacco filename identity: live reservation
+  // labor.full_name + labor.passport_number, saved candidate as
+  // fallback when Qiwa omits either field.
+  const labor =
+    paccObj(root.labor) ??
+    paccObj(detail.labor) ??
+    paccObj(root.individual_labor) ??
+    paccObj(detail.individual_labor) ??
+    {};
+  const liveName =
+    paccStr(labor.full_name) ??
+    paccStr(labor.name) ??
+    ([paccStr(labor.first_name), paccStr(labor.last_name)]
+      .filter(Boolean)
+      .join(" ") || null);
+  const livePassport =
+    paccStr(labor.passport_number) ??
+    paccStr(labor.passport_no) ??
+    paccStr(labor.passport);
+  // Qiwa ticket title/filename candidates (2026-12-17): a real
+  // upstream title wins; generic ticket.pdf does not.
   const ticketObjects: unknown[] = [root.ticket, detail.ticket];
   let ticketId =
     paccIdStr(paccObj(root.ticket)?.id) ??
@@ -3527,6 +3536,8 @@ async function paccoTicketPdf(
       contentDisposition: pdf.contentDisposition,
       ticketObjects,
       reservationId,
+      candidateName: liveName ?? fallbackCandidate?.name,
+      passportNumber: livePassport ?? fallbackCandidate?.passportNo,
     }),
     contentType: "application/pdf",
     pdfBase64: Buffer.from(pdf.bytes).toString("base64"),
@@ -10073,7 +10084,7 @@ export const Actions = {
 
   bookingBalanceGate: defineAction({
     description:
-      "SVP Reservation balance gate for Exam Booking / Reschedule Booking: configured Price List price vs the caller's current balance. Admin exempt. Read-only; deduction happens once on booking confirm/payment success.",
+      "SVP Reservation balance gate for Exam Booking / Reschedule Booking: configured Price List price vs the caller's current balance (admin included). Read-only; deduction happens once on booking confirm/payment success.",
     request: z.object({
       token: tokenArg,
       flow: z.enum(["booking", "reschedule"]).default("booking"),
@@ -10085,7 +10096,7 @@ export const Actions = {
       service: z.string(),
       enabled: z.boolean(),
       exempt: z.boolean(),
-      reason: z.enum(["ok", "insufficient", "disabled", "admin"]),
+      reason: z.enum(["ok", "insufficient", "disabled"]),
       message: z.string(),
     }),
     async handler(ctx, args) {
@@ -10095,9 +10106,7 @@ export const Actions = {
       return {
         ...gate,
         message: gate.allowed
-          ? gate.exempt
-            ? "Admin booking — balance gate nai."
-            : "Balance enough ache."
+          ? "Balance enough ache."
           : bookingBalanceGateMessage(gate, args.flow),
       };
     },
@@ -16582,7 +16591,7 @@ export const Actions = {
   paccoCandidateBookingInfo: defineAction({
     description:
       "Qiwa dashboard bookings for one saved candidate (all pages of GET exam_reservations; confirmed/booked/scheduled, completed and Cancelled like the Qiwa dashboard, plus reserved with paid/credit/ticket evidence; draft/pending-unpaid hidden) as Booking Info cards with ticket availability, plus reservation credits. Read-only.",
-    request: z.object({ token: tokenArg, credentialId: z.number().int().positive() }),
+    request: z.object({ token: tokenArg, credentialId: z.number().int().positive(), expectedReservationId: z.string().trim().regex(/^\d+$/).nullable().optional() }),
     response: z.object({
       candidate: z.object({ id: z.number(), name: z.string(), passportNo: z.string() }),
       credits: z.number().nullable(),
@@ -16624,22 +16633,31 @@ export const Actions = {
           allCards.filter(bookingInfoNeedsEvidenceCheck),
         );
         if (needsEvidence.length > 0) {
-          const payments = await paccoCallApi(
-            "GET",
-            "/individual_labor_space/payments?per_page=100",
-            null,
-            cred.token as string,
-            { retries: 0, timeoutMs: 20_000 },
-          );
-          if (payments.status >= 200 && payments.status < 300) {
-            const paidIds = bookingInfoPaidReservationIds(payments.data);
-            if (paidIds.size > 0) {
-              allCards = allCards.map((c) =>
-                c.bookingNo && paidIds.has(c.bookingNo)
-                  ? applyBookingInfoPaidEvidence(c)
-                  : c,
-              );
-            }
+          const paidIds = new Set<string>();
+          for (let page = 1; page <= 5; page++) {
+            const payments = await paccoCallApi(
+              "GET",
+              `/individual_labor_space/payments?per_page=100&page=${page}`,
+              null,
+              cred.token as string,
+              { retries: 0, timeoutMs: 20_000 },
+            );
+            if (payments.status < 200 || payments.status >= 300) break;
+            for (const id of bookingInfoPaidReservationIds(payments.data))
+              paidIds.add(id);
+            const root = paccObj(payments.data);
+            const count = Math.max(
+              bookingInfoListItems(payments.data).length,
+              paccArr(root?.payments).length,
+            );
+            if (count < 100) break;
+          }
+          if (paidIds.size > 0) {
+            allCards = allCards.map((c) =>
+              c.bookingNo && paidIds.has(c.bookingNo)
+                ? applyBookingInfoPaidEvidence(c)
+                : c,
+            );
           }
           let evidenceReads = 0;
           for (const candidate of sortBookingInfoCards(
@@ -16659,6 +16677,122 @@ export const Actions = {
             allCards = allCards.map((c) =>
               c.bookingNo === candidate.bookingNo ? merged : c,
             );
+          }
+        }
+      }
+      // Exact post-confirm reservation: the dashboard list can lag
+      // or paginate the just-confirmed booking out of the rows
+      // read above. Read that one reservation detail directly and
+      // merge it; proven local paid state / live payment state is
+      // evidence, never a synthesized ticket.
+      const expectedReservationId = args.expectedReservationId ?? null;
+      if (expectedReservationId) {
+        let expected = allCards.find(
+          (c) => c.bookingNo === expectedReservationId,
+        );
+        if (!expected || bookingInfoNeedsEvidenceCheck(expected)) {
+          const detail = await paccoFetchReservation(
+            cred.token as string,
+            expectedReservationId,
+          );
+          if (detail) {
+            const detailCard = parseBookingInfoItem(detail);
+            if (detailCard.bookingNo === expectedReservationId) {
+              expected = expected
+                ? mergeBookingInfoCard(expected, detailCard)
+                : detailCard;
+              allCards = [
+                ...allCards.filter(
+                  (c) => c.bookingNo !== expectedReservationId,
+                ),
+                expected,
+              ];
+            }
+          }
+        }
+        if (expected && !expected.confirmed && !expected.cancelled) {
+          const localPaid = await db
+            .select()
+            .from(schema.examBookings)
+            .where(
+              and(
+                eq(schema.examBookings.veoUserId, user.id),
+                eq(schema.examBookings.credentialId, cred.id),
+                eq(schema.examBookings.bookingId, expectedReservationId),
+                eq(schema.examBookings.paymentStatus, "paid"),
+              ),
+            )
+            .limit(1);
+          let provenPaid = localPaid.length > 0;
+          if (!provenPaid) {
+            const state = await paccoPaymentStateForBooking(
+              cred.token as string,
+              expectedReservationId,
+            );
+            provenPaid = state.state === "paid";
+          }
+          if (provenPaid) {
+            // Deduction is tied to proven payment success, not to
+            // dashboard visibility: charge once even while the
+            // Qiwa dashboard card is still delayed.
+            const localRow = localPaid[0];
+            await chargeBookingBalance(
+              db,
+              user,
+              expectedReservationId,
+              localRow ? bookingFlowOf(localRow) : "booking",
+            );
+            expected = applyBookingInfoPaidEvidence(expected);
+            allCards = allCards.map((c) =>
+              c.bookingNo === expectedReservationId ? expected! : c,
+            );
+          }
+        }
+        if (!expected) {
+          const localPaid = await db
+            .select()
+            .from(schema.examBookings)
+            .where(
+              and(
+                eq(schema.examBookings.veoUserId, user.id),
+                eq(schema.examBookings.credentialId, cred.id),
+                eq(schema.examBookings.bookingId, expectedReservationId),
+                eq(schema.examBookings.paymentStatus, "paid"),
+              ),
+            )
+            .orderBy(desc(schema.examBookings.id))
+            .limit(1);
+          const row = localPaid[0];
+          if (row) {
+            await chargeBookingBalance(
+              db,
+              user,
+              expectedReservationId,
+              bookingFlowOf(row),
+            );
+            // Qiwa list+detail both lagging: show the proven-paid
+            // booking from the live Reserve response fields, but
+            // ticketAvailable stays false until Qiwa dashboard /
+            // detail actually carries it, so sync keeps polling.
+            const localCard = parseBookingInfoItem({
+              id: expectedReservationId,
+              reservation_status: "confirmed",
+              paid: true,
+              occupation_id: row.occupation,
+              city: row.city,
+              exam_session: {
+                exam_date: row.availableDate,
+                start_time: row.examTime,
+                available_seats: row.availableSeats,
+                test_center: {
+                  name: row.testCenterName,
+                  address: row.testCenterAddress,
+                  city: row.testCenterCity,
+                },
+              },
+            });
+            localCard.ticketAvailable = false;
+            allCards = [...allCards, localCard];
           }
         }
       }
@@ -16775,7 +16909,35 @@ export const Actions = {
           );
         }
       }
-      return paccoTicketPdf(cred.token as string, args.reservationId);
+      // A VEO-made booking whose charge was missed (dashboard
+      // delay / old admin-exempt path) deducts once on ticket
+      // download; dashboard-only bookings made outside VEO have
+      // no local row and are never charged here.
+      if (card.confirmed && !card.cancelled) {
+        const db = ctx.db<typeof schema>();
+        const local = await db
+          .select()
+          .from(schema.examBookings)
+          .where(
+            and(
+              eq(schema.examBookings.veoUserId, user.id),
+              eq(schema.examBookings.credentialId, cred.id),
+              eq(schema.examBookings.bookingId, args.reservationId),
+            ),
+          )
+          .orderBy(desc(schema.examBookings.id))
+          .limit(1);
+        if (local[0]) {
+          await chargeBookingBalance(
+            db,
+            user,
+            args.reservationId,
+            bookingFlowOf(local[0]),
+          );
+          await logPaymentSuccess(db, user.id, local[0]);
+        }
+      }
+      return paccoTicketPdf(cred.token as string, args.reservationId, cred);
     },
   }),
 
@@ -18179,7 +18341,7 @@ export const Actions = {
       }
       await chargeBookingBalance(db, user, booking.bookingId, bookingFlowOf(booking));
       await logPaymentSuccess(db, user.id, booking);
-      return paccoTicketPdf(cred.token, remoteId);
+      return paccoTicketPdf(cred.token, remoteId, cred);
     },
   }),
 } satisfies ActionsModule;

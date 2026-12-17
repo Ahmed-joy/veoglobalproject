@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
+  candidateTicketFilename,
   filenameFromContentDisposition,
+  isGenericTicketFilename,
   qiwaTicketFilename,
   sanitizePdfFilename,
   ticketTitleFromObject,
@@ -59,6 +61,41 @@ describe("Qiwa ticket filename/title", () => {
     expect(sanitizePdfFilename("")).toBeNull();
   });
 
+  test("generic ticket.pdf loses to Name_Passport.pdf", () => {
+    expect(isGenericTicketFilename("ticket.pdf", "6612051")).toBe(true);
+    expect(isGenericTicketFilename("ticket_6612051.pdf", "6612051")).toBe(true);
+    expect(isGenericTicketFilename("MD_Test_A1234567.pdf", "6612051")).toBe(false);
+    expect(candidateTicketFilename("MD Test  Candidate", "A1234567")).toBe(
+      "MD_Test_Candidate_A1234567.pdf",
+    );
+    expect(
+      qiwaTicketFilename({
+        contentDisposition: 'attachment; filename="ticket.pdf"',
+        ticketObjects: [{ title: "ticket" }],
+        reservationId: "6612051",
+        candidateName: "MD Test Candidate",
+        passportNumber: "A1234567",
+      }),
+    ).toBe("MD_Test_Candidate_A1234567.pdf");
+    expect(
+      qiwaTicketFilename({
+        contentDisposition: 'attachment; filename="ticket_6612051.pdf"',
+        reservationId: "6612051",
+        candidateName: "MD Test Candidate",
+        passportNumber: "A1234567",
+      }),
+    ).toBe("MD_Test_Candidate_A1234567.pdf");
+    // A real upstream title still wins over constructed identity.
+    expect(
+      qiwaTicketFilename({
+        contentDisposition: 'attachment; filename="Qiwa Original.pdf"',
+        reservationId: "6612051",
+        candidateName: "MD Test Candidate",
+        passportNumber: "A1234567",
+      }),
+    ).toBe("Qiwa Original.pdf");
+  });
+
   test("wiring: binary read keeps header, ticket PDF uses Qiwa title", () => {
     const act = readFileSync(
       new URL("../src/actions.ts", import.meta.url),
@@ -67,6 +104,12 @@ describe("Qiwa ticket filename/title", () => {
     expect(act).toContain('res.headers.get("content-disposition")');
     expect(act).toContain("qiwaTicketFilename({");
     expect(act).toContain("contentDisposition: pdf.contentDisposition");
+    expect(act).toContain("paccObj(root.labor)");
+    expect(act).toContain("labor.full_name");
+    expect(act).toContain("labor.passport_number");
+    expect(act).toContain("fallbackCandidate?.passportNo");
+    expect(act).toContain("paccoTicketPdf(cred.token as string, args.reservationId, cred)");
+    expect(act).toContain("paccoTicketPdf(cred.token, remoteId, cred)");
     expect(act).not.toContain("filename: `ticket_${reservationId}.pdf`");
   });
 });

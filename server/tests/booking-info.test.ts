@@ -7,6 +7,8 @@ import {
   bookingInfoNextPage,
   bookingInfoPaginationState,
   bookingInfoPaidReservationIds,
+  bookingInfoDetailPaidEvidence,
+  bookingPaymentStateFromPayments,
   dedupeBookingInfoCards,
   filterConfirmedBookingInfoCards,
   mergeBookingInfoCard,
@@ -17,6 +19,8 @@ import {
   bookingInfoHasConfirmedBooking,
   bookingInfoSyncDelayed,
   bookingInfoSyncShouldPoll,
+  paymentConfirmationDelayed,
+  paymentConfirmationShouldPoll,
 } from "../../client/src/bookingList";
 
 describe("candidate SVP Booking Info", () => {
@@ -356,8 +360,10 @@ describe("post-confirm Booking Info sync", () => {
     const startedAt = 1_000_000;
     expect(bookingInfoSyncShouldPoll({ bookings: [oldCard], reservationId: "222", startedAt, now: startedAt + 3_000 })).toBe(true);
     expect(bookingInfoSyncDelayed({ bookings: [oldCard], reservationId: "222", startedAt, now: startedAt + 3_000 })).toBe(false);
-    expect(bookingInfoSyncShouldPoll({ bookings: [oldCard], reservationId: "222", startedAt, now: startedAt + 60_000 })).toBe(false);
-    expect(bookingInfoSyncDelayed({ bookings: [oldCard], reservationId: "222", startedAt, now: startedAt + 60_000 })).toBe(true);
+    expect(bookingInfoSyncShouldPoll({ bookings: [oldCard], reservationId: "222", startedAt, now: startedAt + 60_000 })).toBe(true);
+    expect(bookingInfoSyncDelayed({ bookings: [oldCard], reservationId: "222", startedAt, now: startedAt + 60_000 })).toBe(false);
+    expect(bookingInfoSyncShouldPoll({ bookings: [oldCard], reservationId: "222", startedAt, now: startedAt + 180_000 })).toBe(false);
+    expect(bookingInfoSyncDelayed({ bookings: [oldCard], reservationId: "222", startedAt, now: startedAt + 180_000 })).toBe(true);
     expect(bookingInfoSyncShouldPoll({ bookings: [newCard], reservationId: "222", startedAt, now: startedAt + 3_000 })).toBe(false);
     expect(bookingInfoSyncDelayed({ bookings: [newCard], reservationId: "222", startedAt, now: startedAt + 90_000 })).toBe(false);
   });
@@ -370,5 +376,56 @@ describe("post-confirm Booking Info sync", () => {
     expect(app).toContain("Qiwa dashboard theke ticket data load hocche");
     expect(app).toContain("Fake booking dekhano hocche na");
     expect(app).toContain("onConfirmedBooking");
+  });
+});
+
+describe("payment confirmation lag (confirmed booking must return)", () => {
+  test("payment state scans every attempt; paid wins over pending/failed", () => {
+    const state = bookingPaymentStateFromPayments({
+      payments: [
+        { id: 1, payable_id: 6612051, transaction_status: "pending" },
+        { id: 2, payable_id: 6612051, transaction_status: "failed" },
+        { id: 3, reservation: { id: 6612051 }, transaction_status: "successful", amount: 85 },
+        { id: 4, payable_id: 999, transaction_status: "successful" },
+      ],
+    }, "6612051");
+    expect(state).toMatchObject({ state: "paid", found: true, paymentId: "3", amount: 85 });
+    expect(bookingPaymentStateFromPayments({
+      payments: [{ payable_id: 7, payment_method: "reservation_credit", status: "credit_applied" }],
+    }, "7").state).toBe("paid");
+    expect(bookingPaymentStateFromPayments({
+      payments: [{ payable_id: 7, transaction_status: "pending" }],
+    }, "7").state).toBe("pending");
+  });
+
+  test("detail booked/ticket evidence counts, bare reserved/cancelled does not", () => {
+    expect(bookingInfoDetailPaidEvidence({ id: 8, reservation_status: "booked", paid: false })).toBe(true);
+    expect(bookingInfoDetailPaidEvidence({ id: 8, reservation_status: "reserved", paid: false, ticket: { id: 80 } })).toBe(true);
+    expect(bookingInfoDetailPaidEvidence({ id: 8, reservation_status: "reserved", paid: false })).toBe(false);
+    expect(bookingInfoDetailPaidEvidence({ id: 8, reservation_status: "canceled", paid: true, ticket: { id: 80 } })).toBe(false);
+  });
+
+  test("poll pending/unknown bounded, stop paid/failed, honest delayed", () => {
+    const startedAt = 2_000_000;
+    expect(paymentConfirmationShouldPoll({ state: "pending", startedAt, now: startedAt + 5_000 })).toBe(true);
+    expect(paymentConfirmationShouldPoll({ state: "unknown", startedAt, now: startedAt + 5_000 })).toBe(true);
+    expect(paymentConfirmationShouldPoll({ state: "paid", startedAt, now: startedAt + 5_000 })).toBe(false);
+    expect(paymentConfirmationShouldPoll({ state: "failed", startedAt, now: startedAt + 5_000 })).toBe(false);
+    expect(paymentConfirmationDelayed({ state: "pending", startedAt, now: startedAt + 180_000 })).toBe(true);
+    expect(paymentConfirmationDelayed({ state: "paid", startedAt, now: startedAt + 180_000 })).toBe(false);
+  });
+
+  test("wiring: watcher + exact expected Booking Info fetch on all confirm paths", () => {
+    const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
+    const act = readFileSync(new URL("../src/actions.ts", import.meta.url), "utf8");
+    expect(app).toContain("startPaymentWatch");
+    expect(app).toContain("paymentConfirmationShouldPoll");
+    expect(app).toContain("expectedReservationId: confirmedBooking?.reservationId ?? null");
+    expect(app).toContain("creditWatch");
+    expect(app).toContain("Abar try koro");
+    expect(act).toContain("expectedReservationId: z.string()");
+    expect(act).toContain("bookingPaymentStateFromPayments(r.data, reservationId)");
+    expect(act).toContain("expectedReservationId,\n          );");
+    expect(act).toContain("localCard.ticketAvailable = false");
   });
 });

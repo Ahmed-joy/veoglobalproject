@@ -883,3 +883,147 @@ export function applyBookingInfoPaidEvidence(
       confirmed && /^pass(ed)?$/i.test(card.testResult ?? ""),
   };
 }
+
+// Payment state for one reservation from a payments-list read.
+// A reservation can carry several payment attempts (centre-reveal
+// checkout, failed card, then the successful one): scan EVERY
+// matching row and let a proven paid/credit row win. The old
+// first-match read could stop on a pending/failed attempt and
+// report "pending" forever after Qiwa had confirmed payment.
+export interface BookingPaymentState {
+  state: "paid" | "pending" | "failed" | "unknown";
+  found: boolean;
+  paymentId: string | null;
+  amount: number | null;
+  transactionStatus: string | null;
+  reservationStatus: string | null;
+  paid: boolean | null;
+}
+
+export function bookingPaymentStateFromPayments(
+  data: unknown,
+  reservationId: string,
+): BookingPaymentState {
+  const root = obj(data);
+  const nested = obj(root?.data);
+  const list = Array.isArray(data)
+    ? data
+    : arr(root?.payments).length
+      ? arr(root?.payments)
+      : arr(nested?.payments).length
+        ? arr(nested?.payments)
+        : arr(root?.data);
+  const paidStatuses = new Set([
+    "successful", "success", "paid", "completed", "complete",
+    "credit", "reservation_credit", "credit_applied",
+    "paid_by_credit", "paid_with_credit", "credit_used",
+    "reservation_credit_used", "settled", "captured",
+  ]);
+  let best: BookingPaymentState = {
+    state: "unknown",
+    found: false,
+    paymentId: null,
+    amount: null,
+    transactionStatus: null,
+    reservationStatus: null,
+    paid: null,
+  };
+  const rank = { unknown: 0, failed: 1, pending: 2, paid: 3 } as const;
+  for (const raw of list) {
+    const payment = obj(raw);
+    if (!payment) continue;
+    const reservation =
+      obj(payment.reservation) ??
+      obj(payment.exam_reservation) ??
+      obj(obj(payment.data)?.reservation) ??
+      {};
+    const resId = first(
+      reservation.id,
+      reservation.reservation_id,
+      reservation.exam_reservation_id,
+      payment.reservation_id,
+      payment.exam_reservation_id,
+      payment.payable_id,
+    );
+    if (resId !== reservationId) continue;
+    const transactionStatus = first(
+      payment.transaction_status,
+      payment.payment_status,
+      payment.status,
+      payment.state,
+    );
+    const statuses = [
+      payment.transaction_status,
+      payment.payment_status,
+      payment.status,
+      payment.state,
+      reservation.payment_status,
+    ].map((v) => normStatus(str(v)));
+    const method = normStatus(
+      first(
+        payment.payment_method, payment.method, payment.type,
+        payment.payment_type,
+      ),
+    );
+    const reservationStatus = first(
+      reservation.reservation_status,
+      reservation.status,
+    );
+    const paidEvidence =
+      statuses.some((s) => paidStatuses.has(s)) ||
+      payment.paid === true ||
+      reservation.paid === true ||
+      Boolean(
+        first(
+          payment.paid_at, payment.payment_completed_at,
+          payment.credit_applied_at, payment.reservation_credit_id,
+          payment.credit_id,
+        ),
+      ) ||
+      (/credit/.test(method) &&
+        !statuses.some((s) =>
+          /pending|failed|declined|cancel|unpaid/.test(s),
+        )) ||
+      ["confirmed", "booked", "scheduled", "paid", "completed"].includes(
+        normStatus(reservationStatus),
+      );
+    const state: BookingPaymentState["state"] = paidEvidence
+      ? "paid"
+      : statuses.some((s) =>
+            ["failed", "declined", "error", "cancelled", "canceled"].includes(s),
+          )
+        ? "failed"
+        : "pending";
+    const candidate: BookingPaymentState = {
+      state,
+      found: true,
+      paymentId: first(payment.id),
+      amount: num(payment.amount),
+      transactionStatus,
+      reservationStatus,
+      paid:
+        state === "paid"
+          ? true
+          : typeof reservation.paid === "boolean"
+            ? reservation.paid
+            : null,
+    };
+    if (rank[candidate.state] > rank[best.state]) best = candidate;
+    if (best.state === "paid") break;
+  }
+  return best;
+}
+
+// Reservation-detail proof that a booking is confirmed/paid even
+// when the payments list lags: confirmed/booked/scheduled status,
+// paid/credit evidence, or an issued ticket on the detail. A bare
+// reserved draft (no evidence) and cancelled rows never count.
+export function bookingInfoDetailPaidEvidence(detail: unknown): boolean {
+  const card = parseBookingInfoItem(detail);
+  return Boolean(
+    card.bookingNo &&
+      !card.cancelled &&
+      card.confirmed &&
+      (card.paid || card.ticketAvailable),
+  );
+}

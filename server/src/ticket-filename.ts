@@ -1,10 +1,10 @@
-// Qiwa ticket download filename (2026-12-17): the downloaded slip
-// must carry Qiwa's own ticket title/filename, not an invented VEO
-// name. Priority: show_pdf Content-Disposition filename, then the
-// ticket object's file_name/filename, then its title/name, and
-// only when Qiwa sent none of those the old ticket_{id}.pdf
-// fallback. Everything is sanitized to a plain basename so an
-// upstream value can never traverse paths or break the download.
+// Qiwa ticket download filename (2026-12-17): use a real upstream
+// Content-Disposition/ticket title only when it is not generic
+// (ticket.pdf / ticket_{id}.pdf). Otherwise use the original
+// Qiwa/Pacco format Candidate_Name_PassportNumber.pdf, built from
+// the live reservation labor full_name/passport_number with the
+// saved candidate record as fallback. Everything is sanitized to
+// a plain basename so upstream values cannot traverse paths.
 
 const MAX_FILENAME = 180;
 
@@ -76,12 +76,63 @@ export function qiwaTicketFilename(args: {
   contentDisposition?: string | null;
   ticketObjects?: unknown[];
   reservationId: string;
+  candidateName?: string | null;
+  passportNumber?: string | null;
 }): string {
   const fromHeader = filenameFromContentDisposition(args.contentDisposition);
-  if (fromHeader) return fromHeader;
+  if (fromHeader && !isGenericTicketFilename(fromHeader, args.reservationId))
+    return fromHeader;
   for (const ticket of args.ticketObjects ?? []) {
     const fromTicket = ticketTitleFromObject(ticket);
-    if (fromTicket) return fromTicket;
+    if (
+      fromTicket &&
+      !isGenericTicketFilename(fromTicket, args.reservationId)
+    )
+      return fromTicket;
   }
-  return `ticket_${args.reservationId}.pdf`;
+  return (
+    candidateTicketFilename(args.candidateName, args.passportNumber) ??
+    `ticket_${args.reservationId}.pdf`
+  );
+}
+
+
+// Generic upstream names carry no candidate identity, so they must
+// not win over Candidate_Name_PassportNumber.pdf.
+export function isGenericTicketFilename(
+  filename: string | null | undefined,
+  reservationId?: string,
+): boolean {
+  if (!filename) return true;
+  const base = filename.trim().toLowerCase();
+  if (base === "ticket.pdf" || base === "ticket") return true;
+  if (/^ticket[_-]?\d+\.pdf$/.test(base)) return true;
+  return Boolean(
+    reservationId &&
+      (base === `ticket_${reservationId}.pdf` ||
+        base === `ticket-${reservationId}.pdf`),
+  );
+}
+
+// Pacco makeSafeFileName: non-alphanumeric runs become one
+// underscore, trimmed from both ends.
+export function makeSafeFileNamePart(
+  raw: string | null | undefined,
+): string | null {
+  if (!raw) return null;
+  const safe = raw
+    .replace(/[^A-Za-z0-9]+/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return safe || null;
+}
+
+export function candidateTicketFilename(
+  candidateName: string | null | undefined,
+  passportNumber: string | null | undefined,
+): string | null {
+  const name = makeSafeFileNamePart(candidateName);
+  const passport = makeSafeFileNamePart(passportNumber);
+  if (!name || !passport) return null;
+  return sanitizePdfFilename(`${name}_${passport}.pdf`);
 }
