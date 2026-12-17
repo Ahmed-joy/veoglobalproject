@@ -78,6 +78,63 @@ describe("Qiwa login autofill off", () => {
   });
 });
 
+describe("VEO account autofill off", () => {
+  test("login/register and staff/sub-agent fields start locked and empty", () => {
+    const app = readFileSync(
+      new URL("../../client/src/App.tsx", import.meta.url),
+      "utf8",
+    );
+    const auth = app.slice(
+      app.indexOf("function AuthScreen"),
+      app.indexOf("// ---------- dashboard home ----------"),
+    );
+    const staff = app.slice(
+      app.indexOf("function StaffView"),
+      app.indexOf("// ---------- sub management"),
+    );
+    const sub = app.slice(
+      app.indexOf("function SubManagementView"),
+      app.indexOf("// ---------- admin overview"),
+    );
+
+    expect(app).toContain("function useAutofillLock()");
+    expect(app).toContain("readOnly: locked");
+    expect(app).toContain("onFocus: () => setLocked(false)");
+    expect(app).toContain('autoCapitalize: "none"');
+    expect(app).toContain("spellCheck: false");
+    expect(app).toContain('"data-lpignore": "true"');
+    expect(app).toContain('"data-1p-ignore": "true"');
+
+    expect(auth).toContain('const [phoneNumber, setPhoneNumber] = useState("");');
+    expect(auth).toContain('const [password, setPassword] = useState("");');
+    expect(auth).toContain("clearAuthFields();");
+    expect(auth).toContain('setPhoneNumber("");');
+    expect(auth).toContain('setPassword("");');
+    expect(auth).toContain('autoComplete="off"');
+    expect(auth).toContain('name="veo-account-mobile"');
+    expect(auth).toContain('name="veo-account-secret"');
+    expect(auth).toContain('name="veo-account-secret-confirm"');
+    expect(auth).toContain('autoComplete="new-password"');
+    expect(auth).not.toContain('autoComplete="tel"');
+    expect(auth).not.toContain('autoComplete="name"');
+    expect(auth).not.toContain('autoComplete="current-password"');
+    expect(auth).toContain("setShowPassword");
+    expect(auth).toContain("Log In & Open Dashboard");
+    expect(auth).toContain("Create Account & Open Dashboard");
+
+    for (const [section, names] of [
+      [staff, ["veo-staff-mobile", "veo-staff-secret", "veo-staff-reset-secret"]],
+      [sub, ["veo-sub-mobile", "veo-sub-secret"]],
+    ] as const) {
+      expect(section).toContain('autoComplete="off"');
+      expect(section).toContain('autoComplete="new-password"');
+      expect(section).not.toContain('autoComplete="tel"');
+      expect(section).not.toContain('autoComplete="current-password"');
+      for (const name of names) expect(section).toContain(`name="${name}"`);
+    }
+  });
+});
+
 describe("opaque selection references", () => {
   test("ref hides raw session, binds user/kind, expires, replay blocked", () => {
     const now = 1_700_000_000_000;

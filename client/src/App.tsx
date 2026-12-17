@@ -235,6 +235,26 @@ function accountDisplayId(u: { phoneNumber?: string | null }): string {
   return u.phoneNumber ?? "No mobile number";
 }
 
+// VEO account fields must not be browser/password-manager autofilled.
+// Each field stays read-only until the operator focuses that field;
+// manual typing and paste then work normally.
+function useAutofillLock() {
+  const [locked, setLocked] = useState(true);
+  return {
+    reset: () => setLocked(true),
+    props: {
+      readOnly: locked,
+      onFocus: () => setLocked(false),
+      autoCapitalize: "none" as const,
+      spellCheck: false,
+      "data-lpignore": "true",
+      "data-1p-ignore": "true",
+      "data-bwignore": "true",
+      "data-form-type": "other",
+    },
+  };
+}
+
 function PrimaryButton({
   children,
   disabled,
@@ -367,11 +387,21 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [ok, setOk] = useState<string | null>(null);
+  const nameAutofill = useAutofillLock();
+  const mobileAutofill = useAutofillLock();
+  const passwordAutofill = useAutofillLock();
+  const confirmAutofill = useAutofillLock();
 
-  const clearSecrets = () => {
+  const clearAuthFields = () => {
+    setName("");
+    setPhoneNumber("");
     setPassword("");
     setConfirmPassword("");
     setShowPassword(false);
+    nameAutofill.reset();
+    mobileAutofill.reset();
+    passwordAutofill.reset();
+    confirmAutofill.reset();
   };
 
   const login = useMutation({
@@ -537,7 +567,7 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
                 type="button"
                 onClick={() => {
                   setMode(m);
-                  clearSecrets();
+                  clearAuthFields();
                   setError(null);
                   setOk(null);
                 }}
@@ -552,16 +582,18 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
             ))}
           </div>
 
-          <form onSubmit={submit} className="space-y-4">
+          <form onSubmit={submit} className="space-y-4" autoComplete="off">
             {mode === "register" ? (
               <Field label="Full name">
                 <input
                   {...FIELDS.register.name}
+                  name="veo-account-display-name"
                   className={authInputCls}
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder="e.g. Md Rahim Uddin"
-                  autoComplete="name"
+                  autoComplete="off"
+                  {...nameAutofill.props}
                 />
               </Field>
             ) : null}
@@ -570,13 +602,15 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
                 {...(mode === "register"
                   ? FIELDS.register.phoneNumber
                   : FIELDS.login.phoneNumber)}
+                name="veo-account-mobile"
                 className={authInputCls}
                 value={phoneNumber}
                 onChange={(e) => setPhoneNumber(e.target.value)}
                 placeholder="01XXXXXXXXX or +8801XXXXXXXXX"
-                autoComplete="tel"
+                autoComplete="off"
                 inputMode="tel"
                 type="tel"
+                {...mobileAutofill.props}
               />
             </Field>
             <Field label="Password">
@@ -584,22 +618,26 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
                 {mode === "register" ? (
                   <input
                     {...FIELDS.register.password}
+                    name="veo-account-secret"
                     className={`${authInputCls} pr-12`}
                     type={showPassword ? "text" : "password"}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="Your password"
                     autoComplete="new-password"
+                    {...passwordAutofill.props}
                   />
                 ) : (
                   <input
                     {...FIELDS.login.password}
+                    name="veo-account-secret"
                     className={`${authInputCls} pr-12`}
                     type={showPassword ? "text" : "password"}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="Your password"
-                    autoComplete="current-password"
+                    autoComplete="off"
+                    {...passwordAutofill.props}
                   />
                 )}
                 <button
@@ -617,6 +655,7 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
             {mode === "register" ? (
               <Field label="Confirm password">
                 <input
+                  name="veo-account-secret-confirm"
                   className={authInputCls}
                   type={showPassword ? "text" : "password"}
                   value={confirmPassword}
@@ -624,6 +663,7 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
                   placeholder="Repeat your password"
                   autoComplete="new-password"
                   required
+                  {...confirmAutofill.props}
                 />
               </Field>
             ) : null}
@@ -6493,6 +6533,10 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
   const [newPassword, setNewPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [ok, setOk] = useState<string | null>(null);
+  const staffNameAutofill = useAutofillLock();
+  const staffMobileAutofill = useAutofillLock();
+  const staffPasswordAutofill = useAutofillLock();
+  const resetPasswordAutofill = useAutofillLock();
 
   const users = useQuery({
     queryKey: ["users", token],
@@ -6522,6 +6566,9 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
       setPhoneNumber("");
       setPassword("");
       setRate("0");
+      staffNameAutofill.reset();
+      staffMobileAutofill.reset();
+      staffPasswordAutofill.reset();
       refresh();
     },
     onError: fail,
@@ -6579,6 +6626,7 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
       setOk(`Password reset for ${resetting ? accountDisplayId(resetting) : "user"}.`);
       setResetting(null);
       setNewPassword("");
+      resetPasswordAutofill.reset();
     },
     onError: fail,
   });
@@ -6590,6 +6638,7 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
       </PageTitle>
 
       <form
+        autoComplete="off"
         className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
         onSubmit={(ev) => {
           ev.preventDefault();
@@ -6608,32 +6657,40 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
           <Field label="Full name">
             <input
               {...FIELDS.createStaffUser.name}
+              name="veo-staff-display-name"
               className={inputCls}
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="Full name"
+              autoComplete="off"
+              {...staffNameAutofill.props}
             />
           </Field>
           <Field label="Mobile number">
             <input
               {...FIELDS.createStaffUser.phoneNumber}
+              name="veo-staff-mobile"
               className={inputCls}
               value={phoneNumber}
               onChange={(e) => setPhoneNumber(e.target.value)}
               placeholder="01XXXXXXXXX or +8801XXXXXXXXX"
-              autoComplete="tel"
+              autoComplete="off"
               inputMode="tel"
               type="tel"
+              {...staffMobileAutofill.props}
             />
           </Field>
           <Field label="Password">
             <input
               {...FIELDS.createStaffUser.password}
+              name="veo-staff-secret"
               className={inputCls}
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Password"
+              autoComplete="new-password"
+              {...staffPasswordAutofill.props}
             />
           </Field>
           <Field label="Role">
@@ -6839,6 +6896,7 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
 
       {resetting ? (
         <form
+          autoComplete="off"
           className="mb-5 rounded-2xl border-2 border-red-300 bg-white p-5"
           onSubmit={(ev) => {
             ev.preventDefault();
@@ -6857,18 +6915,27 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
           <div className="flex flex-col gap-3 sm:flex-row">
             <input
               {...FIELDS.resetUserPassword.newPassword}
+              name="veo-staff-reset-secret"
               className={inputCls}
               type="password"
               aria-label="New password"
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
               placeholder="New password"
+              autoComplete="new-password"
+              {...resetPasswordAutofill.props}
             />
             <div className="flex gap-2">
               <PrimaryButton disabled={reset.isPending}>
                 Set Password
               </PrimaryButton>
-              <GhostButton onClick={() => setResetting(null)}>
+              <GhostButton
+                onClick={() => {
+                  setResetting(null);
+                  setNewPassword("");
+                  resetPasswordAutofill.reset();
+                }}
+              >
                 Cancel
               </GhostButton>
             </div>
@@ -6918,7 +6985,13 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
                 <GhostButton onClick={() => setAdjusting(u)}>
                   Adjust Balance
                 </GhostButton>
-                <GhostButton onClick={() => setResetting(u)}>
+                <GhostButton
+                  onClick={() => {
+                    setNewPassword("");
+                    resetPasswordAutofill.reset();
+                    setResetting(u);
+                  }}
+                >
                   Reset Password
                 </GhostButton>
               </div>
@@ -6978,6 +7051,9 @@ function SubManagementView({ token, tab }: { token: string; tab: SubTab }) {
   const [shareEnabled, setShareEnabled] = useState(true);
   const [maxShare, setMaxShare] = useState("0");
   const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const subNameAutofill = useAutofillLock();
+  const subMobileAutofill = useAutofillLock();
+  const subPasswordAutofill = useAutofillLock();
 
   const q = useQuery({
     queryKey: ["sub-management", token],
@@ -7023,6 +7099,9 @@ function SubManagementView({ token, tab }: { token: string; tab: SubTab }) {
       setPhoneNumber("");
       setPassword("");
       setRate("0");
+      subNameAutofill.reset();
+      subMobileAutofill.reset();
+      subPasswordAutofill.reset();
       done("Sub agent created. They can log in right away.");
     },
     onError: fail,
@@ -7123,6 +7202,7 @@ function SubManagementView({ token, tab }: { token: string; tab: SubTab }) {
       ) : tab === "agents" ? (
         <>
           <form
+            autoComplete="off"
             className={`mb-5 ${cardCls}`}
             onSubmit={(ev) => {
               ev.preventDefault();
@@ -7143,13 +7223,13 @@ function SubManagementView({ token, tab }: { token: string; tab: SubTab }) {
             <h3 className="mb-3 text-base font-black">Add Sub Agent</h3>
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
               <Field label="Full name">
-                <input className={inputCls} value={name} onChange={(e) => setName(e.target.value)} placeholder="Full name" />
+                <input name="veo-sub-display-name" className={inputCls} value={name} onChange={(e) => setName(e.target.value)} placeholder="Full name" autoComplete="off" {...subNameAutofill.props} />
               </Field>
               <Field label="Mobile number">
-                <input className={inputCls} value={phoneNumber} onChange={(e) => setPhoneNumber(e.target.value)} placeholder="01XXXXXXXXX or +8801XXXXXXXXX" autoComplete="tel" inputMode="tel" type="tel" />
+                <input name="veo-sub-mobile" className={inputCls} value={phoneNumber} onChange={(e) => setPhoneNumber(e.target.value)} placeholder="01XXXXXXXXX or +8801XXXXXXXXX" autoComplete="off" inputMode="tel" type="tel" {...subMobileAutofill.props} />
               </Field>
               <Field label="Password">
-                <input className={inputCls} type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Password" />
+                <input name="veo-sub-secret" className={inputCls} type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Password" autoComplete="new-password" {...subPasswordAutofill.props} />
               </Field>
               <Field label="Rate (BDT)">
                 <input className={inputCls} inputMode="numeric" value={rate} onChange={(e) => setRate(e.target.value)} />
