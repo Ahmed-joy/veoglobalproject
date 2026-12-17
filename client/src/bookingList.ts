@@ -23,6 +23,61 @@ export const BOOKING_FILTERS: { key: BookingFilter; label: string }[] = [
   { key: "all", label: "All" },
 ];
 
+export interface OccupationOptionLike {
+  id: string;
+  name: string;
+  categoryId?: number | null;
+  code?: string | null;
+  occupationCode?: string | null;
+}
+
+function normalizeOccupationSearch(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/musned/g, "musaned")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .replace(/\s+/g, " ");
+}
+
+// Searchable occupation/category selector filter: every typed token
+// must match name, id, category id, code (when present) or a known
+// alias. "musned", "musaned", "car driver" and "driver" all find
+// Private Car Driver - Musaned; the full loaded list is searched,
+// never just the first page.
+export function filterOccupationOptions<T extends OccupationOptionLike>(
+  options: T[],
+  query: string,
+): T[] {
+  const normalizedQuery = normalizeOccupationSearch(query);
+  if (!normalizedQuery) return [...options];
+  const tokens = normalizedQuery.split(" ");
+  return options.filter((option) => {
+    const aliases: string[] = [];
+    const normalizedName = normalizeOccupationSearch(option.name);
+    if (option.id === "2151" || normalizedName.includes("musaned")) {
+      aliases.push("private car driver musaned musned driver");
+    }
+    if (option.id === "2021" || normalizedName === "car driver") {
+      aliases.push("car driver driver");
+    }
+    const haystack = normalizeOccupationSearch(
+      [
+        option.name,
+        option.id,
+        option.categoryId ?? "",
+        option.code ?? "",
+        option.occupationCode ?? "",
+        ...aliases,
+      ].join(" "),
+    );
+    const compactHaystack = haystack.replace(/\s+/g, "");
+    return tokens.every(
+      (token) => haystack.includes(token) || compactHaystack.includes(token),
+    );
+  });
+}
+
 export function bookingFilterCounts<T extends BookingListRow>(
   rows: T[],
 ): Record<BookingFilter, number> {

@@ -94,7 +94,9 @@ describe("booking ui extra text removed, blue selects",()=>{
    expect(app).not.toContain(text); expect(boxes).not.toContain(text);
   }
   expect(app).toContain('<BookingSelectField label="Qiwa account*" icon="account"');
-  expect(app).toContain('<BookingSelectField label="Occupation*" icon="occupation"');
+  expect(app).toContain('<OccupationSearchSelect');
+  expect(app).toContain('variant="booking"');
+  expect(boxes).toContain('icon="occupation"');
   expect(app).toContain('<BookingSelectField label="City*" icon="city"');
   expect(boxes).toContain("export function BookingSelectField");
   expect(boxes).toContain("bg-[#0b2a5b]");

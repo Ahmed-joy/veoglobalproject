@@ -38,8 +38,13 @@ import {
   centreSearchNote,
   findOccupationForLanguage,
   occupationCategory,
+  occupationDisplayName,
+  occupationListComplete,
   occupationListItems,
+  occupationPaginationState,
+  mergeBookingOccupationOptions,
   mergeCityOptions,
+  mergeOccupationListRows,
   mergeOccupationOptions,
   mergePublicCentres,
   mergeVerifiedCentresOntoSessions,
@@ -2528,14 +2533,17 @@ async function paccoFetchCities(
 
 // Paginated GET of /individual_labor_space/occupations, like Pacco's
 // getOccupations (per_page 100, pagination block, up to 100 pages).
-// Capped at 20 pages (2,000 occupations).
+// locale=en so names are searchable English (Private Car Driver -
+// Musaned), and pagination continues until count/pages are actually
+// reached — Qiwa may cap per_page below the requested size, and a
+// short first page must not truncate the occupation list.
 async function paccoFetchOccupations(token: string): Promise<PaccObj[]> {
-  const all: PaccObj[] = [];
+  let all: PaccObj[] = [];
   let page = 1;
-  while (page <= 20) {
+  while (page <= 100) {
     const r = await paccoCallApi(
       "GET",
-      `/individual_labor_space/occupations?per_page=100&page=${page}`,
+      `/individual_labor_space/occupations?per_page=100&page=${page}&locale=en`,
       null,
       token,
     );
@@ -2558,15 +2566,13 @@ async function paccoFetchOccupations(token: string): Promise<PaccObj[]> {
       if (p) objs.push(p);
     }
     if (objs.length === 0) break;
-    all.push(...objs);
-    const pagination = paccObj(data?.pagination);
-    const pages = paccNum(pagination?.pages);
-    const current = paccNum(pagination?.current) ?? page;
-    if (pages !== null) {
-      if (current >= pages) break;
-    } else if (objs.length < 100) {
-      break;
-    }
+    const before = all.length;
+    all = mergeOccupationListRows(all, objs);
+    if (all.length === before) break; // no progress: same page again
+    const { count, pages, current } = occupationPaginationState(r.data, page);
+    if (occupationListComplete(all, count)) break;
+    if (pages !== null && current >= pages) break;
+    if (count === null && pages === null && objs.length < 100) break;
     page++;
   }
   return all;
@@ -13485,15 +13491,17 @@ export const Actions = {
         (r) => r.updatedAt && r.updatedAt.getTime() >= freshAt,
       );
       if (cached.length > 0 && fresh.length === cached.length) {
-        const out = cached
-          .filter((r) => r.paccId && r.name)
-          .map((r) => ({
-            id: r.paccId as string,
-            name: r.name,
-            categoryId: r.categoryId,
-          }));
-        out.sort((a, b) =>
-          a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
+        // Merge the known static mapping so a partial cache saved
+        // from a truncated fetch can never hide a known occupation
+        // (Private Car Driver - Musaned) for the whole 24h window.
+        const out = mergeBookingOccupationOptions(
+          cached
+            .filter((r) => r.paccId && r.name)
+            .map((r) => ({
+              id: r.paccId as string,
+              name: r.name,
+              categoryId: r.categoryId,
+            })),
         );
         if (out.length > 0) return { occupations: out };
       }
@@ -13502,13 +13510,11 @@ export const Actions = {
       let raw: PaccObj[];
       const countRes = await paccoCallApi(
         "GET",
-        "/individual_labor_space/occupations?per_page=1&page=1",
+        "/individual_labor_space/occupations?per_page=1&page=1&locale=en",
         null,
         cred.token as string,
       );
-      const count = paccNum(
-        paccObj(paccObj(countRes.data)?.pagination)?.count,
-      );
+      const count = occupationPaginationState(countRes.data, 1).count;
       if (
         countRes.status >= 200 &&
         countRes.status < 300 &&
@@ -13518,7 +13524,7 @@ export const Actions = {
       ) {
         const one = await paccoCallApi(
           "GET",
-          `/individual_labor_space/occupations?per_page=${count}&page=1`,
+          `/individual_labor_space/occupations?per_page=${count}&page=1&locale=en`,
           null,
           cred.token as string,
         );
@@ -13535,6 +13541,21 @@ export const Actions = {
         )
           .map((o) => paccObj(o))
           .filter((o): o is PaccObj => o !== null);
+        // Qiwa may cap per_page below count (e.g. 100): the one
+        // fetch is then only the first page and later occupations
+        // (Private Car Driver - Musaned) silently vanish. Top up
+        // from the paged fetch until the list is complete.
+        if (!occupationListComplete(raw, count)) {
+          try {
+            raw = mergeOccupationListRows(
+              raw,
+              await paccoFetchOccupations(cred.token as string),
+            );
+          } catch {
+            // Keep the partial first fetch; static merge below
+            // still guarantees the known occupations show.
+          }
+        }
       } else {
         // No usable count — fall back to the paged fetch.
         raw = await paccoFetchOccupations(cred.token as string);
@@ -13555,10 +13576,7 @@ export const Actions = {
         [];
       for (const occ of raw) {
         const id = paccNum(occ.id);
-        const name =
-          paccStr(occ.name) ??
-          paccStr(occ.english_name) ??
-          paccStr(occ.arabic_name);
+        const name = occupationDisplayName(occ);
         if (id === null || !name) continue;
         const key = String(id);
         if (seen.has(key)) continue;
@@ -13633,10 +13651,7 @@ export const Actions = {
           }
         }
       }
-      out.sort((a, b) =>
-        a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
-      );
-      return { occupations: out };
+      return { occupations: mergeBookingOccupationOptions(out) };
     },
   }),
 

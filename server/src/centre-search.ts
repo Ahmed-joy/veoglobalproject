@@ -155,6 +155,144 @@ export function mergeOccupationOptions(
   );
 }
 
+// Exam Booking occupation list: live/cache rows win, but known
+// occupations must not disappear when Qiwa truncates one fetch or
+// a partial 24h cache was saved. The static mapping is the same
+// proven id/category fallback Takamol Center already uses (incl.
+// Private Car Driver - Musaned 2151/category 52). If a cached/live
+// name is non-Latin (locale variant), keep the known English label
+// so the operator can actually find it in the dropdown.
+export function mergeBookingOccupationOptions(
+  rows: { id: string; name: string; categoryId: number | null }[],
+): { id: string; name: string; categoryId: number | null }[] {
+  const byId = new Map<string, { id: string; name: string; categoryId: number | null }>();
+  for (const o of STATIC_CENTRE_SEARCH_OCCUPATIONS) {
+    byId.set(o.id, { id: o.id, name: o.name, categoryId: o.categoryId });
+  }
+  for (const row of rows) {
+    const id = row.id.trim();
+    const name = row.name.trim();
+    if (!id || !name) continue;
+    const known = byId.get(id);
+    byId.set(id, {
+      id,
+      name: known && !/[A-Za-z]/.test(name) ? known.name : name,
+      categoryId: row.categoryId ?? known?.categoryId ?? null,
+    });
+  }
+  return [...byId.values()].sort((a, b) =>
+    a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
+  );
+}
+
+function occupationNameValue(v: unknown): string | null {
+  if (typeof v === "string" && v.trim()) return v.trim();
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const o = v as Record<string, unknown>;
+  return (
+    occupationNameValue(o.en) ??
+    occupationNameValue(o.name_en) ??
+    occupationNameValue(o.english_name) ??
+    occupationNameValue(o.name) ??
+    occupationNameValue(o.title) ??
+    occupationNameValue(o.display_name) ??
+    occupationNameValue(o.ar) ??
+    occupationNameValue(o.arabic_name)
+  );
+}
+
+// Occupation name in every shape Qiwa/Pacco have used. A row must
+// not be dropped from the list just because its name arrived as a
+// localized object or under name_en instead of plain `name`.
+export function occupationDisplayName(occ: Record<string, unknown>): string | null {
+  return (
+    occupationNameValue(occ.english_name) ??
+    occupationNameValue(occ.name_en) ??
+    occupationNameValue(occ.name) ??
+    occupationNameValue(occ.title) ??
+    occupationNameValue(occ.display_name) ??
+    occupationNameValue(occ.arabic_name)
+  );
+}
+
+function occupationRowKey(row: Record<string, unknown>): string | null {
+  const id = row.id;
+  if (typeof id === "number" && Number.isFinite(id)) return String(id);
+  if (typeof id === "string" && id.trim()) return id.trim();
+  return null;
+}
+
+// Merge occupation list pages/fetches by id (later rows win).
+// Used when Qiwa caps per_page below pagination.count: the first
+// fetch alone is incomplete and must be topped up from pages.
+export function mergeOccupationListRows<T extends Record<string, unknown>>(
+  existing: T[],
+  incoming: T[],
+): T[] {
+  const byId = new Map<string, T>();
+  const noId: T[] = [];
+  for (const row of [...existing, ...incoming]) {
+    const key = occupationRowKey(row);
+    if (key) byId.set(key, row);
+    else noId.push(row);
+  }
+  return [...byId.values(), ...noId];
+}
+
+export function occupationListComplete(
+  rows: Record<string, unknown>[],
+  count: number | null,
+): boolean {
+  if (count === null || count <= 0) return rows.length > 0;
+  const ids = new Set<string>();
+  for (const row of rows) {
+    const key = occupationRowKey(row);
+    if (key) ids.add(key);
+  }
+  return ids.size >= count;
+}
+
+// Pagination block in every key spelling seen across PACC:
+// count/total, pages/total_pages/last_page, current/current_page/page.
+export function occupationPaginationState(
+  data: unknown,
+  fallbackPage: number,
+): { count: number | null; pages: number | null; current: number } {
+  const root =
+    data && typeof data === "object" && !Array.isArray(data)
+      ? (data as Record<string, unknown>)
+      : null;
+  const nested =
+    root?.data && typeof root.data === "object" && !Array.isArray(root.data)
+      ? (root.data as Record<string, unknown>)
+      : null;
+  const paginationRaw = root?.pagination ?? nested?.pagination;
+  const pagination =
+    paginationRaw && typeof paginationRaw === "object" && !Array.isArray(paginationRaw)
+      ? (paginationRaw as Record<string, unknown>)
+      : null;
+  const num = (v: unknown): number | null => {
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+    if (typeof v === "string" && v.trim() !== "") {
+      const n = Number(v);
+      if (Number.isFinite(n)) return n;
+    }
+    return null;
+  };
+  return {
+    count: num(pagination?.count) ?? num(pagination?.total),
+    pages:
+      num(pagination?.pages) ??
+      num(pagination?.total_pages) ??
+      num(pagination?.last_page),
+    current:
+      num(pagination?.current) ??
+      num(pagination?.current_page) ??
+      num(pagination?.page) ??
+      fallbackPage,
+  };
+}
+
 export function mergeCityOptions(dbCities: (string | null)[]): string[] {
   const seen = new Map<string, string>();
   for (const c of [...BANGLADESH_CITIES, ...dbCities]) {

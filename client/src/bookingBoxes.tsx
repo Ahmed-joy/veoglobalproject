@@ -1,4 +1,4 @@
-import type { ReactNode, SelectHTMLAttributes } from "react";
+import { useMemo, useRef, useState, type ReactNode, type SelectHTMLAttributes } from "react";
 import {
   Briefcase,
   Building2,
@@ -7,8 +7,14 @@ import {
   ChevronDown,
   Clock3,
   MapPin,
+  Search,
   Users,
+  X,
 } from "lucide-react";
+import {
+  filterOccupationOptions,
+  type OccupationOptionLike,
+} from "./bookingList";
 
 // Presentational boxes for the Exam Booking flow. These components
 // only render data and report the operator's existing choices; all
@@ -87,11 +93,13 @@ export function BookingSelectField({
   label,
   icon,
   children,
+  ref,
   ...selectProps
 }: {
   label: string;
   icon: "account" | "occupation" | "city";
   children: ReactNode;
+  ref?: React.Ref<HTMLSelectElement>;
 } & SelectHTMLAttributes<HTMLSelectElement>) {
   const Icon = icon === "account" ? Users : icon === "occupation" ? Briefcase : MapPin;
   return (
@@ -105,6 +113,7 @@ export function BookingSelectField({
         </span>
         <select
           {...selectProps}
+          ref={ref}
           className="min-h-[58px] w-full cursor-pointer appearance-none rounded-2xl border border-[#bfdbfe] bg-gradient-to-r from-white via-white to-[#e0f2fe]/70 py-3 pl-16 pr-12 text-[15px] font-extrabold text-[#0a1f45] shadow-[0_1px_3px_rgba(11,42,91,0.07),0_10px_24px_rgba(11,42,91,0.05)] outline-none transition duration-200 hover:-translate-y-0.5 hover:border-[#0ea5e9] hover:shadow-[0_4px_10px_rgba(11,42,91,0.08),0_14px_30px_rgba(11,42,91,0.08)] focus:border-[#0b2a5b] focus:ring-4 focus:ring-[#0ea5e9]/25 disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:translate-y-0"
         >
           {children}
@@ -114,6 +123,138 @@ export function BookingSelectField({
         </span>
       </span>
     </label>
+  );
+}
+
+// Searchable occupation/category selector: type to filter the full
+// loaded occupation list live (name/code/id/category/aliases —
+// "musned" finds Private Car Driver - Musaned), then click or use
+// the keyboard in the select. Enter picks the first match, Escape
+// clears the search. Selection behaviour itself is unchanged: the
+// parent still receives only the chosen occupation id.
+export function OccupationSearchSelect({
+  label,
+  value,
+  options,
+  onChange,
+  disabled = false,
+  loading = false,
+  variant = "plain",
+  selectClassName,
+}: {
+  label: string;
+  value: string;
+  options: OccupationOptionLike[];
+  onChange: (occupationId: string) => void;
+  disabled?: boolean;
+  loading?: boolean;
+  variant?: "booking" | "plain";
+  selectClassName?: string;
+}) {
+  const [query, setQuery] = useState("");
+  const selectRef = useRef<HTMLSelectElement | null>(null);
+  const filtered = useMemo(
+    () => filterOccupationOptions(options, query),
+    [options, query],
+  );
+  const selected = options.find((o) => o.id === value) ?? null;
+  const visible =
+    selected && !filtered.some((o) => o.id === selected.id)
+      ? [selected, ...filtered]
+      : filtered;
+  const noMatch = query.trim() !== "" && filtered.length === 0;
+  const optionNodes = (
+    <>
+      <option value="">
+        {loading
+          ? "Loading occupations from Qiwa…"
+          : noMatch
+            ? "No occupation found"
+            : "Select occupation"}
+      </option>
+      {visible.map((o) => (
+        <option key={o.id} value={o.id}>
+          {o.name}
+        </option>
+      ))}
+    </>
+  );
+  return (
+    <div data-occupation-search-select="">
+      <div className="relative mb-2">
+        <Search
+          className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#0b2a5b]"
+          aria-hidden="true"
+        />
+        <input
+          type="search"
+          value={query}
+          disabled={disabled || loading}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              const first = filtered[0];
+              if (first) onChange(first.id);
+            } else if (e.key === "Escape") {
+              setQuery("");
+            } else if (e.key === "ArrowDown") {
+              e.preventDefault();
+              selectRef.current?.focus();
+            }
+          }}
+          placeholder="Search occupation — car driver / musned / code"
+          aria-label="Search occupation"
+          className="w-full rounded-full border border-[#bfdbfe] bg-white py-2.5 pl-10 pr-10 text-[14px] font-bold text-[#0a1f45] outline-none transition placeholder:font-semibold placeholder:text-[var(--dim)] focus:border-[#0b2a5b] focus:ring-4 focus:ring-[#0ea5e9]/25 disabled:cursor-not-allowed disabled:opacity-60"
+        />
+        {query ? (
+          <button
+            type="button"
+            aria-label="Clear occupation search"
+            onClick={() => setQuery("")}
+            className="absolute right-2 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full bg-[#e0f2fe] text-[#0b2a5b]"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        ) : null}
+      </div>
+      {variant === "booking" ? (
+        <BookingSelectField
+          label={label}
+          icon="occupation"
+          ref={selectRef}
+          value={value}
+          disabled={disabled || loading}
+          onChange={(e) => onChange(e.target.value)}
+        >
+          {optionNodes}
+        </BookingSelectField>
+      ) : (
+        <label className="block">
+          <span className="mb-1 block text-[13px] font-bold text-[var(--dim)]">
+            {label}
+          </span>
+          <select
+            ref={selectRef}
+            value={value}
+            disabled={disabled || loading}
+            onChange={(e) => onChange(e.target.value)}
+            className={selectClassName}
+          >
+            {optionNodes}
+          </select>
+        </label>
+      )}
+      {noMatch ? (
+        <p className="mt-1 text-[13px] font-bold text-[var(--dim)]">
+          No occupation found — onno name ba code diye try koro.
+        </p>
+      ) : query.trim() ? (
+        <p className="mt-1 text-[13px] font-bold text-[var(--dim)]">
+          {filtered.length} occupation paoa geche
+        </p>
+      ) : null}
+    </div>
   );
 }
 

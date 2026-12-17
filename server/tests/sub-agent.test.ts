@@ -64,7 +64,7 @@ describe("sub agent access", () => {
     ]) {
       expect(isSubAgentAllowedAction(no)).toBe(false);
     }
-    expect(index).toContain("isSubAgentAllowedAction(name)");
+    expect(index).toContain("isSubAgentAllowedAction(actionName)");
     expect(index).toContain('userRows[0]?.role === "sub_agent"');
     expect(index).toContain("status: 403");
   });

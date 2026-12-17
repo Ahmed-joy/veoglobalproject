@@ -114,6 +114,7 @@ import {
   BookingReviewBox,
   BookingSelectField,
   BookingSessionBoxes,
+  OccupationSearchSelect,
   bookingDateParts,
 } from "./bookingBoxes";
 import {
@@ -10030,18 +10031,14 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
                   </option>
                 ))}
             </BookingSelectField>
-            <BookingSelectField label="Occupation*" icon="occupation" value={occupation?.id ?? ""} onChange={(e) => pickOccupation(e.target.value)} disabled={occupations.isPending}>
-                <option value="">
-                  {occupations.isPending
-                    ? "Loading occupations from Qiwa…"
-                    : "Select occupation"}
-                </option>
-                {occupations.data?.occupations.map((o) => (
-                  <option key={o.id} value={o.id}>
-                    {o.name}
-                  </option>
-                ))}
-            </BookingSelectField>
+            <OccupationSearchSelect
+              label="Occupation*"
+              variant="booking"
+              value={occupation?.id ?? ""}
+              options={occupations.data?.occupations ?? []}
+              loading={occupations.isPending}
+              onChange={pickOccupation}
+            />
             <BookingSelectField label="City*" icon="city" value={city}
                 onChange={(e) => {
                   const picked =
@@ -11229,18 +11226,17 @@ function RescheduleBookingView({ token }: { token: string }) {
                   ))}
                 </select>
               </Field>
-              <Field label="Occupation*">
-                <select className={inputCls} value={occupation?.id ?? ""}
-                  onChange={(e) => {
-                    setOccupation(occupations.data?.occupations.find((o) => o.id === e.target.value) ?? null);
-                    resetDownstream();
-                  }}>
-                  <option value="">{occupations.isPending ? "Loading occupations…" : "Select occupation"}</option>
-                  {occupations.data?.occupations.map((o) => (
-                    <option key={o.id} value={o.id}>{o.name}</option>
-                  ))}
-                </select>
-              </Field>
+              <OccupationSearchSelect
+                label="Occupation*"
+                value={occupation?.id ?? ""}
+                options={occupations.data?.occupations ?? []}
+                loading={occupations.isPending}
+                selectClassName={inputCls}
+                onChange={(id) => {
+                  setOccupation(occupations.data?.occupations.find((o) => o.id === id) ?? null);
+                  resetDownstream();
+                }}
+              />
             </div>
             {occupation ? (
               creditsQuery.isPending ? (
@@ -11504,23 +11500,14 @@ function NoLoginCentreSearch({ token }: { token: string }) {
         Find Exam Center — Live Search
       </h3>
       <div className="mt-4 grid gap-4 md:grid-cols-3">
-        <Field label="Occupation*">
-          <select
-            className={inputCls}
-            value={occupationId}
-            onChange={(e) => setOccupationId(e.target.value)}
-            disabled={options.isPending}
-          >
-            <option value="">
-              {options.isPending ? "Loading occupations…" : "Select occupation"}
-            </option>
-            {options.data?.occupations.map((o) => (
-              <option key={o.id} value={o.id}>
-                {o.name}
-              </option>
-            ))}
-          </select>
-        </Field>
+        <OccupationSearchSelect
+          label="Occupation*"
+          value={occupationId}
+          options={options.data?.occupations ?? []}
+          loading={options.isPending}
+          selectClassName={inputCls}
+          onChange={setOccupationId}
+        />
         <Field label="City*">
           <select
             className={inputCls}
@@ -11841,25 +11828,14 @@ function CenterFinderView({
                   ))}
                 </select>
               </Field>
-              <Field label="Occupation*">
-                <select
-                  className={inputCls}
-                  value={occupation?.id ?? ""}
-                  onChange={(e) => pickOccupation(e.target.value)}
-                  disabled={occupations.isPending}
-                >
-                  <option value="">
-                    {occupations.isPending
-                      ? "Loading occupations from Qiwa…"
-                      : "Select occupation"}
-                  </option>
-                  {occupations.data?.occupations.map((o) => (
-                    <option key={o.id} value={o.id}>
-                      {o.name}
-                    </option>
-                  ))}
-                </select>
-              </Field>
+              <OccupationSearchSelect
+                label="Occupation*"
+                value={occupation?.id ?? ""}
+                options={occupations.data?.occupations ?? []}
+                loading={occupations.isPending}
+                selectClassName={inputCls}
+                onChange={pickOccupation}
+              />
               <Field label="City*">
                 <select
                   className={inputCls}
