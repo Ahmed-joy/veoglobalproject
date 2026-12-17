@@ -81,7 +81,10 @@ import {
 } from "./priceList";
 import { FIELDS } from "./fields";
 import {
+  DEFAULT_NOTICE_COLOR,
+  NOTICE_COLOR_PRESETS,
   hasNoticeBar,
+  normalizeNoticeColor,
   noticeTickerDurationSeconds,
   noticeTickerItems,
 } from "./noticeBar";
@@ -725,16 +728,62 @@ function StatCard({
   );
 }
 
+function NoticeColorPicker({
+  value,
+  onChange,
+  label,
+}: {
+  value: string;
+  onChange: (color: string) => void;
+  label: string;
+}) {
+  const color = normalizeNoticeColor(value);
+  return (
+    <div className="flex shrink-0 items-center gap-1.5" aria-label={label}>
+      {NOTICE_COLOR_PRESETS.map((preset) => (
+        <button
+          key={preset.value}
+          type="button"
+          title={preset.label}
+          aria-label={`${label}: ${preset.label}`}
+          aria-pressed={color === preset.value}
+          onClick={() => onChange(preset.value)}
+          className={`h-6 w-6 rounded-full border-2 ${
+            color === preset.value
+              ? "border-[#0b2a5b] ring-2 ring-[#0ea5e9]/40"
+              : "border-white ring-1 ring-black/15"
+          }`}
+          style={{ backgroundColor: preset.value }}
+        />
+      ))}
+      <label
+        title="Custom color"
+        className="relative h-6 w-6 cursor-pointer overflow-hidden rounded-full border-2 border-white ring-1 ring-black/15"
+        style={{ backgroundColor: color }}
+      >
+        <input
+          type="color"
+          aria-label={`${label}: custom color`}
+          value={color}
+          onChange={(e) => onChange(e.target.value)}
+          className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+        />
+      </label>
+    </div>
+  );
+}
+
 function NoticesAdmin({ token }: { token: string }) {
   const queryClient = useQueryClient();
   const [text, setText] = useState("");
+  const [color, setColor] = useState(DEFAULT_NOTICE_COLOR);
   const [error, setError] = useState<string | null>(null);
   const notices = useQuery({
     queryKey: ["notices-all", token],
     queryFn: () => api.listAllNotices({ token }),
   });
   const add = useMutation({
-    mutationFn: async () => await api.addNotice({ token, text }),
+    mutationFn: async () => await api.addNotice({ token, text, color }),
     onSuccess: () => {
       setText("");
       void queryClient.invalidateQueries({ queryKey: ["notices-all"] });
@@ -749,6 +798,15 @@ function NoticesAdmin({ token }: { token: string }) {
       void queryClient.invalidateQueries({ queryKey: ["notices-all"] });
       void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
     },
+  });
+  const recolor = useMutation({
+    mutationFn: async (v: { id: number; color: string }) =>
+      await api.updateNoticeColor({ token, id: v.id, color: v.color }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["notices-all"] });
+      void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
   });
   const del = useMutation({
     mutationFn: async (id: number) => await api.deleteNotice({ token, id }),
@@ -783,15 +841,28 @@ function NoticesAdmin({ token }: { token: string }) {
           onChange={(e) => setText(e.target.value)}
           placeholder="Write a notice for all agents…"
         />
+        <NoticeColorPicker
+          value={color}
+          onChange={setColor}
+          label="New notice color"
+        />
         <PrimaryButton disabled={add.isPending}>Publish</PrimaryButton>
       </form>
       <FormError message={error} />
       <ul className="mt-3 divide-y divide-[var(--border)]">
         {(notices.data?.notices ?? []).map((n) => (
           <li key={n.id} className="flex items-center gap-3 py-2.5">
-            <span className="min-w-0 flex-1 text-[15px] font-semibold text-[var(--text)]">
+            <span
+              className="min-w-0 flex-1 text-[15px] font-semibold"
+              style={{ color: normalizeNoticeColor(n.color) }}
+            >
               {n.text}
             </span>
+            <NoticeColorPicker
+              value={n.color}
+              onChange={(next) => recolor.mutate({ id: n.id, color: next })}
+              label={`Notice ${n.id} color`}
+            />
             <GhostButton
               onClick={() => toggle.mutate({ id: n.id, active: !n.active })}
             >
@@ -8641,12 +8712,14 @@ function PanelShell({
                 <span
                   key={`${n.id}-${i}`}
                   aria-hidden={i >= tickerItems.length / 2 ? true : undefined}
-                  className="flex items-center gap-10 text-sm font-bold text-[#0a1f45]"
+                  className="flex items-center gap-10 text-sm font-bold"
+                  style={{ color: normalizeNoticeColor(n.color) }}
                 >
                   {n.text}
                   <span
                     aria-hidden="true"
-                    className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#0ea5e9]"
+                    className="h-1.5 w-1.5 shrink-0 rounded-full"
+                    style={{ backgroundColor: normalizeNoticeColor(n.color) }}
                   />
                 </span>
               ))}

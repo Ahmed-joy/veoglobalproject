@@ -9699,7 +9699,9 @@ export const Actions = {
     response: z.object({
       user: userShape,
       stats: statsShape,
-      notices: z.array(z.object({ id: z.number(), text: z.string() })),
+      notices: z.array(
+        z.object({ id: z.number(), text: z.string(), color: z.string() }),
+      ),
       agentMenus: z.array(z.string()),
     }),
     async handler(ctx, args) {
@@ -9718,7 +9720,11 @@ export const Actions = {
       return {
         user: toUser(user),
         stats,
-        notices: noticeRows.map((n) => ({ id: n.id, text: n.text })),
+        notices: noticeRows.map((n) => ({
+          id: n.id,
+          text: n.text,
+          color: n.color,
+        })),
         agentMenus,
       };
     },
@@ -12365,12 +12371,19 @@ export const Actions = {
 
   // ---------- Notices (admin) ----------
 
+  // Color validated below as #rrggbb; existing rows default site blue.
+
   listAllNotices: defineAction({
     description: "Admin: lists all notices including inactive ones.",
     request: z.object({ token: tokenArg }),
     response: z.object({
       notices: z.array(
-        z.object({ id: z.number(), text: z.string(), active: z.boolean() }),
+        z.object({
+          id: z.number(),
+          text: z.string(),
+          color: z.string(),
+          active: z.boolean(),
+        }),
       ),
     }),
     async handler(ctx, args) {
@@ -12384,6 +12397,7 @@ export const Actions = {
         notices: rows.map((n) => ({
           id: n.id,
           text: n.text,
+          color: n.color,
           active: n.active === 1,
         })),
       };
@@ -12395,6 +12409,11 @@ export const Actions = {
     request: z.object({
       token: tokenArg,
       text: z.string().trim().min(3).max(300),
+      color: z
+        .string()
+        .trim()
+        .regex(/^#[0-9a-fA-F]{6}$/)
+        .default("#0a1f45"),
     }),
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
@@ -12402,12 +12421,32 @@ export const Actions = {
       await requireAdmin(ctx, args.token);
       const inserted = await db
         .insert(schema.notices)
-        .values({ text: args.text })
+        .values({ text: args.text, color: args.color.toLowerCase() })
         .returning({ id: schema.notices.id });
       const row = inserted[0];
       if (!row) throw new Error("Could not publish the notice.");
       ctx.invalidateQueries();
       return { id: row.id };
+    },
+  }),
+
+  updateNoticeColor: defineAction({
+    description: "Admin: changes one notice color.",
+    request: z.object({
+      token: tokenArg,
+      id: z.number().int().positive(),
+      color: z.string().trim().regex(/^#[0-9a-fA-F]{6}$/),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      await requireAdmin(ctx, args.token);
+      await db
+        .update(schema.notices)
+        .set({ color: args.color.toLowerCase() })
+        .where(eq(schema.notices.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
     },
   }),
 

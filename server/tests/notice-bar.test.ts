@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
+  DEFAULT_NOTICE_COLOR,
+  NOTICE_COLOR_PRESETS,
   hasNoticeBar,
+  normalizeNoticeColor,
   noticeTickerDurationSeconds,
   noticeTickerItems,
 } from "../../client/src/noticeBar";
@@ -32,6 +35,28 @@ describe("bottom NOTICE bar", () => {
     expect(hasNoticeBar([{ id: 1, text: "notice" }])).toBe(true);
   });
 
+  test("each notice keeps its own color, invalid defaults site blue", () => {
+    const items = noticeTickerItems([
+      { id: 1, text: "lal", color: "#DC2626" },
+      { id: 2, text: "sobuj", color: "#15803d" },
+      { id: 3, text: "purano" },
+      { id: 4, text: "bhul", color: "red" },
+    ]);
+    expect(items.slice(0, 4).map((n) => n.color)).toEqual([
+      "#dc2626",
+      "#15803d",
+      DEFAULT_NOTICE_COLOR,
+      DEFAULT_NOTICE_COLOR,
+    ]);
+    expect(normalizeNoticeColor("#ABCDEF")).toBe("#abcdef");
+    expect(NOTICE_COLOR_PRESETS.length).toBeGreaterThanOrEqual(6);
+    expect(app).toContain("NoticeColorPicker");
+    expect(app).toContain('type="color"');
+    expect(app).toContain("api.updateNoticeColor");
+    expect(actions).toContain("updateNoticeColor");
+    expect(actions).toContain("color: n.color");
+  });
+
   test("longer notices scroll slower, faster bounds (8-31s)", () => {
     expect(noticeTickerDurationSeconds([{ id: 1, text: "choto" }])).toBe(8);
     const long = noticeTickerDurationSeconds([
@@ -47,8 +72,8 @@ describe("bottom NOTICE bar", () => {
     expect(app).toContain("veo-notice-bar fixed inset-x-0 bottom-0");
     expect(app).toContain("rounded-r-lg bg-[#0b2a5b]");
     expect(app).toContain("uppercase tracking-[0.08em] text-white");
-    expect(app).toContain("text-sm font-bold text-[#0a1f45]");
-    expect(app).toContain("rounded-full bg-[#0ea5e9]");
+    expect(app).toContain("style={{ color: normalizeNoticeColor(n.color) }}");
+    expect(app).toContain("backgroundColor: normalizeNoticeColor(n.color)");
     expect(app).not.toContain("#f59e0b");
     expect(theme).not.toContain("#f59e0b");
     expect(theme).toContain(".veo-notice-bar:hover .ticker-track");

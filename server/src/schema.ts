@@ -215,6 +215,7 @@ export const tutorials = sqliteTable("tutorials", {
 export const notices = sqliteTable("notices", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   text: text("text").notNull(),
+  color: text("color").notNull().default("#0a1f45"),
   active: integer("active").notNull().default(1),
   createdAt: ts("created_at"),
 });

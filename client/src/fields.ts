@@ -38,7 +38,7 @@ export const FIELDS = {
     currentPassword: text("currentPassword", 1, 72),
     newPassword: text("newPassword", 6, 72),
   },
-  addNotice: { text: text("text", 3, 300) },
+  addNotice: { text: text("text", 3, 300), color: text("color", 7, 7) },
   addCenter: {
     name: text("name", 2, 80),
     city: text("city", undefined, 40),
