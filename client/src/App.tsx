@@ -225,11 +225,8 @@ function isValidPhoneNumber(input: string): boolean {
   return /^\+[1-9]\d{7,14}$/.test(international);
 }
 
-function accountDisplayId(u: {
-  phoneNumber?: string | null;
-  username: string;
-}): string {
-  return u.phoneNumber ?? `@${u.username}`;
+function accountDisplayId(u: { phoneNumber?: string | null }): string {
+  return u.phoneNumber ?? "No mobile number";
 }
 
 function PrimaryButton({
@@ -356,25 +353,23 @@ function PageTitle({ children, sub }: { children: ReactNode; sub?: string }) {
 // ---------- auth screen ----------
 
 function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
-  const [mode, setMode] = useState<"login" | "register" | "recover">("login");
+  const [mode, setMode] = useState<"login" | "register">("login");
   const [name, setName] = useState("");
-  const [identifier, setIdentifier] = useState("");
+  const [phoneNumber, setPhoneNumber] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
-  const [recoverySecret, setRecoverySecret] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [ok, setOk] = useState<string | null>(null);
 
   const clearSecrets = () => {
     setPassword("");
-    setRecoverySecret("");
     setConfirmPassword("");
     setShowPassword(false);
   };
 
   const login = useMutation({
-    mutationFn: async () => await api.login({ identifier: identifier.trim(), password }),
+    mutationFn: async () => await api.login({ phoneNumber: phoneNumber.trim(), password }),
     onSuccess: (res) => onAuthed(res.token),
     onError: (e) => setError(e instanceof Error ? e.message : "Login failed."),
   });
@@ -382,7 +377,7 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
     mutationFn: async () =>
       await api.register({
         name,
-        phoneNumber: identifier.trim(),
+        phoneNumber: phoneNumber.trim(),
         password,
         confirmPassword,
       }),
@@ -390,26 +385,6 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
     onError: (e) =>
       setError(e instanceof Error ? e.message : "Could not create the account."),
   });
-  const recover = useMutation({
-    mutationFn: async () =>
-      await api.recoverAdminPassword({
-        identifier: identifier.trim(),
-        recoverySecret,
-        newPassword: password,
-      }),
-    onSuccess: () => {
-      clearSecrets();
-      setMode("login");
-      setOk("Admin password recovered. Log in with the new password.");
-    },
-    onError: (e) => {
-      clearSecrets();
-      setError(
-        e instanceof Error ? e.message : "Admin recovery failed. Try again.",
-      );
-    },
-  });
-
   const submit = (ev: FormEvent) => {
     ev.preventDefault();
     setError(null);
@@ -418,12 +393,8 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
       setError("Please enter your full name.");
       return;
     }
-    if (mode === "register" && !isValidPhoneNumber(identifier)) {
+    if (!isValidPhoneNumber(phoneNumber)) {
       setError("Enter a valid mobile number, for example 01XXXXXXXXX or +8801XXXXXXXXX.");
-      return;
-    }
-    if (mode !== "register" && identifier.trim().length < 1) {
-      setError("Enter your mobile number.");
       return;
     }
     if (password.length < 6) {
@@ -434,21 +405,11 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
       setError("Password and confirm password do not match.");
       return;
     }
-    if (mode === "recover") {
-      if (recoverySecret.length < 32) {
-        setError("Recovery secret must be at least 32 characters.");
-        return;
-      }
-      if (password !== confirmPassword) {
-        setError("New password and confirm password do not match.");
-        return;
-      }
-      recover.mutate();
-    } else if (mode === "login") login.mutate();
+    if (mode === "login") login.mutate();
     else register.mutate();
   };
 
-  const busy = login.isPending || register.isPending || recover.isPending;
+  const busy = login.isPending || register.isPending;
 
   return (
     <div className="relative flex min-h-screen items-center justify-center overflow-hidden px-4 py-10 [background:linear-gradient(135deg,#0a1f45_0%,#0b2a5b_55%,#123a75_100%)]">
@@ -566,7 +527,7 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
               <button
                 key={m}
                 role="tab"
-                aria-selected={mode === m || (mode === "recover" && m === "login")}
+                aria-selected={mode === m}
                 type="button"
                 onClick={() => {
                   setMode(m);
@@ -575,7 +536,7 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
                   setOk(null);
                 }}
                 className={`rounded-full px-3 py-2 text-[15px] font-extrabold transition ${
-                  mode === m || (mode === "recover" && m === "login")
+                  mode === m
                     ? "bg-[#0b2a5b] text-white shadow"
                     : "text-[var(--dim)]"
                 }`}
@@ -598,44 +559,30 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
                 />
               </Field>
             ) : null}
-            <Field label={mode === "recover" ? "Admin mobile number" : "Mobile number"}>
-              {mode === "register" ? (
-                <input
-                  {...FIELDS.register.phoneNumber}
-                  className={authInputCls}
-                  value={identifier}
-                  onChange={(e) => setIdentifier(e.target.value)}
-                  placeholder="01XXXXXXXXX or +8801XXXXXXXXX"
-                  autoComplete="tel"
-                  inputMode="tel"
-                  type="tel"
-                />
-              ) : (
-                <input
-                  {...(mode === "recover"
-                    ? FIELDS.recoverAdminPassword.identifier
-                    : FIELDS.login.identifier)}
-                  className={authInputCls}
-                  value={identifier}
-                  onChange={(e) => setIdentifier(e.target.value)}
-                  placeholder="Mobile number (old username also works)"
-                  autoComplete="username"
-                  inputMode="tel"
-                />
-              )}
+            <Field label="Mobile number">
+              <input
+                {...(mode === "register"
+                  ? FIELDS.register.phoneNumber
+                  : FIELDS.login.phoneNumber)}
+                className={authInputCls}
+                value={phoneNumber}
+                onChange={(e) => setPhoneNumber(e.target.value)}
+                placeholder="01XXXXXXXXX or +8801XXXXXXXXX"
+                autoComplete="tel"
+                inputMode="tel"
+                type="tel"
+              />
             </Field>
-            <Field label={mode === "recover" ? "New password" : "Password"}>
+            <Field label="Password">
               <div className="relative">
-                {mode === "register" || mode === "recover" ? (
+                {mode === "register" ? (
                   <input
-                    {...(mode === "recover"
-                      ? FIELDS.recoverAdminPassword.newPassword
-                      : FIELDS.register.password)}
+                    {...FIELDS.register.password}
                     className={`${authInputCls} pr-12`}
                     type={showPassword ? "text" : "password"}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    placeholder={mode === "recover" ? "New admin password" : "Your password"}
+                    placeholder="Your password"
                     autoComplete="new-password"
                   />
                 ) : (
@@ -661,74 +608,18 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
                 </button>
               </div>
             </Field>
-            {mode === "register" || mode === "recover" ? (
-              <>
-                <Field label={mode === "recover" ? "Confirm new password" : "Confirm password"}>
-                  <input
-                    className={authInputCls}
-                    type={showPassword ? "text" : "password"}
-                    value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
-                    placeholder={mode === "recover" ? "Repeat the new password" : "Repeat your password"}
-                    autoComplete="new-password"
-                    required
-                  />
-                </Field>
-                {mode === "recover" ? (
-                  <>
-                <Field label="Railway recovery secret">
-                  <input
-                    {...FIELDS.recoverAdminPassword.recoverySecret}
-                    className={authInputCls}
-                    type="password"
-                    value={recoverySecret}
-                    onChange={(e) => setRecoverySecret(e.target.value)}
-                    placeholder="VEO_ADMIN_RECOVERY_SECRET value"
-                    autoComplete="off"
-                  />
-                </Field>
-                <p className="rounded-2xl bg-sky-50 px-4 py-3 text-[13px] font-semibold leading-relaxed text-[#0b2a5b]">
-                  Railway Variables e <strong>VEO_ADMIN_RECOVERY_SECRET</strong>{" "}
-                  name e nije ekta long secret set kore redeploy dao, tarpor
-                  ekhane boshao. Secret ba password chat e dio na. Existing
-                  admin account ei recover hobe; candidate/collect data wipe
-                  hobe na.
-                </p>
-                  </>
-                ) : null}
-              </>
-            ) : null}
-            {mode === "login" ? (
-              <div className="text-right">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode("recover");
-                    clearSecrets();
-                    setError(null);
-                    setOk(null);
-                  }}
-                  className="text-sm font-extrabold text-[#0b2a5b] underline decoration-[#0ea5e9] decoration-2 underline-offset-4"
-                >
-                  Forgot admin password?
-                </button>
-              </div>
-            ) : null}
-            {mode === "recover" ? (
-              <div className="text-right">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode("login");
-                    clearSecrets();
-                    setError(null);
-                    setOk(null);
-                  }}
-                  className="text-sm font-extrabold text-[#0b2a5b] underline decoration-[#0ea5e9] decoration-2 underline-offset-4"
-                >
-                  Back to log in
-                </button>
-              </div>
+            {mode === "register" ? (
+              <Field label="Confirm password">
+                <input
+                  className={authInputCls}
+                  type={showPassword ? "text" : "password"}
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Repeat your password"
+                  autoComplete="new-password"
+                  required
+                />
+              </Field>
             ) : null}
             <FormError message={error} />
             <FormOk message={ok} />
@@ -741,9 +632,7 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
                 ? "Please wait…"
                 : mode === "login"
                   ? "Log In & Open Dashboard"
-                  : mode === "recover"
-                    ? "Recover Admin Password"
-                    : "Create Account & Open Dashboard"}
+                  : "Create Account & Open Dashboard"}
             </button>
           </form>
 
@@ -751,9 +640,7 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
           <p className="mt-4 text-center text-[13px] font-semibold text-[var(--dim)]">
             {mode === "login"
               ? "New here? Switch to Create Account — the first account created becomes the admin."
-              : mode === "recover"
-                ? "Recovery updates the existing admin account only and signs out its old sessions."
-                : "After creating your account you go straight into the dashboard."}
+              : "After creating your account you go straight into the dashboard."}
           </p>
         </div>
       </div>

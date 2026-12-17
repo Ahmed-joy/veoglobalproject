@@ -1,24 +1,13 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { Actions } from "../src/actions";
-import { ADMIN_RECOVERY_ENV } from "../src/admin-recovery";
 import { normalizePhoneNumber } from "../src/phone";
 import * as schema from "../src/schema";
 
 const MOCK_PASSWORD = "mock-phone-password";
-const MOCK_RECOVERY_SECRET = "mock-recovery-secret-value-1234567890";
-const originalRecoverySecret = process.env[ADMIN_RECOVERY_ENV];
-
-afterEach(() => {
-  if (originalRecoverySecret === undefined) {
-    delete process.env[ADMIN_RECOVERY_ENV];
-  } else {
-    process.env[ADMIN_RECOVERY_ENV] = originalRecoverySecret;
-  }
-});
 
 function makeDb() {
   const sqlite = new Database(":memory:");
@@ -79,11 +68,11 @@ describe("mobile-number VEO auth", () => {
     ).rejects.toThrow("already registered");
 
     const loginLocal = await Actions.login.handler(ctx(db), {
-      identifier: "01712345678",
+      phoneNumber: "01712345678",
       password: MOCK_PASSWORD,
     });
     const loginIntl = await Actions.login.handler(ctx(db), {
-      identifier: "+8801712345678",
+      phoneNumber: "+8801712345678",
       password: MOCK_PASSWORD,
     });
     expect(loginLocal.user.id).toBe(admin.user.id);
@@ -106,7 +95,7 @@ describe("mobile-number VEO auth", () => {
       rate: 0,
     });
     const staffLogin = await Actions.login.handler(ctx(db), {
-      identifier: "+8801812345678",
+      phoneNumber: "+8801812345678",
       password: MOCK_PASSWORD,
     });
     expect(staffLogin.user.phoneNumber).toBe("+8801812345678");
@@ -128,7 +117,7 @@ describe("mobile-number VEO auth", () => {
       }),
     ).rejects.toThrow("already registered");
     const subLogin = await Actions.login.handler(ctx(db), {
-      identifier: "01912345678",
+      phoneNumber: "01912345678",
       password: MOCK_PASSWORD,
     });
     expect(subLogin.user.role).toBe("sub_agent");
@@ -138,59 +127,41 @@ describe("mobile-number VEO auth", () => {
     expect(management.subAgents[0]?.phoneNumber).toBe("+8801912345678");
   });
 
-  test("legacy username login and admin recovery still work", async () => {
-    process.env[ADMIN_RECOVERY_ENV] = MOCK_RECOVERY_SECRET;
+  test("username-only accounts cannot log in and recovery is removed", async () => {
     const db = makeDb();
     const salt = "legacy-salt";
     const hash = await mockHash(MOCK_PASSWORD, salt);
-    const [legacy] = await db
-      .insert(schema.users)
-      .values({
+    await db.insert(schema.users).values([
+      {
         name: "Legacy Admin",
         username: "legacy-admin",
         phoneNumber: null,
         passwordHash: hash,
         passwordSalt: salt,
         role: "admin",
-      })
-      .returning();
-    const login = await Actions.login.handler(ctx(db), {
-      identifier: "legacy-admin",
-      password: MOCK_PASSWORD,
-    });
-    expect(login.user.id).toBe(legacy!.id);
-    expect(login.user.phoneNumber).toBeNull();
+      },
+      {
+        name: "Number Username Only",
+        username: "+8801712345678",
+        phoneNumber: null,
+        passwordHash: hash,
+        passwordSalt: salt,
+        role: "agent",
+      },
+    ]);
 
-    await Actions.recoverAdminPassword.handler(ctx(db, "192.0.2.51"), {
-      identifier: "legacy-admin",
-      recoverySecret: MOCK_RECOVERY_SECRET,
-      newPassword: "mock-new-password",
-    });
-    const recovered = await Actions.login.handler(ctx(db), {
-      username: "legacy-admin",
-      password: "mock-new-password",
-    });
-    expect(recovered.user.id).toBe(legacy!.id);
-  });
-
-  test("phone admin recovery accepts local form", async () => {
-    process.env[ADMIN_RECOVERY_ENV] = MOCK_RECOVERY_SECRET;
-    const db = makeDb();
-    await Actions.register.handler(ctx(db), {
-      name: "Phone Admin",
-      phoneNumber: "+8801712345678",
-      password: MOCK_PASSWORD,
-      confirmPassword: MOCK_PASSWORD,
-    });
-    await Actions.recoverAdminPassword.handler(ctx(db, "192.0.2.52"), {
-      identifier: "01712345678",
-      recoverySecret: MOCK_RECOVERY_SECRET,
-      newPassword: "mock-new-password",
-    });
-    const login = await Actions.login.handler(ctx(db), {
-      identifier: "+8801712345678",
-      password: "mock-new-password",
-    });
-    expect(login.user.role).toBe("admin");
+    await expect(
+      Actions.login.handler(ctx(db), {
+        phoneNumber: "legacy-admin",
+        password: MOCK_PASSWORD,
+      }),
+    ).rejects.toThrow("valid mobile number");
+    await expect(
+      Actions.login.handler(ctx(db), {
+        phoneNumber: "01712345678",
+        password: MOCK_PASSWORD,
+      }),
+    ).rejects.toThrow("No account with that mobile number");
+    expect("recoverAdminPassword" in Actions).toBe(false);
   });
 });

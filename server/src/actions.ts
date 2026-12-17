@@ -109,14 +109,6 @@ import {
   type LoadedSessionRowLike,
 } from "./session-load";
 import {
-  ADMIN_RECOVERY_GLOBAL_MAX_FAILURES,
-  ADMIN_RECOVERY_GLOBAL_RATE_LIMIT_KEY,
-  AdminRecoveryRateLimiter,
-  adminRecoveryRateLimitKey,
-  configuredAdminRecoverySecret,
-  recoverySecretMatches,
-} from "./admin-recovery";
-import {
   issueSelectionRef,
   markSelectionRefUsed,
   resolveSelectionRef,
@@ -420,11 +412,6 @@ function browserLoadedSession(
 
 type Db = BunSQLiteDatabase<typeof schema>;
 
-const adminRecoveryLimiter = new AdminRecoveryRateLimiter();
-const adminRecoveryGlobalLimiter = new AdminRecoveryRateLimiter(
-  ADMIN_RECOVERY_GLOBAL_MAX_FAILURES,
-);
-
 // ---------- helpers ----------
 
 function randomHex(bytes: number): string {
@@ -468,7 +455,6 @@ type UserRow = typeof schema.users.$inferSelect;
 const userShape = z.object({
   id: z.number(),
   name: z.string(),
-  username: z.string(),
   phoneNumber: z.string().nullable(),
   role: z.enum(["admin", "agent", "sub_agent"]),
   parentAgentId: z.number().nullable(),
@@ -484,7 +470,6 @@ function toUser(u: UserRow): z.infer<typeof userShape> {
   return {
     id: u.id,
     name: u.name,
-    username: u.username,
     phoneNumber: u.phoneNumber ?? null,
     role: u.role,
     parentAgentId: u.parentAgentId ?? null,
@@ -518,43 +503,16 @@ async function assertPhoneAvailable(db: Db, phoneNumber: string) {
   if (existing[0]) throw new Error(PHONE_DUPLICATE_ERROR);
 }
 
-async function findUserByLoginIdentifier(
+async function findUserByMobileNumber(
   db: Db,
-  identifier: string,
+  phoneNumber: string,
 ): Promise<UserRow | undefined> {
-  const trimmed = identifier.trim();
-  const phoneNumber = normalizePhoneNumber(trimmed);
-  if (phoneNumber) {
-    const byPhone = await db
-      .select()
-      .from(schema.users)
-      .where(eq(schema.users.phoneNumber, phoneNumber))
-      .limit(1);
-    if (byPhone[0]) return byPhone[0];
-    // Legacy accounts created before phone login may have used a
-    // number-shaped username; accept every equivalent form for them.
-    const legacy = await db
-      .select()
-      .from(schema.users)
-      .where(inArray(schema.users.username, phoneLoginVariants(phoneNumber)))
-      .limit(1);
-    return legacy[0];
-  }
   const rows = await db
     .select()
     .from(schema.users)
-    .where(eq(schema.users.username, trimmed))
+    .where(eq(schema.users.phoneNumber, phoneNumber))
     .limit(1);
   return rows[0];
-}
-
-function loginIdentifierFromArgs(args: {
-  identifier?: string;
-  username?: string;
-}): string {
-  const identifier = (args.identifier ?? args.username ?? "").trim();
-  if (!identifier) throw new Error("Enter your mobile number.");
-  return identifier;
 }
 
 
@@ -8662,22 +8620,18 @@ export const Actions = {
 
   login: defineAction({
     description:
-      "Logs in with mobile number and password. Bangladesh 01 and +880 forms are the same account; legacy username accounts can still log in with their old username. Returns a session token and the user.",
+      "Logs in with mobile number and password only. Bangladesh 01 and +880 forms are the same account. Returns a session token and the user.",
     request: z.object({
-      identifier: z.string().trim().min(1).max(30).optional(),
-      // Backward-compatible field for older clients/tests.
-      username: z.string().trim().min(1).max(30).optional(),
+      phoneNumber: z.string().trim().min(8).max(20),
       password: z.string().min(1).max(72),
     }),
     response: z.object({ token: z.string(), user: userShape }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const user = await findUserByLoginIdentifier(
-        db,
-        loginIdentifierFromArgs(args),
-      );
+      const phoneNumber = requiredPhoneNumber(args.phoneNumber);
+      const user = await findUserByMobileNumber(db, phoneNumber);
       if (!user) {
-        throw new Error("No account with that mobile number or username.");
+        throw new Error("No account with that mobile number.");
       }
       const hash = await hashPassword(args.password, user.passwordSalt);
       if (hash !== user.passwordHash) {
@@ -8690,90 +8644,6 @@ export const Actions = {
       await db.insert(schema.sessions).values({ token, userId: user.id });
       await logActivity(db, user.id, "Logged in", "");
       return { token, user: toUser(user) };
-    },
-  }),
-
-  recoverAdminPassword: defineAction({
-    description:
-      "Recovers an existing active admin account when its password is forgotten. Requires the long deployment recovery secret configured only in the VEO_ADMIN_RECOVERY_SECRET server environment variable. Updates that same admin row and revokes its sessions; candidate, booking and collect data are not touched. The recovery secret and new password are never stored in plain text or logged.",
-    request: z.object({
-      identifier: z.string().trim().min(1).max(30).optional(),
-      // Backward-compatible field for older clients/tests.
-      username: z.string().trim().min(1).max(30).optional(),
-      recoverySecret: z.string().min(1).max(256),
-      newPassword: z.string().min(6).max(72),
-    }),
-    response: z.object({ ok: z.literal(true) }),
-    handler: async (ctx, args): Promise<{ ok: true }> => {
-      const configuredSecret = configuredAdminRecoverySecret();
-      if (!configuredSecret) {
-        throw new Error(
-          "Admin recovery is not configured on the server. Set a long VEO_ADMIN_RECOVERY_SECRET variable in Railway, redeploy, then try again.",
-        );
-      }
-
-      const identifier = loginIdentifierFromArgs(args);
-      const normalizedIdentifier =
-        normalizePhoneNumber(identifier) ?? identifier.toLowerCase();
-      const rateLimitKey = adminRecoveryRateLimitKey(
-        ctx.clientIp,
-        normalizedIdentifier,
-      );
-      if (
-        adminRecoveryLimiter.isLimited(rateLimitKey) ||
-        adminRecoveryGlobalLimiter.isLimited(
-          ADMIN_RECOVERY_GLOBAL_RATE_LIMIT_KEY,
-        )
-      ) {
-        throw new Error(
-          "Too many recovery attempts. Wait 15 minutes and try again.",
-        );
-      }
-
-      const fail = (): never => {
-        adminRecoveryLimiter.recordFailure(rateLimitKey);
-        adminRecoveryGlobalLimiter.recordFailure(
-          ADMIN_RECOVERY_GLOBAL_RATE_LIMIT_KEY,
-        );
-        // One generic answer for a wrong mobile/username, a non-admin or
-        // suspended account, and a wrong recovery secret.
-        throw new Error(
-          "Admin recovery failed. Check the admin mobile number and recovery secret.",
-        );
-      };
-
-      if (!recoverySecretMatches(args.recoverySecret, configuredSecret)) {
-        fail();
-      }
-
-      const db = ctx.db<typeof schema>();
-      const admin = await findUserByLoginIdentifier(db, identifier);
-      if (!admin || admin.role !== "admin" || admin.status !== "active") {
-        return fail();
-      }
-
-      const salt = randomHex(16);
-      const hash = await hashPassword(args.newPassword, salt);
-      await db
-        .update(schema.users)
-        .set({ passwordHash: hash, passwordSalt: salt })
-        .where(eq(schema.users.id, admin.id));
-      // A recovered password must not leave older browser sessions
-      // signed in. Only this admin's sessions are removed; saved
-      // candidates, bookings, registrations and collect rows stay.
-      await db
-        .delete(schema.sessions)
-        .where(eq(schema.sessions.userId, admin.id));
-      await logActivity(
-        db,
-        admin.id,
-        "Admin password recovered",
-        "Deployment recovery secret",
-      );
-      adminRecoveryLimiter.clear(rateLimitKey);
-      adminRecoveryGlobalLimiter.clear(ADMIN_RECOVERY_GLOBAL_RATE_LIMIT_KEY);
-      ctx.invalidateQueries();
-      return { ok: true };
     },
   }),
 
@@ -12785,7 +12655,6 @@ export const Actions = {
         z.object({
           id: z.number(),
           name: z.string(),
-          username: z.string(),
           phoneNumber: z.string().nullable(),
           status: z.string(),
           balance: z.number(),
@@ -12835,7 +12704,6 @@ export const Actions = {
         agents.push({
           id: u.id,
           name: u.name,
-          username: u.username,
           phoneNumber: u.phoneNumber ?? null,
           status: u.status,
           balance: u.balance,
@@ -12886,7 +12754,6 @@ export const Actions = {
         z.object({
           id: z.number(),
           name: z.string(),
-          username: z.string(),
           phoneNumber: z.string().nullable(),
           status: z.string(),
           balance: z.number(),
@@ -12995,7 +12862,6 @@ export const Actions = {
         subAgents.push({
           id: u.id,
           name: u.name,
-          username: u.username,
           phoneNumber: u.phoneNumber ?? null,
           status: u.status,
           balance: u.balance,
@@ -13155,7 +13021,7 @@ export const Actions = {
         args.status === "suspended" ? "Sub agent disabled" : "Sub agent updated",
         rows[0].phoneNumber
           ? maskPhoneNumber(rows[0].phoneNumber)
-          : rows[0].username,
+          : "No mobile number",
       );
       ctx.invalidateQueries();
       return { ok: true };
@@ -13218,7 +13084,7 @@ export const Actions = {
       } else {
         await db.delete(schema.users).where(eq(schema.users.id, sub.id));
       }
-      await logActivity(db, parent.id, "Sub agent removed", sub.phoneNumber ? maskPhoneNumber(sub.phoneNumber) : sub.username);
+      await logActivity(db, parent.id, "Sub agent removed", sub.phoneNumber ? maskPhoneNumber(sub.phoneNumber) : "No mobile number");
       ctx.invalidateQueries();
       return {
         ok: true as const,

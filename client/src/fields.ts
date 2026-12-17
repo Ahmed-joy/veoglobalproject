@@ -31,13 +31,8 @@ export const FIELDS = {
     password: text("password", 6, 72),
   },
   login: {
-    identifier: text("identifier", 1, 30),
+    phoneNumber: text("phoneNumber", 8, 20),
     password: text("password", 1, 72),
-  },
-  recoverAdminPassword: {
-    identifier: text("identifier", 1, 30),
-    recoverySecret: text("recoverySecret", 32, 256),
-    newPassword: text("newPassword", 6, 72),
   },
   changePassword: {
     currentPassword: text("currentPassword", 1, 72),

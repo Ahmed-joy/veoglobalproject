@@ -194,7 +194,7 @@ export function actionRateLimit(action: string): {
   limit: number;
   windowMs: number;
 } {
-  if (["register", "login", "recoverAdminPassword"].includes(action)) {
+  if (["register", "login"].includes(action)) {
     return { limit: 30, windowMs: 15 * 60 * 1000 };
   }
   if (
