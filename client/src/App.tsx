@@ -88,6 +88,10 @@ import {
 import {
   BOOKING_FILTERS,
   bookingActions,
+  bookingInfoHasConfirmedBooking,
+  bookingInfoSyncDelayed,
+  bookingInfoSyncShouldPoll,
+  BOOKING_INFO_SYNC_INTERVAL_MS,
   bookingEmptyText,
   bookingFilterCounts,
   centreDisplayName,
@@ -108,6 +112,7 @@ import {
   searchBookings,
   sortBookings,
   type BookingFilter,
+  type ConfirmedBookingTarget,
 } from "./bookingList";
 import {
   BookingDateBoxes,
@@ -8835,9 +8840,11 @@ function BookingInfoField({ label, value, tone }: { label: string; value: string
     </div>
   );
 }
-function CandidateBookingInfo({ token, credentialId, data, pending, error, onNewAppointment, onBack }: {
+function CandidateBookingInfo({ token, credentialId, data, pending, error, expectedReservationId, syncing, syncDelayed, onRetrySync, onNewAppointment, onBack }: {
   token: string; credentialId: number | null;
   data: BookingInfoData | undefined; pending: boolean; error: string | null;
+  expectedReservationId?: string | null; syncing?: boolean; syncDelayed?: boolean;
+  onRetrySync?: () => void;
   onNewAppointment: () => void; onBack: () => void;
 }) {
   const candidate = data?.candidate;
@@ -8880,18 +8887,36 @@ function CandidateBookingInfo({ token, credentialId, data, pending, error, onNew
           <GhostButton onClick={onBack}>← Back to Entries</GhostButton>
         </div>
       </div>
+      {syncing ? (
+        <div className="mt-3 rounded-xl border border-[#0ea5e9] bg-[var(--accent-soft)] p-3">
+          <p className="text-sm font-extrabold text-[#0b2a5b]">
+            {syncDelayed
+              ? "Booking confirm hoiche, kintu Qiwa dashboard e booking ekhono ashe nai — abar try koro. Fake booking dekhano hocche na."
+              : `Booking confirm hoiche${expectedReservationId ? ` (reservation ${expectedReservationId})` : ""} — Qiwa dashboard theke ticket data load hocche…`}
+          </p>
+          {syncDelayed || error ? (
+            <div className="mt-2">
+              <GhostButton onClick={() => onRetrySync?.()}>Abar try koro</GhostButton>
+            </div>
+          ) : null}
+        </div>
+      ) : expectedReservationId ? (
+        <p className="mt-3 text-sm font-extrabold text-[#0b2a5b]">Booking confirm — niche card theke Download Ticket koro.</p>
+      ) : null}
       {data?.note ? <p className="mt-3 text-sm font-bold text-[var(--dim)]">{data.note}</p> : null}
       {ticketError ? <div className="mt-3"><FormError message={ticketError} /></div> : null}
-      {pending ? (
-        <p className="mt-4 text-sm font-semibold text-[var(--dim)]">Booking info load hocche…</p>
-      ) : error ? (
+      {(pending || syncing) && (!data || data.bookings.length === 0) ? (
+        <p className="mt-4 text-sm font-semibold text-[var(--dim)]">
+          {syncing ? "Qiwa dashboard data ashar opekkha — ticket ekhanei asbe." : "Booking info load hocche…"}
+        </p>
+      ) : error && !data ? (
         <div className="mt-4"><FormError message={error} /></div>
       ) : !data || data.bookings.length === 0 ? (
         <div className="mt-4"><EmptyState text="Ei candidate er kono confirmed booking nai ekhono — New Appointment diye booking koro." /></div>
       ) : (
         <div className="mt-4 space-y-4">
           {data.bookings.map((b, i) => (
-            <section key={`${b.bookingNo ?? "booking"}-${i}`} className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
+            <section key={`${b.bookingNo ?? "booking"}-${i}`} className={`rounded-2xl border bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)] ${expectedReservationId && b.bookingNo === expectedReservationId ? "border-[#0ea5e9] ring-2 ring-[#0ea5e9]/40" : "border-[var(--border)]"}`}>
               <div className="grid gap-4 border-b border-[var(--border)] pb-4 md:grid-cols-3">
                 <BookingInfoField label="Occupation" value={b.occupation ?? "—"} />
                 <BookingInfoField label="Booking No." value={b.bookingNo ?? "—"} />
@@ -8929,9 +8954,9 @@ function CandidateBookingInfo({ token, credentialId, data, pending, error, onNew
   );
 }
 
-function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToReschedule?: () => void }) {
+function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmedTargetConsumed }: { token: string; onGoToReschedule?: () => void; confirmedTarget?: ConfirmedBookingTarget | null; onConfirmedTargetConsumed?: () => void }) {
   const queryClient = useQueryClient();
-  const [credentialId, setCredentialId] = useState<number | null>(null);
+  const [credentialId, setCredentialId] = useState<number | null>(confirmedTarget?.credentialId ?? null);
   const [occupation, setOccupation] = useState<BookingOccupation | null>(
     null,
   );
@@ -9033,7 +9058,18 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
   );
   // Booking click -> SVP Booking Info first; New Appointment there
   // opens the booking process (bookingOpen).
-  const [bookingInfoOpen, setBookingInfoOpen] = useState(false);
+  const [bookingInfoOpen, setBookingInfoOpen] = useState(Boolean(confirmedTarget));
+  // Post-confirm sync: exact reservation expected on Booking Info;
+  // dashboard data polls until that card + ticket appears.
+  const [confirmedBooking, setConfirmedBooking] = useState<(ConfirmedBookingTarget & { startedAt: number }) | null>(
+    confirmedTarget ? { ...confirmedTarget, startedAt: Date.now() } : null,
+  );
+  const [bookingInfoNow, setBookingInfoNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (confirmedTarget) onConfirmedTargetConsumed?.();
+    // Consume the cross-page target once; local state keeps it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const creds = useQuery({
     queryKey: ["pacco-credentials", token],
     queryFn: () => api.paccoQiwaList({ token }),
@@ -9221,10 +9257,75 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
     queryKey: ["pacco-candidate-booking-info", token, credentialId],
     queryFn: () => api.paccoCandidateBookingInfo({ token, credentialId: credentialId as number }),
     enabled: bookingInfoOpen && credentialId !== null,
+    staleTime: 0,
+    refetchInterval: (query) =>
+      confirmedBooking &&
+      bookingInfoOpen &&
+      credentialId === confirmedBooking.credentialId &&
+      bookingInfoSyncShouldPoll({
+        bookings: query.state.data?.bookings,
+        reservationId: confirmedBooking.reservationId,
+        startedAt: confirmedBooking.startedAt,
+        now: Date.now(),
+      })
+        ? BOOKING_INFO_SYNC_INTERVAL_MS
+        : false,
   });
+  const confirmedBookingFound = confirmedBooking
+    ? bookingInfoHasConfirmedBooking(bookingInfo.data?.bookings, confirmedBooking.reservationId)
+    : false;
+  const bookingInfoSyncing = Boolean(
+    confirmedBooking && bookingInfoOpen && credentialId === confirmedBooking.credentialId && !confirmedBookingFound,
+  );
+  const bookingInfoSyncIsDelayed = confirmedBooking
+    ? bookingInfoSyncDelayed({
+        bookings: bookingInfo.data?.bookings,
+        reservationId: confirmedBooking.reservationId,
+        startedAt: confirmedBooking.startedAt,
+        now: bookingInfoNow,
+      })
+    : false;
+  useEffect(() => {
+    if (!bookingInfoSyncing) return;
+    const t = window.setInterval(() => setBookingInfoNow(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [bookingInfoSyncing]);
 
   const refreshBookings = () => {
     void queryClient.invalidateQueries({ queryKey: ["pacco-bookings"] });
+  };
+  // Booking confirm holei candidate Booking Info/dashboard page e
+  // niye jao ticket download er jonno; dashboard data na ashle
+  // bookingInfo query exact reservation er jonno poll kore.
+  const openConfirmedBookingInfo = async (target: ConfirmedBookingTarget) => {
+    let { credentialId: targetCredentialId, reservationId } = target;
+    if ((!targetCredentialId || !reservationId) && target.bookingId !== null) {
+      try {
+        const list = await queryClient.fetchQuery({
+          queryKey: ["pacco-bookings", token],
+          queryFn: () => api.paccoBookingList({ token }),
+          staleTime: 0,
+        });
+        const row = list.bookings.find((b) => b.id === target.bookingId);
+        targetCredentialId = targetCredentialId ?? row?.credentialId ?? null;
+        reservationId = reservationId ?? row?.bookingId ?? null;
+      } catch {
+        // Lookup fail holeo current candidate er Booking Info khulbe;
+        // sync banner honest thakbe, fake booking asbe na.
+      }
+    }
+    const cred = targetCredentialId ?? credentialId;
+    if (cred === null) return false;
+    setCredentialId(cred);
+    setConfirmedBooking({ credentialId: cred, reservationId, bookingId: target.bookingId, startedAt: Date.now() });
+    setBookingInfoNow(Date.now());
+    setPaymentPanel(null);
+    setBookingOpen(false);
+    setBookingInfoOpen(true);
+    refreshBookings();
+    void queryClient.invalidateQueries({ queryKey: ["pacco-candidate-booking-info"] });
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    return true;
   };
   const resetDownstream = () => {
     setCity("");
@@ -9453,7 +9554,7 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
     },
   });
 
-  async function applyCredit(bookingId: number, occupationId: string) {
+  async function applyCredit(bookingId: number, occupationId: string, target?: Partial<ConfirmedBookingTarget>) {
     setCreditBusy(bookingId);
     try {
       const r = await api.paccoRescheduleApplyCredit({
@@ -9469,7 +9570,11 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
       if (r.paidVerified) {
         setRebookMode(null);
         setUseCredit(false);
-        await downloadSlip(bookingId);
+        await openConfirmedBookingInfo({
+          bookingId,
+          reservationId: target?.reservationId ?? null,
+          credentialId: target?.credentialId ?? credentialId,
+        });
       }
     } catch (e) {
       const msg =
@@ -9589,13 +9694,16 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
         void applyCredit(
           r.booking.id,
           rebookMode?.occupationId ?? (occupation?.id as string),
+          { reservationId: r.booking.bookingId ?? null, credentialId },
         );
       } else if (r.booking.paymentStatus === "pending") {
         void openPayment(r.booking.id);
       } else if (r.booking.paymentStatus === "paid") {
-        setOk(
-          `Booked and already paid (Qiwa reservation ${r.booking.bookingId ?? "—"}) — download the exam slip from My Bookings below.`,
-        );
+        void openConfirmedBookingInfo({
+          bookingId: r.booking.id,
+          reservationId: r.booking.bookingId ?? null,
+          credentialId,
+        });
       }
     },
     onError: (e) =>
@@ -9692,15 +9800,16 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
       setError(e instanceof Error ? e.message : "Reschedule failed."),
   });
   const confirmReschedule = useMutation({
-    mutationFn: async (id: number) =>
-      await api.paccoBookingConfirmReschedule({ token, bookingId: id }),
-    onSuccess: () => {
+    mutationFn: async (v: { id: number; reservationId: string | null; credentialId: number | null }) =>
+      await api.paccoBookingConfirmReschedule({ token, bookingId: v.id }),
+    onSuccess: (_r, v) => {
       setOk("Reschedule confirmed.");
       setError(null);
       setRescheduleFor(null);
       setNewDate("");
       setNewSessionId("");
       refreshBookings();
+      void openConfirmedBookingInfo({ bookingId: v.id, reservationId: v.reservationId, credentialId: v.credentialId });
     },
     onError: (e) =>
       setError(
@@ -9793,7 +9902,10 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
             ? "Payment confirmed paid — download the exam slip."
             : `Payment ${r.state}${r.amount !== null ? ` · amount ${r.amount}` : ""} — if you already paid, wait a moment and check again.`,
       }));
-      if (r.state === "paid") refreshBookings();
+      if (r.state === "paid") {
+        refreshBookings();
+        await openConfirmedBookingInfo({ bookingId: id, reservationId: null, credentialId: null });
+      }
       return r.state;
     } catch (e) {
       setPayNote((m) => ({
@@ -9819,10 +9931,9 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
     void (async () => {
       const state = await checkPayment(bookingId);
       if (state === "paid") {
-        setOk("Payment complete — downloading your exam slip.");
+        // checkPayment already opened Booking Info for ticket download.
         setError(null);
         refreshBookings();
-        await downloadSlip(bookingId);
       } else if (state === "failed") {
         setError(
           "Payment did not complete. Use Pay now in My Bookings to try again.",
@@ -9866,6 +9977,7 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
     savedCreds.find((c) => c.id === credentialId) ?? null;
   const openBookingFor = (id: number) => {
     if (id !== credentialId) pickCredential(id);
+    setConfirmedBooking(null);
     setCandidateNotice(null);
     setBookingOpen(false);
     setBookingInfoOpen(true);
@@ -9927,8 +10039,16 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
           data={bookingInfo.data}
           pending={bookingInfo.isPending}
           error={bookingInfo.error ? cleanBookingUiMessage(bookingInfo.error instanceof Error ? bookingInfo.error.message : "Booking info load hoi nai.") : null}
-          onNewAppointment={() => { setBookingInfoOpen(false); setBookingOpen(true); window.scrollTo({ top: 0, behavior: "smooth" }); }}
-          onBack={() => setBookingInfoOpen(false)}
+          expectedReservationId={confirmedBooking?.reservationId ?? null}
+          syncing={bookingInfoSyncing}
+          syncDelayed={bookingInfoSyncIsDelayed}
+          onRetrySync={() => {
+            setConfirmedBooking((prev) => prev ? { ...prev, startedAt: Date.now() } : prev);
+            setBookingInfoNow(Date.now());
+            void bookingInfo.refetch();
+          }}
+          onNewAppointment={() => { setConfirmedBooking(null); setBookingInfoOpen(false); setBookingOpen(true); window.scrollTo({ top: 0, behavior: "smooth" }); }}
+          onBack={() => { setConfirmedBooking(null); setBookingInfoOpen(false); }}
         />
       ) : null}
 
@@ -10649,7 +10769,7 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
                       <GhostButton
                         disabled={creditBusy === b.id}
                         onClick={() =>
-                          void applyCredit(b.id, b.occupation as string)
+                          void applyCredit(b.id, b.occupation as string, { reservationId: b.bookingId, credentialId: b.credentialId })
                         }
                       >
                         {creditBusy === b.id
@@ -10907,7 +11027,7 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
                           : "Move booking"}
                       </PrimaryButton>
                       <GhostButton
-                        onClick={() => void confirmReschedule.mutate(b.id)}
+                        onClick={() => void confirmReschedule.mutate({ id: b.id, reservationId: b.bookingId, credentialId: b.credentialId })}
                         disabled={confirmReschedule.isPending}
                       >
                         Confirm reschedule
@@ -10950,9 +11070,8 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
             void (async () => {
               const state = await checkPayment(id);
               if (state === "paid") {
+                // Booking Info opened by checkPayment; ticket okhane.
                 setPaymentPanel(null);
-                setOk("Payment complete — downloading your exam slip.");
-                await downloadSlip(id);
               }
             })();
           }}
@@ -10976,7 +11095,7 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
 // auto reveal stays internal. Credit is spent only on the preview
 // Confirm, never on viewing/loading sessions.
 
-function RescheduleBookingView({ token }: { token: string }) {
+function RescheduleBookingView({ token, onConfirmedBooking }: { token: string; onConfirmedBooking?: (target: ConfirmedBookingTarget) => void }) {
   const queryClient = useQueryClient();
   const [credentialId, setCredentialId] = useState<number | null>(null);
   const [occupation, setOccupation] = useState<BookingOccupation | null>(null);
@@ -11117,19 +11236,6 @@ function RescheduleBookingView({ token }: { token: string }) {
   const selectedMerged =
     mergedCentre.sessions.find((x) => x.id === sessionId) ?? null;
 
-  async function downloadSlip(bookingId: number) {
-    try {
-      const r = await api.paccoBookingTicket({ token, bookingId });
-      const bytes = Uint8Array.from(atob(r.pdfBase64), (c) => c.charCodeAt(0));
-      const url = URL.createObjectURL(new Blob([bytes], { type: r.contentType }));
-      const a = document.createElement("a");
-      a.href = url; a.download = r.filename;
-      document.body.appendChild(a); a.click(); a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not download the slip — use My Bookings in Exam Booking.");
-    }
-  }
   // Reserve exact session -> preview (centre verified) -> Confirm
   // applies credit once (zip stepPreview + keep-one).
   const reserveForPreview = useMutation({
@@ -11151,6 +11257,7 @@ function RescheduleBookingView({ token }: { token: string }) {
       if (r.booking.paymentStatus === "paid") {
         setOk(`Already booked and paid at ${centreDisplayName(r.booking.testCenterName)} (Qiwa reservation ${r.booking.bookingId ?? "—"}) — no credit was used.`);
         setError(null);
+        onConfirmedBooking?.({ bookingId: r.booking.id, reservationId: r.booking.bookingId ?? null, credentialId });
         return;
       }
       const check = reserveCentreCheck(
@@ -11191,7 +11298,9 @@ function RescheduleBookingView({ token }: { token: string }) {
       setPreview(null);
       void creditsQuery.refetch();
       void queryClient.invalidateQueries({ queryKey: ["pacco-bookings"] });
-      if (r.paidVerified) await downloadSlip(preview.bookingId);
+      if (r.paidVerified) {
+        onConfirmedBooking?.({ bookingId: preview.bookingId, reservationId: preview.reservationId, credentialId });
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Credit could not be applied.");
     } finally { setCreditBusy(false); }
@@ -11329,7 +11438,7 @@ function RescheduleBookingView({ token }: { token: string }) {
             {preview.creditUnknown
               ? " Booking complete korlei credit katbe ar Qiwa centre verify hobe. Preferred centre mismatch hole slip cancel kore credit ferot niye abar booking korte hobe — Qiwa centre random assign kore."
               : " Centre verified against your choice."}
-            {" "}Confirm applies <b>1 reservation credit</b> and downloads the slip. Cancel releases the draft, no credit used.
+            {" "}Confirm applies <b>1 reservation credit</b> and opens Booking Info for ticket download. Cancel releases the draft, no credit used.
           </p>
           <label className="mt-2 flex items-center gap-2 text-sm font-bold">
             <input type="checkbox" className="h-5 w-5 accent-[#0B2A5B]"
@@ -11339,7 +11448,7 @@ function RescheduleBookingView({ token }: { token: string }) {
           <div className="mt-3 flex gap-2">
             <PrimaryButton type="button" disabled={!previewChecked || creditBusy}
               onClick={() => void confirmCredit()}>
-              {creditBusy ? "Applying credit…" : "Confirm — apply credit + slip"}
+              {creditBusy ? "Applying credit…" : "Confirm — apply credit + ticket"}
             </PrimaryButton>
             <GhostButton onClick={() => cancelPreview.mutate(preview.bookingId)}>
               Cancel preview
@@ -12029,6 +12138,7 @@ function AgentPanel({
       ? "examBooking"
       : "dashboard",
   );
+  const [confirmedTarget, setConfirmedTarget] = useState<ConfirmedBookingTarget | null>(null);
 
   // Sub agents only ever see Exam Booking, Reschedule Booking and
   // SVP Registration (the server refuses every other action too).
@@ -12078,9 +12188,9 @@ function AgentPanel({
       ) : view === "tutorial" ? (
         <TutorialView token={token} />
       ) : view === "examBooking" ? (
-        <ExamBookingView token={token} onGoToReschedule={() => setView("rescheduleBooking")} />
+        <ExamBookingView token={token} onGoToReschedule={() => setView("rescheduleBooking")} confirmedTarget={confirmedTarget} onConfirmedTargetConsumed={() => setConfirmedTarget(null)} />
       ) : view === "rescheduleBooking" ? (
-        <RescheduleBookingView token={token} />
+        <RescheduleBookingView token={token} onConfirmedBooking={(target) => { setConfirmedTarget(target); setView("examBooking"); }} />
       ) : view === "registration" ? (
         <RegistrationView token={token} user={user} />
       ) : view === "logs" ? (
@@ -12191,6 +12301,7 @@ function AdminPanel({
       ? "myExamBooking"
       : "sub",
   );
+  const [confirmedTarget, setConfirmedTarget] = useState<ConfirmedBookingTarget | null>(null);
 
   return (
     <PanelShell
@@ -12227,9 +12338,9 @@ function AdminPanel({
       ) : view === "noticesAdmin" ? (
         <NoticesPage token={token} />
       ) : view === "myExamBooking" ? (
-        <ExamBookingView token={token} onGoToReschedule={() => setView("myRescheduleBooking")} />
+        <ExamBookingView token={token} onGoToReschedule={() => setView("myRescheduleBooking")} confirmedTarget={confirmedTarget} onConfirmedTargetConsumed={() => setConfirmedTarget(null)} />
       ) : view === "myRescheduleBooking" ? (
-        <RescheduleBookingView token={token} />
+        <RescheduleBookingView token={token} onConfirmedBooking={(target) => { setConfirmedTarget(target); setView("myExamBooking"); }} />
       ) : view === "myRegistration" ? (
         <RegistrationView token={token} user={user} />
       ) : view === "myPayments" ? (

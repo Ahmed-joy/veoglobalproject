@@ -6,6 +6,11 @@ import {
   parseBookingInfoItem,
   sortBookingInfoCards,
 } from "../src/booking-info";
+import {
+  bookingInfoHasConfirmedBooking,
+  bookingInfoSyncDelayed,
+  bookingInfoSyncShouldPoll,
+} from "../../client/src/bookingList";
 
 describe("candidate SVP Booking Info", () => {
   test("live reservation card: all screenshot fields, search city kept", () => {
@@ -206,8 +211,47 @@ describe("candidate SVP Booking Info", () => {
     expect(app).toContain("Download Ticket");
     expect(app).toContain("ticketAvailable");
     expect(app).toContain("setBookingInfoOpen(true)");
-    expect(app).toContain("onNewAppointment={() => { setBookingInfoOpen(false); setBookingOpen(true);");
+    expect(app).toContain("onNewAppointment={() => { setConfirmedBooking(null); setBookingInfoOpen(false); setBookingOpen(true);");
     for (const label of ["Occupation Code", "Booking Status", "Methodology", "Available Seats", "Test Center", "Test Result"])
       expect(app).toContain(label);
+  });
+});
+
+describe("post-confirm Booking Info sync", () => {
+  const oldCard = { bookingNo: "111", confirmed: true, ticketAvailable: true };
+  const newCard = { bookingNo: "222", confirmed: true, ticketAvailable: true };
+
+  test("exact reservation must appear with ticket; old booking does not satisfy", () => {
+    expect(bookingInfoHasConfirmedBooking([oldCard], "222")).toBe(false);
+    expect(bookingInfoHasConfirmedBooking([oldCard, newCard], "222")).toBe(true);
+    expect(
+      bookingInfoHasConfirmedBooking(
+        [{ bookingNo: "222", confirmed: true, ticketAvailable: false }],
+        "222",
+      ),
+    ).toBe(false);
+    expect(bookingInfoHasConfirmedBooking([], "222")).toBe(false);
+    expect(bookingInfoHasConfirmedBooking(undefined, null)).toBe(false);
+    expect(bookingInfoHasConfirmedBooking([oldCard], null)).toBe(true);
+  });
+
+  test("polls bounded, then honest delayed state; stops once found", () => {
+    const startedAt = 1_000_000;
+    expect(bookingInfoSyncShouldPoll({ bookings: [oldCard], reservationId: "222", startedAt, now: startedAt + 3_000 })).toBe(true);
+    expect(bookingInfoSyncDelayed({ bookings: [oldCard], reservationId: "222", startedAt, now: startedAt + 3_000 })).toBe(false);
+    expect(bookingInfoSyncShouldPoll({ bookings: [oldCard], reservationId: "222", startedAt, now: startedAt + 60_000 })).toBe(false);
+    expect(bookingInfoSyncDelayed({ bookings: [oldCard], reservationId: "222", startedAt, now: startedAt + 60_000 })).toBe(true);
+    expect(bookingInfoSyncShouldPoll({ bookings: [newCard], reservationId: "222", startedAt, now: startedAt + 3_000 })).toBe(false);
+    expect(bookingInfoSyncDelayed({ bookings: [newCard], reservationId: "222", startedAt, now: startedAt + 90_000 })).toBe(false);
+  });
+
+  test("wiring: confirm paths navigate to Booking Info and poll dashboard", () => {
+    const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
+    expect(app).toContain("openConfirmedBookingInfo");
+    expect(app).toContain("bookingInfoHasConfirmedBooking");
+    expect(app).toContain("BOOKING_INFO_SYNC_INTERVAL_MS");
+    expect(app).toContain("Qiwa dashboard theke ticket data load hocche");
+    expect(app).toContain("Fake booking dekhano hocche na");
+    expect(app).toContain("onConfirmedBooking");
   });
 });

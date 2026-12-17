@@ -854,3 +854,70 @@ export function mergeLoadedLiveSessions<T extends LiveExamSessionLike>(
       a.kind.localeCompare(b.kind),
   );
 }
+
+// Post-confirm Booking Info sync (2026-12-17): after a card/credit
+// booking confirms, the operator lands on the candidate's Booking
+// Info page and the main-server dashboard data is polled until the
+// exact confirmed reservation appears with its ticket. Pure helpers
+// so the match/poll rules are mock-tested; no fake booking is ever
+// synthesized while Qiwa dashboard data is delayed.
+export interface ConfirmedBookingTarget {
+  credentialId: number | null;
+  reservationId: string | null;
+  bookingId: number | null;
+}
+
+export interface BookingInfoCardLike {
+  bookingNo: string | null;
+  confirmed?: boolean;
+  ticketAvailable?: boolean;
+}
+
+export const BOOKING_INFO_SYNC_INTERVAL_MS = 3000;
+export const BOOKING_INFO_SYNC_TIMEOUT_MS = 60_000;
+
+/**
+ * True only when the dashboard list carries the exact confirmed
+ * reservation (when its id is known) with a downloadable ticket.
+ * An older booking on the same candidate never satisfies the sync
+ * for a new reservation id.
+ */
+export function bookingInfoHasConfirmedBooking(
+  bookings: BookingInfoCardLike[] | undefined,
+  reservationId: string | null,
+): boolean {
+  if (!bookings || bookings.length === 0) return false;
+  const usable = bookings.filter(
+    (b) => b.ticketAvailable === true && b.confirmed !== false,
+  );
+  if (reservationId) {
+    return usable.some(
+      (b) => String(b.bookingNo ?? "").trim() === String(reservationId).trim(),
+    );
+  }
+  return usable.length > 0;
+}
+
+/** Poll while the confirmed booking has not appeared, bounded. */
+export function bookingInfoSyncShouldPoll(args: {
+  bookings: BookingInfoCardLike[] | undefined;
+  reservationId: string | null;
+  startedAt: number;
+  now: number;
+}): boolean {
+  if (bookingInfoHasConfirmedBooking(args.bookings, args.reservationId))
+    return false;
+  return args.now - args.startedAt < BOOKING_INFO_SYNC_TIMEOUT_MS;
+}
+
+export function bookingInfoSyncDelayed(args: {
+  bookings: BookingInfoCardLike[] | undefined;
+  reservationId: string | null;
+  startedAt: number;
+  now: number;
+}): boolean {
+  return (
+    !bookingInfoHasConfirmedBooking(args.bookings, args.reservationId) &&
+    args.now - args.startedAt >= BOOKING_INFO_SYNC_TIMEOUT_MS
+  );
+}

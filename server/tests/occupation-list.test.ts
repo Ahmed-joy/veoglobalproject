@@ -86,6 +86,13 @@ describe("searchable occupation selector filter", () => {
     expect(boxes).toContain("No occupation found");
     expect(boxes).toContain('e.key === "Enter"');
     expect(boxes).toContain('e.key === "Escape"');
+    // Search lives inside the occupation box itself (one combobox
+    // input + dropdown results), never a separate box above it.
+    expect(boxes).toContain('role="combobox"');
+    expect(boxes).toContain('role="listbox"');
+    expect(boxes).toContain("value={open ? query : (selected?.name ?? \"\")}");
+    expect(boxes).not.toContain('type="search"');
+    expect(boxes).not.toContain("<BookingSelectField\n          label={label}\n          icon=\"occupation\"");
     expect(actions).toContain("occupations?per_page=1&page=1&locale=en");
     expect(actions).toContain("occupationListComplete(raw, count)");
     expect(actions).toContain("mergeBookingOccupationOptions(out)");
