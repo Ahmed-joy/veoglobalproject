@@ -105,9 +105,9 @@ describe("collected 27 sessions (2026-12-16 PACC collect)", () => {
     const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
     expect(act).toContain("collectedCentreRows()");
     expect(act).toContain("mergeCollectedOccupationOptions(mergeOccupationOptions(");
-    expect(act).toContain('args.sessionId.startsWith("pacc-collect:")');
+    expect(act).toContain("selection.collectedOnly");
     const exam = app.slice(app.indexOf("function ExamBookingView"), app.indexOf("function RescheduleBookingView"));
     expect(exam).not.toContain("pacc_collect");
-    expect(app).toContain('x.source==="pacc_collect"&&!x.liveSessionId');
+    expect(app).toContain('x.collectedOnly&&!x.liveSelectionRef');
   });
 });

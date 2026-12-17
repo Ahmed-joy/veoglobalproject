@@ -971,18 +971,20 @@ function AdminSessionLoadPanel({ token }: { token: string }) {
       <h3 className="text-[17px] font-black text-[var(--text)]">Session Load (Admin backend)</h3>
       <p className="mt-1 text-sm font-bold text-[var(--dim)]">Admin Panel theke backend Active credit-charai candidate diye sob session load hobe — available date first, age Small prove, tarpor All. Agent Panel e loaded session select korle live verify kore exact centre+time match holei slip/Reserve hobe. Load e credit/card katbe na.</p>
       {d ? <>
-        <p className="mt-2 text-sm font-bold text-[var(--dim)]">Queue {d.queueTotal} · pending {d.queuePending} · done {d.queueDone} · no session {d.queueNoSession} · lock {d.queueLock} · rate {d.queueRateLimit} · failed {d.queueFailed} · expected {d.queueExpected} · saved {d.queueSaved} · missing {d.queueMissing} ({d.queueMissingCombos} combo) · stored fresh {d.storedFresh}/stale {d.storedStale} · {d.running ? `cholche (${d.scope})` : "bondho"}{d.currentCombo ? ` · ekhon: ${d.currentCombo}` : ""}{d.lastRunAt ? ` · last run: ${new Date(d.lastRunAt).toLocaleString()}` : ""}</p>
-        <p className="mt-2 rounded-xl bg-sky-50 p-3 text-sm font-bold text-[#0b2a5b]">{d.persistenceNote}</p>
+        <p className="mt-2 text-sm font-bold text-[var(--dim)]">Queue {d.queueTotal} · pending {d.queuePending} · done {d.queueDone} · no session {d.queueNoSession} · lock {d.queueLock} · rate {d.queueRateLimit} · failed {d.queueFailed} · expected {d.queueExpected} · saved {d.queueSaved} · missing {d.queueMissing} ({d.queueMissingCombos} combo) · stored fresh {d.storedFresh}/stale {d.storedStale} · {d.running ? `cholche (${d.scope})` : "bondho"}{d.lastRunAt ? ` · last run: ${new Date(d.lastRunAt).toLocaleString()}` : ""}</p>
+        <p className="mt-2 rounded-xl bg-sky-50 p-3 text-sm font-bold text-[#0b2a5b]">Queue, loaded rows ar backend candidate Railway Volume /data chara redeploy e wipe hote pare; collect loop in-memory, redeploy hole theme jabe. All session / ajkei sesh / offline complete guarantee nai — lock/rate-limit e retry hobe.</p>
         <h4 className="mt-4 text-sm font-black text-[var(--text)]">Backend candidate (Active, credit run er age check hobe)</h4>
         <div className="mt-2 grid gap-2">
           {d.candidates.length === 0 ? <p className="text-sm font-bold text-[var(--dim)]">Admin candidate nai — My Exam Booking e candidate login kore Active koro, tarpor ekhane select koro.</p> :
             d.candidates.map(c => (
-              <label key={c.id} className="flex items-center gap-2 text-sm font-bold">
+              <label key={c.candidateRef} className="flex items-center gap-2 text-sm font-bold">
                 <input type="checkbox" checked={c.selected} disabled={busy || !c.eligible} onChange={(e) => {
-                  const ids = e.target.checked ? [...d.selectedIds, c.id] : d.selectedIds.filter(id => id !== c.id);
-                  void act(() => api.adminCentreStoreSetCandidates({ token, credentialIds: ids }));
+                  const refs = e.target.checked
+                    ? [...d.candidates.filter((x) => x.selected).map((x) => x.candidateRef), c.candidateRef]
+                    : d.candidates.filter((x) => x.selected && x.candidateRef !== c.candidateRef).map((x) => x.candidateRef);
+                  void act(() => api.adminCentreStoreSetCandidates({ token, candidateRefs: refs }));
                 }} />
-                {c.name || `Candidate ${c.id}`} ({c.status}){c.eligible ? "" : " — Active na, select hobe na"}
+                {c.name || "Candidate"} ({c.status}){c.eligible ? "" : " — Active na, select hobe na"}
               </label>))}
         </div>
         <div className="mt-4 flex flex-wrap gap-2">
@@ -991,15 +993,15 @@ function AdminSessionLoadPanel({ token }: { token: string }) {
           <PrimaryButton type="button" disabled={busy} onClick={() => void act(() => api.adminCentreStoreStart({ token, running: !d.running, scope: "all" }))}>{d.running ? "Pause Collect" : "Start All Collect"}</PrimaryButton>
           <PrimaryButton type="button" disabled={busy} onClick={() => void act(() => api.adminCentreStoreRunOnce({ token }))}>Run 1 Combo</PrimaryButton>
         </div>
-        {msg || d.lastNote ? <p className="mt-2 text-sm font-semibold text-[var(--dim)]">{msg || d.lastNote}</p> : null}
+        {msg || d.note ? <p className="mt-2 text-sm font-semibold text-[var(--dim)]">{msg || d.note}</p> : null}
         <h4 className="mt-5 text-sm font-black text-[var(--text)]">Loaded sessions ({d.loadedSessions.length})</h4>
-        {d.loadedGroups.length ? <p className="mt-1 text-sm font-bold text-[var(--dim)]">{d.loadedGroups.map(g => `${g.occupationName ?? g.occupationId ?? "Occupation"} · ${g.searchCity} · ${g.date}: ${g.count} (fresh ${g.fresh}/stale ${g.stale})`).join(" · ")}</p> : <p className="mt-1 text-sm font-bold text-[var(--dim)]">Loaded session ekhono nai — Small prepare/run kore age ekta live row save prove koro.</p>}
+        {d.loadedGroups.length ? <p className="mt-1 text-sm font-bold text-[var(--dim)]">{d.loadedGroups.map(g => `${g.occupationName ?? "Occupation"} · ${g.searchCity} · ${g.date}: ${g.count} (fresh ${g.fresh}/stale ${g.stale})`).join(" · ")}</p> : <p className="mt-1 text-sm font-bold text-[var(--dim)]">Loaded session ekhono nai — Small prepare/run kore age ekta live row save prove koro.</p>}
         {d.loadedSessions.length ? (
           <div className="mt-3 grid gap-2 md:grid-cols-2">
             {d.loadedSessions.slice(0, 60).map(x => (
-              <div key={x.key} className="rounded-xl border border-[var(--border)] p-3 text-sm font-semibold">
+              <div key={x.selectionRef} className="rounded-xl border border-[var(--border)] p-3 text-sm font-semibold">
                 <b>{x.centreName}</b>
-                <p className="text-[var(--dim)]">{x.occupationName ?? x.occupationId} · search {x.searchCity}{x.centreCity ? ` · centre city ${x.centreCity}` : ""} · {x.date} · {x.time}{x.availableSeats !== null ? ` · ${x.availableSeats} seats` : " · seats stale/unknown"}{x.language ? ` · ${x.language}` : ""} · {x.fresh ? "fresh" : "stale"}{x.collectedAt ? ` · loaded ${new Date(x.collectedAt).toLocaleString()}` : ""}</p>
+                <p className="text-[var(--dim)]">{x.occupationName ?? "Occupation"} · search {x.searchCity}{x.centreCity ? ` · centre city ${x.centreCity}` : ""} · {x.date} · {x.time}{x.availableSeats !== null ? ` · ${x.availableSeats} seats` : " · seats stale/unknown"}{x.language ? ` · ${x.language}` : ""} · {x.loadedLabel}</p>
               </div>
             ))}
           </div>
@@ -1745,6 +1747,11 @@ function QiwaLoginPanel({
   const [step, setStep] = useState<"login" | "otp">("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  // Qiwa candidate id/pass must never auto-fill. Fields start empty
+  // on every mount and stay read-only until the operator focuses
+  // one, which discourages browser/password-manager autofill while
+  // keeping manual typing, the eye toggle and OTP buttons intact.
+  const [autofillLocked, setAutofillLocked] = useState(true);
   const [showPassword, setShowPassword] = useState(false);
   const [otp, setOtp] = useState("");
   const [secondsLeft, setSecondsLeft] = useState(120);
@@ -1781,7 +1788,9 @@ function QiwaLoginPanel({
   // list e add hobe, okhan theke Booking click kore booking.
   const finishLogin = (_credentialId: number | null) => {
     setStep("login");
+    setEmail("");
     setPassword("");
+    setAutofillLocked(true);
     setOtp("");
     setError(null);
     setLoginNotice(
@@ -1805,7 +1814,7 @@ function QiwaLoginPanel({
           setError(r.message);
           return;
         }
-        setEmail(r.email);
+        setEmail(rebootTarget.email);
         setPassword("");
             setPaccoLogin(true);
         setRealLogin(false);
@@ -2235,27 +2244,41 @@ function QiwaLoginPanel({
         </p>
       ) : null}
       {step === "login" ? (
-        <form className="mt-4 space-y-3" onSubmit={signIn}>
+        <form className="mt-4 space-y-3" onSubmit={signIn} autoComplete="off">
           <div className="grid gap-3 sm:grid-cols-2">
             <Field label="Email">
               <input
                 type="email"
+                name="qiwa-candidate-email"
                 className={inputCls}
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="Enter your email"
-                autoComplete="email"
+                autoComplete="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                readOnly={autofillLocked}
+                onFocus={() => setAutofillLocked(false)}
+                data-lpignore="true"
+                data-1p-ignore="true"
               />
             </Field>
             <Field label="Password">
               <div className="relative">
                 <input
                   type={showPassword ? "text" : "password"}
+                  name="qiwa-candidate-password"
                   className={`${inputCls} pr-12`}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Enter your password"
-                  autoComplete="current-password"
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  readOnly={autofillLocked}
+                  onFocus={() => setAutofillLocked(false)}
+                  data-lpignore="true"
+                  data-1p-ignore="true"
                 />
                 <button
                   type="button"
@@ -2378,7 +2401,7 @@ function QiwaLoginPanel({
                 ? `Resend code (${resendCooldown}s)`
                 : "Resend code"}
             </GhostButton>
-            <GhostButton onClick={() => setStep("login")}>
+            <GhostButton onClick={() => { setStep("login"); setEmail(""); setPassword(""); setOtp(""); setAutofillLocked(true); }}>
               Back to login
             </GhostButton>
             {manualOtp ? (
@@ -7751,7 +7774,7 @@ function DakboxView({ token }: { token: string }) {
               onChange={(e) => setKey(e.target.value)}
               placeholder={
                 settings.data?.hasKey
-                  ? `Saved: ${settings.data.dakboxApiKeyMasked} — leave blank to keep`
+                  ? "Saved key — leave blank to keep"
                   : "Paste the API key"
               }
               autoComplete="off"
@@ -8659,12 +8682,9 @@ type BookingCenter = ApiResponse<
 type ResolvedBookingSession = ApiResponse<
   typeof api,
   "paccoBookingResolveSessions"
->["sessions"][number];
+>["sessions"][number] & { id: string };
 
-type ProbeBlock = ApiResponse<
-  typeof api,
-  "centerFinderSessions"
->["probeBlock"];
+type ProbeBlock = { blocked: boolean; unknown: boolean } | null;
 
 // Probe-block cleanup, shown wherever the probe-block warning
 // appears (Exam Booking + Find Exam Center). Both buttons are
@@ -8692,17 +8712,13 @@ function ProbeBlockBox({
     try {
       const r =
         kind === "cancel"
-          ? await api.paccoProbeCleanup({
-              token,
-              credentialId,
-              reservationId: probeBlock.reservationId,
-            })
+          ? await api.paccoProbeCleanup({ token, credentialId })
           : await api.paccoProbeConfirmCleanup({ token, credentialId });
       const cleared =
         kind === "cancel"
           ? (r as { released: boolean }).released
           : (r as { cleared: boolean }).cleared;
-      if (cleared && r.probeBlock === null) {
+      if (cleared && !r.probeBlocked) {
         onCleared(r.message);
       } else {
         setMessage(r.message);
@@ -8719,13 +8735,13 @@ function ProbeBlockBox({
     <div className="mt-3 rounded-xl border border-[#0ea5e9] bg-sky-50 p-3">
       <p className="text-sm font-bold text-[#0b2a5b]">
         Probing is blocked for this Qiwa account —{" "}
-        {probeBlock.reservationId === "unknown"
-          ? "a probe reservation may have been created but Qiwa never answered, so its id is unknown."
-          : `unpaid reservation ${probeBlock.reservationId} could not be confirmed released.`}{" "}
+        {probeBlock.unknown
+          ? "a probe reservation may have been created but Qiwa never answered, so it could not be identified automatically."
+          : "an unpaid held reservation could not be confirmed released."}{" "}
         Clean it up to probe again; read-only results still show.
       </p>
       <div className="mt-2 flex flex-wrap gap-2">
-        {probeBlock.reservationId !== "unknown" ? (
+        {!probeBlock.unknown ? (
           <button
             type="button"
             disabled={busy !== null}
@@ -9246,13 +9262,13 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
       api.paccoBookingSessions({
         token,
         credentialId: credentialId as number,
+        occupationId: occupation?.id,
         categoryId: categoryId as number,
         city,
         date,
         languageCode: language === "" ? undefined : language,
         countryId: cityCountryId,
         testCenterName: testCenter?.name,
-        testCenterId: testCenter?.id ?? undefined,
       }),
     enabled:
       credentialId !== null &&
@@ -9261,12 +9277,13 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
       date !== "",
   });
   const loadedSessions = useQuery({
-    queryKey: ["loaded-exam-sessions", token, occupation?.id, categoryId, city, date, language],
+    queryKey: ["loaded-exam-sessions", token, credentialId, occupation?.id, categoryId, city, date, language],
     queryFn: () => api.loadedExamSessions({
-      token, occupationId: occupation?.id as string, categoryId: categoryId as number,
+      token, credentialId: credentialId as number,
+      occupationId: occupation?.id as string, categoryId: categoryId as number,
       city, date, languageCode: language,
     }),
-    enabled: occupation !== null && categoryId !== null && city !== "" && date !== "" && language !== "",
+    enabled: credentialId !== null && occupation !== null && categoryId !== null && city !== "" && date !== "" && language !== "",
   });
   const bookings = useQuery({
     queryKey: ["pacco-bookings", token],
@@ -9322,8 +9339,8 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
     ? resolvedSessions
     : (sessions.data?.sessions ?? []).map((s) => ({
         ...s,
+        id: s.selectionRef,
         resolved: Boolean(s.testCenterName && (s.time || s.startAt)),
-        source: s.testCenterName ? "live_list" : "unresolved",
       }));
   // Exact selected date only; stored/collected rows filtered out
   // even if a server response ever mixed them in.
@@ -9383,8 +9400,8 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
         forceScanAll: resolveRetry > 0,
       })
       .then((r) => {
-        setResolvedSessions(r.sessions);
-        setProbeBlock(r.probeBlock);
+        setResolvedSessions(r.sessions.map((x) => ({ ...x, id: x.selectionRef })));
+        setProbeBlock(r.probeBlocked ? { blocked: true, unknown: r.probeUnknown } : null);
         setResolveError(null);
         // Resolution keeps probe reservations as draft bookings;
         // without this My Bookings kept showing Drafts (0) after a
@@ -9438,7 +9455,7 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
     loadedSessions.data?.sessions ?? [], bookingSessions, date, creditContext,
   );
   const selectLoadedSession = async (loadedKey: string) => {
-    const loaded = (loadedSessions.data?.sessions ?? []).find((x) => x.key === loadedKey);
+    const loaded = (loadedSessions.data?.sessions ?? []).find((x) => x.selectionRef === loadedKey);
     if (!loaded || credentialId === null || occupation === null || categoryId === null || loadedVerifyKey || resolvePending) return;
     setLoadedVerifyKey(loadedKey);
     setLoadedMismatch(false);
@@ -9449,22 +9466,23 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
       const r = await api.paccoBookingResolveSessions({
         token, credentialId, categoryId, occupationId: occupation.id,
         city, date, languageCode: language, countryId: cityCountryId,
-        forceScanAll: true,
+        forceScanAll: true, loadedRef: loaded.selectionRef,
       });
-      setResolvedSessions(r.sessions);
-      setProbeBlock(r.probeBlock);
+      setResolvedSessions(r.sessions.map((x) => ({ ...x, id: x.selectionRef })));
+      setProbeBlock(r.probeBlocked ? { blocked: true, unknown: r.probeUnknown } : null);
       setResolveError(null);
       refreshBookings();
-      const live = matchLoadedSessionToLive(loaded, r.sessions);
+      const liveRows = r.sessions.map((x) => ({ ...x, id: x.selectionRef }));
+      const live = matchLoadedSessionToLive(loaded, liveRows);
       if (!live) {
         setLoadedMismatch(true);
         setOk(null);
-        setError(loadedLiveMismatchNote(loaded, r.sessions));
+        setError(loadedLiveMismatchNote(loaded, liveRows));
         return;
       }
       setSessionId(live.id);
       setCreditUnknownConfirmed(false);
-      setTestCenter(live.testCenterName ? { id: live.testCenterId, name: live.testCenterName, address: live.testCenterAddress, city: live.testCenterCity } : null);
+      setTestCenter(live.testCenterName ? { name: live.testCenterName, address: live.testCenterAddress, city: live.testCenterCity } : null);
       setOk(`Live verified — ${live.testCenterName} · ${live.time ?? live.startAt}${live.availableSeats !== null ? ` · ${live.availableSeats} seats (live)` : ""}. Reserve Preview dao.`);
     } catch (e) {
       setLoadedMismatch(true);
@@ -9487,6 +9505,7 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
         languageCode: language === "" ? undefined : language,
         countryId: cityCountryId,
         confirmed: true,
+        currentRefs: resolvedSessions.map((x) => x.id),
       }),
     onSuccess: (r) => {
       setRevealOpen(false);
@@ -9588,31 +9607,9 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
       };
       const r = await api.paccoBookingReserve({
         token,
+        selectionRef: sessionId,
         credentialId: credentialId as number,
-        occupationId: occupation?.id as string,
-        categoryId: categoryId as number,
-        city,
-        date,
-        sessionId,
         languageCode: language,
-        // Load-balancer reserve posts the selected placeholder id
-        // Pacco-style on the server. Other flows keep their live-site
-        // site/duration/start fields.
-        flow: sessions.data?.flow,
-        examId: sessions.data?.examId ?? null,
-        siteId: displaySession?.siteId ?? null,
-        siteCity: displaySession?.testCenterCity ?? null,
-        durationRaw: displaySession?.durationRaw ?? null,
-        startAt: displaySession?.startAt ?? null,
-        countryId: cityCountryId,
-        testCenterName:
-          displaySession?.testCenterName ?? testCenter?.name ?? null,
-        testCenterAddress:
-          displaySession?.testCenterAddress ?? testCenter?.address ?? null,
-        testCenterCity:
-          displaySession?.testCenterCity ?? testCenter?.city ?? null,
-        availableSeats: displaySession?.availableSeats ?? null,
-        loadBalancer,
       });
       return { r, chosen };
     },
@@ -9749,11 +9746,11 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
   });
 
   const doReschedule = useMutation({
-    mutationFn: async (v: { id: number; sessionId: string }) =>
+    mutationFn: async (v: { id: number; selectionRef: string }) =>
       await api.paccoBookingReschedule({
         token,
         bookingId: v.id,
-        newSessionId: v.sessionId,
+        newSelectionRef: v.selectionRef,
         newDate: newDate || undefined,
       }),
     onSuccess: () => {
@@ -9866,9 +9863,7 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
         [id]:
           r.state === "paid"
             ? "Payment confirmed paid — download the exam slip."
-            : r.found
-              ? `Payment ${r.state} — ${r.transactionStatus ?? "no status"} · reservation ${r.reservationStatus ?? "—"}${r.amount !== null ? ` · amount ${r.amount}` : ""}`
-              : "No payment found on Qiwa for this reservation yet — payment is still pending.",
+            : `Payment ${r.state}${r.amount !== null ? ` · amount ${r.amount}` : ""} — if you already paid, wait a moment and check again.`,
       }));
       if (r.state === "paid") refreshBookings();
       return r.state;
@@ -10221,7 +10216,7 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
                   <p className="mt-2 text-sm font-semibold text-[var(--dim)]">Qiwa live centre/time/seats load hocche…</p>
                 ) : displaySessions.length > 0 ? (
                   <div className="mt-3">
-                    <BookingSessionBoxes sessions={displaySessions.map((x) => ({ id: x.id, resolved: x.resolved, selectable: x.selectable && loadedVerifyKey === null && !resolvePending, creditCentreUnknown: x.creditCentreUnknown, time: x.time, startAt: x.startAt, testCenterName: x.testCenterName, testCenterAddress: x.testCenterAddress, testCenterCity: x.testCenterCity, availableSeats: x.availableSeats, source: x.source, badgeLabel: loadedVerifyKey === x.id ? "Live verify hocche…" : x.badge, metaLabel: x.meta, dateLabel: date }))} selectedId={sessionId} city={city} date={date} onSelect={(id) => { const x = displaySessions.find((y) => y.id === id); if (!x || !x.selectable) return; if (x.kind === "loaded") { void selectLoadedSession(x.id); return; } const live = x.live; if (!live || !liveExamSessionSelectable(live, creditContext)) return; setLoadedMismatch(false); setSessionId(live.id); setCreditUnknownConfirmed(false); setTestCenter(live.testCenterName ? { id: live.testCenterId, name: live.testCenterName, address: live.testCenterAddress, city: live.testCenterCity } : null); }} />
+                    <BookingSessionBoxes sessions={displaySessions.map((x) => ({ id: x.id, resolved: x.resolved, selectable: x.selectable && loadedVerifyKey === null && !resolvePending, creditCentreUnknown: x.creditCentreUnknown, time: x.time, startAt: x.startAt, testCenterName: x.testCenterName, testCenterAddress: x.testCenterAddress, testCenterCity: x.testCenterCity, availableSeats: x.availableSeats, badgeLabel: loadedVerifyKey === x.id ? "Live verify hocche…" : x.badge, metaLabel: x.meta, dateLabel: date }))} selectedId={sessionId} city={city} date={date} onSelect={(id) => { const x = displaySessions.find((y) => y.id === id); if (!x || !x.selectable) return; if (x.kind === "loaded") { void selectLoadedSession(x.id); return; } const live = x.live; if (!live || !liveExamSessionSelectable(live, creditContext)) return; setLoadedMismatch(false); setSessionId(live.id); setCreditUnknownConfirmed(false); setTestCenter(live.testCenterName ? { name: live.testCenterName, address: live.testCenterAddress, city: live.testCenterCity } : null); }} />
                   </div>
                 ) : (
                   <p className="mt-2 text-sm font-semibold text-[var(--dim)]">Ei date/language e session paoa jai nai — Not resolved. Abar try koro ba onno date nao.</p>
@@ -10245,7 +10240,7 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
               </div>
             ) : null}
                         <p className="self-end text-xs font-semibold text-[var(--dim)]">
-              {languages.data?.fromDefaults
+              {languages.data?.codesUnverified
                 ? "Qiwa listed no exam languages for this occupation, so these are the usual set — they are not registered exam codes and booking may answer 'Exam engine code not found'. Try another occupation or reboot the credential."
                 : null}
               {occupation && categoryId === null
@@ -10263,13 +10258,13 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
                   (centers.error as Error | null)?.message ??
                   (dates.error as Error | null)?.message ??
                   (languages.error as Error | null)?.message ??
-                  cities.data?.error ??
-                  centers.data?.error ??
+                  cities.data?.note ??
+                  centers.data?.note ??
                   // The centers `detail` ("N items but none named a
                   // test center") is meaningless for load balancer —
                   // the list is placeholders by design — so it is
                   // only shown for non-LB countries.
-                  (!loadBalancer ? centers.data?.detail : null) ??
+                  (!loadBalancer ? centers.data?.note : null) ??
                   null;
                 return msg ? ` ${msg}` : null;
               })()}
@@ -10311,8 +10306,7 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
             </p>
             <p className="mt-1 text-xs font-semibold text-red-600">
               {(centers.error as Error | null)?.message ??
-                centers.data?.error ??
-                centers.data?.detail ??
+                centers.data?.note ??
                 resolveError ??
                 "No centers came back from Qiwa for this date."}
             </p>
@@ -10979,7 +10973,7 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
                                   : "Select session"}
                             </option>
                             {reschedSessions.data?.sessions.map((s) => (
-                              <option key={s.id} value={s.id}>
+                              <option key={s.selectionRef} value={s.selectionRef}>
                                 {s.time ?? s.startAt ?? s.date ?? newDate} —{" "}
                                 {centreDisplayName(s.testCenterName)} (
                                 {s.availableSeats === null
@@ -11001,7 +10995,7 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
                         onClick={() =>
                           doReschedule.mutate({
                             id: b.id,
-                            sessionId: newSessionId,
+                            selectionRef: newSessionId,
                           })
                         }
                       >
@@ -11183,7 +11177,7 @@ function RescheduleBookingView({ token }: { token: string }) {
   // then date filter -> session select -> Reserve preview.
   const storedCentres = useQuery({
     queryKey: ["occupation-city-centres", token, occupation?.id, categoryId, city],
-    queryFn: () => api.occupationCityCentreSessions({ token, occupationId: occupation?.id as string, categoryId: categoryId as number, city }),
+    queryFn: () => api.occupationCityCentreSessions({ token, occupationId: occupation?.id as string, categoryId: categoryId as number, city, credentialId: credentialId ?? undefined, languageCode: language || undefined }),
     enabled: occupation !== null && categoryId !== null && city !== "",
   });
   const storedAll = storedCentres.data?.allSessions ?? [];
@@ -11195,13 +11189,13 @@ function RescheduleBookingView({ token }: { token: string }) {
   const availableDates = dates.data?.dates ?? [];
   const loadSessions = useMutation({
     mutationFn: async () => await api.paccoRescheduleOwnSessions({ token, credentialId: credentialId as number, categoryId: categoryId as number, occupationId: occupation?.id as string, city, date, languageCode: language, countryId: cityCountryId }),
-    onSuccess: (r) => { setSessions(r.sessions); setCentreOptions(r.centreOptions); setPreferredCentre(r.centreOptions[0]?.name ?? ""); setSessionId(r.sessions[0]?.id ?? ""); setError(null); },
+    onSuccess: (r) => { setSessions(r.sessions); setCentreOptions(r.centreOptions); setPreferredCentre(r.centreOptions[0]?.name ?? ""); setSessionId(r.sessions[0]?.selectionRef ?? ""); setError(null); },
     onError: (e) => setError(e instanceof Error ? e.message : "Could not load sessions."),
   });
   const mergedCentre = mergeCentreSessions({
     stored: storedAll,
     live: sessions.map((x) => ({
-      id: x.id,
+      id: x.selectionRef,
       date: x.date,
       time: x.time,
       testCenterName: x.centreName,
@@ -11209,7 +11203,7 @@ function RescheduleBookingView({ token }: { token: string }) {
       testCenterCity: x.city,
       availableSeats: x.availableSeats,
       resolved: Boolean(x.centreName),
-      source: x.centreSource ?? "live_session",
+      creditCentreUnknown: false,
     })),
     liveDate: date,
     city,
@@ -11237,22 +11231,15 @@ function RescheduleBookingView({ token }: { token: string }) {
   // applies credit once (zip stepPreview + keep-one).
   const reserveForPreview = useMutation({
     mutationFn: async (args: {
-      sessionId: string; date: string; city: string;
+      selectionRef: string; date: string; city: string;
       centreName: string | null; centreAddress: string | null;
       seats: number | null; creditUnknown: boolean;
     }) => {
       const r = await api.paccoBookingReserve({
         token,
+        selectionRef: args.selectionRef,
         credentialId: credentialId as number,
-        occupationId: occupation?.id as string,
-        categoryId: categoryId as number,
-        city: args.city, date: args.date, sessionId: args.sessionId,
         languageCode: language,
-        testCenterName: args.centreName,
-        testCenterAddress: args.centreAddress,
-        testCenterCity: args.city,
-        availableSeats: args.seats,
-        loadBalancer: true,
       });
       return { r, args };
     },
@@ -11409,8 +11396,8 @@ function RescheduleBookingView({ token }: { token: string }) {
                 {storedCentres.isPending ? <p className="mt-1 text-sm font-semibold text-[var(--dim)]">Loading…</p> : null}
                 {mergedCentre.sessions.length > 0 ? (<>
                   <div className="mt-3 max-w-xs"><Field label="Date filter"><select className={inputCls} value={storedDateFilter} onChange={(e)=>{const next=e.target.value; setStoredDateFilter(next); setStoredSessionId(""); setSessionId(""); if(next && next!==date){setDate(next); setSessions([]); setCentreOptions([]); setPreferredCentre("");}}}><option value="">All dates ({mergedCentre.sessions.length})</option>{mergedCentre.dates.map(d=>(<option key={d.date} value={d.date}>{d.date} ({d.count})</option>))}</select></Field></div>
-                  <div className="mt-3 grid gap-3 md:grid-cols-2">{mergedFiltered.map((x)=>(<button key={x.id} type="button" onClick={()=>{const collectedOnly=x.source==="pacc_collect"&&!x.liveSessionId; setStoredSessionId(collectedOnly?"":(x.storedSessionId ?? "")); setSessionId(collectedOnly?"":x.id); setStoredDateFilter(x.date); if(x.testCenterName) setPreferredCentre(x.testCenterName); if(x.date!==date){setDate(x.date); setSessions([]); setCentreOptions([]);}}} className={`veo-choice-card rounded-2xl border p-4 text-left ${sessionId===x.id?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{x.testCenterName ?? "Centre after Reserve"}</b><p className="text-sm font-semibold">{x.date} · {x.time ?? "time verify hobe"}{x.testCenterCity ? ` · ${x.testCenterCity}` : ""}{x.availableSeats!==null?` · ${x.availableSeats} seats`:""}</p></button>))}</div>
-                  {selectedMerged ? (<div className="mt-3"><PrimaryButton type="button" disabled={!hasCredit || !language || reserveForPreview.isPending} onClick={()=>reserveForPreview.mutate({sessionId:selectedMerged.id,date:selectedMerged.date,city,centreName:selectedMerged.testCenterName ?? (preferredCentre || null),centreAddress:selectedMerged.testCenterAddress ?? centreOptions.find(c=>c.name===preferredCentre)?.address ?? null,seats:selectedMerged.availableSeats,creditUnknown:!selectedMerged.testCenterName})}>{reserveForPreview.isPending?"Reserving…":"Reserve — preview (live centre verify)"}</PrimaryButton></div>) : null}
+                  <div className="mt-3 grid gap-3 md:grid-cols-2">{mergedFiltered.map((x)=>(<button key={x.id} type="button" onClick={()=>{const collectedOnly=x.collectedOnly&&!x.liveSelectionRef; setStoredSessionId(collectedOnly?"":(x.storedSelectionRef ?? "")); setSessionId(collectedOnly?"":x.id); setStoredDateFilter(x.date); if(x.testCenterName) setPreferredCentre(x.testCenterName); if(x.date!==date){setDate(x.date); setSessions([]); setCentreOptions([]);}}} className={`veo-choice-card rounded-2xl border p-4 text-left ${sessionId===x.id?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{x.testCenterName ?? "Centre after Reserve"}</b><p className="text-sm font-semibold">{x.date} · {x.time ?? "time verify hobe"}{x.testCenterCity ? ` · ${x.testCenterCity}` : ""}{x.availableSeats!==null?` · ${x.availableSeats} seats`:""}</p></button>))}</div>
+                  {selectedMerged ? (<div className="mt-3"><PrimaryButton type="button" disabled={!hasCredit || !language || reserveForPreview.isPending} onClick={()=>reserveForPreview.mutate({selectionRef:selectedMerged.selectionRef,date:selectedMerged.date,city,centreName:selectedMerged.testCenterName ?? (preferredCentre || null),centreAddress:selectedMerged.testCenterAddress ?? centreOptions.find(c=>c.name===preferredCentre)?.address ?? null,seats:selectedMerged.availableSeats,creditUnknown:!selectedMerged.testCenterName})}>{reserveForPreview.isPending?"Reserving…":"Reserve — preview (live centre verify)"}</PrimaryButton></div>) : null}
                 </>) : null}
               </div>
             ) : null}
@@ -11491,15 +11478,10 @@ type CenterFinderResult = {
   occupationName: string;
   city: string;
   date: string;
-  loadBalancer: boolean;
   sessions: CenterFinderRow[];
   centers: CenterFinderCenter[];
   resolvedCount: number;
   unresolvedCount: number;
-  resolvedAt: number | null;
-  stale: boolean;
-  fixSearchRan: boolean;
-  fixSearchSkipped: boolean;
   note: string | null;
   probeBlock: ProbeBlock;
   credentialId: number;
@@ -11592,7 +11574,7 @@ function NoLoginCentreSearch({ token }: { token: string }) {
   const mergedCentre = mergeCentreSessions({
     stored: centreList?.allSessions ?? [],
     live: (result?.sessions ?? []).map((x) => ({
-      id: x.sessionId,
+      id: x.selectionRef,
       date: x.date,
       time: x.time,
       testCenterName: x.centerName,
@@ -11600,7 +11582,7 @@ function NoLoginCentreSearch({ token }: { token: string }) {
       testCenterCity: x.centerCity,
       availableSeats: x.availableSeats,
       resolved: true,
-      source: x.source ?? "live_session",
+      creditCentreUnknown: false,
     })),
     liveDate: searched?.date ?? date,
     city,
@@ -11670,7 +11652,6 @@ function NoLoginCentreSearch({ token }: { token: string }) {
       {centreList || mergedCentre.sessions.length > 0 ? (
         <div className="mt-5">
           <h4 className="text-[15px] font-black text-[var(--text)]">Centre sessions — sob date</h4>
-          {centreList?.counters ? <p className="mt-1 text-sm font-bold text-[var(--dim)]">Shown {centreList.counters.shown} · expected {centreList.counters.expected} · saved {centreList.counters.saved} · missing {centreList.counters.missing}{centreList.counters.missing ? " — missing combo collect retry te ache" : ""}</p> : null}
           {mergedCentre.sessions.length > 0 ? (<>
             <div className="mt-3 max-w-xs"><Field label="Date filter"><select className={inputCls} value={centreDateFilter} onChange={(e)=>{setCentreDateFilter(e.target.value); setSelectedCentreSession("");}}><option value="">All dates ({mergedCentre.sessions.length})</option>{mergedCentre.dates.map(d=>(<option key={d.date} value={d.date}>{d.date} ({d.count})</option>))}</select></Field></div>
             <div className="mt-3 grid gap-3 md:grid-cols-2">{centreFiltered.map((x)=>(<button key={x.id} type="button" onClick={()=>setSelectedCentreSession(x.id)} className={`veo-choice-card rounded-2xl border p-4 text-left ${selectedCentreSession===x.id?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{x.testCenterName ?? "Centre after Reserve"}</b><p className="text-sm font-semibold">{x.date} · {x.time ?? "time verify hobe"}{x.testCenterCity ? ` · ${x.testCenterCity}` : ""}{x.availableSeats!==null?` · ${x.availableSeats} seats`:""}</p></button>))}</div>
@@ -11844,17 +11825,12 @@ function CenterFinderView({
           occupationName: occupation.name,
           city,
           date,
-          loadBalancer: res.loadBalancer,
           sessions: res.sessions,
           centers: res.centers,
           resolvedCount: res.resolvedCount,
           unresolvedCount: res.unresolvedCount,
-          resolvedAt: res.resolvedAt,
-          stale: res.stale,
-          fixSearchRan: res.fixSearchRan,
-          fixSearchSkipped: res.fixSearchSkipped,
           note: res.note,
-          probeBlock: res.probeBlock,
+          probeBlock: res.probeBlocked ? { blocked: true, unknown: res.probeUnknown } : null,
           credentialId,
           categoryId,
           occupationId: occupation.id,
@@ -11894,17 +11870,12 @@ function CenterFinderView({
           r.key === card.key
             ? {
                 ...r,
-                loadBalancer: res.loadBalancer,
                 sessions: res.sessions,
                 centers: res.centers,
                 resolvedCount: res.resolvedCount,
                 unresolvedCount: res.unresolvedCount,
-                resolvedAt: res.resolvedAt,
-                stale: res.stale,
-                fixSearchRan: res.fixSearchRan,
-                fixSearchSkipped: res.fixSearchSkipped,
                 note: res.note,
-                probeBlock: res.probeBlock,
+                probeBlock: res.probeBlocked ? { blocked: true, unknown: res.probeUnknown } : null,
               }
             : r,
         ),
@@ -12088,7 +12059,7 @@ function CenterFinderView({
                       ) : (
                         r.sessions.map((s) => (
                           <tr
-                            key={s.sessionId}
+                            key={s.selectionRef}
                             className="border-b border-[var(--border)] last:border-0"
                           >
                             <td className="py-2 pr-3 font-semibold">

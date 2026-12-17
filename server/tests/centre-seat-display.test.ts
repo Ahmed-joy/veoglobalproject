@@ -65,12 +65,12 @@ describe("centre + seat display audit", () => {
     expect(sessionStartMinutes("06:30 AM - 02:30 PM")).toBe(390);
     expect(sessionStartMinutes("2026-12-22T06:30:00")).toBe(390);
     const stored = [
-      { sessionId: "81", centreName: "Cumilla Technical Training Centre", centreAddress: "Kotbari, Cumilla", city: "Cumilla", date: "2026-12-22", time: "06:30 AM", availableSeats: 9, source: "live_learned", fresh: true },
-      { sessionId: "82", centreName: "Noakhali Technical Training Centre", city: "Noakhali", date: "2026-12-22", time: "07:00 AM", availableSeats: 13, source: "live_learned", fresh: false },
+      { selectionRef: "sel_81", centreName: "Cumilla Technical Training Centre", centreAddress: "Kotbari, Cumilla", city: "Cumilla", date: "2026-12-22", time: "06:30 AM", availableSeats: 9, fresh: true },
+      { selectionRef: "sel_82", centreName: "Noakhali Technical Training Centre", city: "Noakhali", date: "2026-12-22", time: "07:00 AM", availableSeats: 13, fresh: false },
     ];
     const live = [
-      { id: "ph1", date: "2026-12-22", time: "06:30 AM - 02:30 PM", testCenterName: "Cumilla Technical Training Centre", testCenterCity: "Cumilla", availableSeats: 6, resolved: true, source: "probe_reservation" },
-      { id: "ph2", date: "2026-12-22", time: null, testCenterName: null, availableSeats: 0, resolved: false, source: "unresolved" },
+      { id: "ph1", date: "2026-12-22", time: "06:30 AM - 02:30 PM", testCenterName: "Cumilla Technical Training Centre", testCenterCity: "Cumilla", availableSeats: 6, resolved: true },
+      { id: "ph2", date: "2026-12-22", time: null, testCenterName: null, availableSeats: 0, resolved: false },
     ];
     const r = mergeCentreSessions({ stored, live, liveDate: "2026-12-22", city: "Cumilla" });
     expect(r.sessions).toHaveLength(3);
@@ -78,7 +78,7 @@ describe("centre + seat display audit", () => {
       availableSeats: 6, testCenterAddress: "Kotbari, Cumilla", resolved: true,
     });
     // Stale stored seats hidden; centre still shows.
-    expect(r.sessions.find((x) => x.id === "82")).toMatchObject({
+    expect(r.sessions.find((x) => x.id === "sel_82")).toMatchObject({
       testCenterName: "Noakhali Technical Training Centre", availableSeats: null,
     });
     // Zero seats is unknown, row stays honest Not resolved.
@@ -90,11 +90,11 @@ describe("centre + seat display audit", () => {
 
   test("merged list: multiplicity keeps distinct same-slot sessions", () => {
     const stored = [
-      { sessionId: "91", centreName: "Cumilla Technical Training Centre", city: "Cumilla", date: "2026-12-22", time: "06:30 AM", availableSeats: 9, source: "live_learned" },
+      { selectionRef: "sel_91", centreName: "Cumilla Technical Training Centre", city: "Cumilla", date: "2026-12-22", time: "06:30 AM", availableSeats: 9 },
     ];
     const live = [
-      { id: "a", date: "2026-12-22", time: "06:30 AM - 02:30 PM", testCenterName: "Cumilla Technical Training Centre", testCenterCity: "Cumilla", availableSeats: 9, resolved: true, source: "probe_reservation" },
-      { id: "b", date: "2026-12-22", time: "06:30 AM - 02:30 PM", testCenterName: "Cumilla Technical Training Centre", testCenterCity: "Cumilla", availableSeats: 3, resolved: true, source: "probe_reservation" },
+      { id: "a", date: "2026-12-22", time: "06:30 AM - 02:30 PM", testCenterName: "Cumilla Technical Training Centre", testCenterCity: "Cumilla", availableSeats: 9, resolved: true },
+      { id: "b", date: "2026-12-22", time: "06:30 AM - 02:30 PM", testCenterName: "Cumilla Technical Training Centre", testCenterCity: "Cumilla", availableSeats: 3, resolved: true },
     ];
     const r = mergeCentreSessions({ stored, live, liveDate: "2026-12-22", city: "Cumilla" });
     expect(r.sessions).toHaveLength(2);

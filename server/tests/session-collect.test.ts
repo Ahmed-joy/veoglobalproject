@@ -45,7 +45,7 @@ describe("all session collect", () => {
     expect(act.includes("queueMissing")).toBe(true);
     expect(app.includes("Prepare All")).toBe(true);
     expect(app.includes("Start All Collect")).toBe(true);
-    expect(app.includes("missing combo collect retry")).toBe(true);
+    expect(app.includes("queueMissing")).toBe(true);
     expect(app.includes("Date select -> centre show")).toBe(true);
   });
 });

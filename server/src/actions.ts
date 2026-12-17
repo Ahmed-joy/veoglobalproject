@@ -30,7 +30,6 @@ import {
 import {
   alignedRevealFinderArgs,
   autoRevealNoneNote,
-  centreStatusLine,
   creditCentreRevealPlan,
   classifyCentreBlocker,
   revealWaitMinutes,
@@ -81,7 +80,7 @@ import {
   selectProbeTargets,
   probeCapForRun,
   type AvailableDatesDiag,
-  ADMIN_CENTRE_STORE_POPULAR, ADMIN_CENTRE_STORE_CITY, ADMIN_CENTRE_STORE_SOURCE,
+  ADMIN_CENTRE_STORE_POPULAR, ADMIN_CENTRE_STORE_SOURCE,
   ADMIN_CENTRE_STORE_LOCK_MS, filterAdminStoredCentres,
   adminStoredRowFresh, adminStoreCounters, pickAdminStoreCandidate, adminStoreCreditGate,
   buildOccupationCityCentreList, filterCentreSessionsByDate,
@@ -106,7 +105,7 @@ import {
 } from "./session-collect";
 import {
   buildAdminLoadedSessionList, buildLoadedExamSessions,
-  groupLoadedSessions, isAdminLoadedKey,
+  groupLoadedSessions,
   type LoadedSessionRowLike,
 } from "./session-load";
 import {
@@ -118,10 +117,299 @@ import {
   recoverySecretMatches,
 } from "./admin-recovery";
 import {
+  issueSelectionRef,
+  markSelectionRefUsed,
+  resolveSelectionRef,
+  sanitizeBrowserError,
+} from "./browser-response";
+import {
   SUB_AGENT_MENUS,
   parseSubSettings,
   validateShareBalance,
 } from "./sub-agent";
+
+
+// ---------- browser response minimization ----------
+// Internal resolver/collect objects keep raw Qiwa ids and source
+// provenance server-side. Only the transforms below cross to the
+// browser: visible centre/time/seats plus a short-lived opaque
+// selection reference. A logged-in browser can still inspect the
+// visible data it receives; this prevents bulk/source/session-id
+// harvesting, it does not make UI data invisible.
+const browserSessionShape = z.object({
+  selectionRef: z.string(),
+  startAt: z.string().nullable(),
+  time: z.string().nullable(),
+  date: z.string().nullable(),
+  durationMinutes: z.number().nullable(),
+  availableSeats: z.number().nullable(),
+  testCenterName: z.string().nullable(),
+  testCenterAddress: z.string().nullable(),
+  testCenterCity: z.string().nullable(),
+  resolved: z.boolean(),
+  creditCentreUnknown: z.boolean(),
+});
+const browserCentreRowShape = z.object({
+  selectionRef: z.string(),
+  resolved: z.boolean(),
+  creditCentreUnknown: z.boolean(),
+  centerName: z.string().nullable(),
+  centerAddress: z.string().nullable(),
+  centerCity: z.string().nullable(),
+  examTime: z.string().nullable(),
+  startAt: z.string().nullable(),
+  availableSeats: z.number().nullable(),
+});
+const browserCentreFinderResultShape = z.object({
+  sessions: z.array(browserCentreRowShape),
+  centers: z.array(z.object({
+    name: z.string(), address: z.string(), city: z.string(),
+  })),
+  resolvedCount: z.number(),
+  unresolvedCount: z.number(),
+  note: z.string().nullable(),
+  probeBlocked: z.boolean(),
+  probeUnknown: z.boolean(),
+});
+const browserVerifiedCentreShape = z.object({
+  selectionRef: z.string(),
+  centerName: z.string(),
+  centerAddress: z.string().nullable(),
+  centerCity: z.string().nullable(),
+  date: z.string(),
+  time: z.string(),
+  availableSeats: z.number().nullable(),
+  language: z.string().nullable(),
+  collectedOnly: z.boolean(),
+});
+const browserLoadedSessionShape = z.object({
+  selectionRef: z.string(),
+  occupationName: z.string().nullable(),
+  searchCity: z.string(),
+  centreName: z.string(),
+  centreCity: z.string().nullable(),
+  centreAddress: z.string().nullable(),
+  date: z.string(),
+  time: z.string(),
+  availableSeats: z.number().nullable(),
+  language: z.string().nullable(),
+  loadedLabel: z.string(),
+  fresh: z.boolean(),
+});
+function browserNote(note: string | null | undefined): string | null {
+  if (!note) return null;
+  const clean = sanitizeBrowserError(note);
+  return clean.length > 500 ? `${clean.slice(0, 497).trim()}…` : clean;
+}
+function loadedAgeLabel(ageHours: number | null, fresh: boolean): string {
+  if (ageHours === null) return "Admin loaded";
+  if (ageHours < 1) return "Admin loaded · just now";
+  if (ageHours < 24) return `Admin loaded · ${Math.round(ageHours)}h ago`;
+  return `Admin loaded · ${Math.round(ageHours / 24)}d ago${fresh ? "" : " · seats stale"}`;
+}
+type BrowserContextArgs = {
+  credentialId?: number;
+  occupationId?: string;
+  categoryId?: number;
+  city?: string;
+  date?: string;
+  languageCode?: string | null;
+  countryId?: number | null;
+};
+function browserLiveSession(
+  userId: number,
+  args: BrowserContextArgs,
+  row: {
+    id: string; startAt: string | null; time: string | null;
+    date: string | null; durationMinutes?: number | null;
+    durationRaw?: number | null; availableSeats: number | null;
+    testCenterId?: string | null; testCenterName: string | null;
+    testCenterAddress: string | null; testCenterCity: string | null;
+    siteId?: string | null; startDateTime?: string | null;
+    resolved?: boolean; source?: string;
+  },
+  flow?: "prometric" | "targeted",
+  examId?: string | null,
+  loadBalancer?: boolean,
+) {
+  const resolved = row.resolved ?? Boolean(row.testCenterName && (row.time || row.startAt));
+  return {
+    selectionRef: issueSelectionRef({
+      kind: "live", userId,
+      credentialId: args.credentialId,
+      occupationId: args.occupationId,
+      categoryId: args.categoryId,
+      city: args.city,
+      date: args.date ?? row.date ?? undefined,
+      languageCode: args.languageCode ?? undefined,
+      sessionId: row.id,
+      flow, examId: examId ?? null,
+      siteId: row.siteId ?? row.testCenterId ?? null,
+      siteCity: row.testCenterCity,
+      durationRaw: row.durationRaw ?? null,
+      startAt: row.startAt,
+      countryId: args.countryId ?? null,
+      testCenterName: row.testCenterName,
+      testCenterAddress: row.testCenterAddress,
+      testCenterCity: row.testCenterCity,
+      availableSeats: row.availableSeats,
+      loadBalancer: loadBalancer ?? false,
+    }),
+    startAt: row.startAt,
+    time: row.time,
+    date: row.date,
+    durationMinutes: row.durationMinutes ?? null,
+    availableSeats: row.availableSeats,
+    testCenterName: row.testCenterName,
+    testCenterAddress: row.testCenterAddress,
+    testCenterCity: row.testCenterCity,
+    resolved,
+    creditCentreUnknown: !resolved && row.source === "credit_centre_unknown",
+  };
+}
+function browserCentreRow(
+  userId: number,
+  args: BrowserContextArgs,
+  row: {
+    sessionId: string; resolved: boolean; source: string;
+    centerId: string | null; centerName: string | null;
+    centerAddress: string | null; centerCity: string | null;
+    examTime: string | null; startAt: string | null;
+    availableSeats: number | null;
+  },
+) {
+  return {
+    selectionRef: issueSelectionRef({
+      kind: "live", userId,
+      credentialId: args.credentialId,
+      occupationId: args.occupationId,
+      categoryId: args.categoryId,
+      city: args.city,
+      date: args.date,
+      languageCode: args.languageCode ?? undefined,
+      sessionId: row.sessionId,
+      flow: "targeted",
+      siteId: row.centerId,
+      siteCity: row.centerCity,
+      startAt: row.startAt,
+      countryId: args.countryId ?? null,
+      testCenterName: row.centerName,
+      testCenterAddress: row.centerAddress,
+      testCenterCity: row.centerCity,
+      availableSeats: row.availableSeats,
+      loadBalancer: true,
+    }),
+    resolved: row.resolved,
+    creditCentreUnknown: !row.resolved && row.source === "credit_centre_unknown",
+    centerName: row.centerName,
+    centerAddress: row.centerAddress,
+    centerCity: row.centerCity,
+    examTime: row.examTime,
+    startAt: row.startAt,
+    availableSeats: row.availableSeats,
+  };
+}
+function browserCentreFinderResult(
+  userId: number,
+  args: BrowserContextArgs,
+  result: {
+    sessions: Parameters<typeof browserCentreRow>[2][];
+    centers: { name: string; address: string; city: string }[];
+    resolvedCount: number; unresolvedCount: number;
+    note: string | null;
+    probeBlock: { reservationId: string } | null;
+  },
+) {
+  return {
+    sessions: result.sessions.slice(0, 100).map((r) => browserCentreRow(userId, args, r)),
+    centers: result.centers.slice(0, 100).map((c) => ({
+      name: c.name, address: c.address, city: c.city,
+    })),
+    resolvedCount: result.resolvedCount,
+    unresolvedCount: result.unresolvedCount,
+    note: browserNote(result.note),
+    probeBlocked: result.probeBlock !== null,
+    probeUnknown: result.probeBlock?.reservationId === "unknown",
+  };
+}
+function browserVerifiedCentre(
+  userId: number,
+  args: BrowserContextArgs & { credentialId?: number },
+  row: {
+    sessionId: string; centerName: string; centerAddress: string | null;
+    centerCity: string | null; date: string; time: string;
+    availableSeats: number | null; language: string | null;
+    source: string | null;
+  },
+) {
+  const collectedOnly = row.sessionId.startsWith("pacc-collect:") || row.source === "pacc_collect";
+  return {
+    selectionRef: issueSelectionRef({
+      kind: "verified", userId,
+      credentialId: args.credentialId,
+      occupationId: args.occupationId,
+      categoryId: args.categoryId,
+      city: args.city,
+      date: row.date,
+      languageCode: row.language ?? args.languageCode ?? undefined,
+      sessionId: collectedOnly ? undefined : row.sessionId,
+      flow: "targeted",
+      testCenterName: row.centerName,
+      testCenterAddress: row.centerAddress,
+      testCenterCity: row.centerCity,
+      availableSeats: row.availableSeats,
+      loadBalancer: true,
+      collectedOnly,
+      centreName: row.centerName,
+      time: row.time,
+    }),
+    centerName: row.centerName,
+    centerAddress: row.centerAddress,
+    centerCity: row.centerCity,
+    date: row.date,
+    time: row.time,
+    availableSeats: row.availableSeats,
+    language: row.language,
+    collectedOnly,
+  };
+}
+function browserLoadedSession(
+  userId: number,
+  row: {
+    key: string; occupationId: string | null; occupationName: string | null;
+    categoryId: number | null; searchCity: string; centreName: string;
+    centreCity: string | null; centreAddress: string | null; date: string;
+    time: string; availableSeats: number | null; language: string | null;
+    ageHours: number | null; fresh: boolean;
+  },
+  credentialId?: number,
+) {
+  const loadedRowId = Number(row.key.replace("admin-loaded:", ""));
+  return {
+    selectionRef: issueSelectionRef({
+      kind: "loaded", userId, credentialId,
+      occupationId: row.occupationId ?? undefined,
+      categoryId: row.categoryId ?? undefined,
+      city: row.searchCity,
+      date: row.date,
+      languageCode: row.language ?? undefined,
+      loadedRowId: Number.isInteger(loadedRowId) ? loadedRowId : undefined,
+      centreName: row.centreName,
+      time: row.time,
+    }),
+    occupationName: row.occupationName,
+    searchCity: row.searchCity,
+    centreName: row.centreName,
+    centreCity: row.centreCity,
+    centreAddress: row.centreAddress,
+    date: row.date,
+    time: row.time,
+    availableSeats: row.availableSeats,
+    language: row.language,
+    loadedLabel: loadedAgeLabel(row.ageHours, row.fresh),
+    fresh: row.fresh,
+  };
+}
 
 type Db = BunSQLiteDatabase<typeof schema>;
 
@@ -2593,13 +2881,13 @@ const paccoBookingShape = z.object({
   id: z.number(),
   bookingId: z.string().nullable(),
   credentialId: z.number().nullable(),
+  // Occupation id is UI-required to reopen reschedule/rebook for
+  // this booking; raw session/centre ids are not returned.
   occupation: z.string().nullable(),
   occupationName: z.string().nullable(),
   city: z.string().nullable(),
   availableDate: z.string().nullable(),
   examLanguage: z.string().nullable(),
-  examSession: z.string().nullable(),
-  testCenterId: z.string().nullable(),
   testCenterName: z.string().nullable(),
   testCenterAddress: z.string().nullable(),
   testCenterCity: z.string().nullable(),
@@ -2677,8 +2965,6 @@ async function paccoBookingPublic(
     city: b.city,
     availableDate: b.availableDate,
     examLanguage: b.examLanguage,
-    examSession: b.examSession,
-    testCenterId: b.testCenterId,
     testCenterName,
     testCenterAddress,
     testCenterCity: b.testCenterCity,
@@ -8030,21 +8316,35 @@ async function adminStoreStatusData(db: Db, adminId: number) {
   const counters = adminStoreCounters(examRows, Date.now(), paccoDhakaToday());
   const queue = await db.select().from(schema.sessionCollectQueue);
   const q = collectQueueCounters(queue.map(r => ({ ...r, date: r.examDate })), Date.now());
-  const loadedSessions = buildAdminLoadedSessionList(await loadedSessionRows(db), Date.now(), paccoDhakaToday());
+  const loaded = buildAdminLoadedSessionList(await loadedSessionRows(db), Date.now(), paccoDhakaToday());
   return {
-    // Backend candidate data is admin-only; browser gets name/status
-    // + eligibility only, never token/password/email/passport.
-    candidates: own.map(c => ({ id: c.id, name: c.name, status: c.status, selected: selectedIds.includes(c.id), eligible: c.status === "Active" && Boolean(c.token) })),
-    selectedIds, ...counters, ...q,
-    running: adminStoreState.running, processed: adminStoreState.processed,
-    savedThisRun: adminStoreState.saved, currentCombo: adminStoreState.currentCombo,
-    lastNote: adminStoreState.lastNote, scope: adminStoreState.scope,
+    // Admin sees aggregate load progress and candidate names only.
+    // Backend candidate ids travel as opaque refs; collect queue
+    // internals/source/provenance never reach the browser.
+    candidates: own.map(c => ({
+      candidateRef: issueSelectionRef({ kind: "candidate", userId: adminId, credentialId: c.id }),
+      name: c.name, status: c.status,
+      selected: selectedIds.includes(c.id),
+      eligible: c.status === "Active" && Boolean(c.token),
+    })),
+    storedFresh: counters.storedFresh,
+    storedStale: counters.storedStale,
+    queueTotal: q.queueTotal, queuePending: q.queuePending,
+    queueDone: q.queueDone, queueNoSession: q.queueNoSession,
+    queueLock: q.queueLock, queueRateLimit: q.queueRateLimit,
+    queueFailed: q.queueFailed, queueExpected: q.queueExpected,
+    queueSaved: q.queueSaved, queueMissing: q.queueMissing,
+    queueMissingCombos: q.queueMissingCombos,
+    running: adminStoreState.running,
+    scope: adminStoreState.scope,
     lastRunAt: adminStoreState.lastRunAt,
-    loadedSessions,
-    loadedGroups: groupLoadedSessions(loadedSessions),
-    persistenceNote: "Queue, loaded rows ar backend candidate Railway Volume /data chara redeploy e wipe hote pare; collect loop in-memory, redeploy hole theme jabe. All session / ajkei sesh / offline complete guarantee nai — lock/rate-limit e retry hobe.",
-    popular: ADMIN_CENTRE_STORE_POPULAR.map(o => o.name), city: ADMIN_CENTRE_STORE_CITY,
-    cities: collectCitiesForScope("all"),
+    note: browserNote(adminStoreState.lastNote),
+    loadedSessions: loaded.slice(0, 200).map((r) => browserLoadedSession(adminId, r)),
+    loadedGroups: groupLoadedSessions(loaded).slice(0, 200).map((g) => ({
+      occupationName: g.occupationName, searchCity: g.searchCity,
+      date: g.date, count: g.count, fresh: g.fresh, stale: g.stale,
+    })),
+    persistenceWarning: true,
   };
 }
 async function adminStorePrepareQueue(db: Db, adminId: number, scope: CollectScope): Promise<{ note: string; queued: number; combos: number; waitMinutes: number }> {
@@ -8217,28 +8517,24 @@ function adminStoreLoop(db: Db, adminId: number) {
   }, 10);
 }
 const adminStoreStatusShape = z.object({
-  candidates: z.array(z.object({ id: z.number(), name: z.string(), status: z.string(), selected: z.boolean(), eligible: z.boolean() })),
-  selectedIds: z.array(z.number()), storedTotal: z.number(), storedFresh: z.number(), storedStale: z.number(),
-  queueTotal: z.number(), queuePending: z.number(), queueDone: z.number(), queueNoSession: z.number(),
-  queueLock: z.number(), queueRateLimit: z.number(), queueFailed: z.number(), queueSkippedFresh: z.number(),
-  queueSaved: z.number(), queueExpected: z.number(), queueMissing: z.number(), queueMissingCombos: z.number(), queueDue: z.number(),
-  running: z.boolean(), processed: z.number(), savedThisRun: z.number(),
-  currentCombo: z.string(), lastNote: z.string(), scope: z.enum(["small", "all"]),
-  lastRunAt: z.number().nullable(),
-  loadedSessions: z.array(z.object({
-    key: z.string(), occupationId: z.string().nullable(), occupationName: z.string().nullable(),
-    categoryId: z.number().nullable(), searchCity: z.string(), centreName: z.string(),
-    centreCity: z.string().nullable(), centreAddress: z.string().nullable(), date: z.string(),
-    time: z.string(), availableSeats: z.number().nullable(), language: z.string().nullable(),
-    source: z.literal("admin_centre_store"), collectedAt: z.string().nullable(),
-    ageHours: z.number().nullable(), fresh: z.boolean(),
+  candidates: z.array(z.object({
+    candidateRef: z.string(), name: z.string().nullable(),
+    status: z.string(), selected: z.boolean(), eligible: z.boolean(),
   })),
+  storedFresh: z.number(), storedStale: z.number(),
+  queueTotal: z.number(), queuePending: z.number(), queueDone: z.number(),
+  queueNoSession: z.number(), queueLock: z.number(),
+  queueRateLimit: z.number(), queueFailed: z.number(),
+  queueExpected: z.number(), queueSaved: z.number(),
+  queueMissing: z.number(), queueMissingCombos: z.number(),
+  running: z.boolean(), scope: z.enum(["small", "all"]),
+  lastRunAt: z.number().nullable(), note: z.string().nullable(),
+  loadedSessions: z.array(browserLoadedSessionShape),
   loadedGroups: z.array(z.object({
-    occupationId: z.string().nullable(), occupationName: z.string().nullable(),
-    searchCity: z.string(), date: z.string(), count: z.number(), fresh: z.number(), stale: z.number(),
+    occupationName: z.string().nullable(), searchCity: z.string(),
+    date: z.string(), count: z.number(), fresh: z.number(), stale: z.number(),
   })),
-  persistenceNote: z.string(),
-  popular: z.array(z.string()), city: z.string(), cities: z.array(z.string()),
+  persistenceWarning: z.boolean(),
 });
 
 export const Actions = {
@@ -8431,12 +8727,7 @@ export const Actions = {
     description:
       "Wakes the upstream SVP API (its free-tier server sleeps when idle) by opening the encrypted handshake session, so the following login/OTP request is fast. Safe to call repeatedly: a no-op while the server is already warm.",
     request: z.object({ token: tokenArg }),
-    response: z.object({
-      ok: z.boolean(),
-      httpStatus: z.number(),
-      alreadyWarm: z.boolean(),
-      ms: z.number(),
-    }),
+    response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
       await requireUser(ctx, args.token);
       const started = Date.now();
@@ -8445,12 +8736,8 @@ export const Actions = {
       const r = alreadyWarm
         ? { status: svpLastUpstreamStatus, data: { warm: true } }
         : await svpWakeApi();
-      return {
-        ok: r.status > 0,
-        httpStatus: r.status,
-        alreadyWarm,
-        ms: Date.now() - started,
-      };
+      void started;
+      return { ok: r.status > 0 };
     },
   }),
 
@@ -8665,7 +8952,6 @@ export const Actions = {
       message: z.string(),
       credentialId: z.number(),
       name: z.string(),
-      passport: z.string(),
     }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
@@ -8683,7 +8969,6 @@ export const Actions = {
             "No login in progress for this email — the code expired or was never sent. Go back and sign in again so a fresh code is sent.",
           credentialId: 0,
           name: "",
-          passport: "",
         };
       }
       const r = await qiwaCallApi(
@@ -8725,7 +9010,6 @@ export const Actions = {
                 "Qiwa accepted the code but the credential could not be saved. Try the code again.",
               credentialId: 0,
               name: "",
-              passport: "",
             };
           }
           await qiwaRealSaveSession(ctx, user.id, {
@@ -8739,7 +9023,6 @@ export const Actions = {
             message: "Signed in — credential saved.",
             credentialId: row.id,
             name: row.name,
-            passport: row.passportNo,
           };
         }
         qiwaLogApiFailure("qiwaRealOtp", r);
@@ -8750,7 +9033,6 @@ export const Actions = {
             "Qiwa accepted the code but did not return a session. Sign in again.",
           credentialId: 0,
           name: "",
-          passport: "",
         };
       }
       qiwaLogApiFailure("qiwaRealOtp", r);
@@ -8762,7 +9044,6 @@ export const Actions = {
             "Qiwa asked for the reCAPTCHA check, which can only be solved on the real Qiwa site. Get the code from the real Qiwa site and enter it here.",
           credentialId: 0,
           name: "",
-          passport: "",
         };
       }
       return {
@@ -8775,7 +9056,6 @@ export const Actions = {
               "The code was not accepted. Check the latest code and try again, or ask for a new code with Resend."),
         credentialId: 0,
         name: "",
-        passport: "",
       };
     },
   }),
@@ -8945,7 +9225,6 @@ export const Actions = {
       message: z.string(),
       credentialId: z.number(),
       name: z.string(),
-      passport: z.string(),
     }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
@@ -8963,7 +9242,6 @@ export const Actions = {
             "No login in progress for this email — the code expired or was never sent. Go back and sign in again so a fresh code is sent.",
           credentialId: 0,
           name: "",
-          passport: "",
         };
       }
       const key = await paccoCredKey(ctx);
@@ -8977,7 +9255,6 @@ export const Actions = {
             "The saved login could not be read. Sign in again so a fresh code is sent.",
           credentialId: 0,
           name: "",
-          passport: "",
         };
       }
       const r = await paccoCallApi("POST", "/sessions/otp", {
@@ -8998,7 +9275,6 @@ export const Actions = {
               "Qiwa accepted the code but did not return a session. Sign in again.",
             credentialId: 0,
             name: "",
-            passport: "",
           };
         }
         const profile = await paccoRefreshProfile(access);
@@ -9017,7 +9293,6 @@ export const Actions = {
           message: "Signed in — credential saved.",
           credentialId: row.id,
           name: row.name,
-          passport: row.passportNo,
         };
       }
       paccoLogApiFailure("paccoQiwaOtp", r);
@@ -9031,7 +9306,6 @@ export const Actions = {
               "The code was not accepted. Check the latest code and try again, or ask for a new code with Resend."),
         credentialId: 0,
         name: "",
-        passport: "",
       };
     },
   }),
@@ -9054,7 +9328,6 @@ export const Actions = {
       message: z.string(),
       credentialId: z.number(),
       name: z.string(),
-      passport: z.string(),
     }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
@@ -9095,7 +9368,6 @@ export const Actions = {
               "Qiwa accepted the code but did not return a session. Sign in again.",
             credentialId: 0,
             name: "",
-            passport: "",
           };
         }
         const key = await paccoCredKey(ctx);
@@ -9115,7 +9387,6 @@ export const Actions = {
           message: "Signed in — credential saved.",
           credentialId: row.id,
           name: row.name,
-          passport: row.passportNo,
         };
       }
       paccoLogApiFailure("paccoQiwaManualOtp", first);
@@ -9129,7 +9400,6 @@ export const Actions = {
               "The code was not accepted. Check the latest code and try again, or get a fresh code from the real Qiwa site."),
         credentialId: 0,
         name: "",
-        passport: "",
       };
     },
   }),
@@ -9145,7 +9415,6 @@ export const Actions = {
       status: z.number(),
       otpSent: z.boolean(),
       message: z.string(),
-      email: z.string(),
     }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
@@ -9159,7 +9428,6 @@ export const Actions = {
           otpSent: false,
           message:
             "This credential's saved password can't be read. Delete it and add it again.",
-          email: cred.email,
         };
       }
       const r = await paccoCallApi("POST", "/sessions/login", {
@@ -9172,7 +9440,6 @@ export const Actions = {
           status: r.status,
           otpSent: true,
           message: "A fresh code was sent to the email by Qiwa.",
-          email: cred.email,
         };
       }
       paccoLogApiFailure("paccoQiwaReboot", r);
@@ -9181,7 +9448,6 @@ export const Actions = {
         status: r.status,
         otpSent: false,
         message: f.message,
-        email: cred.email,
       };
     },
   }),
@@ -9247,7 +9513,7 @@ export const Actions = {
           row.status = live;
         }
       }
-      return { credentials: rows.map(paccoCredentialPublic) };
+      return { credentials: rows.slice(0, 200).map(paccoCredentialPublic) };
     },
   }),
 
@@ -12391,7 +12657,6 @@ export const Actions = {
     request: z.object({ token: tokenArg }),
     response: z.object({
       dakboxApiUrl: z.string(),
-      dakboxApiKeyMasked: z.string(),
       hasKey: z.boolean(),
     }),
     async handler(ctx, args) {
@@ -12402,9 +12667,6 @@ export const Actions = {
       const key = map.get("dakbox_api_key") ?? "";
       return {
         dakboxApiUrl: map.get("dakbox_api_url") ?? "",
-        dakboxApiKeyMasked: key
-          ? `${"•".repeat(Math.max(key.length - 4, 0))}${key.slice(-4)}`
-          : "",
         hasKey: key.length > 0,
       };
     },
@@ -13118,10 +13380,7 @@ export const Actions = {
     response: z.object({
       occupations: z.array(
         z.object({
-          id: z.number(),
-          paccId: z.string().nullable(),
           name: z.string(),
-          categoryId: z.number().nullable(),
         }),
       ),
     }),
@@ -13133,12 +13392,7 @@ export const Actions = {
         .from(schema.occupations)
         .orderBy(schema.occupations.name);
       return {
-        occupations: rows.map((o) => ({
-          id: o.id,
-          paccId: o.paccId,
-          name: o.name,
-          categoryId: o.categoryId,
-        })),
+        occupations: rows.slice(0, 500).map((o) => ({ name: o.name })),
       };
     },
   }),
@@ -13153,8 +13407,6 @@ export const Actions = {
     response: z.object({
       cities: z.array(
         z.object({
-          id: z.number(),
-          occupationId: z.number(),
           city: z.string(),
         }),
       ),
@@ -13168,11 +13420,7 @@ export const Actions = {
         .where(eq(schema.occupationCities.occupationId, args.occupationId))
         .orderBy(schema.occupationCities.city);
       return {
-        cities: rows.map((c) => ({
-          id: c.id,
-          occupationId: c.occupationId,
-          city: c.city,
-        })),
+        cities: rows.slice(0, 200).map((c) => ({ city: c.city })),
       };
     },
   }),
@@ -13187,17 +13435,9 @@ export const Actions = {
     response: z.object({
       centers: z.array(
         z.object({
-          id: z.number(),
-          centerId: z.string().nullable(),
           name: z.string(),
           address: z.string().nullable(),
           city: z.string().nullable(),
-          countryCode: z.string(),
-          phone: z.string().nullable(),
-          email: z.string().nullable(),
-          latitude: z.number().nullable(),
-          longitude: z.number().nullable(),
-          isActive: z.boolean(),
         }),
       ),
     }),
@@ -13214,18 +13454,8 @@ export const Actions = {
         )
         .orderBy(schema.testCenters.name);
       return {
-        centers: rows.map((c) => ({
-          id: c.id,
-          centerId: c.centerId,
-          name: c.name,
-          address: c.address,
-          city: c.city,
-          countryCode: c.countryCode,
-          phone: c.phone,
-          email: c.email,
-          latitude: c.latitude,
-          longitude: c.longitude,
-          isActive: c.isActive === 1,
+        centers: rows.slice(0, 200).map((c) => ({
+          name: c.name, address: c.address, city: c.city,
         })),
       };
     },
@@ -13246,24 +13476,19 @@ export const Actions = {
       language: z.string().trim().min(1).max(50).optional(),
     }),
     response: z.object({
-      sessions: z.array(
-        z.object({
-          id: z.number(),
-          session: z.string(),
-          token: z.string().nullable(),
-          testCenterId: z.number().nullable(),
-          testCenterName: z.string().nullable(),
-          occupationId: z.string().nullable(),
-          city: z.string().nullable(),
-          date: z.string().nullable(),
-          time: z.string().nullable(),
-          language: z.string().nullable(),
-          availableSeats: z.number().nullable(),
-        }),
-      ),
+      sessions: z.array(z.object({
+        selectionRef: z.string(),
+        testCenterName: z.string().nullable(),
+        city: z.string().nullable(),
+        date: z.string().nullable(),
+        time: z.string().nullable(),
+        language: z.string().nullable(),
+        availableSeats: z.number().nullable(),
+        collectedOnly: z.boolean(),
+      })),
     }),
     async handler(ctx, args) {
-      await requireUser(ctx, args.token);
+      const user = await requireUser(ctx, args.token);
       const db = ctx.db<typeof schema>();
       const conditions = [];
       if (args.occupationId)
@@ -13282,19 +13507,30 @@ export const Actions = {
         .where(conditions.length ? and(...conditions) : undefined)
         .orderBy(schema.examSessions.date, schema.examSessions.time);
       return {
-        sessions: rows.map((s) => ({
-          id: s.id,
-          session: s.session,
-          token: s.token,
-          testCenterId: s.testCenterId,
-          testCenterName: s.testCenterName,
-          occupationId: s.occupationId,
-          city: s.city,
-          date: s.date,
-          time: s.time,
-          language: s.language,
-          availableSeats: s.availableSeats,
-        })),
+        sessions: rows.slice(0, 200).map((s) => {
+          const collectedOnly = s.session.startsWith("pacc-collect:") || s.source === "pacc_collect";
+          return {
+            selectionRef: issueSelectionRef({
+              kind: "search", userId: user.id,
+              occupationId: s.occupationId ?? args.occupationId,
+              categoryId: s.categoryId ?? undefined,
+              city: s.searchCity ?? s.city ?? args.city,
+              date: s.date ?? args.date,
+              languageCode: s.language ?? args.language,
+              sessionId: collectedOnly ? undefined : s.session,
+              collectedOnly,
+              centreName: s.testCenterName ?? undefined,
+              time: s.time ?? undefined,
+            }),
+            testCenterName: s.testCenterName,
+            city: s.city,
+            date: s.date,
+            time: s.time,
+            language: s.language,
+            availableSeats: s.availableSeats,
+            collectedOnly,
+          };
+        }),
       };
     },
   }),
@@ -13501,7 +13737,7 @@ export const Actions = {
       // when it answered). The client shows this instead of blaming
       // the token — a 422/500 for one occupation is not a token
       // problem.
-      error: z.string().nullable(),
+      note: z.string().nullable(),
     }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
@@ -13546,7 +13782,7 @@ export const Actions = {
       const cities = [...byCity.entries()]
         .map(([city, countryId]) => ({ city, countryId }))
         .sort((a, b) => a.city.localeCompare(b.city));
-      return { cities, error: citiesError };
+      return { cities: cities.slice(0, 100), note: browserNote(citiesError) };
     },
   }),
 
@@ -13574,18 +13810,12 @@ export const Actions = {
     response: z.object({
       centers: z.array(
         z.object({
-          id: z.string().nullable(),
           name: z.string(),
           address: z.string().nullable(),
           city: z.string().nullable(),
         }),
       ),
-      // The real Qiwa reason when the fetch failed (null when it
-      // answered). The client shows this instead of a blank step.
-      error: z.string().nullable(),
-      // Why an answered-but-empty result is empty (null when centers
-      // were found or when `error` carries the failure instead).
-      detail: z.string().nullable(),
+      note: z.string().nullable(),
     }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
@@ -13758,11 +13988,7 @@ export const Actions = {
           countSessions(sessions);
           await absorb(sessions);
         } catch (e) {
-          return {
-            centers: [],
-            error: failText(e),
-            detail: null,
-          };
+          return { centers: [], note: browserNote(failText(e)) };
         }
       }
       const centers = [...byKey.values()].sort((a, b) =>
@@ -13779,7 +14005,7 @@ export const Actions = {
           seenSessionIds.size === 0 &&
           datesItemsSeen === 0
         ) {
-          return { centers: [], error: lastError, detail: null };
+          return { centers: [], note: browserNote(lastError) };
         }
         const where = args.date
           ? `for ${args.date} in ${args.city}`
@@ -13789,9 +14015,9 @@ export const Actions = {
           itemsSeen > 0
             ? `Qiwa answered ${itemsSeen} item${itemsSeen === 1 ? "" : "s"} ${where} but none named a test center.`
             : `Qiwa listed no sessions ${where}, so no test center could be read from them.`;
-        return { centers: [], error: null, detail };
+        return { centers: [], note: browserNote(detail) };
       }
-      return { centers, error: null, detail: null };
+      return { centers: centers.slice(0, 100).map((c) => ({ name: c.name, address: c.address, city: c.city })), note: null };
     },
   }),
 
@@ -13868,6 +14094,7 @@ export const Actions = {
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
+      occupationId: z.string().trim().min(1).max(50).optional(),
       categoryId: z.number().int(),
       city: z.string().trim().min(1).max(100),
       date: z
@@ -13887,36 +14114,8 @@ export const Actions = {
       testCenterId: z.string().trim().min(1).max(100).optional(),
     }),
     response: z.object({
-      flow: z.enum(["prometric", "targeted"]),
-      examId: z.string().nullable(),
-      // Load-balancer countries (Bangladesh): the live site shows NO
-      // session cards at all for these — the date is picked and the
-      // time + test center are assigned automatically and randomly by
-      // the temporary reservation. The sessions returned are
-      // placeholders (id only, no time / center / seats); the client
-      // resolves them through paccoBookingResolveSessions before
-      // showing selectable centre/session cards.
       loadBalancer: z.boolean(),
-      // Set when Qiwa rejected the full session filters and a
-      // reduced shape answered instead (sanitized, names the shape).
-      diagnostic: z.string().nullable(),
-      sessions: z.array(
-        z.object({
-          id: z.string(),
-          startAt: z.string().nullable(),
-          time: z.string().nullable(),
-          date: z.string().nullable(),
-          durationMinutes: z.number().nullable(),
-          durationRaw: z.number().nullable(),
-          availableSeats: z.number().nullable(),
-          testCenterId: z.string().nullable(),
-          testCenterName: z.string().nullable(),
-          testCenterAddress: z.string().nullable(),
-          testCenterCity: z.string().nullable(),
-          siteId: z.string().nullable(),
-          startDateTime: z.string().nullable(),
-        }),
-      ),
+      sessions: z.array(browserSessionShape),
     }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
@@ -14056,11 +14255,10 @@ export const Actions = {
               )
             ) {
               return {
-                flow: "prometric" as const,
-                examId,
                 loadBalancer: false,
-                diagnostic: null,
-                sessions: sortSessions(out),
+                sessions: sortSessions(out).slice(0, 100).map((row) =>
+                  browserLiveSession(user.id, args, row, "prometric", examId, false),
+                ),
               };
             }
           }
@@ -14141,12 +14339,12 @@ export const Actions = {
       ) {
         loadBalancer = true;
       }
+      void fetched.diagnostic;
       return {
-        flow: "targeted" as const,
-        examId: null,
         loadBalancer,
-        diagnostic: fetched.diagnostic,
-        sessions: sortSessions(out),
+        sessions: sortSessions(out).slice(0, 100).map((row) =>
+          browserLiveSession(user.id, args, row, "targeted", null, loadBalancer),
+        ),
       };
     },
   }),
@@ -14155,7 +14353,7 @@ export const Actions = {
     description:
       "Live Search for Find Exam Center, using the rebuilt Pacco centre/session core: dated exam_sessions (category/city/date/country/methodology, max 200), undated fallback, verified DB fallback, shared exam_sessions/test_centers enrichment, scanner backfill (max 10 pages), then batch probes in Pacco revealDateCenters phases (reserve all first with zero POST /payments, parallel payment-detail reveals, learn shared DB, confirmed cancel release). POST /payments creates a payment/checkout object only to read centre detail; no card is entered and nothing is charged. The checkout stays pending ~8-10 minutes and locks the category (no payment-cancel endpoint in the zip); resolved sessions are learned so repeat searches need no probe. Unresolved rows stay Not resolved with sanitized diagnostics. At most one run per combo per 5 minutes.",
     request: z.object({ ...centerFinderRequestShape }),
-    response: centerFinderResultShape,
+    response: browserCentreFinderResultShape,
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
       const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
@@ -14173,9 +14371,12 @@ export const Actions = {
         // Verified-DB recheck: a centre learned since the cached
         // run must not stay hidden behind an unknown row.
         await paccoMergeVerifiedIntoResult(db, user.id, args, cached);
-        return cached;
+        return browserCentreFinderResult(user.id, args, cached);
       }
-      return centerFinderRunFixSearch(db, user.id, cred, args);
+      return browserCentreFinderResult(
+        user.id, args,
+        await centerFinderRunFixSearch(db, user.id, cred, args),
+      );
     },
   }),
 
@@ -14189,16 +14390,15 @@ export const Actions = {
 
   occupationCityCentreSessions: defineAction({
     description: "Occupation + city centre sessions all dates (stored admin centre store + live-learned + collected pacc_collect rows, provenance + age), optional date filter. DB read only, no Qiwa call/checkout/booking/payment/credit. Collected rows carry no Qiwa session id and match by occupation name when id/category is unproven; stale collected seats are hidden. Session select then Reserve preview live-verifies centre; mismatch/unknown stops before payment/credit.",
-    request: z.object({ token: z.string().min(1), occupationId: z.string().trim().min(1).max(50), categoryId: z.number().int().nullable(), city: z.string().trim().min(1).max(100), date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional() }),
+    request: z.object({ token: z.string().min(1), occupationId: z.string().trim().min(1).max(50), categoryId: z.number().int().nullable(), city: z.string().trim().min(1).max(100), date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(), credentialId: z.number().int().positive().optional(), languageCode: z.string().trim().min(1).max(20).optional() }),
     response: z.object({
-      sessions: z.array(z.object({ sessionId: z.string(), centreName: z.string(), centreAddress: z.string().nullable(), city: z.string().nullable(), date: z.string(), time: z.string().nullable(), availableSeats: z.number().nullable(), language: z.string().nullable(), source: z.string(), ageHours: z.number().nullable(), fresh: z.boolean() })),
-      allSessions: z.array(z.object({ sessionId: z.string(), centreName: z.string(), centreAddress: z.string().nullable(), city: z.string().nullable(), date: z.string(), time: z.string().nullable(), availableSeats: z.number().nullable(), language: z.string().nullable(), source: z.string(), ageHours: z.number().nullable(), fresh: z.boolean() })),
+      sessions: z.array(z.object({ selectionRef: z.string(), centreName: z.string(), centreAddress: z.string().nullable(), city: z.string().nullable(), date: z.string(), time: z.string().nullable(), availableSeats: z.number().nullable(), language: z.string().nullable(), collectedOnly: z.boolean(), fresh: z.boolean() })),
+      allSessions: z.array(z.object({ selectionRef: z.string(), centreName: z.string(), centreAddress: z.string().nullable(), city: z.string().nullable(), date: z.string(), time: z.string().nullable(), availableSeats: z.number().nullable(), language: z.string().nullable(), collectedOnly: z.boolean(), fresh: z.boolean() })),
       dates: z.array(z.object({ date: z.string(), count: z.number() })),
       selectedDate: z.string().nullable(), note: z.string(),
-      counters: z.object({ shown: z.number(), fresh: z.number(), stale: z.number(), expected: z.number(), saved: z.number(), missing: z.number(), missingCombos: z.number(), queueCombos: z.number() }),
     }),
     async handler(ctx, args) {
-      await requireUser(ctx, args.token);
+      const user = await requireUser(ctx, args.token);
       const db = ctx.db<typeof schema>();
       const centreRows = await db.select().from(schema.testCenters);
       const centreById = new Map(centreRows.map(c => [c.id, c]));
@@ -14230,19 +14430,40 @@ export const Actions = {
         Date.now(), paccoDhakaToday(),
       );
       const selectedDate = args.date ?? null;
-      const queueRows = (await db.select().from(schema.sessionCollectQueue)).filter(r =>
-        r.occupationId === args.occupationId && r.city.toLowerCase() === args.city.trim().toLowerCase() && (!selectedDate || r.examDate === selectedDate));
-      const counters = {
-        shown: built.sessions.length,
-        fresh: built.sessions.filter(x => x.fresh).length,
-        stale: built.sessions.filter(x => !x.fresh).length,
-        expected: queueRows.reduce((n, r) => n + r.expectedCount, 0),
-        saved: queueRows.reduce((n, r) => n + r.savedCount, 0),
-        missing: queueRows.reduce((n, r) => n + r.missingCount, 0),
-        missingCombos: queueRows.filter(r => r.missingCount > 0).length,
-        queueCombos: queueRows.length,
+      const browserRow = (x: (typeof built.sessions)[number]) => {
+        const collectedOnly = x.sessionId.startsWith("pacc-collect:") || x.source === "pacc_collect";
+        return {
+          selectionRef: issueSelectionRef({
+            kind: "search", userId: user.id,
+            credentialId: args.credentialId,
+            occupationId: args.occupationId,
+            categoryId: args.categoryId ?? undefined,
+            city: args.city, date: x.date,
+            languageCode: x.language ?? args.languageCode,
+            sessionId: collectedOnly ? undefined : x.sessionId,
+            flow: "targeted", loadBalancer: true, collectedOnly,
+            testCenterName: x.centreName,
+            testCenterAddress: x.centreAddress,
+            testCenterCity: x.city,
+            availableSeats: x.availableSeats,
+            centreName: x.centreName, time: x.time ?? undefined,
+          }),
+          centreName: x.centreName, centreAddress: x.centreAddress,
+          city: x.city, date: x.date, time: x.time,
+          availableSeats: x.availableSeats, language: x.language,
+          collectedOnly, fresh: x.fresh,
+        };
       };
-      return { sessions: filterCentreSessionsByDate(built.sessions, selectedDate), allSessions: built.sessions, dates: built.dates, selectedDate, note: built.note, counters };
+      const allSessions = built.sessions.slice(0, 200).map(browserRow);
+      return {
+        sessions: filterCentreSessionsByDate(built.sessions, selectedDate).slice(0, 200).map(browserRow),
+        allSessions,
+        dates: built.dates.slice(0, 100),
+        selectedDate,
+        note: built.sessions.length
+          ? `${built.sessions.length} centre session paoa geche. Date filter kore session select koro; Reserve er age live centre verify hobe, mismatch hole payment/credit katbe na.`
+          : "Ei occupation + city te centre session paoa jai nai.",
+      };
     },
   }),
 
@@ -14256,7 +14477,6 @@ export const Actions = {
           id: z.string(),
           name: z.string(),
           categoryId: z.number().nullable(),
-          source: z.enum(["cache", "learned", "static", "collected"]),
         }),
       ),
       cities: z.array(z.string()),
@@ -14280,11 +14500,13 @@ export const Actions = {
             occupationId: r.occupationId,
             categoryId: r.categoryId,
           })),
-        )),
+        )).slice(0, 500).map((o) => ({
+          id: o.id, name: o.name, categoryId: o.categoryId,
+        })),
         cities: mergeCityOptions([
           ...centres.map((c) => c.city),
           ...learned.map((r) => r.city),
-        ]),
+        ]).slice(0, 100),
       };
     },
   }),
@@ -14300,27 +14522,10 @@ export const Actions = {
       date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/),
     }),
     response: z.object({
-      // Session cards, exact-date first (t2hub style).
-      sessions: z.array(
-        paccoVerifiedCentreShape.extend({
-          exactDate: z.boolean(),
-          seatsLabel: z.string().nullable(),
-        }),
-      ),
-      exact: z.array(paccoVerifiedCentreShape),
-      nearby: z.array(paccoVerifiedCentreShape),
-      publicCentres: z.array(
-        z.object({
-          name: z.string(),
-          address: z.string().nullable(),
-          city: z.string().nullable(),
-        }),
-      ),
-      publicSource: z.enum(["public_list", "database", "none"]),
-      autoScanRan: z.boolean(),
-      autoRevealUsed: z.boolean(),
-      revealConfigured: z.boolean(),
-      scanNote: z.string().nullable(),
+      sessions: z.array(browserVerifiedCentreShape.extend({
+        exactDate: z.boolean(),
+        seatsLabel: z.string().nullable(),
+      })),
       note: z.string(),
     }),
     async handler(ctx, args) {
@@ -14425,22 +14630,16 @@ export const Actions = {
         publicRows = [];
       }
       const publicCentres = mergePublicCentres(dbCentres, publicRows);
+      void publicCentres; void revealConfigured; void autoScanRan; void autoRevealUsed; void scanNote;
       return {
-        sessions: toSessionCards([...exact, ...nearby], args.date),
-        exact,
-        nearby,
-        publicCentres,
-        publicSource:
-          publicRows.length > 0
-            ? ("public_list" as const)
-            : dbCentres.length > 0
-              ? ("database" as const)
-              : ("none" as const),
-        autoScanRan,
-        autoRevealUsed,
-        revealConfigured,
-        scanNote,
-        note: centreSearchNote({
+        sessions: toSessionCards([...exact, ...nearby], args.date)
+          .slice(0, 100)
+          .map((row) => ({
+            ...browserVerifiedCentre(user.id, args, row),
+            exactDate: row.exactDate,
+            seatsLabel: row.seatsLabel,
+          })),
+        note: browserNote(centreSearchNote({
           exactCount: exact.length,
           nearbyCount: nearby.length,
           publicCount: publicCentres.length,
@@ -14449,7 +14648,7 @@ export const Actions = {
           revealConfigured,
           autoScanRan,
           autoRevealUsed,
-        }),
+        })) ?? "",
       };
     },
   }),
@@ -14459,7 +14658,7 @@ export const Actions = {
     description:
       "Read the per-combo result cache for one occupation + city + date; missing/stale results run the same rebuilt Pacco resolver as Live Search (shared DB, scanner backfill, batch probes in Pacco reveal phases with payment-detail centre reveal and confirmed cancel release). POST /payments creates a checkout object only to read detail; no card charge. Unconfirmed release blocks probing until cleanup.",
     request: z.object({ ...centerFinderRequestShape }),
-    response: centerFinderResultShape,
+    response: browserCentreFinderResultShape,
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
       const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
@@ -14476,7 +14675,7 @@ export const Actions = {
           note: null,
         });
         await paccoMergeVerifiedIntoResult(db, user.id, args, cached);
-        return cached;
+        return browserCentreFinderResult(user.id, args, cached);
       }
       const key = centerFinderKey(user.id, args);
       const lastRun = centerFinderLastRun.get(key) ?? 0;
@@ -14488,21 +14687,24 @@ export const Actions = {
           note: "Live Search ran less than 5 minutes ago — showing the cached result.",
         });
         await paccoMergeVerifiedIntoResult(db, user.id, args, cached);
-        return cached;
+        return browserCentreFinderResult(user.id, args, cached);
       }
       try {
-        return await centerFinderRunFixSearch(db, user.id, cred, args);
+        return browserCentreFinderResult(
+          user.id, args,
+          await centerFinderRunFixSearch(db, user.id, cred, args),
+        );
       } catch (e) {
         // A failed auto-run must not blank the page: return whatever
         // the cache holds (possibly nothing) with the real error as
         // the note, so the operator sees what happened.
-        return centerFinderToResult(db, user.id, cred, args, rows, {
+        return browserCentreFinderResult(user.id, args, await centerFinderToResult(db, user.id, cred, args, rows, {
           stale: rows.length > 0,
           fixSearchRan: false,
           fixSearchSkipped: false,
           note:
             e instanceof Error ? e.message : "Live Search failed — try again.",
-        });
+        }));
       }
     },
   }),
@@ -14516,12 +14718,16 @@ export const Actions = {
   }),
   adminCentreStoreSetCandidates: defineAction({
     description: "Admin only: select which of the admin's own saved Qiwa candidates the backend centre store may use (credit-less rotation). IDs must belong to the admin.",
-    request: z.object({ token: z.string().min(1), credentialIds: z.array(z.number().int().positive()).max(20) }),
+    request: z.object({ token: z.string().min(1), candidateRefs: z.array(z.string().trim().min(1).max(100)).max(20) }),
     response: adminStoreStatusShape,
     async handler(ctx, args) {
       const admin = await requireAdmin(ctx, args.token); const db = ctx.db<typeof schema>();
       const own = await db.select().from(schema.qiwaCredentials).where(eq(schema.qiwaCredentials.userId, admin.id));
-      const valid = args.credentialIds.filter(id => own.some(c => c.id === id && c.status === "Active" && Boolean(c.token)));
+      const requested = args.candidateRefs.map((ref) =>
+        resolveSelectionRef(ref, { userId: admin.id, kinds: ["candidate"] }).credentialId,
+      );
+      const valid = requested.filter((id): id is number =>
+        id !== undefined && own.some(c => c.id === id && c.status === "Active" && Boolean(c.token)));
       await db.insert(schema.settings).values({ key: ADMIN_STORE_SETTING, value: JSON.stringify(valid) })
         .onConflictDoUpdate({ target: schema.settings.key, set: { value: JSON.stringify(valid) } });
       return adminStoreStatusData(db, admin.id);
@@ -14534,17 +14740,17 @@ export const Actions = {
     async handler(ctx, args) {
       const admin = await requireAdmin(ctx, args.token); const db = ctx.db<typeof schema>();
       const r = await adminStorePrepareQueue(db, admin.id, args.scope);
-      return { ...r, status: await adminStoreStatusData(db, admin.id) };
+      return { ...r, note: browserNote(r.note) ?? "", status: await adminStoreStatusData(db, admin.id) };
     },
   }),
   adminCentreStoreRunOnce: defineAction({
     description: "Admin only: run ONE due collect combo (small phase first, then all occupation/city/date) on a rotated credit-less admin candidate. Expected/saved/missing recorded; partial combo retries. No card, no payment, no credit.",
     request: z.object({ token: z.string().min(1) }),
-    response: z.object({ note: z.string(), saved: z.number(), combo: z.string(), waitMinutes: z.number(), status: adminStoreStatusShape }),
+    response: z.object({ note: z.string(), saved: z.number(), waitMinutes: z.number(), status: adminStoreStatusShape }),
     async handler(ctx, args) {
       const admin = await requireAdmin(ctx, args.token); const db = ctx.db<typeof schema>();
       const r = await adminStoreRunOnce(db, admin.id);
-      return { ...r, status: await adminStoreStatusData(db, admin.id) };
+      return { note: browserNote(r.note) ?? "", saved: r.saved, waitMinutes: r.waitMinutes, status: await adminStoreStatusData(db, admin.id) };
     },
   }),
   adminCentreStoreStart: defineAction({
@@ -14563,26 +14769,19 @@ export const Actions = {
 
   loadedExamSessions: defineAction({
     description: "Agent Exam Booking loaded sessions: admin-loaded (source=admin_centre_store) rows for exact occupation + search city + date + exam-engine language, DB read only, no Qiwa call/booking/payment/credit. Loaded key is a VEO row key, never a Qiwa session id; selecting a loaded row must live-resolve on the agent candidate and match exact centre+time before Reserve Preview. Static pacc_collect rows never appear here. No backend candidate/token data is returned.",
-    request: z.object({ token: z.string().min(1), occupationId: z.string().trim().min(1).max(50), categoryId: z.number().int(), city: z.string().trim().min(1).max(100), date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/), languageCode: z.string().trim().min(1).max(20) }),
+    request: z.object({ token: z.string().min(1), occupationId: z.string().trim().min(1).max(50), categoryId: z.number().int(), city: z.string().trim().min(1).max(100), date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/), languageCode: z.string().trim().min(1).max(20), credentialId: z.number().int().positive().optional() }),
     response: z.object({
-      sessions: z.array(z.object({
-        key: z.string(), occupationId: z.string().nullable(), occupationName: z.string().nullable(),
-        categoryId: z.number().nullable(), searchCity: z.string(), centreName: z.string(),
-        centreCity: z.string().nullable(), centreAddress: z.string().nullable(), date: z.string(),
-        time: z.string(), availableSeats: z.number().nullable(), language: z.string().nullable(),
-        source: z.literal("admin_centre_store"), collectedAt: z.string().nullable(),
-        ageHours: z.number().nullable(), fresh: z.boolean(),
-      })),
+      sessions: z.array(browserLoadedSessionShape),
       note: z.string(),
     }),
     async handler(ctx, args) {
-      await requireUser(ctx, args.token);
+      const user = await requireUser(ctx, args.token);
       const db = ctx.db<typeof schema>();
       const sessions = buildLoadedExamSessions(await loadedSessionRows(db), {
         occupationId: args.occupationId, city: args.city, date: args.date, languageCode: args.languageCode,
       }, Date.now(), paccoDhakaToday());
       return {
-        sessions,
+        sessions: sessions.slice(0, 100).map((r) => browserLoadedSession(user.id, r, args.credentialId)),
         note: sessions.length
           ? `Admin loaded ${sessions.length} session — select korle live verify hobe, exact centre+time match holei Reserve Preview.`
           : "Ei occupation/city/date/language e admin loaded session nai — live session diye booking hobe.",
@@ -14594,8 +14793,8 @@ export const Actions = {
     description: "Reschedule own system (2026-12-14): sessions date/city/language + centre options from live public test_centers and available_dates. No reveal candidate, no probe, no payment, no credit use on load. Reserve preview then booking complete applies credit and Qiwa verifies centre.",
     request: z.object({ token: z.string().min(1), credentialId: z.number().int().positive(), categoryId: z.number().int(), occupationId: z.string().trim().min(1).max(50), city: z.string().trim().min(1).max(100), date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/), languageCode: z.string().trim().min(1).max(20), countryId: z.number().int().nullable().optional() }),
     response: z.object({
-      sessions: z.array(z.object({ id: z.string(), date: z.string(), city: z.string(), languageCode: z.string(), time: z.string().nullable(), availableSeats: z.number().nullable(), centreName: z.string().nullable(), centreAddress: z.string().nullable(), centreSource: z.enum(["available_dates","session","admin_store"]).nullable() })),
-      centreOptions: z.array(z.object({ name: z.string(), address: z.string().nullable(), city: z.string().nullable(), source: z.enum(["public_list","available_dates","admin_store"]) })),
+      sessions: z.array(z.object({ selectionRef: z.string(), date: z.string(), city: z.string(), languageCode: z.string(), time: z.string().nullable(), availableSeats: z.number().nullable(), centreName: z.string().nullable(), centreAddress: z.string().nullable() })),
+      centreOptions: z.array(z.object({ name: z.string(), address: z.string().nullable(), city: z.string().nullable() })),
       note: z.string(),
     }),
     async handler(ctx, args) {
@@ -14619,7 +14818,29 @@ export const Actions = {
       } catch { publicRows = []; }
       const storedRows: LearnedCentreRow[] = filterAdminStoredCentres(await db.select().from(schema.examSessions), { occupationId: args.occupationId, categoryId: args.categoryId, city: args.city, date: args.date }, Date.now(), paccoDhakaToday()).map(r => ({ sessionId: r.session, token: null, learnable: true, centerId: null, centerName: r.testCenterName!, centerAddress: null, centerCity: r.searchCity ? null : r.city, date: r.date!, time: r.time, availableSeats: r.availableSeats, city: r.searchCity ?? r.city ?? args.city, categoryId: r.categoryId, occupationId: r.occupationId, latitude: null, longitude: null, source: ADMIN_CENTRE_STORE_SOURCE }));
       const built = buildRescheduleOwnSystem({ sessions, publicCentres: mergePublicCentres(dbCentres, publicRows), availableRows, storedRows, date: args.date, city: args.city, languageCode: args.languageCode });
-      return storedRows.length ? { ...built, note: `${built.note} Admin centre store theke ${storedRows.length} fresh centre row show hocche (checkout chara); credit katar age live centre verify hobe, mismatch hole credit katbe na.` } : built;
+      const note = storedRows.length
+        ? `${built.note} Loaded centre row show hocche; credit katar age live centre verify hobe, mismatch hole credit katbe na.`
+        : built.note;
+      return {
+        sessions: built.sessions.slice(0, 100).map((x) => ({
+          selectionRef: issueSelectionRef({
+            kind: "live", userId: user.id, credentialId: args.credentialId,
+            occupationId: args.occupationId, categoryId: args.categoryId,
+            city: args.city, date: x.date, languageCode: x.languageCode,
+            sessionId: x.id, flow: "targeted", loadBalancer: true,
+            countryId: args.countryId ?? null,
+            testCenterName: x.centreName, testCenterAddress: x.centreAddress,
+            testCenterCity: x.city, availableSeats: x.availableSeats,
+          }),
+          date: x.date, city: x.city, languageCode: x.languageCode,
+          time: x.time, availableSeats: x.availableSeats,
+          centreName: x.centreName, centreAddress: x.centreAddress,
+        })),
+        centreOptions: built.centreOptions.slice(0, 100).map((c) => ({
+          name: c.name, address: c.address, city: c.city,
+        })),
+        note: browserNote(note) ?? "",
+      };
     },
   }),
 
@@ -14643,42 +14864,33 @@ export const Actions = {
       // Bypasses only the 5-minute rerun/reveal guards; probe caps,
       // probe block, rate-limit stops and credit rules unchanged.
       forceScanAll: z.boolean().optional(),
+      loadedRef: z.string().trim().min(1).max(100).optional(),
     }),
     response: z.object({
-      loadBalancer: z.boolean(),
-      sessions: z.array(
-        z.object({
-          id: z.string(),
-          startAt: z.string().nullable(),
-          time: z.string().nullable(),
-          date: z.string().nullable(),
-          durationMinutes: z.number().nullable(),
-          durationRaw: z.number().nullable(),
-          availableSeats: z.number().nullable(),
-          testCenterId: z.string().nullable(),
-          testCenterName: z.string().nullable(),
-          testCenterAddress: z.string().nullable(),
-          testCenterCity: z.string().nullable(),
-          siteId: z.string().nullable(),
-          startDateTime: z.string().nullable(),
-          resolved: z.boolean(),
-          source: z.string(),
-        }),
-      ),
+      sessions: z.array(browserSessionShape),
       resolvedCount: z.number(),
       unresolvedCount: z.number(),
-      resolvedAt: z.number().nullable(),
       note: z.string().nullable(),
-      centreStatus: z.object({
-        state: z.string(),
-        message: z.string(),
-        nextStep: z.string(),
-        waitMinutes: z.number(),
-      }),
-      probeBlock: probeBlockShape,
+      probeBlocked: z.boolean(),
+      probeUnknown: z.boolean(),
     }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
+      if (args.loadedRef) {
+        const loaded = resolveSelectionRef(args.loadedRef, {
+          userId: user.id, kinds: ["loaded"],
+        });
+        if (
+          (loaded.credentialId !== undefined && loaded.credentialId !== args.credentialId) ||
+          (loaded.occupationId !== undefined && loaded.occupationId !== args.occupationId) ||
+          (loaded.categoryId !== undefined && loaded.categoryId !== args.categoryId) ||
+          (loaded.city !== undefined && loaded.city !== args.city) ||
+          (loaded.date !== undefined && loaded.date !== args.date) ||
+          (loaded.languageCode !== undefined && loaded.languageCode !== args.languageCode)
+        ) {
+          throw new Error("This loaded session does not match the current booking search. Search the sessions again.");
+        }
+      }
       const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
       const db = ctx.db<typeof schema>();
       const finderArgs: CenterFinderArgs = {
@@ -14997,44 +15209,23 @@ export const Actions = {
           if (ownCheckoutLock && centreWait === 0) centreWait = 10;
         }
       }
+      void centreBlocker; void centreWait; void revealName; void ownCheckoutLock;
       return {
-        loadBalancer: result.loadBalancer,
-        sessions: result.sessions.map((r) => ({
-          id: r.sessionId,
-          startAt: r.startAt,
-          time: r.examTime,
-          date: args.date,
-          durationMinutes: null,
-          durationRaw: null,
-          availableSeats: r.availableSeats,
-          testCenterId: r.centerId,
-          testCenterName: r.centerName,
-          testCenterAddress: r.centerAddress,
-          testCenterCity: r.centerCity,
-          siteId: r.centerId,
-          startDateTime: null,
-          resolved: r.resolved,
-          source: r.source,
-        })),
+        sessions: result.sessions.slice(0, 100).map((r) =>
+          browserLiveSession(user.id, args, {
+            id: r.sessionId, startAt: r.startAt, time: r.examTime,
+            date: args.date, durationMinutes: null, durationRaw: null,
+            availableSeats: r.availableSeats, testCenterId: r.centerId,
+            testCenterName: r.centerName, testCenterAddress: r.centerAddress,
+            testCenterCity: r.centerCity, siteId: r.centerId,
+            startDateTime: null, resolved: r.resolved, source: r.source,
+          }, "targeted", null, result.loadBalancer),
+        ),
         resolvedCount: result.resolvedCount,
         unresolvedCount: result.unresolvedCount,
-        resolvedAt: result.resolvedAt,
-        note: result.note,
-        centreStatus: centreStatusLine({
-          namedCentreCount: result.sessions.filter((r) => r.centerName)
-            .length,
-          resolvedCount: result.resolvedCount,
-          totalCount: result.sessions.length,
-          blocker: centreBlocker,
-          waitMinutes: centreWait,
-          revealCandidateName: revealName,
-          lockedCandidateNames:
-            centreBlocker === "checkout_lock" && !ownCheckoutLock
-              ? revealName
-              : null,
-          ownCheckoutLock,
-        }),
-        probeBlock: result.probeBlock,
+        note: browserNote(result.note),
+        probeBlocked: result.probeBlock !== null,
+        probeUnknown: result.probeBlock?.reservationId === "unknown",
       };
     },
   }),
@@ -15045,38 +15236,44 @@ export const Actions = {
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
-      reservationId: z.string().trim().min(1).max(50),
     }),
     response: z.object({
       released: z.boolean(),
-      via: z.enum(["cancel", "list_gone"]).nullable(),
       message: z.string(),
-      probeBlock: probeBlockShape,
+      probeBlocked: z.boolean(),
+      probeUnknown: z.boolean(),
     }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
       const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
       const db = ctx.db<typeof schema>();
+      const block = await probeBlockActiveRow(db, user.id, cred.id);
+      if (!block || block.reservationId === "unknown") {
+        return {
+          released: false,
+          message: block
+            ? "The held reservation could not be identified automatically. Cancel it on Qiwa, then confirm here."
+            : "No probe block is active for this Qiwa account.",
+          probeBlocked: block !== null,
+          probeUnknown: block?.reservationId === "unknown",
+        };
+      }
       const rel = await paccoReleaseProbeReservation(
         cred.token as string,
-        args.reservationId,
+        block.reservationId,
       );
       if (rel.released) {
-        const block = await probeBlockActiveRow(db, user.id, cred.id);
-        if (block && block.reservationId === args.reservationId) {
-          await probeBlockClear(db, block.id, "cleanup_cancel");
-        }
+        await probeBlockClear(db, block.id, "cleanup_cancel");
         centerFinderClearRerunGuards(user.id, cred.id);
       }
       const probeBlock = await probeBlockCheck(db, user.id, cred);
       return {
         released: rel.released,
-        via: rel.via,
         message: rel.released
-          ? `Probe reservation ${args.reservationId} released on Qiwa${rel.via === "list_gone" ? " (confirmed gone from the reservations list)" : ""}. Probing is unblocked for this account.`
-          : (rel.warning ??
-            `Probe reservation ${args.reservationId} could not be confirmed released — the probe block stays.`),
-        probeBlock,
+          ? "The held reservation was released on Qiwa. Probing is unblocked for this account."
+          : "The held reservation could not be confirmed released — the probe block stays.",
+        probeBlocked: probeBlock !== null,
+        probeUnknown: probeBlock?.reservationId === "unknown",
       };
     },
   }),
@@ -15091,7 +15288,8 @@ export const Actions = {
     response: z.object({
       cleared: z.boolean(),
       message: z.string(),
-      probeBlock: probeBlockShape,
+      probeBlocked: z.boolean(),
+      probeUnknown: z.boolean(),
     }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
@@ -15102,15 +15300,17 @@ export const Actions = {
         return {
           cleared: false,
           message: "No probe block is active for this Qiwa account.",
-          probeBlock: null,
+          probeBlocked: false,
+          probeUnknown: false,
         };
       }
       await probeBlockClear(db, block.id, "operator_confirmed");
       centerFinderClearRerunGuards(user.id, cred.id);
       return {
         cleared: true,
-        message: `Probe block cleared on your confirmation (reservation ${block.reservationId}). Probing is unblocked for this account.`,
-        probeBlock: null,
+        message: "Probe block cleared on your confirmation. Probing is unblocked for this account.",
+        probeBlocked: false,
+        probeUnknown: false,
       };
     },
   }),
@@ -15131,13 +15331,7 @@ export const Actions = {
       languages: z.array(
         z.object({ code: z.string(), name: z.string() }),
       ),
-      fromDefaults: z.boolean(),
-      // Where the codes came from: exam_engine (Pacco catalog,
-      // the codes reservation create accepts), prometric (live
-      // site list fallback), table (synced exam-engine codes), or
-      // defaults (ISO set — NOT exam codes; Qiwa may answer
-      // "Exam engine code not found").
-      source: z.enum(["exam_engine", "prometric", "table", "defaults"]),
+      codesUnverified: z.boolean(),
     }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
@@ -15185,8 +15379,7 @@ export const Actions = {
                   code: l.code,
                   name: l.name,
                 })),
-                fromDefaults: false,
-                source: "exam_engine" as const,
+                codesUnverified: false,
               };
             }
             // Fallback: the live site's prometric_codes list
@@ -15266,8 +15459,7 @@ export const Actions = {
               if (languages.length > 0) {
                 return {
                   languages,
-                  fromDefaults: false,
-                  source: "prometric" as const,
+                  codesUnverified: false,
                 };
               }
             }
@@ -15297,8 +15489,7 @@ export const Actions = {
               }))
               .filter((l) => l.code && l.name),
           ).map((l) => ({ code: l.code, name: l.name })),
-          fromDefaults: false,
-          source: "table" as const,
+          codesUnverified: false,
         };
       }
       return {
@@ -15308,8 +15499,7 @@ export const Actions = {
           { code: "hi", name: "Hindi" },
           { code: "ur", name: "Urdu" },
         ],
-        fromDefaults: true,
-        source: "defaults" as const,
+        codesUnverified: true,
       };
     },
   }),
@@ -15319,51 +15509,59 @@ export const Actions = {
       "Operator-confirmed real booking only. Load-balancer flow follows Pacco bookVerifiedSession/bookSingleSession: verified numeric DB sessions first GET exam_sessions/{numericId} for a fresh token; reservation POST body is {exam_session_id, language_code, methodology:'in_person', credential_id, occupation_id}; centre order is create response -> DB by numeric session -> exact DB/coordinates/single-centre city -> POST /payments + GET payment detail when still unknown, then shared DB learning. POST /payments creates a checkout object only; no card is entered or charged here. Non-load-balancer flows keep their live-site holds. Reservation POST is never retried after a lost connection; local-save failure releases via POST /cancel first and surfaces unconfirmed release.",
     request: z.object({
       token: tokenArg,
+      selectionRef: z.string().trim().min(1).max(100),
       credentialId: z.number().int().positive(),
-      occupationId: z.string().trim().min(1).max(50),
-      categoryId: z.number().int(),
-      city: z.string().trim().min(1).max(100),
-      date: z
-        .string()
-        .trim()
-        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
-      sessionId: z.string().trim().min(1).max(200),
       languageCode: z.string().trim().min(1).max(20),
-      flow: z.enum(["prometric", "targeted"]).optional(),
-      examId: z.string().nullable().optional(),
-      siteId: z.string().nullable().optional(),
-      siteCity: z.string().nullable().optional(),
-      durationRaw: z.number().nullable().optional(),
-      startAt: z.string().nullable().optional(),
-      countryId: z.number().int().nullable().optional(),
-      testCenterName: z.string().nullable().optional(),
-      // The chosen test center (from paccoBookingCenters): saved with
-      // the booking when the reservation response carries no center
-      // of its own.
-      testCenterAddress: z.string().nullable().optional(),
-      testCenterCity: z.string().nullable().optional(),
-      availableSeats: z.number().nullable().optional(),
-      // True for a load-balancer placeholder resolved by probe:
-      // reserve posts that exact placeholder id, Pacco-style.
-      loadBalancer: z.boolean().optional(),
     }),
     response: z.object({
       ok: z.literal(true),
       alreadyBooked: z.boolean(),
       booking: paccoBookingShape,
     }),
-    async handler(ctx, args) {
-      const user = await requireUser(ctx, args.token);
-      // Collected rows have no Qiwa session id: their
-      // pacc-collect:<hash> key must never reach Qiwa. Live
-      // verify first (date select resolver / Load Sessions),
-      // then Reserve the live session row.
-      if (isAdminLoadedKey(args.sessionId)) {
-        throw new Error("Admin loaded session — age live verify kore exact centre+time match live session select koro, tarpor Reserve koro. Booking/payment/credit hoi nai.");
+    async handler(ctx, requestArgs) {
+      const user = await requireUser(ctx, requestArgs.token);
+      const selection = resolveSelectionRef(requestArgs.selectionRef, {
+        userId: user.id, kinds: ["live", "verified", "search"],
+      });
+      if (selection.collectedOnly || !selection.sessionId) {
+        throw new Error("Collected session — age live verify koro, tarpor live session select kore Reserve koro. Booking/payment/credit hoi nai.");
       }
-      if (args.sessionId.startsWith("pacc-collect:")) {
-        throw new Error("Collected session — age live verify koro (date select / Load Sessions), tarpor live session select kore Reserve koro. Booking/payment/credit hoi nai.");
+      if (
+        selection.credentialId !== undefined &&
+        selection.credentialId !== requestArgs.credentialId
+      ) {
+        throw new Error("This session selection belongs to another candidate. Search the sessions again for this candidate.");
       }
+      if (
+        selection.languageCode !== undefined &&
+        selection.languageCode !== requestArgs.languageCode
+      ) {
+        throw new Error("This session selection belongs to another language. Search the sessions again.");
+      }
+      if (!selection.occupationId || selection.categoryId === undefined || !selection.city || !selection.date) {
+        throw new Error("This session selection expired. Search the sessions again and select a fresh session.");
+      }
+      const args = {
+        credentialId: requestArgs.credentialId,
+        occupationId: selection.occupationId,
+        categoryId: selection.categoryId,
+        city: selection.city,
+        date: selection.date,
+        sessionId: selection.sessionId,
+        languageCode: requestArgs.languageCode,
+        flow: selection.flow,
+        examId: selection.examId ?? null,
+        siteId: selection.siteId ?? null,
+        siteCity: selection.siteCity ?? null,
+        durationRaw: selection.durationRaw ?? null,
+        startAt: selection.startAt ?? null,
+        countryId: selection.countryId ?? null,
+        testCenterName: selection.testCenterName ?? null,
+        testCenterAddress: selection.testCenterAddress ?? null,
+        testCenterCity: selection.testCenterCity ?? null,
+        availableSeats: selection.availableSeats ?? null,
+        loadBalancer: selection.loadBalancer ?? false,
+      };
       const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
       const token = cred.token as string;
       const db = ctx.db<typeof schema>();
@@ -15392,7 +15590,7 @@ export const Actions = {
         return {
           ok: true as const,
           alreadyBooked: true,
-          booking: await paccoBookingPublic(db, live),
+          booking: (markSelectionRefUsed(requestArgs.selectionRef), await paccoBookingPublic(db, live)),
         };
       }
 
@@ -15583,7 +15781,7 @@ export const Actions = {
           return {
             ok: true as const,
             alreadyBooked: true,
-            booking: await paccoBookingPublic(db, updated[0] ?? draft),
+            booking: (markSelectionRefUsed(requestArgs.selectionRef), await paccoBookingPublic(db, updated[0] ?? draft)),
           };
         }
         if (!provenGone && adoptDiag.verifySource === "none") {
@@ -15683,7 +15881,7 @@ export const Actions = {
           return {
             ok: true as const,
             alreadyBooked: false,
-            booking: await paccoBookingPublic(db, booking),
+            booking: (markSelectionRefUsed(requestArgs.selectionRef), await paccoBookingPublic(db, booking)),
           };
         }
         // Proven gone on Qiwa: mark cancelled locally, fresh POST below.
@@ -15995,7 +16193,7 @@ export const Actions = {
         return {
           ok: true as const,
           alreadyBooked: false,
-          booking: await paccoBookingPublic(db, booking),
+          booking: (markSelectionRefUsed(requestArgs.selectionRef), await paccoBookingPublic(db, booking)),
         };
       } catch (e) {
         // Roll the remote reservation back with Pacco's official
@@ -16034,7 +16232,7 @@ export const Actions = {
         .where(eq(schema.examBookings.veoUserId, user.id))
         .orderBy(desc(schema.examBookings.id));
       const out = [];
-      for (const b of rows) out.push(await paccoBookingPublic(db, b));
+      for (const b of rows.slice(0, 200)) out.push(await paccoBookingPublic(db, b));
       return { bookings: out };
     },
   }),
@@ -16321,7 +16519,7 @@ export const Actions = {
     request: z.object({
       token: tokenArg,
       bookingId: z.number().int().positive(),
-      newSessionId: z.string().trim().min(1).max(200),
+      newSelectionRef: z.string().trim().min(1).max(100),
       // The date the operator picked for the new session; the VEO
       // row's date must move with the session (it previously kept
       // the old date beside the new centre/time).
@@ -16337,8 +16535,15 @@ export const Actions = {
       pending: z.literal(true),
       booking: paccoBookingShape,
     }),
-    async handler(ctx, args) {
-      const user = await requireUser(ctx, args.token);
+    async handler(ctx, requestArgs) {
+      const user = await requireUser(ctx, requestArgs.token);
+      const selection = resolveSelectionRef(requestArgs.newSelectionRef, {
+        userId: user.id, kinds: ["live", "verified", "search"],
+      });
+      if (selection.collectedOnly || !selection.sessionId) {
+        throw new Error("This session needs live verification before reschedule. Search the sessions again.");
+      }
+      const args = { ...requestArgs, newSessionId: selection.sessionId };
       const db = ctx.db<typeof schema>();
       const rows = await db
         .select()
@@ -16479,7 +16684,7 @@ export const Actions = {
       return {
         ok: true as const,
         pending: true as const,
-        booking: await paccoBookingPublic(db, row),
+        booking: (markSelectionRefUsed(requestArgs.newSelectionRef), await paccoBookingPublic(db, row)),
       };
     },
   }),
@@ -16668,7 +16873,7 @@ export const Actions = {
         .optional(),
     }),
     response: z.object({
-      centers: z.array(paccoVerifiedCentreShape),
+      centers: z.array(browserVerifiedCentreShape),
       singleCenterCity: paccoSingleCenterCityShape,
     }),
     async handler(ctx, args) {
@@ -16676,7 +16881,8 @@ export const Actions = {
       await paccoBookingCredential(ctx, user.id, args.credentialId);
       const db = ctx.db<typeof schema>();
       return {
-        centers: await paccoVerifiedCentreRows(db, args),
+        centers: (await paccoVerifiedCentreRows(db, args)).slice(0, 100)
+          .map((r) => browserVerifiedCentre(user.id, args, r)),
         singleCenterCity: await paccoSingleCenterCity(db, args.city),
       };
     },
@@ -16702,10 +16908,8 @@ export const Actions = {
         .optional(),
     }),
     response: z.object({
-      centers: z.array(paccoVerifiedCentreShape),
+      centers: z.array(browserVerifiedCentreShape),
       singleCenterCity: paccoSingleCenterCityShape,
-      availableDates: z.array(z.string()),
-      scannedDates: z.array(z.string()),
       creditBlocked: z.boolean(),
       note: z.string(),
     }),
@@ -16757,17 +16961,14 @@ export const Actions = {
       }
       const scan = await paccoVerifiedMultiDateScan(db, user.id, cred, revealCred, args);
       return {
-        centers: await paccoVerifiedCentreRows(db, args),
+        centers: (await paccoVerifiedCentreRows(db, args)).slice(0, 100)
+          .map((r) => browserVerifiedCentre(user.id, args, r)),
         singleCenterCity: await paccoSingleCenterCity(db, args.city),
-        availableDates: scan.availableDates,
-        scannedDates: scan.scannedDates,
         creditBlocked: scan.creditBlocked,
         // None-note only when the scan actually hit the credit
         // block — an unconfirmed own balance that turned out
         // zero-credit reveals on itself and needs no blocker note.
-        note: autoPickNote
-          ? `${scan.note} ${autoPickNote}`
-          : scan.note,
+        note: browserNote(autoPickNote ? `${scan.note} ${autoPickNote}` : scan.note) ?? "",
       };
     },
   }),
@@ -16779,17 +16980,17 @@ export const Actions = {
       revealCredentialId: z.number().int().positive().nullable().optional(),
       confirmed: z.literal(true).optional(),
     }),
-    response: z.object({ revealCredentialId: z.number().nullable(), note: z.string() }),
+    response: z.object({ configured: z.boolean(), note: z.string() }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
       const db = ctx.db<typeof schema>();
       if (args.revealCredentialId === undefined) {
-        return { revealCredentialId: await paccoRevealCandidateId(db, user.id), note: "Reveal candidate setting read." };
+        return { configured: (await paccoRevealCandidateId(db, user.id)) !== null, note: "Reveal candidate setting read." };
       }
       if (!args.confirmed) throw new Error("Confirm the reveal candidate first — its account will run centre-reveal probes automatically in the credit process (probes released, no credit or card).");
       if (args.revealCredentialId !== null) await paccoBookingCredential(ctx, user.id, args.revealCredentialId);
       await db.insert(schema.settings).values({ key: `reveal_candidate:${user.id}`, value: args.revealCredentialId === null ? "" : String(args.revealCredentialId) }).onConflictDoUpdate({ target: schema.settings.key, set: { value: args.revealCredentialId === null ? "" : String(args.revealCredentialId) } });
-      return { revealCredentialId: args.revealCredentialId, note: args.revealCredentialId === null ? "Reveal candidate cleared." : "Reveal candidate saved — centre reveal in the credit process will run on that candidate automatically (probes released, no credit or card)." };
+      return { configured: args.revealCredentialId !== null, note: args.revealCredentialId === null ? "Reveal candidate cleared." : "Reveal candidate saved — centre reveal in the credit process will run on that candidate automatically (probes released, no credit or card)." };
     },
   }),
 
@@ -16805,7 +17006,7 @@ export const Actions = {
       jsonText: z.string().min(2).max(200_000),
     }),
     response: z.object({
-      centers: z.array(paccoVerifiedCentreShape),
+      centers: z.array(browserVerifiedCentreShape),
       singleCenterCity: paccoSingleCenterCityShape,
       imported: z.number(),
       rejected: z.array(
@@ -16824,7 +17025,7 @@ export const Actions = {
       const imported = learnVerifiedSessions(db, rows);
       const centers = await paccoVerifiedCentreRows(db, args);
       return {
-        centers,
+        centers: centers.slice(0, 100).map((r) => browserVerifiedCentre(user.id, args, r)),
         singleCenterCity: await paccoSingleCenterCity(db, args.city),
         imported,
         rejected,
@@ -16865,9 +17066,10 @@ export const Actions = {
       languageCode: z.string().trim().min(1).max(20).optional(),
       countryId: z.number().int().nullable().optional(),
       confirmed: z.literal(true),
+      currentRefs: z.array(z.string().trim().min(1).max(100)).max(100).optional(),
     }),
     response: z.object({
-      sessions: z.array(centerFinderRowShape),
+      sessions: z.array(browserCentreRowShape),
       resolvedCount: z.number(),
       note: z.string(),
     }),
@@ -16899,10 +17101,26 @@ export const Actions = {
         );
       }
       const db = ctx.db<typeof schema>();
+      const currentRefBySession = new Map<string, string>();
+      for (const ref of args.currentRefs ?? []) {
+        try {
+          const current = resolveSelectionRef(ref, {
+            userId: user.id, kinds: ["live", "verified", "search"],
+          });
+          if (current.sessionId) currentRefBySession.set(current.sessionId, ref);
+        } catch { /* expired current ref: row simply will not merge */ }
+      }
+      const browserRevealSessions = (rows: Parameters<typeof browserCentreRow>[2][]) =>
+        rows.slice(0, 100).flatMap((row) => {
+          const mapped = browserCentreRow(user.id, args, row);
+          const currentRef = currentRefBySession.get(row.sessionId);
+          if ((args.currentRefs?.length ?? 0) > 0 && !currentRef) return [];
+          return [{ ...mapped, selectionRef: currentRef ?? mapped.selectionRef }];
+        });
       const block = await probeBlockCheck(db, user.id, revealCred);
       if (block) {
         throw new Error(
-          `Probing is blocked for the reveal candidate (held reservation ${block.reservationId}). Clean it up first. Nothing was probed.`,
+          "Probing is blocked for the reveal candidate. Clean up the held reservation first. Nothing was probed.",
         );
       }
       const finderArgs: CenterFinderArgs = {
@@ -16935,7 +17153,7 @@ export const Actions = {
             },
           );
           return {
-            sessions: cached.sessions,
+            sessions: browserRevealSessions(cached.sessions),
             resolvedCount: cached.resolvedCount,
             note: `Reveal for ${args.date} ran less than 5 minutes ago on that candidate — showing its learned result (${cached.resolvedCount} resolved). No new probe, no credit or card used.`,
           };
@@ -16957,7 +17175,7 @@ export const Actions = {
         );
       }
       return {
-        sessions: result.sessions,
+        sessions: browserRevealSessions(result.sessions),
         resolvedCount: result.resolvedCount,
         note:
           `Other-candidate reveal for ${args.date}: ${result.resolvedCount} of ${result.sessions.length} session(s) resolved with real Qiwa centres, learned into the shared database. Probe reservations on the reveal candidate were released; no credit or card was used on either account. A payment checkout from the reveal may lock that category on the reveal candidate for about 8-10 minutes.` +
@@ -17423,11 +17641,7 @@ export const Actions = {
     }),
     response: z.object({
       state: z.enum(["paid", "pending", "failed", "unknown"]),
-      found: z.boolean(),
-      paymentId: z.string().nullable(),
       amount: z.number().nullable(),
-      transactionStatus: z.string().nullable(),
-      reservationStatus: z.string().nullable(),
       paid: z.boolean().nullable(),
       booking: paccoBookingShape,
     }),
@@ -17476,11 +17690,7 @@ export const Actions = {
       }
       return {
         state: s.state,
-        found: s.found,
-        paymentId: s.paymentId,
         amount: s.amount,
-        transactionStatus: s.transactionStatus,
-        reservationStatus: s.reservationStatus,
         paid: s.paid,
         booking: await paccoBookingPublic(db, booking),
       };

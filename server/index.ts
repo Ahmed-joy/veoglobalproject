@@ -16,8 +16,17 @@ import type { Ctx } from "./src/sdk";
 import { eq } from "drizzle-orm";
 import * as schema from "./src/schema";
 import { isSubAgentAllowedAction } from "./src/sub-agent";
+import {
+  ActionRateLimiter,
+  actionRateLimit,
+  browserSecurityHeaders,
+  capBrowserArrays,
+  sanitizeBrowserError,
+  sanitizeBrowserNotes,
+} from "./src/browser-response";
 
 const db: AppDb = createDb();
+const actionLimiter = new ActionRateLimiter();
 const baseCtx: Ctx = {
   db: (() => db) as Ctx["db"],
   invalidateQueries: () => {},
@@ -68,7 +77,7 @@ const MIME: Record<string, string> = {
 async function serveStatic(pathname: string): Promise<Response> {
   const rel = pathname === "/" ? "index.html" : decodeURIComponent(pathname).replace(/^\/+/, "");
   const safe = normalize(join(DIST, rel));
-  if (!safe.startsWith(DIST)) return new Response("Not found", { status: 404 });
+  if (!safe.startsWith(DIST)) return new Response("Not found", { status: 404, headers: browserSecurityHeaders() });
   let file = Bun.file(safe);
   if (!(await file.exists()) || safe.endsWith("/")) {
     // SPA fallback: unknown routes render the dashboard shell.
@@ -81,7 +90,10 @@ async function serveStatic(pathname: string): Promise<Response> {
   }
   const ext = safe.slice(safe.lastIndexOf("."));
   return new Response(file, {
-    headers: { "content-type": MIME[ext] ?? "application/octet-stream" },
+    headers: {
+      "content-type": MIME[ext] ?? "application/octet-stream",
+      ...browserSecurityHeaders(),
+    },
   });
 }
 
@@ -91,18 +103,45 @@ const server = Bun.serve({
     const url = new URL(req.url);
 
     if (url.pathname === "/health") {
-      return Response.json({ ok: true });
+      return Response.json({ ok: true }, { headers: browserSecurityHeaders() });
     }
 
     if (url.pathname === "/api/actions" && req.method === "POST") {
       try {
         const body = (await req.json()) as { action?: unknown; args?: unknown };
         const name = typeof body.action === "string" ? body.action : "";
-        const def = (Actions as Record<string, { request: { parse: (a: unknown) => unknown }; handler: (ctx: Ctx, args: never) => Promise<unknown> }>)[name];
+        const def = (Actions as Record<string, { request: { parse: (a: unknown) => unknown }; response: { parse: (a: unknown) => unknown }; handler: (ctx: Ctx, args: never) => Promise<unknown> }>)[name];
         if (!def) {
-          return Response.json({ error: `Unknown action: ${name}` }, { status: 404 });
+          return Response.json(
+            { error: "Request failed. Try again." },
+            { status: 404, headers: browserSecurityHeaders() },
+          );
         }
         const args = def.request.parse(body.args ?? {});
+        const ip = clientIp(req, server) ?? "unknown";
+        const callTokenForLimit = (args as { token?: unknown })?.token;
+        const actor =
+          typeof callTokenForLimit === "string"
+            ? `session:${Bun.hash(callTokenForLimit).toString(16)}`
+            : `ip:${ip}`;
+        const limit = actionRateLimit(name);
+        const rate = actionLimiter.check(
+          `${actor}|${name}`,
+          limit.limit,
+          limit.windowMs,
+        );
+        if (!rate.allowed) {
+          return Response.json(
+            { error: "Too many requests. Wait a moment, then try again." },
+            {
+              status: 429,
+              headers: {
+                ...browserSecurityHeaders(),
+                "retry-after": String(rate.retryAfterSeconds),
+              },
+            },
+          );
+        }
         // Sub-agent isolation: a sub-agent session may only call the
         // Exam Booking / Reschedule / SVP Registration actions (plus
         // shell basics). Everything else is refused here, before the
@@ -126,13 +165,18 @@ const server = Bun.serve({
                   error:
                     "Sub agent accounts can only use Exam Booking, Reschedule Booking and SVP Registration.",
                 },
-                { status: 403 },
+                { status: 403, headers: browserSecurityHeaders() },
               );
             }
           }
         }
-        const data = await def.handler({ ...baseCtx, clientIp: clientIp(req, server) }, args as never);
-        return Response.json({ data });
+        const rawData = await def.handler({ ...baseCtx, clientIp: clientIp(req, server) }, args as never);
+        // Response schemas are the browser allowlist. Parsing here
+        // strips every field a handler returned that the UI schema
+        // does not declare, so raw upstream payloads, tokens and
+        // internal provenance cannot leak by accident.
+        const data = sanitizeBrowserNotes(capBrowserArrays(def.response.parse(rawData)));
+        return Response.json({ data }, { headers: browserSecurityHeaders() });
       } catch (err) {
         // Zod validation failures come back as a JSON blob of issues —
         // show the first issue in plain words instead, never raw JSON.
@@ -142,15 +186,18 @@ const server = Bun.serve({
           Array.isArray(issues) && issues.length > 0
             ? String(issues[0]?.message ?? "")
             : "";
-        const message =
-          plain ||
-          (err instanceof Error ? err.message : "Request failed.");
-        return Response.json({ error: message }, { status: 400 });
+        const message = sanitizeBrowserError(
+          plain || (err instanceof Error ? err.message : "Request failed."),
+        );
+        return Response.json(
+          { error: message },
+          { status: 400, headers: browserSecurityHeaders() },
+        );
       }
     }
 
     if (req.method === "GET") return serveStatic(url.pathname);
-    return new Response("Not found", { status: 404 });
+    return new Response("Not found", { status: 404, headers: browserSecurityHeaders() });
   },
 });
 

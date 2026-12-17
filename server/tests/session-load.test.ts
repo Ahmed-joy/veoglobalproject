@@ -46,14 +46,17 @@ const live = (o: Record<string, unknown> = {}) => ({
   time: "09:30 AM - 11:30 AM",
   startAt: null,
   testCenterName: "Brahmanbaria TTC",
-  testCenterId: null,
   testCenterAddress: "Brahmanbaria address",
   testCenterCity: "Brahmanbaria",
   availableSeats: 5,
   resolved: true,
-  source: "probe_payment_detail",
-  reservationId: "7001",
   ...o,
+});
+
+const browserLoaded = (loaded: ReturnType<typeof buildLoadedExamSessions>[number]) => ({
+  ...loaded,
+  selectionRef: "sel_loaded_test",
+  loadedLabel: "Admin loaded · just now",
 });
 
 describe("admin session load -> agent live verify", () => {
@@ -102,10 +105,10 @@ describe("admin session load -> agent live verify", () => {
 
   test("loaded select live match exact centre+time; lower live seat wins", () => {
     const loaded = buildLoadedExamSessions([row()] as never, q, now, today)[0]!;
-    const matched = matchLoadedSessionToLive(loaded, [live()]);
+    const matched = matchLoadedSessionToLive(browserLoaded(loaded), [live()]);
     expect(matched?.id).toBe("placeholder-1");
     expect(matched?.availableSeats).toBe(5);
-    const display = mergeLoadedLiveSessions([loaded], [live()], q.date, false);
+    const display = mergeLoadedLiveSessions([browserLoaded(loaded)], [live()], q.date, false);
     expect(display).toHaveLength(1);
     expect(display[0]).toMatchObject({
       kind: "live",
@@ -117,18 +120,18 @@ describe("admin session load -> agent live verify", () => {
 
   test("mismatch/unresolved/credit-unknown blocks reserve path", () => {
     const loaded = buildLoadedExamSessions([row()] as never, q, now, today)[0]!;
-    expect(matchLoadedSessionToLive(loaded, [live({ testCenterName: "Other TTC" })])).toBeNull();
-    expect(matchLoadedSessionToLive(loaded, [live({ time: "11:00 AM - 01:00 PM" })])).toBeNull();
+    expect(matchLoadedSessionToLive(browserLoaded(loaded), [live({ testCenterName: "Other TTC" })])).toBeNull();
+    expect(matchLoadedSessionToLive(browserLoaded(loaded), [live({ time: "11:00 AM - 01:00 PM" })])).toBeNull();
     expect(
-      matchLoadedSessionToLive(loaded, [
-        live({ resolved: false, source: "credit_centre_unknown", testCenterName: null, time: null }),
+      matchLoadedSessionToLive(browserLoaded(loaded), [
+        live({ resolved: false, creditCentreUnknown: true, testCenterName: null, time: null }),
       ]),
     ).toBeNull();
-    expect(loadedLiveMismatchNote(loaded, [live({ testCenterName: "Other TTC" })])).toContain(
+    expect(loadedLiveMismatchNote(browserLoaded(loaded), [live({ testCenterName: "Other TTC" })])).toContain(
       "Slip/payment/credit hoi nai",
     );
     const display = mergeLoadedLiveSessions(
-      [loaded],
+      [browserLoaded(loaded)],
       [live({ testCenterName: "Other TTC" })],
       q.date,
       false,
@@ -141,7 +144,7 @@ describe("admin session load -> agent live verify", () => {
   test("static pacc_collect never bookable in loaded list", () => {
     const loaded = buildLoadedExamSessions([row()] as never, q, now, today)[0]!;
     const display = mergeLoadedLiveSessions(
-      [{ ...loaded, key: "pacc-collect:abc", source: "pacc_collect" }],
+      [{ ...browserLoaded(loaded), collectedOnly: true }],
       [],
       q.date,
       false,
@@ -166,11 +169,11 @@ describe("admin session load -> agent live verify", () => {
       const at = actions.indexOf(`${name}: defineAction`);
       expect(actions.slice(at, at + 900)).toContain("requireAdmin");
     }
-    expect(actions).toContain("isAdminLoadedKey(args.sessionId)");
+    expect(actions).toContain("selection.collectedOnly");
     const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
     expect(app).toContain('label: "Session Load"');
     expect(app).toContain("function SessionLoadPage");
-    expect(app).toContain("d.persistenceNote");
+    expect(app).toContain("Railway Volume /data chara redeploy e wipe hote pare");
     expect(actions).toContain("Railway Volume /data");
     const agentNav = app.slice(app.indexOf("const AGENT_NAV_SECTIONS"), app.indexOf("const ADMIN_NAV_SECTIONS"));
     expect(agentNav).not.toContain("Session Load");

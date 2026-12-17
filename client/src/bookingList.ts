@@ -177,13 +177,13 @@ export function bookingEmptyText(
 // stay disabled, and credit is never spent to reveal a centre.
 export interface CreditSessionLike {
   resolved: boolean;
-  source: string;
+  creditCentreUnknown?: boolean;
 }
 
 export function isCreditCentreUnknown(
   session: CreditSessionLike,
 ): boolean {
-  return !session.resolved && session.source === "credit_centre_unknown";
+  return !session.resolved && session.creditCentreUnknown === true;
 }
 
 export function sessionSelectable(
@@ -206,24 +206,25 @@ export function sessionSelectable(
 // session id, except the established credit-centre-unknown kept
 // draft, whose centre is verified after Reserve + credit.
 export interface LiveExamSessionLike extends CreditSessionLike {
+  // Opaque server selection reference, never a raw Qiwa session id.
   id: string;
+  collectedOnly?: boolean;
+  needsLiveVerify?: boolean;
   date?: string | null;
   time: string | null;
   startAt?: string | null;
   testCenterName: string | null;
+  testCenterAddress?: string | null;
+  testCenterCity?: string | null;
   availableSeats?: number | null;
 }
 
 export function isStoredCollectedSession(session: {
   id: string;
-  source: string;
+  collectedOnly?: boolean;
+  needsLiveVerify?: boolean;
 }): boolean {
-  return (
-    session.id.startsWith("pacc-collect:") ||
-    session.source === "pacc_collect" ||
-    session.source === "admin_store" ||
-    session.source === "admin_centre_store"
-  );
+  return session.collectedOnly === true || session.needsLiveVerify === true;
 }
 
 export function liveExamBookingSessions<T extends LiveExamSessionLike>(
@@ -318,9 +319,9 @@ export function reserveCentreCheck(
 // sessions by date/time. The credit account's kept draft
 // reservation id is preserved so Reserve still adopts it.
 export interface RevealSessionLike {
-  sessionId: string;
+  selectionRef: string;
   resolved: boolean;
-  centerId: string | null;
+  creditCentreUnknown?: boolean;
   centerName: string | null;
   centerAddress: string | null;
   centerCity: string | null;
@@ -332,22 +333,20 @@ export interface RevealSessionLike {
 export interface CurrentSessionLike {
   id: string;
   resolved: boolean;
-  source: string;
-  testCenterId: string | null;
+  creditCentreUnknown?: boolean;
   testCenterName: string | null;
   testCenterAddress: string | null;
   testCenterCity: string | null;
   time: string | null;
   startAt: string | null;
   availableSeats: number | null;
-  reservationId?: string | null;
 }
 
 export function mergeRevealedSessions<T extends CurrentSessionLike>(
   current: T[],
   revealed: RevealSessionLike[],
 ): { sessions: T[]; matched: number } {
-  const byId = new Map(revealed.map((r) => [r.sessionId, r]));
+  const byId = new Map(revealed.map((r) => [r.selectionRef, r]));
   let matched = 0;
   const sessions = current.map((row) => {
     const hit = byId.get(row.id);
@@ -358,8 +357,7 @@ export function mergeRevealedSessions<T extends CurrentSessionLike>(
       resolved: Boolean(
         hit.centerName && (hit.examTime || hit.startAt || row.time || row.startAt),
       ),
-      source: "other_credential_reveal",
-      testCenterId: hit.centerId ?? row.testCenterId,
+      creditCentreUnknown: false,
       testCenterName: hit.centerName,
       testCenterAddress: hit.centerAddress ?? row.testCenterAddress,
       testCenterCity: hit.centerCity ?? row.testCenterCity,
@@ -368,7 +366,6 @@ export function mergeRevealedSessions<T extends CurrentSessionLike>(
       availableSeats:
         normalizeSeatCount(hit.availableSeats) ??
         normalizeSeatCount(row.availableSeats),
-      reservationId: row.reservationId,
     };
   });
   return { sessions, matched };
@@ -384,7 +381,7 @@ export function mergeRevealedSessions<T extends CurrentSessionLike>(
 // given a borrowed centre. Date counts come from this merged list
 // so the filter count always matches the rows shown.
 export interface StoredCentreSessionLike {
-  sessionId: string;
+  selectionRef: string;
   centreName: string;
   centreAddress?: string | null;
   // Centre city; null when unknown (never the search city).
@@ -392,7 +389,7 @@ export interface StoredCentreSessionLike {
   date: string;
   time: string | null;
   availableSeats: number | null;
-  source: string;
+  collectedOnly?: boolean;
   fresh?: boolean;
 }
 export interface LiveCentreSessionLike {
@@ -405,12 +402,14 @@ export interface LiveCentreSessionLike {
   testCenterCity?: string | null;
   availableSeats: number | null;
   resolved: boolean;
-  source: string;
+  creditCentreUnknown?: boolean;
 }
 export interface MergedCentreSession {
   id: string;
-  storedSessionId: string | null;
-  liveSessionId: string | null;
+  selectionRef: string;
+  storedSelectionRef: string | null;
+  liveSelectionRef: string | null;
+  collectedOnly: boolean;
   date: string;
   city: string;
   time: string | null;
@@ -420,7 +419,6 @@ export interface MergedCentreSession {
   testCenterCity: string | null;
   availableSeats: number | null;
   resolved: boolean;
-  source: string;
   creditCentreUnknown: boolean;
 }
 const normCentreKey = (v: string | null | undefined) =>
@@ -456,9 +454,11 @@ export function mergeCentreSessions(args: {
   city: string;
 }): { sessions: MergedCentreSession[]; dates: { date: string; count: number }[] } {
   const sessions: MergedCentreSession[] = args.stored.map((x) => ({
-    id: x.sessionId,
-    storedSessionId: x.sessionId,
-    liveSessionId: null,
+    id: x.selectionRef,
+    selectionRef: x.selectionRef,
+    storedSelectionRef: x.selectionRef,
+    liveSelectionRef: null,
+    collectedOnly: x.collectedOnly === true,
     date: x.date,
     city: args.city,
     time: x.time,
@@ -470,7 +470,6 @@ export function mergeCentreSessions(args: {
     availableSeats:
       x.fresh === false ? null : normalizeSeatCount(x.availableSeats),
     resolved: Boolean(x.time),
-    source: x.source,
     creditCentreUnknown: false,
   }));
   for (const s of args.live) {
@@ -479,7 +478,7 @@ export function mergeCentreSessions(args: {
     const centre = normCentreKey(s.testCenterName);
     const time = normTimeKey(s.time ?? s.startAt);
     let hit = sessions.find(
-      (x) => x.storedSessionId === s.id || x.liveSessionId === s.id,
+      (x) => x.storedSelectionRef === s.id || x.liveSelectionRef === s.id,
     );
     if (!hit && centre && time) {
       // Same centre + start time is the same slot; its seat
@@ -491,7 +490,7 @@ export function mergeCentreSessions(args: {
       // then match by equal seats first, else leave separate.
       const sameKey = sessions.filter(
         (x) =>
-          x.liveSessionId === null &&
+          x.liveSelectionRef === null &&
           x.date === liveDate &&
           normCentreKey(x.testCenterName) === centre &&
           normTimeKey(x.time ?? x.startAt) === time,
@@ -520,8 +519,10 @@ export function mergeCentreSessions(args: {
       if (sameCentre.length === 1) hit = sameCentre[0];
     }
     if (hit) {
-      hit.liveSessionId = s.id;
+      hit.liveSelectionRef = s.id;
       hit.id = s.id;
+      hit.selectionRef = s.id;
+      hit.collectedOnly = false;
       hit.time = s.time ?? hit.time;
       hit.startAt = s.startAt ?? hit.startAt;
       hit.testCenterName = s.testCenterName ?? hit.testCenterName;
@@ -530,14 +531,15 @@ export function mergeCentreSessions(args: {
       hit.availableSeats =
         normalizeSeatCount(s.availableSeats) ?? hit.availableSeats;
       hit.resolved = hit.resolved || s.resolved;
-      hit.source = s.source || hit.source;
       hit.creditCentreUnknown = false;
       continue;
     }
     sessions.push({
       id: s.id,
-      storedSessionId: null,
-      liveSessionId: s.id,
+      selectionRef: s.id,
+      storedSelectionRef: null,
+      liveSelectionRef: s.id,
+      collectedOnly: false,
       date: liveDate,
       city: args.city,
       time: s.time,
@@ -547,7 +549,6 @@ export function mergeCentreSessions(args: {
       testCenterCity: s.testCenterCity ?? null,
       availableSeats: normalizeSeatCount(s.availableSeats),
       resolved: s.resolved,
-      source: s.source,
       creditCentreUnknown: isCreditCentreUnknown(s),
     });
   }
@@ -612,7 +613,7 @@ export function cleanBookingUiMessage(
 // pacc_collect rows are candidate-free search only and never enter
 // this list.
 export interface LoadedExamSessionLike {
-  key: string;
+  selectionRef: string;
   searchCity: string;
   centreName: string;
   centreCity: string | null;
@@ -621,15 +622,13 @@ export interface LoadedExamSessionLike {
   time: string;
   availableSeats: number | null;
   language: string | null;
-  source: string;
-  collectedAt: string | null;
-  ageHours: number | null;
+  loadedLabel: string;
   fresh: boolean;
+  collectedOnly?: boolean;
 }
 
 export interface LoadedLiveDisplaySession<T extends LiveExamSessionLike> {
-  // Display id: live Qiwa session id for live rows, loaded VEO key
-  // for loaded-only rows (never a Reserve session id).
+  // Display id: opaque selection reference for live and loaded rows.
   id: string;
   kind: "loaded" | "live";
   loaded: LoadedExamSessionLike | null;
@@ -644,7 +643,6 @@ export interface LoadedLiveDisplaySession<T extends LiveExamSessionLike> {
   resolved: boolean;
   selectable: boolean;
   creditCentreUnknown: boolean;
-  source: string;
   badge: string;
   meta: string | null;
 }
@@ -652,20 +650,10 @@ export interface LoadedLiveDisplaySession<T extends LiveExamSessionLike> {
 const loadedCentreKey = (v: string | null | undefined) =>
   (v ?? "").trim().toLowerCase().replace(/\s+/g, " ");
 
-export function isAdminLoadedSessionKey(
-  value: string | null | undefined,
-): boolean {
-  return (value ?? "").startsWith("admin-loaded:");
-}
-
 export function loadedSessionAgeLabel(
   loaded: LoadedExamSessionLike,
 ): string {
-  if (loaded.ageHours === null) return "Admin loaded";
-  if (loaded.ageHours < 1) return "Admin loaded · just now";
-  if (loaded.ageHours < 24)
-    return `Admin loaded · ${Math.round(loaded.ageHours)}h ago`;
-  return `Admin loaded · ${Math.round(loaded.ageHours / 24)}d ago · seats stale`;
+  return loaded.loadedLabel;
 }
 
 /**
@@ -691,21 +679,12 @@ export function matchLoadedSessionToLive<T extends LiveExamSessionLike>(
     return sessionStartMinutes(s.time ?? s.startAt) === loadedStart;
   });
   if (matches.length === 0) return null;
-  // Same centre+time duplicates: prefer a kept draft (Reserve can
-  // adopt it), then the lower live seat count.
-  return [...matches].sort((a, b) => {
-    const draftA = (a as { reservationId?: string | null }).reservationId
-      ? 0
-      : 1;
-    const draftB = (b as { reservationId?: string | null }).reservationId
-      ? 0
-      : 1;
-    if (draftA !== draftB) return draftA - draftB;
-    return (
+  // Same centre+time duplicates: prefer the lower live seat count.
+  return [...matches].sort(
+    (a, b) =>
       (normalizeSeatCount(a.availableSeats) ?? 9999) -
-      (normalizeSeatCount(b.availableSeats) ?? 9999)
-    );
-  })[0]!;
+      (normalizeSeatCount(b.availableSeats) ?? 9999),
+  )[0]!;
 }
 
 export function loadedLiveMismatchNote(
@@ -743,12 +722,7 @@ export function mergeLoadedLiveSessions<T extends LiveExamSessionLike>(
   date: string,
   creditContext: boolean,
 ): LoadedLiveDisplaySession<T>[] {
-  const usableLoaded = loaded.filter(
-    (r) =>
-      r.source === "admin_centre_store" &&
-      r.date === date &&
-      isAdminLoadedSessionKey(r.key),
-  );
+  const usableLoaded = loaded.filter((r) => r.date === date && r.collectedOnly !== true);
   const liveRows = liveExamBookingSessions(live, date);
   const matchedLoadedKeys = new Set<string>();
   const out: LoadedLiveDisplaySession<T>[] = [];
@@ -757,7 +731,7 @@ export function mergeLoadedLiveSessions<T extends LiveExamSessionLike>(
     const hit = usableLoaded.find(
       (r) => matchLoadedSessionToLive(r, [s]) !== null,
     );
-    if (hit) matchedLoadedKeys.add(hit.key);
+    if (hit) matchedLoadedKeys.add(hit.selectionRef);
     out.push({
       id: s.id,
       kind: "live",
@@ -780,7 +754,6 @@ export function mergeLoadedLiveSessions<T extends LiveExamSessionLike>(
       resolved: s.resolved,
       selectable: liveExamSessionSelectable(s, creditContext),
       creditCentreUnknown: isCreditCentreUnknown(s),
-      source: s.source,
       badge: hit
         ? "Live verified"
         : s.resolved
@@ -793,9 +766,9 @@ export function mergeLoadedLiveSessions<T extends LiveExamSessionLike>(
   }
 
   for (const r of usableLoaded) {
-    if (matchedLoadedKeys.has(r.key)) continue;
+    if (matchedLoadedKeys.has(r.selectionRef)) continue;
     out.push({
-      id: r.key,
+      id: r.selectionRef,
       kind: "loaded",
       loaded: r,
       live: null,
@@ -809,7 +782,6 @@ export function mergeLoadedLiveSessions<T extends LiveExamSessionLike>(
       resolved: false,
       selectable: true,
       creditCentreUnknown: false,
-      source: r.source,
       badge: "Admin loaded — live verify",
       meta: loadedSessionAgeLabel(r),
     });

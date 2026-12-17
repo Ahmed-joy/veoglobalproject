@@ -14,14 +14,13 @@ const live = {
   testCenterName: "Bangladesh German TTC",
   availableSeats: 7,
   resolved: true,
-  source: "probe_payment_detail",
 };
 const collected = {
   ...live,
-  id: "pacc-collect:abc",
-  source: "pacc_collect",
+  id: "sel_collected",
+  collectedOnly: true,
 };
-const adminStored = { ...live, id: "123", source: "admin_store" };
+const adminStored = { ...live, id: "sel_loaded", needsLiveVerify: true };
 const unresolved = {
   ...live,
   id: "placeholder-token-2",
@@ -29,11 +28,10 @@ const unresolved = {
   testCenterName: null,
   availableSeats: null,
   resolved: false,
-  source: "unresolved",
 };
 const creditUnknown = {
   ...unresolved,
-  source: "credit_centre_unknown",
+  creditCentreUnknown: true,
 };
 
 describe("live Exam Booking sessions only", () => {

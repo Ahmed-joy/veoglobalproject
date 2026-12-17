@@ -16,7 +16,6 @@ import {
 // in App.tsx exactly as before.
 
 export type BookingCentreBoxData = {
-  id?: string | number | null;
   name: string;
   address?: string | null;
   city?: string | null;
@@ -36,7 +35,6 @@ export type BookingSessionBoxData = {
   testCenterAddress?: string | null;
   testCenterCity?: string | null;
   availableSeats: number | null;
-  source: string;
   // Stored centre sessions (occupation+city, sob date): show the
   // session date + collect age on the box itself.
   dateLabel?: string | null;
@@ -260,7 +258,7 @@ export function BookingCentreBoxes({
         const selected = selectedName === centre.name;
         return (
           <button
-            key={centre.id ?? centre.name}
+            key={centre.name}
             type="button"
             data-booking-centre-box={centre.name}
             aria-pressed={selected}
@@ -317,7 +315,7 @@ export function BookingSessionBoxes({
   selectedId: string;
   city: string;
   date: string;
-  onSelect: (sessionId: string) => void;
+  onSelect: (selectionRef: string) => void;
 }) {
   return (
     <div
