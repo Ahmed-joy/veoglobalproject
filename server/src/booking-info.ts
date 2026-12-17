@@ -1,12 +1,11 @@
 // Candidate SVP Booking Info cards (screenshot layout, 2026-12-15).
 // Pure parser for live Qiwa exam_reservations list items — several
 // nested shapes are read, missing fields stay null (never invented).
-// Only main-dashboard confirmed bookings are shown: a card needs
-// paid/confirmed/completed evidence from Qiwa itself. Qiwa's live
-// dashboard booking usually carries reservation_status "reserved"
-// (zip active statuses: reserved/confirmed/booked/scheduled), so
-// reserved/booked/scheduled + paid/ticket/result evidence counts as
-// confirmed — a bare reserved row is an unpaid draft and stays
+// Only main-dashboard confirmed bookings are shown. Confirmed/
+// booked/scheduled/active statuses show by status; "reserved" and
+// pending rows need paid, credit, ticket, certificate or result
+// evidence from Qiwa itself (a credit-paid booking can keep
+// paid=false). A bare reserved row is an unpaid draft and stays
 // hidden. Draft, pending-unpaid, cancelled and transaction-history
 // rows are hidden.
 
@@ -61,6 +60,97 @@ const title = (s: string | null): string | null =>
         .trim()
         .replace(/\b\w/g, (c) => c.toUpperCase())
     : null;
+const normStatus = (s: string | null): string =>
+  (s ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+
+// Reservation rows out of a dashboard list response, every wrapper
+// shape Qiwa/PACC uses. The old reader only accepted
+// {exam_reservations:[...]}; a {data:[...]} or nested-data answer
+// silently became an empty dashboard.
+export function bookingInfoListItems(data: unknown): Obj[] {
+  if (Array.isArray(data))
+    return data.map(obj).filter((o): o is Obj => o !== null);
+  const root = obj(data);
+  if (!root) return [];
+  const nested = obj(root.data);
+  const list =
+    root.exam_reservations ??
+    root.reservations ??
+    nested?.exam_reservations ??
+    nested?.reservations ??
+    root.data;
+  if (!Array.isArray(list)) return [];
+  return list.map(obj).filter((o): o is Obj => o !== null);
+}
+
+export interface BookingInfoPagination {
+  count: number | null;
+  pages: number | null;
+  current: number;
+}
+
+// Pagination block in every key spelling seen across PACC,
+// including meta-wrapped blocks.
+export function bookingInfoPaginationState(
+  data: unknown,
+  fallbackPage: number,
+): BookingInfoPagination {
+  const root = obj(data);
+  const nested = obj(root?.data);
+  const meta = obj(root?.meta) ?? obj(nested?.meta);
+  const pagination =
+    obj(root?.pagination) ??
+    obj(nested?.pagination) ??
+    obj(meta?.pagination) ??
+    meta;
+  return {
+    count:
+      num(pagination?.count) ??
+      num(pagination?.total) ??
+      num(pagination?.total_count) ??
+      num(root?.total) ??
+      num(root?.total_count),
+    pages:
+      num(pagination?.pages) ??
+      num(pagination?.total_pages) ??
+      num(pagination?.last_page) ??
+      num(root?.total_pages) ??
+      num(root?.last_page),
+    current:
+      num(pagination?.current) ??
+      num(pagination?.current_page) ??
+      num(pagination?.page) ??
+      fallbackPage,
+  };
+}
+
+// Next dashboard page to read, or null when the list is proven
+// complete. Qiwa can cap per_page below the requested 100, so a
+// short page is NOT proof of the last page (that hid newer
+// bookings sitting on page 2+). Metadata wins when present;
+// without it, keep reading until an empty or all-repeat page.
+export function bookingInfoNextPage(args: {
+  page: number;
+  pageItemCount: number;
+  newItemCount: number;
+  collectedCount: number;
+  pagination: BookingInfoPagination;
+  maxPages?: number;
+}): number | null {
+  const maxPages = args.maxPages ?? 20;
+  if (args.page >= maxPages) return null;
+  if (args.pageItemCount === 0 || args.newItemCount === 0) return null;
+  if (args.pagination.pages !== null)
+    return args.pagination.current < args.pagination.pages
+      ? args.page + 1
+      : null;
+  if (args.pagination.count !== null)
+    return args.collectedCount < args.pagination.count
+      ? args.page + 1
+      : null;
+  return args.page + 1;
+}
 
 // Name/city values arrive as a plain string or a localized /
 // nested object ({name}, {english_name}, {en}, {city:{name}}...),
@@ -252,39 +342,136 @@ export function parseBookingInfoItem(item: unknown): BookingInfoCard {
     ) ??
     (passed === true ? "Passed" : passed === false ? "Failed" : "No Result");
 
-  const statusRaw = (
+  const statusRaw = normStatus(
     first(
       reservation.reservation_status,
       reservation.status,
       reservation.booking_status,
+      reservation.state,
       root.reservation_status,
       root.status,
-    ) ?? ""
-  ).toLowerCase();
-  const payment = obj(reservation.payment) ?? obj(root.payment) ?? {};
-  const paymentStatus = (
-    first(
-      reservation.payment_status,
-      reservation.transaction_status,
-      payment.transaction_status,
-      payment.status,
-      root.payment_status,
-    ) ?? ""
-  ).toLowerCase();
-  const truthy = (v: unknown): boolean =>
-    v === true || v === 1 || (typeof v === "string" && /^(true|yes|1|paid)$/i.test(v.trim()));
-  const ticketObj = obj(reservation.ticket) ?? obj(root.ticket) ?? {};
-  const certificateObj =
-    obj(reservation.certificate) ?? obj(root.certificate) ?? {};
-  const hasTicket = Boolean(
-    first(
-      ticketObj.id,
-      reservation.ticket_id,
-      root.ticket_id,
-      certificateObj.certificate_number,
-      certificateObj.id,
+      root.booking_status,
+      dataObj.reservation_status,
+      dataObj.status,
     ),
   );
+  const truthy = (v: unknown): boolean =>
+    v === true ||
+    v === 1 ||
+    (typeof v === "string" &&
+      /^(true|yes|1|paid|issued|available)$/i.test(v.trim()));
+  // Payment evidence can ride on the reservation, a payment object,
+  // or a payments/transactions array. Credit-paid bookings keep
+  // paid=false, so credit fields/statuses count as paid evidence.
+  const paymentObjs = [
+    obj(reservation.payment),
+    obj(root.payment),
+    obj(dataObj.payment),
+    ...arr(reservation.payments).map(obj),
+    ...arr(root.payments).map(obj),
+    ...arr(reservation.transactions).map(obj),
+    ...arr(root.transactions).map(obj),
+  ].filter((o): o is Obj => o !== null);
+  const paidPaymentStatuses = new Set([
+    "successful", "success", "paid", "completed", "complete",
+    "credit", "reservation_credit", "credit_applied",
+    "paid_by_credit", "paid_with_credit", "credit_used",
+    "reservation_credit_used", "settled", "captured",
+  ]);
+  const paymentStatuses = [
+    reservation.payment_status,
+    reservation.transaction_status,
+    root.payment_status,
+    root.transaction_status,
+    dataObj.payment_status,
+    ...paymentObjs.flatMap((p) => [
+      p.transaction_status, p.payment_status, p.status, p.state,
+    ]),
+  ].map((v) => normStatus(str(v)));
+  const creditEvidence = Boolean(
+    first(
+      reservation.reservation_credit_id,
+      reservation.credit_id,
+      reservation.applied_credit_id,
+      reservation.credit_applied_at,
+      root.reservation_credit_id,
+      root.credit_id,
+      root.applied_credit_id,
+      root.credit_applied_at,
+      ...paymentObjs.flatMap((p) => [
+        p.reservation_credit_id, p.credit_id, p.applied_credit_id,
+        p.credit_applied_at,
+      ]),
+    ),
+  ) ||
+    truthy(reservation.credit_used) ||
+    truthy(reservation.reservation_credit_used) ||
+    truthy(reservation.used_reservation_credit) ||
+    truthy(root.credit_used) ||
+    truthy(root.reservation_credit_used) ||
+    paymentObjs.some((p) => {
+      const method = normStatus(
+        first(p.payment_method, p.method, p.type, p.payment_type),
+      );
+      const status = normStatus(
+        first(p.transaction_status, p.payment_status, p.status, p.state),
+      );
+      return (
+        /credit/.test(method) &&
+        !/pending|failed|declined|cancel|unpaid/.test(status)
+      );
+    });
+  const ticketObjs = [
+    obj(reservation.ticket),
+    obj(root.ticket),
+    obj(dataObj.ticket),
+    obj(ticketEarly),
+    ...arr(reservation.tickets).map(obj),
+    ...arr(root.tickets).map(obj),
+  ].filter((o): o is Obj => o !== null);
+  const ticketObjectIssued = ticketObjs.some((t) => {
+    if (Object.keys(t).length === 0) return false;
+    const status = normStatus(first(t.status, t.state));
+    if (/pending|cancel|withdraw|expired|rejected|draft|unpaid/.test(status))
+      return false;
+    return Boolean(
+      first(
+        t.id, t.ticket_id, t.ticket_number, t.ticket_no, t.number,
+        t.code, t.ticket_code, t.url, t.ticket_url, t.pdf_url,
+        t.issued_at, t.created_at,
+      ),
+    );
+  });
+  const certificateObj =
+    obj(reservation.certificate) ?? obj(root.certificate) ?? {};
+  const hasTicket =
+    ticketObjectIssued ||
+    truthy(reservation.has_ticket) ||
+    truthy(reservation.ticket_available) ||
+    truthy(reservation.ticket_issued) ||
+    truthy(root.has_ticket) ||
+    truthy(root.ticket_available) ||
+    truthy(root.ticket_issued) ||
+    Boolean(
+      first(
+        reservation.ticket_id,
+        reservation.ticket_number,
+        reservation.ticket_no,
+        reservation.ticket_code,
+        reservation.ticket_url,
+        reservation.slip_id,
+        reservation.slip_number,
+        root.ticket_id,
+        root.ticket_number,
+        root.ticket_no,
+        root.ticket_code,
+        root.ticket_url,
+        root.slip_id,
+        root.slip_number,
+        certificateObj.certificate_number,
+        certificateObj.id,
+      ),
+    );
   const hasResult =
     /^(passed|failed|pass|fail)$/i.test(testResult) ||
     passed === true ||
@@ -294,34 +481,70 @@ export function parseBookingInfoItem(item: unknown): BookingInfoCard {
     truthy(reservation.paid) ||
     truthy(reservation.is_paid) ||
     truthy(reservation.payment_paid) ||
+    truthy(reservation.payment_completed) ||
+    truthy(reservation.is_payment_completed) ||
+    truthy(reservation.has_paid) ||
     truthy(root.paid) ||
     truthy(root.is_paid) ||
-    Boolean(first(reservation.paid_at, reservation.payment_completed_at, payment.paid_at)) ||
-    ["successful", "success", "paid", "completed", "credit", "reservation_credit"].includes(
-      paymentStatus,
-    );
+    truthy(root.payment_paid) ||
+    truthy(root.payment_completed) ||
+    (num(reservation.amount_paid) ?? 0) > 0 ||
+    (num(reservation.paid_amount) ?? 0) > 0 ||
+    (num(root.amount_paid) ?? 0) > 0 ||
+    (num(root.paid_amount) ?? 0) > 0 ||
+    Boolean(
+      first(
+        reservation.paid_at,
+        reservation.payment_completed_at,
+        reservation.payment_date,
+        root.paid_at,
+        root.payment_completed_at,
+        root.payment_date,
+        ...paymentObjs.flatMap((p) => [
+          p.paid_at, p.payment_completed_at, p.payment_date,
+        ]),
+      ),
+    ) ||
+    paymentStatuses.some((s) => paidPaymentStatuses.has(s)) ||
+    creditEvidence;
   // Hard-hide only rows Qiwa itself ended/withdrew. "failed" as a
   // reservation status is a completed exam result on the dashboard,
   // not a failed payment, so it never hides a card by itself.
-  const hardHidden = /cancel|withdraw|expired|rejected|draft/.test(statusRaw);
-  const activeStatus = ["reserved", "confirmed", "booked", "scheduled"].includes(statusRaw);
-  const completedStatus = ["completed", "complete", "passed", "failed"].includes(statusRaw);
+  const hardHidden =
+    /cancel|withdraw|expired|rejected|draft|void|refunded/.test(statusRaw);
+  // Confirmed/booked/scheduled/active are confirmed dashboard
+  // states by themselves. Bare "reserved" is also Qiwa's unpaid
+  // draft state, so reserved/pending still need paid/credit/
+  // ticket/result evidence.
+  const confirmedStatus = [
+    "confirmed", "booked", "scheduled", "active", "upcoming",
+    "approved", "issued", "ticket_issued", "awaiting_exam",
+    "exam_scheduled", "reservation_confirmed", "booking_confirmed",
+    "paid",
+  ].includes(statusRaw);
+  const completedStatus = [
+    "completed", "complete", "passed", "failed", "attended",
+    "exam_completed", "result_published",
+  ].includes(statusRaw);
   const confirmed =
     !hardHidden &&
     (completedStatus ||
       hasResult ||
-      statusRaw === "confirmed" ||
-      statusRaw === "paid" ||
-      (activeStatus && (paid || hasTicket)) ||
-      // Pending only shows with hard paid/ticket evidence (a paid
-      // booking whose status has not flipped yet); pending-unpaid
-      // transaction rows stay hidden.
+      confirmedStatus ||
+      // Reserved/pending only shows with hard paid/credit/ticket
+      // evidence (a paid booking whose status has not flipped
+      // yet); bare reserved drafts and pending-unpaid rows hide.
       ((paid || hasTicket) && !/unpaid/.test(statusRaw)));
   const bookingNo = first(
     reservation.id,
     reservation.reservation_id,
+    reservation.exam_reservation_id,
     root.id,
     root.reservation_id,
+    root.exam_reservation_id,
+    dataObj.id,
+    dataObj.reservation_id,
+    dataObj.exam_reservation_id,
   );
 
   return {
@@ -412,12 +635,21 @@ export function mergeBookingInfoCard(
   base: BookingInfoCard,
   extra: BookingInfoCard,
 ): BookingInfoCard {
+  const baseStatus = normStatus(base.status);
+  const extraStatus = normStatus(extra.status);
+  const weakStatus = ["", "reserved", "pending", "pending_payment", "unpaid"];
   const merged: BookingInfoCard = {
     ...base,
+    bookingNo: base.bookingNo ?? extra.bookingNo,
     occupation: base.occupation ?? extra.occupation,
     occupationId: base.occupationId ?? extra.occupationId,
     occupationCode: base.occupationCode ?? extra.occupationCode,
-    status: base.status ?? extra.status,
+    // A detail read can carry the flipped confirmed/completed
+    // status while the list row still says reserved/pending.
+    status:
+      weakStatus.includes(baseStatus) && extraStatus
+        ? extra.status
+        : base.status ?? extra.status,
     methodology: base.methodology ?? extra.methodology,
     online: base.online ?? extra.online,
     testDate: base.testDate ?? extra.testDate,
@@ -448,10 +680,143 @@ export function filterConfirmedBookingInfoCards(
   return cards.filter((c) => c.confirmed);
 }
 
+// Newest booking first: reservation id is creation order, so a
+// just-confirmed booking leads even when its test date is earlier
+// than an older completed booking's date.
 export function sortBookingInfoCards(cards: BookingInfoCard[]): BookingInfoCard[] {
   return [...cards].sort((a, b) => {
-    const d = (b.testDate ?? "").localeCompare(a.testDate ?? "");
-    if (d) return d;
-    return (Number(b.bookingNo) || 0) - (Number(a.bookingNo) || 0);
+    const byBooking = (Number(b.bookingNo) || 0) - (Number(a.bookingNo) || 0);
+    if (byBooking) return byBooking;
+    return (b.testDate ?? "").localeCompare(a.testDate ?? "");
   });
+}
+
+// Same reservation can repeat across pages or wrapper shapes;
+// merge duplicates so the richest copy wins and no card doubles.
+export function dedupeBookingInfoCards(
+  cards: BookingInfoCard[],
+): BookingInfoCard[] {
+  const byNo = new Map<string, BookingInfoCard>();
+  const anonymous: BookingInfoCard[] = [];
+  for (const card of cards) {
+    if (!card.bookingNo) {
+      anonymous.push(card);
+      continue;
+    }
+    const existing = byNo.get(card.bookingNo);
+    byNo.set(
+      card.bookingNo,
+      existing ? mergeBookingInfoCard(existing, card) : card,
+    );
+  }
+  return [...byNo.values(), ...anonymous];
+}
+
+// A list row that is not confirmed yet but could become visible
+// with detail/payment evidence: reserved/pending/active states
+// only. Draft/cancelled/withdrawn/expired rows never enrich.
+export function bookingInfoNeedsEvidenceCheck(
+  card: BookingInfoCard,
+): boolean {
+  if (card.confirmed || !card.bookingNo) return false;
+  const status = normStatus(card.status);
+  if (/cancel|withdraw|expired|rejected|draft|void|refunded/.test(status))
+    return false;
+  return [
+    "", "reserved", "pending", "pending_payment", "unpaid",
+    "active", "upcoming", "approved",
+  ].includes(status);
+}
+
+// Reservation ids with successful/credit payment evidence in a
+// payments list read. Used only to un-hide the matching dashboard
+// card — payment/transaction rows themselves never become cards.
+export function bookingInfoPaidReservationIds(data: unknown): Set<string> {
+  const root = obj(data);
+  const nested = obj(root?.data);
+  const list = Array.isArray(data)
+    ? data
+    : arr(root?.payments).length
+      ? arr(root?.payments)
+      : arr(nested?.payments).length
+        ? arr(nested?.payments)
+        : arr(root?.data);
+  const paidStatuses = new Set([
+    "successful", "success", "paid", "completed", "complete",
+    "credit", "reservation_credit", "credit_applied",
+    "paid_by_credit", "paid_with_credit", "credit_used",
+    "reservation_credit_used", "settled", "captured",
+  ]);
+  const out = new Set<string>();
+  for (const raw of list) {
+    const payment = obj(raw);
+    if (!payment) continue;
+    const reservation =
+      obj(payment.reservation) ??
+      obj(payment.exam_reservation) ??
+      obj(obj(payment.data)?.reservation) ??
+      {};
+    const reservationId = first(
+      reservation.id,
+      reservation.reservation_id,
+      reservation.exam_reservation_id,
+      payment.reservation_id,
+      payment.exam_reservation_id,
+      payment.payable_id,
+    );
+    if (!reservationId) continue;
+    const statuses = [
+      payment.transaction_status,
+      payment.payment_status,
+      payment.status,
+      payment.state,
+      reservation.payment_status,
+    ].map((v) => normStatus(str(v)));
+    const method = normStatus(
+      first(
+        payment.payment_method, payment.method, payment.type,
+        payment.payment_type,
+      ),
+    );
+    const reservationStatus = normStatus(
+      first(reservation.reservation_status, reservation.status),
+    );
+    const paidEvidence =
+      statuses.some((s) => paidStatuses.has(s)) ||
+      payment.paid === true ||
+      reservation.paid === true ||
+      Boolean(
+        first(
+          payment.paid_at, payment.payment_completed_at,
+          payment.credit_applied_at, payment.reservation_credit_id,
+          payment.credit_id,
+        ),
+      ) ||
+      (/credit/.test(method) &&
+        !statuses.some((s) => /pending|failed|declined|cancel|unpaid/.test(s))) ||
+      ["confirmed", "booked", "scheduled", "paid", "completed"].includes(
+        reservationStatus,
+      );
+    if (paidEvidence) out.add(reservationId);
+  }
+  return out;
+}
+
+// Apply live payment/credit evidence to the matching dashboard
+// card. Hard-hidden rows stay hidden even with a payment row.
+export function applyBookingInfoPaidEvidence(
+  card: BookingInfoCard,
+): BookingInfoCard {
+  const status = normStatus(card.status);
+  if (/cancel|withdraw|expired|rejected|draft|void|refunded/.test(status))
+    return card;
+  const confirmed = Boolean(card.bookingNo);
+  return {
+    ...card,
+    paid: true,
+    confirmed,
+    ticketAvailable: confirmed,
+    certificateAvailable:
+      confirmed && /^pass(ed)?$/i.test(card.testResult ?? ""),
+  };
 }

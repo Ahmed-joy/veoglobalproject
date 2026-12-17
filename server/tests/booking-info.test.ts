@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
+  applyBookingInfoPaidEvidence,
+  bookingInfoListItems,
+  bookingInfoNeedsEvidenceCheck,
+  bookingInfoNextPage,
+  bookingInfoPaginationState,
+  bookingInfoPaidReservationIds,
+  dedupeBookingInfoCards,
   filterConfirmedBookingInfoCards,
   mergeBookingInfoCard,
   parseBookingInfoItem,
@@ -114,6 +121,84 @@ describe("candidate SVP Booking Info", () => {
   });
 
 
+  test("new booking shapes: booked/scheduled status, credit and ticket evidence show", () => {
+    const cards = [
+      { id: 51, reservation_status: "booked", paid: false },
+      { id: 52, reservation_status: "scheduled", paid: false },
+      { id: 53, reservation_status: "reserved", paid: false, credit_used: true },
+      { id: 54, reservation_status: "reserved", paid: false, reservation_credit_id: 77 },
+      { id: 55, reservation_status: "reserved", paid: false, ticket: { ticket_number: "T-55" } },
+      { id: 56, reservation_status: "pending", paid: false, payments: [{ payment_method: "reservation_credit", status: "credit_applied" }] },
+      { id: 57, reservation_status: "reserved", paid: false, ticket: {} },
+      { id: 58, reservation_status: "reserved", paid: false },
+      { id: 59, reservation_status: "draft", paid: true, ticket: { id: 900 } },
+    ].map(parseBookingInfoItem);
+    expect(filterConfirmedBookingInfoCards(cards).map((c) => c.bookingNo))
+      .toEqual(["51", "52", "53", "54", "55", "56"]);
+    expect(cards.filter(bookingInfoNeedsEvidenceCheck).map((c) => c.bookingNo))
+      .toEqual(["57", "58"]);
+  });
+
+  test("list wrappers and pagination: capped page size still reads later pages", () => {
+    expect(bookingInfoListItems({ data: [{ id: 1 }] }).map((x) => x.id)).toEqual([1]);
+    expect(bookingInfoListItems({ data: { reservations: [{ id: 2 }] } }).map((x) => x.id)).toEqual([2]);
+    expect(bookingInfoListItems([{ id: 3 }]).map((x) => x.id)).toEqual([3]);
+    const pagination = bookingInfoPaginationState(
+      { exam_reservations: [{ id: 1 }], pagination: { count: 12, pages: 2, current: 1 } },
+      1,
+    );
+    expect(pagination).toEqual({ count: 12, pages: 2, current: 1 });
+    // Qiwa capped per_page at 10: page 1 is short but not last.
+    expect(bookingInfoNextPage({
+      page: 1, pageItemCount: 10, newItemCount: 10, collectedCount: 10, pagination,
+    })).toBe(2);
+    expect(bookingInfoNextPage({
+      page: 2, pageItemCount: 2, newItemCount: 2, collectedCount: 12,
+      pagination: { count: 12, pages: 2, current: 2 },
+    })).toBeNull();
+    // No metadata: probe next page until empty/repeat proves end.
+    const noMeta = { count: null, pages: null, current: 1 };
+    expect(bookingInfoNextPage({
+      page: 1, pageItemCount: 1, newItemCount: 1, collectedCount: 1, pagination: noMeta,
+    })).toBe(2);
+    expect(bookingInfoNextPage({
+      page: 2, pageItemCount: 0, newItemCount: 0, collectedCount: 1,
+      pagination: { ...noMeta, current: 2 },
+    })).toBeNull();
+    expect(bookingInfoNextPage({
+      page: 2, pageItemCount: 1, newItemCount: 0, collectedCount: 1,
+      pagination: { ...noMeta, current: 2 },
+    })).toBeNull();
+  });
+
+  test("payment evidence un-hides matching card only; dedupe and newest first", () => {
+    const paidIds = bookingInfoPaidReservationIds({
+      payments: [
+        { id: 1, payable_id: 61, transaction_status: "successful" },
+        { id: 2, reservation: { id: 62 }, payment_method: "reservation_credit", status: "credit_applied" },
+        { id: 3, reservation_id: 63, transaction_status: "pending" },
+      ],
+    });
+    expect([...paidIds].sort()).toEqual(["61", "62"]);
+    const reserved = parseBookingInfoItem({ id: 61, reservation_status: "reserved", paid: false });
+    expect(reserved.confirmed).toBe(false);
+    expect(applyBookingInfoPaidEvidence(reserved)).toMatchObject({
+      paid: true, confirmed: true, ticketAvailable: true,
+    });
+    const cancelled = parseBookingInfoItem({ id: 62, reservation_status: "canceled", paid: false });
+    expect(applyBookingInfoPaidEvidence(cancelled).confirmed).toBe(false);
+
+    const deduped = dedupeBookingInfoCards([
+      parseBookingInfoItem({ id: 70, reservation_status: "reserved", paid: false }),
+      parseBookingInfoItem({ id: 70, reservation_status: "reserved", paid: false, ticket: { id: 970 } }),
+      parseBookingInfoItem({ id: 71, reservation_status: "completed", final_result: "failed", exam_session: { exam_date: "2026-12-06" } }),
+      parseBookingInfoItem({ id: 72, reservation_status: "booked", exam_session: { exam_date: "2026-12-05" } }),
+    ]);
+    expect(deduped).toHaveLength(3);
+    expect(sortBookingInfoCards(filterConfirmedBookingInfoCards(deduped)).map((c) => c.bookingNo))
+      .toEqual(["72", "71", "70"]);
+  });
+
   test("centre/city shapes: empty session centre never hides reservation centre", () => {
     // Screenshot shape: completed/failed, date/time/result present,
     // exam_session.test_center empty or city-only, real centre on
@@ -193,7 +278,9 @@ describe("candidate SVP Booking Info", () => {
     const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
     const act = readFileSync(new URL("../src/actions.ts", import.meta.url), "utf8");
     expect(act).toContain("paccoCandidateBookingInfo");
-    expect(act).toContain("paccoFetchReservationsList(cred.token");
+    expect(act).toContain("fetchBookingInfoReservations(cred.token as string)");
+    expect(act).toContain("bookingInfoPaidReservationIds(payments.data)");
+    expect(act).toContain("bookingInfoNeedsEvidenceCheck");
     expect(app).toContain("SVP Booking Info");
     expect(app).toContain("New Appointment");
     expect(app).toContain("Credits:");

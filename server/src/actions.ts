@@ -18,6 +18,13 @@ import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import * as schema from "./schema";
 import { runOcrImage } from "./passport-ocr";
 import {
+  applyBookingInfoPaidEvidence,
+  bookingInfoListItems,
+  bookingInfoNeedsEvidenceCheck,
+  bookingInfoNextPage,
+  bookingInfoPaginationState,
+  bookingInfoPaidReservationIds,
+  dedupeBookingInfoCards,
   filterConfirmedBookingInfoCards,
   mergeBookingInfoCard,
   parseBookingInfoItem,
@@ -8572,6 +8579,67 @@ const adminStoreStatusShape = z.object({
   persistenceWarning: z.boolean(),
 });
 
+// Booking Info dashboard list only (2026-12-17): read EVERY page
+// of the candidate's Qiwa reservations for display. The shared
+// safety list used by booking/reserve paths is untouched. Qiwa
+// can cap per_page below 100, so a short first page no longer
+// ends the read and hides newer bookings on later pages; wrapper
+// shapes beyond {exam_reservations:[...]} are accepted, duplicate
+// rows merge, and a later-page failure keeps the rows already
+// read instead of blanking the dashboard.
+async function fetchBookingInfoReservations(token: string): Promise<{
+  status: number;
+  items: PaccObj[];
+  complete: boolean;
+  partial: boolean;
+}> {
+  const items: PaccObj[] = [];
+  const seen = new Set<string>();
+  let status = 0;
+  for (let page = 1; page <= 20; page++) {
+    const r = await paccoCallApi(
+      "GET",
+      `/individual_labor_space/exam_reservations?per_page=100&page=${page}`,
+      null,
+      token,
+      { retries: 0, timeoutMs: 15_000 },
+    );
+    status = r.status;
+    if (r.status < 200 || r.status >= 300) {
+      return {
+        status,
+        items,
+        complete: false,
+        partial: items.length > 0,
+      };
+    }
+    const pageItems = bookingInfoListItems(r.data) as PaccObj[];
+    let newItems = 0;
+    for (const item of pageItems) {
+      const id =
+        paccoReservationIdFromShape(item) ??
+        parseBookingInfoItem(item).bookingNo;
+      if (id) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+      }
+      items.push(item);
+      newItems++;
+    }
+    const next = bookingInfoNextPage({
+      page,
+      pageItemCount: pageItems.length,
+      newItemCount: newItems,
+      collectedCount: items.length,
+      pagination: bookingInfoPaginationState(r.data, page),
+    });
+    if (next === null) {
+      return { status, items, complete: true, partial: false };
+    }
+  }
+  return { status, items, complete: false, partial: items.length > 0 };
+}
+
 export const Actions = {
   register: defineAction({
     description:
@@ -16176,12 +16244,14 @@ export const Actions = {
 
   // Candidate SVP Booking Info (2026-12-15): Booking click shows
   // only that candidate's main-Qiwa-dashboard confirmed bookings
-  // (paid/confirmed, plus completed failed/pass) from live
-  // exam_reservations. Draft, pending-unpaid, cancelled and
-  // transaction-history rows never show; no local VEO fallback.
+  // (confirmed/booked/scheduled, reserved with paid/credit/ticket
+  // evidence, plus completed failed/pass) from every page of live
+  // exam_reservations, newest first. Draft, pending-unpaid,
+  // cancelled and transaction-history rows never show; no local
+  // VEO fallback.
   paccoCandidateBookingInfo: defineAction({
     description:
-      "Confirmed Qiwa dashboard bookings for one saved candidate (GET exam_reservations, paid/confirmed/completed only; draft/pending-unpaid/cancelled hidden) as Booking Info cards with ticket availability, plus reservation credits. Read-only.",
+      "Confirmed Qiwa dashboard bookings for one saved candidate (all pages of GET exam_reservations; confirmed/booked/scheduled plus reserved with paid/credit/ticket evidence and completed; draft/pending-unpaid/cancelled hidden) as Booking Info cards with ticket availability, plus reservation credits. Read-only.",
     request: z.object({ token: tokenArg, credentialId: z.number().int().positive() }),
     response: z.object({
       candidate: z.object({ id: z.number(), name: z.string(), passportNo: z.string() }),
@@ -16202,12 +16272,68 @@ export const Actions = {
       const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
       const db = ctx.db<typeof schema>();
       const [list, credit] = await Promise.all([
-        paccoFetchReservationsList(cred.token as string),
+        fetchBookingInfoReservations(cred.token as string),
         paccoReservationCredits(cred.token as string),
       ]);
       let note: string | null = null;
+      let allCards = dedupeBookingInfoCards(
+        list.items.map(parseBookingInfoItem),
+      );
+      // Evidence enrichment (2026-12-17): a new confirmed booking
+      // can sit in the list as reserved + paid=false with no
+      // ticket object on the list row (credit-paid especially),
+      // while the payments list or reservation detail carries the
+      // proof. The old flow filtered first and only enriched
+      // already-visible cards, so that booking never appeared.
+      // Read-only: one payments list, then bounded detail reads
+      // for the newest still-unconfirmed reserved/pending rows.
+      // Bare drafts/pending-unpaid stay hidden; payment rows
+      // themselves never become cards.
+      if (list.items.length > 0) {
+        const needsEvidence = sortBookingInfoCards(
+          allCards.filter(bookingInfoNeedsEvidenceCheck),
+        );
+        if (needsEvidence.length > 0) {
+          const payments = await paccoCallApi(
+            "GET",
+            "/individual_labor_space/payments?per_page=100",
+            null,
+            cred.token as string,
+            { retries: 0, timeoutMs: 20_000 },
+          );
+          if (payments.status >= 200 && payments.status < 300) {
+            const paidIds = bookingInfoPaidReservationIds(payments.data);
+            if (paidIds.size > 0) {
+              allCards = allCards.map((c) =>
+                c.bookingNo && paidIds.has(c.bookingNo)
+                  ? applyBookingInfoPaidEvidence(c)
+                  : c,
+              );
+            }
+          }
+          let evidenceReads = 0;
+          for (const candidate of sortBookingInfoCards(
+            allCards.filter(bookingInfoNeedsEvidenceCheck),
+          )) {
+            if (evidenceReads >= 10 || !candidate.bookingNo) break;
+            evidenceReads++;
+            const detail = await paccoFetchReservation(
+              cred.token as string,
+              candidate.bookingNo,
+            );
+            if (!detail) continue;
+            const merged = mergeBookingInfoCard(
+              candidate,
+              parseBookingInfoItem(detail),
+            );
+            allCards = allCards.map((c) =>
+              c.bookingNo === candidate.bookingNo ? merged : c,
+            );
+          }
+        }
+      }
       let cards = sortBookingInfoCards(
-        filterConfirmedBookingInfoCards(list.items.map(parseBookingInfoItem)),
+        filterConfirmedBookingInfoCards(allCards),
       );
       // Centre/city fallback (2026-12-15 screenshot: completed
       // card showed Test Center/City "—"): the list item can omit
@@ -16217,7 +16343,7 @@ export const Actions = {
       // GET exam_reservations/{id}). Bounded sequential read-only
       // detail reads, then ticket-list reads, merging only fields
       // the list did not carry — never another booking's centre.
-      if (list.status >= 200 && list.status < 300) {
+      if (list.items.length > 0) {
         let detailReads = 0;
         for (let i = 0; i < cards.length && detailReads < 10; i++) {
           const c = cards[i]!;
@@ -16261,11 +16387,15 @@ export const Actions = {
           c.occupation = occ[0]?.name ?? null;
         }
       }
-      if (list.status < 200 || list.status >= 300) {
+      if (list.items.length === 0 && (list.status < 200 || list.status >= 300)) {
         // Main dashboard data only — never substitute local
         // draft/pending/transaction rows when Qiwa does not answer.
         note = "Qiwa dashboard booking load hoi nai — abar try koro.";
         cards = [];
+      } else if (list.partial || !list.complete) {
+        // Rows already read stay visible; only completeness is
+        // unproven, so say so instead of blanking the dashboard.
+        note = "Qiwa theke sob booking load hoi nai — abar try koro.";
       }
       return {
         candidate: { id: cred.id, name: cred.name, passportNo: cred.passportNo },
