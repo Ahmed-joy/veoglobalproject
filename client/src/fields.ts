@@ -27,15 +27,15 @@ const num = (name: string): FieldProps => ({ name, required: true });
 export const FIELDS = {
   register: {
     name: text("name", 2, 60),
-    username: text("username", 3, 30),
+    phoneNumber: text("phoneNumber", 8, 20),
     password: text("password", 6, 72),
   },
   login: {
-    username: text("username", 1, 30),
+    identifier: text("identifier", 1, 30),
     password: text("password", 1, 72),
   },
   recoverAdminPassword: {
-    username: text("username", 1, 30),
+    identifier: text("identifier", 1, 30),
     recoverySecret: text("recoverySecret", 32, 256),
     newPassword: text("newPassword", 6, 72),
   },
@@ -102,7 +102,7 @@ export const FIELDS = {
   },
   createStaffUser: {
     name: text("name", 2, 60),
-    username: text("username", 3, 30),
+    phoneNumber: text("phoneNumber", 8, 20),
     password: text("password", 6, 72),
     rate: num("rate"),
   },

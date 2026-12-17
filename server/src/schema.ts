@@ -15,7 +15,11 @@ const ts = (name: string) =>
 export const users = sqliteTable("users", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   name: text("name").notNull(),
+  // Legacy login id. New phone accounts also store the normalized
+  // number here so the old unique column stays populated; phoneNumber
+  // is the canonical mobile-login field (null for legacy accounts).
   username: text("username").notNull().unique(),
+  phoneNumber: text("phone_number").unique(),
   passwordHash: text("password_hash").notNull(),
   passwordSalt: text("password_salt").notNull(),
   role: text("role", { enum: ["admin", "agent", "sub_agent"] })

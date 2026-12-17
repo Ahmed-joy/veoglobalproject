@@ -54,6 +54,7 @@ async function makeMockDb() {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT NOT NULL,
       username TEXT NOT NULL UNIQUE,
+      phone_number TEXT UNIQUE,
       password_hash TEXT NOT NULL,
       password_salt TEXT NOT NULL,
       role TEXT NOT NULL DEFAULT 'agent',

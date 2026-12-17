@@ -15,7 +15,7 @@ Standalone (Railway-ready) build of the VEO GLOBAL Dashboard, published from Mus
 - An agent login goes only to the Agent Panel, an admin login goes only to the Admin Panel.
 - Agent dashboard: Balance, Rate, Loan Balance, Total Billed, Total Paid, Balance Due, SVP Auto Payment and Pax Ready cards, Takamol Entry, SVP Registration, Choice Works, Bill / Transaction Reports, Payments Request, Card Management, Price List, Takamol Center and Tutorial (view-only).
 - Admin Panel: Overview & Sub Agents, Staff Users, All Takamol Entries, All SVP Registrations, Payment Approvals, All Transactions, Manage Centers, Manage Price List, Manage Tutorials, Manage Choice Works and Notice Manager.
-- First account created becomes admin, later accounts are agents.
+- Accounts register and log in with a mobile number + password. Bangladesh `01...` and `+880...` are the same account; international numbers use `+country` format. No SMS verification is performed. Legacy username accounts can still log in with their old username. First account created becomes admin, later accounts are agents.
 
 ## Deploy on Railway
 
@@ -37,10 +37,10 @@ Standalone (Railway-ready) build of the VEO GLOBAL Dashboard, published from Mus
 
 The login page has **Forgot admin password?** for recovering the existing
 admin account without deleting candidates, bookings, registrations or
-collect data. It is deliberately not a username-only reset. In Railway
+collect data. It is deliberately not a mobile-number-only reset. In Railway
 Variables, the owner sets `VEO_ADMIN_RECOVERY_SECRET` to a private random
 value of at least 32 characters and redeploys. Then, on the login page,
-enter the existing admin username, a new password, and that same recovery
+enter the existing admin mobile number (or legacy username), a new password, and that same recovery
 secret. Recovery updates only that admin row, revokes that admin's old
 sessions, and writes an activity-log entry without the secret or password.
 Never send the recovery secret or new password through chat.

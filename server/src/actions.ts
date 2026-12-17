@@ -1,6 +1,6 @@
 // Actions for the VEO GLOBAL Dashboard.
 //
-// Auth model: users register with name + username + password (salted
+// Auth model: users register with name + mobile number + password (salted
 // SHA-256, never stored in plain text). The FIRST account created becomes
 // the admin; later accounts are agents. Login returns a random session
 // token the client keeps and passes back on every call; every action
@@ -13,7 +13,7 @@
 // powers the Transaction Report and Bill Report.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "./sdk";
-import { and, desc, eq, gte, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import * as schema from "./schema";
 import { runOcrImage } from "./passport-ocr";
@@ -122,6 +122,13 @@ import {
   resolveSelectionRef,
   sanitizeBrowserError,
 } from "./browser-response";
+import {
+  PHONE_DUPLICATE_ERROR,
+  PHONE_FORMAT_ERROR,
+  maskPhoneNumber,
+  normalizePhoneNumber,
+  phoneLoginVariants,
+} from "./phone";
 import {
   SUB_AGENT_MENUS,
   parseSubSettings,
@@ -462,6 +469,7 @@ const userShape = z.object({
   id: z.number(),
   name: z.string(),
   username: z.string(),
+  phoneNumber: z.string().nullable(),
   role: z.enum(["admin", "agent", "sub_agent"]),
   parentAgentId: z.number().nullable(),
   status: z.enum(["active", "suspended"]),
@@ -477,6 +485,7 @@ function toUser(u: UserRow): z.infer<typeof userShape> {
     id: u.id,
     name: u.name,
     username: u.username,
+    phoneNumber: u.phoneNumber ?? null,
     role: u.role,
     parentAgentId: u.parentAgentId ?? null,
     status: u.status,
@@ -487,6 +496,67 @@ function toUser(u: UserRow): z.infer<typeof userShape> {
     createdAt: u.createdAt.toISOString(),
   };
 }
+
+function requiredPhoneNumber(input: string): string {
+  const phoneNumber = normalizePhoneNumber(input);
+  if (!phoneNumber) throw new Error(PHONE_FORMAT_ERROR);
+  return phoneNumber;
+}
+
+async function assertPhoneAvailable(db: Db, phoneNumber: string) {
+  const variants = phoneLoginVariants(phoneNumber);
+  const existing = await db
+    .select({ id: schema.users.id })
+    .from(schema.users)
+    .where(
+      or(
+        eq(schema.users.phoneNumber, phoneNumber),
+        inArray(schema.users.username, variants),
+      ),
+    )
+    .limit(1);
+  if (existing[0]) throw new Error(PHONE_DUPLICATE_ERROR);
+}
+
+async function findUserByLoginIdentifier(
+  db: Db,
+  identifier: string,
+): Promise<UserRow | undefined> {
+  const trimmed = identifier.trim();
+  const phoneNumber = normalizePhoneNumber(trimmed);
+  if (phoneNumber) {
+    const byPhone = await db
+      .select()
+      .from(schema.users)
+      .where(eq(schema.users.phoneNumber, phoneNumber))
+      .limit(1);
+    if (byPhone[0]) return byPhone[0];
+    // Legacy accounts created before phone login may have used a
+    // number-shaped username; accept every equivalent form for them.
+    const legacy = await db
+      .select()
+      .from(schema.users)
+      .where(inArray(schema.users.username, phoneLoginVariants(phoneNumber)))
+      .limit(1);
+    return legacy[0];
+  }
+  const rows = await db
+    .select()
+    .from(schema.users)
+    .where(eq(schema.users.username, trimmed))
+    .limit(1);
+  return rows[0];
+}
+
+function loginIdentifierFromArgs(args: {
+  identifier?: string;
+  username?: string;
+}): string {
+  const identifier = (args.identifier ?? args.username ?? "").trim();
+  if (!identifier) throw new Error("Enter your mobile number.");
+  return identifier;
+}
+
 
 async function requireUser(ctx: Ctx, token: string): Promise<UserRow> {
   const db = ctx.db<typeof schema>();
@@ -8540,28 +8610,24 @@ const adminStoreStatusShape = z.object({
 export const Actions = {
   register: defineAction({
     description:
-      "Creates a new account (name, username, password). The first account becomes admin, later ones are agents. Returns a session token and the user.",
+      "Creates a new account (name, mobile number, password). Bangladesh 01 numbers normalize to +880; international numbers use +country format. No SMS verification is performed. The first account becomes admin, later ones are agents. Returns a session token and the user.",
     request: z.object({
       name: z.string().trim().min(2).max(60),
-      username: z
-        .string()
-        .trim()
-        .min(3)
-        .max(30)
-        .regex(/^[a-zA-Z0-9_.-]+$/, "Letters, numbers, dot, dash, underscore only"),
+      phoneNumber: z.string().trim().min(8).max(20),
       password: z.string().min(6).max(72),
+      confirmPassword: z.string().min(6).max(72).optional(),
     }),
     response: z.object({ token: z.string(), user: userShape }),
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const existing = await db
-        .select()
-        .from(schema.users)
-        .where(eq(schema.users.username, args.username))
-        .limit(1);
-      if (existing[0]) {
-        throw new Error("That username is already taken. Try another one.");
+      if (
+        args.confirmPassword !== undefined &&
+        args.confirmPassword !== args.password
+      ) {
+        throw new Error("Password and confirm password do not match.");
       }
+      const phoneNumber = requiredPhoneNumber(args.phoneNumber);
+      const db = ctx.db<typeof schema>();
+      await assertPhoneAvailable(db, phoneNumber);
       const all = await db
         .select({ total: sql<number>`count(*)` })
         .from(schema.users);
@@ -8572,7 +8638,8 @@ export const Actions = {
         .insert(schema.users)
         .values({
           name: args.name,
-          username: args.username,
+          username: phoneNumber,
+          phoneNumber,
           passwordHash: hash,
           passwordSalt: salt,
           role: isFirst ? "admin" : "agent",
@@ -8595,21 +8662,23 @@ export const Actions = {
 
   login: defineAction({
     description:
-      "Logs in with username and password. Returns a session token and the user, or an error if the credentials are wrong or the account is suspended.",
+      "Logs in with mobile number and password. Bangladesh 01 and +880 forms are the same account; legacy username accounts can still log in with their old username. Returns a session token and the user.",
     request: z.object({
-      username: z.string().trim().min(1).max(30),
+      identifier: z.string().trim().min(1).max(30).optional(),
+      // Backward-compatible field for older clients/tests.
+      username: z.string().trim().min(1).max(30).optional(),
       password: z.string().min(1).max(72),
     }),
     response: z.object({ token: z.string(), user: userShape }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select()
-        .from(schema.users)
-        .where(eq(schema.users.username, args.username))
-        .limit(1);
-      const user = rows[0];
-      if (!user) throw new Error("No account with that username.");
+      const user = await findUserByLoginIdentifier(
+        db,
+        loginIdentifierFromArgs(args),
+      );
+      if (!user) {
+        throw new Error("No account with that mobile number or username.");
+      }
       const hash = await hashPassword(args.password, user.passwordSalt);
       if (hash !== user.passwordHash) {
         throw new Error("Wrong password. Please try again.");
@@ -8628,7 +8697,9 @@ export const Actions = {
     description:
       "Recovers an existing active admin account when its password is forgotten. Requires the long deployment recovery secret configured only in the VEO_ADMIN_RECOVERY_SECRET server environment variable. Updates that same admin row and revokes its sessions; candidate, booking and collect data are not touched. The recovery secret and new password are never stored in plain text or logged.",
     request: z.object({
-      username: z.string().trim().min(1).max(30),
+      identifier: z.string().trim().min(1).max(30).optional(),
+      // Backward-compatible field for older clients/tests.
+      username: z.string().trim().min(1).max(30).optional(),
       recoverySecret: z.string().min(1).max(256),
       newPassword: z.string().min(6).max(72),
     }),
@@ -8641,9 +8712,12 @@ export const Actions = {
         );
       }
 
+      const identifier = loginIdentifierFromArgs(args);
+      const normalizedIdentifier =
+        normalizePhoneNumber(identifier) ?? identifier.toLowerCase();
       const rateLimitKey = adminRecoveryRateLimitKey(
         ctx.clientIp,
-        args.username,
+        normalizedIdentifier,
       );
       if (
         adminRecoveryLimiter.isLimited(rateLimitKey) ||
@@ -8661,10 +8735,10 @@ export const Actions = {
         adminRecoveryGlobalLimiter.recordFailure(
           ADMIN_RECOVERY_GLOBAL_RATE_LIMIT_KEY,
         );
-        // One generic answer for a wrong username, a non-admin or
+        // One generic answer for a wrong mobile/username, a non-admin or
         // suspended account, and a wrong recovery secret.
         throw new Error(
-          "Admin recovery failed. Check the admin username and recovery secret.",
+          "Admin recovery failed. Check the admin mobile number and recovery secret.",
         );
       };
 
@@ -8673,12 +8747,7 @@ export const Actions = {
       }
 
       const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select()
-        .from(schema.users)
-        .where(eq(schema.users.username, args.username))
-        .limit(1);
-      const admin = rows[0];
+      const admin = await findUserByLoginIdentifier(db, identifier);
       if (!admin || admin.role !== "admin" || admin.status !== "active") {
         return fail();
       }
@@ -12452,12 +12521,7 @@ export const Actions = {
     request: z.object({
       token: tokenArg,
       name: z.string().trim().min(2).max(60),
-      username: z
-        .string()
-        .trim()
-        .min(3)
-        .max(30)
-        .regex(/^[a-zA-Z0-9_.-]+$/, "Letters, numbers, dot, dash, underscore only"),
+      phoneNumber: z.string().trim().min(8).max(20),
       password: z.string().min(6).max(72),
       role: z.enum(["admin", "agent"]),
       rate: z.number().int().min(0).max(1000000),
@@ -12466,19 +12530,16 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const admin = await requireAdmin(ctx, args.token);
-      const existing = await db
-        .select()
-        .from(schema.users)
-        .where(eq(schema.users.username, args.username))
-        .limit(1);
-      if (existing[0]) throw new Error("That username is already taken.");
+      const phoneNumber = requiredPhoneNumber(args.phoneNumber);
+      await assertPhoneAvailable(db, phoneNumber);
       const salt = randomHex(16);
       const hash = await hashPassword(args.password, salt);
       const inserted = await db
         .insert(schema.users)
         .values({
           name: args.name,
-          username: args.username,
+          username: phoneNumber,
+          phoneNumber,
           passwordHash: hash,
           passwordSalt: salt,
           role: args.role,
@@ -12487,7 +12548,7 @@ export const Actions = {
         .returning({ id: schema.users.id });
       const row = inserted[0];
       if (!row) throw new Error("Could not create the account.");
-      await logActivity(db, admin.id, "Staff account created", args.username);
+      await logActivity(db, admin.id, "Staff account created", maskPhoneNumber(phoneNumber));
       ctx.invalidateQueries();
       return { id: row.id };
     },
@@ -12725,6 +12786,7 @@ export const Actions = {
           id: z.number(),
           name: z.string(),
           username: z.string(),
+          phoneNumber: z.string().nullable(),
           status: z.string(),
           balance: z.number(),
           rate: z.number(),
@@ -12774,6 +12836,7 @@ export const Actions = {
           id: u.id,
           name: u.name,
           username: u.username,
+          phoneNumber: u.phoneNumber ?? null,
           status: u.status,
           balance: u.balance,
           rate: u.rate,
@@ -12824,6 +12887,7 @@ export const Actions = {
           id: z.number(),
           name: z.string(),
           username: z.string(),
+          phoneNumber: z.string().nullable(),
           status: z.string(),
           balance: z.number(),
           rate: z.number(),
@@ -12932,6 +12996,7 @@ export const Actions = {
           id: u.id,
           name: u.name,
           username: u.username,
+          phoneNumber: u.phoneNumber ?? null,
           status: u.status,
           balance: u.balance,
           rate: u.rate,
@@ -13011,12 +13076,7 @@ export const Actions = {
     request: z.object({
       token: tokenArg,
       name: z.string().trim().min(2).max(60),
-      username: z
-        .string()
-        .trim()
-        .min(3)
-        .max(30)
-        .regex(/^[a-zA-Z0-9_.-]+$/, "Letters, numbers, dot, dash, underscore only"),
+      phoneNumber: z.string().trim().min(8).max(20),
       password: z.string().min(6).max(72),
       rate: z.number().int().min(0).max(1000000),
     }),
@@ -13024,23 +13084,16 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const parent = await requireParentAgent(ctx, args.token);
-      const username = args.username.trim().toLowerCase();
-      const existing = await db
-        .select()
-        .from(schema.users)
-        .where(sql`lower(${schema.users.username}) = ${username}`)
-        .limit(1);
-      if (existing[0])
-        throw new Error(
-          `Username "${username}" is already taken. Try another username.`,
-        );
+      const phoneNumber = requiredPhoneNumber(args.phoneNumber);
+      await assertPhoneAvailable(db, phoneNumber);
       const salt = randomHex(16);
       const hash = await hashPassword(args.password, salt);
       const inserted = await db
         .insert(schema.users)
         .values({
           name: args.name,
-          username,
+          username: phoneNumber,
+          phoneNumber,
           passwordHash: hash,
           passwordSalt: salt,
           role: "sub_agent",
@@ -13054,7 +13107,7 @@ export const Actions = {
         db,
         parent.id,
         "Sub agent created",
-        `${args.name} (@${username})`,
+        `${args.name} (${maskPhoneNumber(phoneNumber)})`,
       );
       ctx.invalidateQueries();
       return { id: row.id };
@@ -13100,7 +13153,9 @@ export const Actions = {
         db,
         parent.id,
         args.status === "suspended" ? "Sub agent disabled" : "Sub agent updated",
-        rows[0].username,
+        rows[0].phoneNumber
+          ? maskPhoneNumber(rows[0].phoneNumber)
+          : rows[0].username,
       );
       ctx.invalidateQueries();
       return { ok: true };
@@ -13163,7 +13218,7 @@ export const Actions = {
       } else {
         await db.delete(schema.users).where(eq(schema.users.id, sub.id));
       }
-      await logActivity(db, parent.id, "Sub agent removed", sub.username);
+      await logActivity(db, parent.id, "Sub agent removed", sub.phoneNumber ? maskPhoneNumber(sub.phoneNumber) : sub.username);
       ctx.invalidateQueries();
       return {
         ok: true as const,
@@ -13302,7 +13357,7 @@ export const Actions = {
         db,
         parent.id,
         "Share Balance",
-        `৳${args.amount} to ${sub.name} (@${sub.username})`,
+        `৳${args.amount} to ${sub.name}`,
       );
       ctx.invalidateQueries();
       return { ok: true as const, parentBalance, subAgentBalance };

@@ -215,11 +215,11 @@ describe("sub agent add fix (2026-12-15)", () => {
     expect(actions).toContain("agent_menus_sub_seen");
   });
 
-  test("add form clear errors + normalized username", () => {
-    expect(app).toContain("username: username.trim().toLowerCase()");
+  test("add form clear errors + mobile number login", () => {
+    expect(app).toContain("phoneNumber: phoneNumber.trim()");
     expect(app).toContain("Rate must be a whole number");
-    expect(app).toContain("no space");
-    expect(actions).toContain("is already taken. Try another username.");
-    expect(actions).toContain("lower(${schema.users.username})");
+    expect(app).toContain("Enter a valid mobile number");
+    expect(actions).toContain("requiredPhoneNumber(args.phoneNumber)");
+    expect(actions).toContain("assertPhoneAvailable(db, phoneNumber)");
   });
 });

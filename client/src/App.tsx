@@ -214,6 +214,24 @@ const inputCls =
 const authInputCls =
   "w-full rounded-full border border-[var(--border)] bg-white px-5 py-3 text-[15px] font-semibold text-[var(--text)] outline-none transition focus:border-[#0b2a5b] focus:ring-2 focus:ring-[#0b2a5b]/30";
 
+// Format check only (server normalizes/validates again). No SMS
+// verification is configured or claimed.
+function isValidPhoneNumber(input: string): boolean {
+  const compact = input.trim().replace(/[\s().-]/g, "");
+  if (/^01[3-9]\d{8}$/.test(compact)) return true;
+  if (/^8801[3-9]\d{8}$/.test(compact)) return true;
+  const international = compact.startsWith("00") ? `+${compact.slice(2)}` : compact;
+  if (international.startsWith("+880")) return /^\+8801[3-9]\d{8}$/.test(international);
+  return /^\+[1-9]\d{7,14}$/.test(international);
+}
+
+function accountDisplayId(u: {
+  phoneNumber?: string | null;
+  username: string;
+}): string {
+  return u.phoneNumber ?? `@${u.username}`;
+}
+
 function PrimaryButton({
   children,
   disabled,
@@ -340,7 +358,7 @@ function PageTitle({ children, sub }: { children: ReactNode; sub?: string }) {
 function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
   const [mode, setMode] = useState<"login" | "register" | "recover">("login");
   const [name, setName] = useState("");
-  const [username, setUsername] = useState("");
+  const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [recoverySecret, setRecoverySecret] = useState("");
@@ -356,12 +374,18 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
   };
 
   const login = useMutation({
-    mutationFn: async () => await api.login({ username, password }),
+    mutationFn: async () => await api.login({ identifier: identifier.trim(), password }),
     onSuccess: (res) => onAuthed(res.token),
     onError: (e) => setError(e instanceof Error ? e.message : "Login failed."),
   });
   const register = useMutation({
-    mutationFn: async () => await api.register({ name, username, password }),
+    mutationFn: async () =>
+      await api.register({
+        name,
+        phoneNumber: identifier.trim(),
+        password,
+        confirmPassword,
+      }),
     onSuccess: (res) => onAuthed(res.token),
     onError: (e) =>
       setError(e instanceof Error ? e.message : "Could not create the account."),
@@ -369,7 +393,7 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
   const recover = useMutation({
     mutationFn: async () =>
       await api.recoverAdminPassword({
-        username: username.trim(),
+        identifier: identifier.trim(),
         recoverySecret,
         newPassword: password,
       }),
@@ -394,12 +418,20 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
       setError("Please enter your full name.");
       return;
     }
-    if (username.trim().length < 3) {
-      setError("Username must be at least 3 characters.");
+    if (mode === "register" && !isValidPhoneNumber(identifier)) {
+      setError("Enter a valid mobile number, for example 01XXXXXXXXX or +8801XXXXXXXXX.");
+      return;
+    }
+    if (mode !== "register" && identifier.trim().length < 1) {
+      setError("Enter your mobile number.");
       return;
     }
     if (password.length < 6) {
       setError("Password must be at least 6 characters.");
+      return;
+    }
+    if (mode === "register" && password !== confirmPassword) {
+      setError("Password and confirm password do not match.");
       return;
     }
     if (mode === "recover") {
@@ -566,26 +598,29 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
                 />
               </Field>
             ) : null}
-            <Field label="Username">
+            <Field label={mode === "recover" ? "Admin mobile number" : "Mobile number"}>
               {mode === "register" ? (
                 <input
-                  {...FIELDS.register.username}
+                  {...FIELDS.register.phoneNumber}
                   className={authInputCls}
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  placeholder="Your username"
-                  autoComplete="username"
+                  value={identifier}
+                  onChange={(e) => setIdentifier(e.target.value)}
+                  placeholder="01XXXXXXXXX or +8801XXXXXXXXX"
+                  autoComplete="tel"
+                  inputMode="tel"
+                  type="tel"
                 />
               ) : (
                 <input
                   {...(mode === "recover"
-                    ? FIELDS.recoverAdminPassword.username
-                    : FIELDS.login.username)}
+                    ? FIELDS.recoverAdminPassword.identifier
+                    : FIELDS.login.identifier)}
                   className={authInputCls}
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  placeholder="Your username"
+                  value={identifier}
+                  onChange={(e) => setIdentifier(e.target.value)}
+                  placeholder="Mobile number (old username also works)"
                   autoComplete="username"
+                  inputMode="tel"
                 />
               )}
             </Field>
@@ -626,19 +661,21 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
                 </button>
               </div>
             </Field>
-            {mode === "recover" ? (
+            {mode === "register" || mode === "recover" ? (
               <>
-                <Field label="Confirm new password">
+                <Field label={mode === "recover" ? "Confirm new password" : "Confirm password"}>
                   <input
                     className={authInputCls}
                     type={showPassword ? "text" : "password"}
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
-                    placeholder="Repeat the new password"
+                    placeholder={mode === "recover" ? "Repeat the new password" : "Repeat your password"}
                     autoComplete="new-password"
                     required
                   />
                 </Field>
+                {mode === "recover" ? (
+                  <>
                 <Field label="Railway recovery secret">
                   <input
                     {...FIELDS.recoverAdminPassword.recoverySecret}
@@ -657,6 +694,8 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
                   admin account ei recover hobe; candidate/collect data wipe
                   hobe na.
                 </p>
+                  </>
+                ) : null}
               </>
             ) : null}
             {mode === "login" ? (
@@ -6546,7 +6585,7 @@ type UserRow = SessionUser;
 function StaffView({ token, me }: { token: string; me: SessionUser }) {
   const queryClient = useQueryClient();
   const [name, setName] = useState("");
-  const [username, setUsername] = useState("");
+  const [phoneNumber, setPhoneNumber] = useState("");
   const [password, setPassword] = useState("");
   const [role, setRole] = useState<"admin" | "agent">("agent");
   const [rate, setRate] = useState("0");
@@ -6579,15 +6618,15 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
       await api.createStaffUser({
         token,
         name,
-        username,
+        phoneNumber,
         password,
         role,
         rate: Number(rate),
       }),
     onSuccess: () => {
-      setOk(`Account created for ${username}. They can log in right away.`);
+      setOk(`Account created for ${phoneNumber}. They can log in right away.`);
       setName("");
-      setUsername("");
+      setPhoneNumber("");
       setPassword("");
       setRate("0");
       refresh();
@@ -6644,7 +6683,7 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
       });
     },
     onSuccess: () => {
-      setOk(`Password reset for ${resetting?.username ?? "user"}.`);
+      setOk(`Password reset for ${resetting ? accountDisplayId(resetting) : "user"}.`);
       setResetting(null);
       setNewPassword("");
     },
@@ -6664,8 +6703,8 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
           setError(null);
           setOk(null);
           if (name.trim().length < 2) return setError("Enter the full name.");
-          if (username.trim().length < 3)
-            return setError("Username must be at least 3 characters.");
+          if (!isValidPhoneNumber(phoneNumber))
+            return setError("Enter a valid mobile number, for example 01XXXXXXXXX or +8801XXXXXXXXX.");
           if (password.length < 6)
             return setError("Password must be at least 6 characters.");
           create.mutate();
@@ -6682,13 +6721,16 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
               placeholder="Full name"
             />
           </Field>
-          <Field label="Username">
+          <Field label="Mobile number">
             <input
-              {...FIELDS.createStaffUser.username}
+              {...FIELDS.createStaffUser.phoneNumber}
               className={inputCls}
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              placeholder="username"
+              value={phoneNumber}
+              onChange={(e) => setPhoneNumber(e.target.value)}
+              placeholder="01XXXXXXXXX or +8801XXXXXXXXX"
+              autoComplete="tel"
+              inputMode="tel"
+              type="tel"
             />
           </Field>
           <Field label="Password">
@@ -6746,7 +6788,7 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
           }}
         >
           <h3 className="mb-3 text-base font-black">
-            Edit — {editing.username}
+            Edit — {accountDisplayId(editing)}
           </h3>
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
             <Field label="Full name">
@@ -6917,7 +6959,7 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
           }}
         >
           <h3 className="mb-3 text-base font-black">
-            Reset Password — {resetting.username}
+            Reset Password — {accountDisplayId(resetting)}
           </h3>
           <div className="flex flex-col gap-3 sm:flex-row">
             <input
@@ -6958,7 +7000,7 @@ function StaffView({ token, me }: { token: string; me: SessionUser }) {
                   <p className="text-[16px] font-black">
                     {u.name}{" "}
                     <span className="text-sm font-bold text-[var(--dim)]">
-                      @{u.username}
+                      {accountDisplayId(u)}
                       {u.id === me.id ? " (you)" : ""}
                     </span>
                   </p>
@@ -7027,7 +7069,7 @@ function SubManagementView({ token, tab }: { token: string; tab: SubTab }) {
   const [error, setError] = useState<string | null>(null);
   const [ok, setOk] = useState<string | null>(null);
   const [name, setName] = useState("");
-  const [username, setUsername] = useState("");
+  const [phoneNumber, setPhoneNumber] = useState("");
   const [password, setPassword] = useState("");
   const [rate, setRate] = useState("0");
   const [shareSubId, setShareSubId] = useState("");
@@ -7079,13 +7121,13 @@ function SubManagementView({ token, tab }: { token: string; tab: SubTab }) {
       api.createSubAgent({
         token,
         name: name.trim(),
-        username: username.trim().toLowerCase(),
+        phoneNumber: phoneNumber.trim(),
         password,
         rate: Number(rate) || 0,
       }),
     onSuccess: () => {
       setName("");
-      setUsername("");
+      setPhoneNumber("");
       setPassword("");
       setRate("0");
       done("Sub agent created. They can log in right away.");
@@ -7194,11 +7236,9 @@ function SubManagementView({ token, tab }: { token: string; tab: SubTab }) {
               setOk(null);
               setError(null);
               if (name.trim().length < 2) return setError("Enter the full name.");
-              if (username.trim().length < 3)
-                return setError("Username must be at least 3 characters.");
-              if (!/^[a-zA-Z0-9_.-]+$/.test(username.trim()))
+              if (!isValidPhoneNumber(phoneNumber))
                 return setError(
-                  "Username: letters, numbers, dot, dash, underscore only (no space).",
+                  "Enter a valid mobile number, for example 01XXXXXXXXX or +8801XXXXXXXXX.",
                 );
               if (password.length < 6 || password.length > 72)
                 return setError("Password must be 6 to 72 characters.");
@@ -7212,8 +7252,8 @@ function SubManagementView({ token, tab }: { token: string; tab: SubTab }) {
               <Field label="Full name">
                 <input className={inputCls} value={name} onChange={(e) => setName(e.target.value)} placeholder="Full name" />
               </Field>
-              <Field label="Username">
-                <input className={inputCls} value={username} onChange={(e) => setUsername(e.target.value)} placeholder="username" />
+              <Field label="Mobile number">
+                <input className={inputCls} value={phoneNumber} onChange={(e) => setPhoneNumber(e.target.value)} placeholder="01XXXXXXXXX or +8801XXXXXXXXX" autoComplete="tel" inputMode="tel" type="tel" />
               </Field>
               <Field label="Password">
                 <input className={inputCls} type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Password" />
@@ -7242,7 +7282,7 @@ function SubManagementView({ token, tab }: { token: string; tab: SubTab }) {
                     <p className="text-[16px] font-black">
                       {sub.name}{" "}
                       <span className="text-[13px] font-bold text-[var(--dim)]">
-                        @{sub.username}
+                        {accountDisplayId(sub)}
                       </span>
                     </p>
                     <StatusPill status={sub.status} />
@@ -7302,7 +7342,7 @@ function SubManagementView({ token, tab }: { token: string; tab: SubTab }) {
                   .filter((s) => s.status === "active")
                   .map((s) => (
                     <option key={s.id} value={s.id}>
-                      {s.name} (@{s.username}) — {taka(s.balance)}
+                      {s.name} ({accountDisplayId(s)}) — {taka(s.balance)}
                     </option>
                   ))}
               </select>
@@ -7415,7 +7455,7 @@ function SubManagementView({ token, tab }: { token: string; tab: SubTab }) {
                       <td className="px-4 py-3 font-bold">
                         {sub.name}
                         <span className="block text-[13px] font-semibold text-[var(--dim)]">
-                          @{sub.username}
+                          {accountDisplayId(sub)}
                         </span>
                       </td>
                       <td className="px-4 py-3"><StatusPill status={sub.status} /></td>
@@ -7560,7 +7600,7 @@ function SubView({ token }: { token: string }) {
                       <td className="px-4 py-3 font-bold">
                         {a.name}
                         <span className="block text-[13px] font-semibold text-[var(--dim)]">
-                          @{a.username} · Rate {taka(a.rate)}
+                          {accountDisplayId(a)} · Rate {taka(a.rate)}
                           {a.role === "sub_agent"
                             ? ` · Sub agent of ${a.parentAgentName || "—"}`
                             : a.subAgents > 0
@@ -7831,7 +7871,7 @@ function ProfileView({ token, user }: { token: string; user: SessionUser }) {
             <div>
               <p className="text-lg font-black">{user.name}</p>
               <p className="text-sm font-bold text-[var(--dim)]">
-                @{user.username} · {user.role === "admin" ? "Admin" : "Active Agent"}
+                {accountDisplayId(user)} · {user.role === "admin" ? "Admin" : user.role === "sub_agent" ? "Active Sub Agent" : "Active Agent"}
               </p>
             </div>
           </div>
