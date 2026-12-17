@@ -14,10 +14,14 @@ const migration = readFileSync(
   new URL("../../drizzle/0027_booking_balance_charges.sql", import.meta.url),
   "utf8",
 );
+const priceMigration = readFileSync(
+  new URL("../../drizzle/0028_svp_reservation_price_150.sql", import.meta.url),
+  "utf8",
+);
 
 describe("SVP Reservation balance price", () => {
   test("configured price-list value wins, catalogue is fallback only", () => {
-    expect(resolveBookingPrice([])).toMatchObject({ price: 100, enabled: true, configured: false });
+    expect(resolveBookingPrice([])).toMatchObject({ price: 150, enabled: true, configured: false });
     expect(
       resolveBookingPrice([{ service: "SVP Reservation", price: 150, note: "", enabled: 1 }]),
     ).toMatchObject({ price: 150, enabled: true, configured: true });
@@ -28,6 +32,22 @@ describe("SVP Reservation balance price", () => {
         { service: "SVP Reservation", price: 100, enabled: true },
       ]).price,
     ).toBe(150);
+  });
+
+  test("agent balance 100 blocked, 150 allowed at default fee (live regression)", () => {
+    const price = resolveBookingPrice([]);
+    expect(bookingBalanceGate({ role: "agent", balance: 100, price })).toMatchObject({
+      allowed: false,
+      required: 150,
+      balance: 100,
+      reason: "insufficient",
+    });
+    expect(bookingBalanceGate({ role: "agent", balance: 149, price }).allowed).toBe(false);
+    expect(bookingBalanceGate({ role: "agent", balance: 150, price }).allowed).toBe(true);
+    // Existing old-catalogue DB row migrates 100 -> 150; custom prices preserved.
+    expect(priceMigration).toContain("SET price = 150");
+    expect(priceMigration).toContain("WHERE price = 100");
+    expect(priceMigration).toContain("'svp reservation'");
   });
 
   test("disabled service blocks agent/sub-agent/admin alike", () => {
@@ -120,5 +140,16 @@ describe("balance gate wiring", () => {
     expect(app).toContain('balanceGate.check("reschedule")');
     expect(app).toContain("Your balance");
     expect(app).toContain("Required");
+    // Candidate Booking button itself gates before navigating to
+    // Booking Info: balance below fee shows popup, no navigation.
+    const openBookingFor = app.slice(
+      app.indexOf("const openBookingFor"),
+      app.indexOf("const startBookingFromLogin"),
+    );
+    expect(openBookingFor.indexOf('balanceGate.check("booking")')).toBeGreaterThan(-1);
+    expect(openBookingFor.indexOf('balanceGate.check("booking")')).toBeLessThan(
+      openBookingFor.indexOf("setBookingInfoOpen(true)"),
+    );
+    expect(openBookingFor).toContain("if (!(await balanceGate.check");
   });
 });

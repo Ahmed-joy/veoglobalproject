@@ -31,7 +31,7 @@ export interface PriceService extends PriceCatalogueItem {
 }
 
 export const PRICE_CATALOGUE: PriceCatalogueItem[] = [
-  { service: "SVP Reservation", price: 100, badge: null, status: "available" },
+  { service: "SVP Reservation", price: 150, badge: null, status: "available" },
   { service: "SVP Registration", price: 17, badge: null, status: "available" },
   { service: "Passport OCR", price: 3, badge: null, status: "available" },
   { service: "SVP Auto Payment", price: 11200, badge: "Enabled", status: "available" },

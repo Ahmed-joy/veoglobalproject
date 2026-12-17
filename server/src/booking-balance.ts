@@ -7,7 +7,7 @@
 // reserve, pending, failed or cancelled booking.
 
 export const BOOKING_BALANCE_SERVICE = "SVP Reservation";
-export const BOOKING_BALANCE_DEFAULT_PRICE = 100;
+export const BOOKING_BALANCE_DEFAULT_PRICE = 150;
 
 export type BookingBalanceFlow = "booking" | "reschedule";
 

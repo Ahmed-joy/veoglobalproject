@@ -10,7 +10,7 @@ import {
 describe("price list screenshot catalogue", () => {
   test("catalogue items prices badges disabled match screenshots", () => {
     expect(PRICE_CATALOGUE.map((i) => [i.service, i.price, i.badge, i.status])).toEqual([
-      ["SVP Reservation", 100, null, "available"],
+      ["SVP Reservation", 150, null, "available"],
       ["SVP Registration", 17, null, "available"],
       ["Passport OCR", 3, null, "available"],
       ["SVP Auto Payment", 11200, "Enabled", "available"],
@@ -60,7 +60,7 @@ describe("price list screenshot catalogue", () => {
     const keys = services
       .filter((s) => ["SVP Reservation", "Certificate", "Takamol Work"].includes(s.service))
       .map((s) => s.key);
-    expect(priceTotal(services, keys)).toBe(103);
+    expect(priceTotal(services, keys)).toBe(153);
   });
 
   test("wiring hero search filters cards total bar manage kept", () => {
