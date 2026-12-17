@@ -17,6 +17,7 @@ import { and, desc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import * as schema from "./schema";
 import { runOcrImage } from "./passport-ocr";
+import { PAYMENT_SUCCESS_LOG_ACTION, isPaymentSuccessLog, paymentSuccessLogDetail } from "./success-logs";
 import {
   applyBookingInfoPaidEvidence,
   bookingInfoListItems,
@@ -584,6 +585,38 @@ async function logActivity(
   detail: string,
 ) {
   await db.insert(schema.activityLogs).values({ userId, action, detail });
+}
+
+async function logPaymentSuccess(
+  db: Db,
+  userId: number,
+  booking: typeof schema.examBookings.$inferSelect,
+  overrides: { centreName?: string | null; centreCity?: string | null } = {},
+) {
+  if (!booking.bookingId) return;
+  const existing = await db.select().from(schema.activityLogs)
+    .where(eq(schema.activityLogs.userId, userId))
+    .orderBy(desc(schema.activityLogs.id)).limit(500);
+  if (existing.some((l) => isPaymentSuccessLog(l) && l.detail.includes(booking.bookingId as string))) return;
+  const cred = booking.credentialId
+    ? (await db.select().from(schema.qiwaCredentials).where(eq(schema.qiwaCredentials.id, booking.credentialId)).limit(1))[0]
+    : undefined;
+  let occupationName: string | null = null;
+  if (booking.occupation) {
+    const occ = await db.select().from(schema.occupations)
+      .where(eq(schema.occupations.paccId, booking.occupation)).limit(1);
+    occupationName = occ[0]?.name
+      ?? STATIC_CENTRE_SEARCH_OCCUPATIONS.find((o) => o.id === booking.occupation)?.name
+      ?? (/^\d+$/.test(booking.occupation) ? null : booking.occupation);
+  }
+  await logActivity(db, userId, PAYMENT_SUCCESS_LOG_ACTION, paymentSuccessLogDetail({
+    candidateName: cred?.name,
+    occupationName,
+    centreName: overrides.centreName ?? booking.testCenterName,
+    centreCity: overrides.centreCity ?? booking.testCenterCity ?? booking.city,
+    date: booking.availableDate,
+    reservationId: booking.bookingId,
+  }));
 }
 
 async function sumTx(
@@ -11866,7 +11899,7 @@ export const Actions = {
   // ---------- My Logs ----------
 
   listLogs: defineAction({
-    description: "Lists the logged-in user's activity log, newest first.",
+    description: "Lists only successful payment/slip logs for the logged-in user, newest first.",
     request: z.object({ token: tokenArg }),
     response: z.object({
       logs: z.array(
@@ -11886,9 +11919,9 @@ export const Actions = {
         .from(schema.activityLogs)
         .where(eq(schema.activityLogs.userId, user.id))
         .orderBy(desc(schema.activityLogs.id))
-        .limit(100);
+        .limit(500);
       return {
-        logs: rows.map((l) => ({
+        logs: rows.filter(isPaymentSuccessLog).slice(0, 100).map((l) => ({
           id: l.id,
           action: l.action,
           detail: l.detail,
@@ -15881,6 +15914,7 @@ export const Actions = {
               languageCode: args.languageCode,
             });
           }
+          await logPaymentSuccess(db, user.id, updated[0] ?? draft);
           return {
             ok: true as const,
             alreadyBooked: true,
@@ -17406,7 +17440,7 @@ export const Actions = {
         creditsAfter: credits.credits,
         note: gone.gone
           ? "Slip cancelled on Qiwa (verified). Choose the new centre/date/session in Exam Booking and Reserve — the reservation credit pays the new booking."
-          : "Qiwa accepted the cancel but the reservations list has not confirmed it yet. Check My Bookings / Qiwa before rebooking; if a credit appears, book through Exam Booking and apply it.",
+          : "Qiwa accepted the cancel but the reservations list has not confirmed it yet. Check Exam Booking / Qiwa before rebooking; if a credit appears, book through Exam Booking and apply it.",
       };
     },
   }),
@@ -17529,7 +17563,7 @@ export const Actions = {
       if (r.status < 200 || r.status >= 300) {
         paccoLogApiFailure("paccoRescheduleApplyCredit", r);
         throw new Error(
-          `Credit could not be applied. Qiwa answered HTTP ${r.status}: ${paccBookingMessage(r.data)} The booking is still pending — pay by card from My Bookings, or check the credit balance and try again.`,
+          `Credit could not be applied. Qiwa answered HTTP ${r.status}: ${paccBookingMessage(r.data)} The booking is still pending — pay by card from the pending payment card in Exam Booking, or check the credit balance and try again.`,
         );
       }
       const state = await paccoPaymentStateForBooking(
@@ -17604,21 +17638,19 @@ export const Actions = {
         });
       }
       if (paidVerified) {
-        await logActivity(
-          db,
-          user.id,
-          "exam-booking-reschedule",
-          `Reservation credit applied to Qiwa reservation ${booking.bookingId}; payment verified paid${d?.testCenterName ? `; centre ${d.testCenterName} (${d.testCenterCity})` : ""}.`,
-        );
+        await logPaymentSuccess(db, user.id, row, {
+          centreName: d?.testCenterName ?? row.testCenterName,
+          centreCity: d?.testCenterCity ?? row.testCenterCity,
+        });
       }
       const chosenCity = (booking.city ?? "").trim();
       const centreNote = d?.testCenterName
         ? chosenCity !== "" &&
           d.testCenterCity.trim().toLowerCase() !==
             chosenCity.toLowerCase()
-          ? ` Qiwa assigned centre ${d.testCenterName} in ${d.testCenterCity} — that is NOT the chosen city ${chosenCity}. The credit is already used; check the slip in My Bookings and contact Qiwa support if this centre is not acceptable.`
+          ? ` Qiwa assigned centre ${d.testCenterName} in ${d.testCenterCity} — that is NOT the chosen city ${chosenCity}. The credit is already used; check the ticket in Exam Booking Booking Info and contact Qiwa support if this centre is not acceptable.`
           : ` Centre verified after credit: ${d.testCenterName}${d.testCenterAddress ? `, ${d.testCenterAddress}` : ""}, ${d.testCenterCity}.`
-        : " Qiwa still did not name the centre after credit — check the exam slip in My Bookings for the official centre before travelling.";
+        : " Qiwa still did not name the centre after credit — check the ticket in Exam Booking Booking Info for the official centre before travelling.";
       // PACC balance is the credit truth (zip's local decrement /
       // credits_left is not mirrored): re-read after use.
       const balanceAfter = await paccoReservationCredits(
@@ -17634,8 +17666,8 @@ export const Actions = {
         paidVerified,
         booking: await paccoBookingPublic(db, row),
         note: paidVerified
-          ? `Credit applied and Qiwa confirms the booking is paid.${centreNote}${creditNote} The exam slip can be downloaded from My Bookings.`
-          : `Qiwa accepted the credit, but payment is not confirmed paid yet.${centreNote}${creditNote} Use Check payment in My Bookings in a minute — do not pay by card until you have checked, to avoid paying twice.`,
+          ? `Credit applied and Qiwa confirms the booking is paid.${centreNote}${creditNote} Exam Booking opens Booking Info for ticket download.`
+          : `Qiwa accepted the credit, but payment is not confirmed paid yet.${centreNote}${creditNote} Use Check payment on the pending payment card in Exam Booking in a minute — do not pay by card until you have checked, to avoid paying twice.`,
       };
     },
   }),
@@ -17846,13 +17878,8 @@ export const Actions = {
           .where(eq(schema.examBookings.id, booking.id))
           .returning();
         booking = updated[0] ?? booking;
-        await logActivity(
-          db,
-          user.id,
-          "exam-booking",
-          `Payment confirmed for Qiwa reservation ${booking.bookingId}.`,
-        );
       }
+      if (s.state === "paid") await logPaymentSuccess(db, user.id, booking);
       return {
         state: s.state,
         amount: s.amount,
@@ -17911,6 +17938,7 @@ export const Actions = {
           );
         }
       }
+      await logPaymentSuccess(db, user.id, booking);
       return paccoTicketPdf(cred.token, remoteId);
     },
   }),

@@ -89,19 +89,13 @@ import {
   noticeTickerItems,
 } from "./noticeBar";
 import {
-  BOOKING_FILTERS,
-  bookingActions,
   bookingInfoHasConfirmedBooking,
   bookingInfoSyncDelayed,
   bookingInfoSyncShouldPoll,
   BOOKING_INFO_SYNC_INTERVAL_MS,
-  bookingEmptyText,
-  bookingFilterCounts,
   centreDisplayName,
   CREDIT_CENTRE_UNKNOWN_LABEL,
   creditContextFor,
-  draftAge,
-  filterBookings,
   isCreditCentreUnknown,
   mergeRevealedSessions,
   mergeCentreSessions,
@@ -112,9 +106,7 @@ import {
   loadedLiveMismatchNote,
   matchLoadedSessionToLive,
   mergeLoadedLiveSessions,
-  searchBookings,
-  sortBookings,
-  type BookingFilter,
+  pendingPaymentBookings,
   type ConfirmedBookingTarget,
 } from "./bookingList";
 import {
@@ -1567,7 +1559,7 @@ function TutorialView({ token }: { token: string }) {
     },
     {
       title: "6. Track everything",
-      body: "Transaction Report shows every taka in and out, Bill Report shows only bills, and My Logs keeps a history of what you did and when.",
+      body: "Transaction Report shows every taka in and out, Bill Report shows only bills, and My Logs shows only successful payment and slip bookings.",
     },
   ];
   return (
@@ -5816,13 +5808,13 @@ function LogsView({ token }: { token: string }) {
   });
   return (
     <div>
-      <PageTitle sub="Everything you did in this dashboard, newest first.">
+      <PageTitle sub="Only successful payment and slip bookings, newest first.">
         My Logs
       </PageTitle>
       {logs.isPending ? (
         <p className="font-semibold text-[var(--dim)]">Loading logs…</p>
       ) : (logs.data?.logs.length ?? 0) === 0 ? (
-        <EmptyState text="No activity yet. Your actions — entries, registrations, payments — will be logged here." />
+        <EmptyState text="No successful slip yet. Payment success hole slip log ekhane show korbe." />
       ) : (
         <ol className="space-y-2.5">
           {logs.data?.logs.map((l) => (
@@ -9075,7 +9067,7 @@ function PaymentPanel({
         <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
           Booking #{bookingId} — pay by card on HyperPay&apos;s secure form.
           VEO never sees or stores your card details. After payment you
-          return here and the exam slip becomes available.
+          return here and Exam Booking opens the candidate Booking Info page for ticket download.
         </p>
         {!widgetReady && !widgetError ? (
           <p className="mt-4 text-sm font-bold text-[var(--dim)]">
@@ -9089,7 +9081,7 @@ function PaymentPanel({
               <PrimaryButton type="button" onClick={onRetryFresh}>
                 Get fresh checkout
               </PrimaryButton>
-              <GhostButton onClick={onClose}>Back to bookings</GhostButton>
+              <GhostButton onClick={onClose}>Back to Exam Booking</GhostButton>
             </div>
           </div>
         ) : null}
@@ -9285,13 +9277,9 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
   const [ok, setOk] = useState<string | null>(null);
   const [cancelFor, setCancelFor] = useState<number | null>(null);
   const [cancelReason, setCancelReason] = useState("");
-  const [rescheduleFor, setRescheduleFor] = useState<number | null>(null);
-  const [newDate, setNewDate] = useState("");
-  const [newSessionId, setNewSessionId] = useState("");
   const [payNote, setPayNote] = useState<Record<number, string>>({});
   const [payBusy, setPayBusy] = useState<number | null>(null);
   const [payInitBusy, setPayInitBusy] = useState<number | null>(null);
-  const [slipBusy, setSlipBusy] = useState<number | null>(null);
   const [paymentPanel, setPaymentPanel] = useState<{
     bookingId: number;
     checkoutId: string;
@@ -9299,8 +9287,6 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
   } | null>(null);
   // Reschedule inside Exam Booking (user direction 2026-12-13: no
   // separate section — a cancelled slip is booked again here).
-  const [rebookFor, setRebookFor] = useState<number | null>(null);
-  const [rebookChecked, setRebookChecked] = useState(false);
   const [rebookMode, setRebookMode] = useState<{
     oldReservationId: string;
     occupationId: string;
@@ -9327,15 +9313,14 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
     number | null
   >(null);
   const [revealChecked, setRevealChecked] = useState(false);
-  // My Bookings organizing (2026-12-13): Active default so drafts and
-  // cancelled history don't bury the booking that needs action.
-  const [bookingFilter, setBookingFilter] =
-    useState<BookingFilter>("active");
-  const [bookingSearch, setBookingSearch] = useState("");
+  // No My Bookings list (user 2026-12-17): paid/confirmed bookings
+  // live on candidate SVP Booking Info. Only a pending payment for
+  // the selected candidate stays actionable inside Exam Booking so
+  // Pay now / Check payment / Cancel / Apply credit are not stranded.
   // Page structure (2026-12-13): Exam Booking opens on the Qiwa login
   // + candidate list (the old Takamol Entry, moved inside). A
-  // candidate's Booking button opens the stepper + My Bookings for
-  // that candidate; Back returns to the candidates. Returning from
+  // candidate's Booking button opens SVP Booking Info, then New
+  // Appointment opens the stepper; Back returns to candidates. Returning from
   // the HyperPay payment page opens the booking section directly.
   const [bookingOpen, setBookingOpen] = useState<boolean>(
     () =>
@@ -9722,8 +9707,8 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
         setProbeBlock(r.probeBlocked ? { blocked: true, unknown: r.probeUnknown } : null);
         setResolveError(null);
         // Resolution keeps probe reservations as draft bookings;
-        // without this My Bookings kept showing Drafts (0) after a
-        // search that had just created drafts (live 2026-12-13).
+        // without this the pending-payment card could stay stale after
+        // resolution created/changed draft bookings (live 2026-12-13).
         refreshBookings();
         void queryClient.invalidateQueries({
           queryKey: ["occupation-city-centres"],
@@ -9876,45 +9861,6 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
     }
   }
 
-  const cancelSlipForRebook = useMutation({
-    mutationFn: async (b: {
-      id: number;
-      bookingId: string;
-      credentialId: number;
-      occupation: string;
-    }) =>
-      await api.paccoRescheduleCancelSlip({
-        token,
-        credentialId: b.credentialId,
-        reservationId: b.bookingId,
-        occupationId: b.occupation,
-        reason: "Reschedule — cancel slip and rebook through Exam Booking",
-      }),
-    onSuccess: (r, b) => {
-      setRebookMode({
-        oldReservationId: b.bookingId,
-        occupationId: b.occupation,
-        credits: r.creditsAfter,
-      });
-      setUseCredit(true);
-      setRebookFor(null);
-      setRebookChecked(false);
-      setOk(
-        `${r.note} Credit balance: ${r.creditsAfter ?? "unknown"}. Now choose city, date, language, test center and session above, then Reserve — the credit will be applied to the new booking.`,
-      );
-      setError(null);
-      refreshBookings();
-      void creditsQuery.refetch();
-      window.scrollTo({ top: 0, behavior: "smooth" });
-    },
-    onError: (e) =>
-      setError(
-        e instanceof Error
-          ? e.message
-          : "Cancel failed — the slip is unchanged.",
-      ),
-  });
-
   const reserve = useMutation({
     mutationFn: async () => {
       // Capture the chosen centre/date at click time so onSuccess
@@ -9957,7 +9903,7 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
       // date is not the chosen one (or Qiwa gave no centre name),
       // stop here — never auto-apply the reschedule credit or open
       // the payment page for a centre the operator did not pick.
-      // The booking stays pending in My Bookings with Qiwa's actual
+      // The booking stays pending in Exam Booking with Qiwa's actual
       // centre; the operator can cancel it or pay/apply credit
       // manually after checking.
       const centreCheck = reserveCentreCheck(chosen, r.booking);
@@ -9969,8 +9915,8 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
         setOk(null);
         setError(
           centreCheck === "mismatch"
-            ? `Booked on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa assigned ${centreDisplayName(r.booking.testCenterName)} on ${r.booking.availableDate ?? "—"} — not the chosen ${chosen.centreName ?? "centre"} on ${chosen.date}. Nothing was paid and no credit was used. Check My Bookings below: cancel this booking and search again for the chosen centre, or pay/apply credit manually if this centre is acceptable.`
-            : `Booked on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa did not name the centre, so VEO cannot confirm it is the chosen ${chosen.centreName ?? "centre"}. Nothing was paid and no credit was used. Check My Bookings below before paying or applying credit.`,
+            ? `Booked on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa assigned ${centreDisplayName(r.booking.testCenterName)} on ${r.booking.availableDate ?? "—"} — not the chosen ${chosen.centreName ?? "centre"} on ${chosen.date}. Nothing was paid and no credit was used. Use the pending payment card below: cancel this booking and search again for the chosen centre, or pay/apply credit manually if this centre is acceptable.`
+            : `Booked on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa did not name the centre, so VEO cannot confirm it is the chosen ${chosen.centreName ?? "centre"}. Nothing was paid and no credit was used. Check the pending payment card below before paying or applying credit.`,
         );
         return;
       }
@@ -10017,111 +9963,6 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
       setError(e instanceof Error ? e.message : "Cancel failed."),
   });
 
-  // --- reschedule (Pacco's pending -> confirm / revert model) ---
-  const reschedBooking =
-    bookings.data?.bookings.find((b) => b.id === rescheduleFor) ?? null;
-  const reschedCategoryId =
-    reschedBooking && reschedBooking.occupation
-      ? (occupations.data?.occupations.find(
-          (o) => o.id === reschedBooking.occupation,
-        )?.categoryId ?? null)
-      : null;
-  const reschedDates = useQuery({
-    queryKey: [
-      "pacco-booking-resched-dates",
-      token,
-      reschedBooking?.credentialId,
-      reschedCategoryId,
-      reschedBooking?.city,
-    ],
-    queryFn: () =>
-      api.paccoBookingDates({
-        token,
-        credentialId: reschedBooking?.credentialId as number,
-        categoryId: reschedCategoryId as number,
-        city: reschedBooking?.city as string,
-      }),
-    enabled:
-      reschedBooking !== null &&
-      reschedCategoryId !== null &&
-      (reschedBooking.credentialId ?? null) !== null,
-  });
-  const reschedSessions = useQuery({
-    queryKey: [
-      "pacco-booking-resched-sessions",
-      token,
-      reschedBooking?.credentialId,
-      reschedCategoryId,
-      reschedBooking?.city,
-      newDate,
-    ],
-    queryFn: () =>
-      api.paccoBookingSessions({
-        token,
-        credentialId: reschedBooking?.credentialId as number,
-        categoryId: reschedCategoryId as number,
-        city: reschedBooking?.city as string,
-        date: newDate,
-      }),
-    enabled:
-      reschedBooking !== null &&
-      reschedCategoryId !== null &&
-      (reschedBooking.credentialId ?? null) !== null &&
-      newDate !== "",
-  });
-
-  const doReschedule = useMutation({
-    mutationFn: async (v: { id: number; selectionRef: string }) =>
-      await api.paccoBookingReschedule({
-        token,
-        bookingId: v.id,
-        newSelectionRef: v.selectionRef,
-        newDate: newDate || undefined,
-      }),
-    onSuccess: () => {
-      setOk(
-        "Session changed on Qiwa — confirm below to finalize, or revert to go back to the old session.",
-      );
-      setError(null);
-      refreshBookings();
-    },
-    onError: (e) =>
-      setError(e instanceof Error ? e.message : "Reschedule failed."),
-  });
-  const confirmReschedule = useMutation({
-    mutationFn: async (v: { id: number; reservationId: string | null; credentialId: number | null }) =>
-      await api.paccoBookingConfirmReschedule({ token, bookingId: v.id }),
-    onSuccess: (_r, v) => {
-      setOk("Reschedule confirmed.");
-      setError(null);
-      setRescheduleFor(null);
-      setNewDate("");
-      setNewSessionId("");
-      refreshBookings();
-      void openConfirmedBookingInfo({ bookingId: v.id, reservationId: v.reservationId, credentialId: v.credentialId });
-    },
-    onError: (e) =>
-      setError(
-        e instanceof Error ? e.message : "Could not confirm reschedule.",
-      ),
-  });
-  const revertReschedule = useMutation({
-    mutationFn: async (id: number) =>
-      await api.paccoBookingRevertReschedule({ token, bookingId: id }),
-    onSuccess: () => {
-      setOk("Reschedule reverted — back on the old session.");
-      setError(null);
-      setRescheduleFor(null);
-      setNewDate("");
-      setNewSessionId("");
-      refreshBookings();
-    },
-    onError: (e) =>
-      setError(
-        e instanceof Error ? e.message : "Could not revert reschedule.",
-      ),
-  });
-
   const paymentReturnUrl = (bookingId: number) =>
     `${window.location.origin}/?paymentReturn=1&bookingId=${bookingId}`;
 
@@ -10144,39 +9985,10 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
       setError(
         e instanceof Error
           ? e.message
-          : "Could not open the payment page — use Pay now in My Bookings.",
+          : "Could not open the payment page — use Pay now on the pending payment card in Exam Booking.",
       );
     } finally {
       setPayInitBusy(null);
-    }
-  }
-
-  async function downloadSlip(bookingId: number) {
-    setSlipBusy(bookingId);
-    try {
-      const r = await api.paccoBookingTicket({ token, bookingId });
-      const bytes = Uint8Array.from(atob(r.pdfBase64), (c) =>
-        c.charCodeAt(0),
-      );
-      const url = URL.createObjectURL(
-        new Blob([bytes], { type: r.contentType }),
-      );
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = r.filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-      setPayNote((m) => ({ ...m, [bookingId]: "Exam slip downloaded." }));
-    } catch (e) {
-      setPayNote((m) => ({
-        ...m,
-        [bookingId]:
-          e instanceof Error ? e.message : "Could not download the slip.",
-      }));
-    } finally {
-      setSlipBusy(null);
     }
   }
 
@@ -10188,7 +10000,7 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
         ...m,
         [id]:
           r.state === "paid"
-            ? "Payment confirmed paid — download the exam slip."
+            ? "Payment confirmed paid — opening Exam Booking Booking Info for ticket download."
             : `Payment ${r.state}${r.amount !== null ? ` · amount ${r.amount}` : ""} — if you already paid, wait a moment and check again.`,
       }));
       if (r.state === "paid") {
@@ -10208,8 +10020,8 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
   };
 
   // Return from the HyperPay payment page: check the live payment
-  // state; when paid, the slip downloads and stays available in
-  // My Bookings.
+  // state; when paid, Exam Booking opens candidate SVP Booking Info
+  // automatically for ticket download.
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get("paymentReturn") !== "1") return;
@@ -10218,6 +10030,18 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
     window.history.replaceState(null, "", window.location.pathname);
     if (!Number.isInteger(bookingId) || bookingId <= 0) return;
     void (async () => {
+      try {
+        const list = await queryClient.fetchQuery({
+          queryKey: ["pacco-bookings", token],
+          queryFn: () => api.paccoBookingList({ token }),
+          staleTime: 0,
+        });
+        const row = list.bookings.find((b) => b.id === bookingId);
+        if (row?.credentialId) setCredentialId(row.credentialId);
+      } catch {
+        // Payment status check below still runs; success opens
+        // Booking Info, failure keeps the pending card in Exam Booking.
+      }
       const state = await checkPayment(bookingId);
       if (state === "paid") {
         // checkPayment already opened Booking Info for ticket download.
@@ -10225,11 +10049,11 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
         refreshBookings();
       } else if (state === "failed") {
         setError(
-          "Payment did not complete. Use Pay now in My Bookings to try again.",
+          "Payment did not complete. Use Pay now on the pending payment card in Exam Booking to try again.",
         );
       } else {
         setOk(
-          "Payment is still pending on Qiwa. Use Check payment in My Bookings in a moment — the slip unlocks once Qiwa confirms paid.",
+          "Payment is still pending on Qiwa. Use Check payment on the pending payment card in Exam Booking in a moment — Booking Info opens once Qiwa confirms paid.",
         );
       }
     })();
@@ -10264,6 +10088,10 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
 
   const selectedCredential =
     savedCreds.find((c) => c.id === credentialId) ?? null;
+  const pendingPayments = pendingPaymentBookings(
+    bookings.data?.bookings ?? [],
+    credentialId,
+  );
   const openBookingFor = (id: number) => {
     if (id !== credentialId) pickCredential(id);
     setConfirmedBooking(null);
@@ -10368,10 +10196,10 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
             {rebookMode.credits !== null
               ? ` (${rebookMode.credits} available)`
               : ""}{" "}
-            will be applied to the new booking and the new slip will
-            download here. If the credit does not apply, the booking stays
-            pending and you can pay by card from My Bookings — check
-            payment first so you do not pay twice.
+            will be applied to the new booking and Exam Booking will
+            open Booking Info for ticket download. If the credit does
+            not apply, the booking stays pending below and you can pay
+            by card there — check payment first so you do not pay twice.
           </p>
           <div className="mt-2">
             <GhostButton
@@ -10892,455 +10720,104 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
         </ListModal>
       ) : null}
 
-      <div className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-[17px] font-black text-[var(--text)]">
-            My Bookings
-          </h3>
-          <input
-            className={inputCls}
-            style={{ maxWidth: 260 }}
-            placeholder="Search reservation, occupation, centre, city…"
-            value={bookingSearch}
-            onChange={(e) => setBookingSearch(e.target.value)}
-          />
-        </div>
-        <div className="mt-2 flex flex-wrap gap-2">
-          {BOOKING_FILTERS.map((f) => {
-            const counts = bookingFilterCounts(
-              bookings.data?.bookings ?? [],
-            );
-            const active = bookingFilter === f.key;
-            return (
-              <button
-                key={f.key}
-                type="button"
-                onClick={() => setBookingFilter(f.key)}
-                className={
-                  active
-                    ? "rounded-full bg-[#0b2a5b] px-3 py-1 text-xs font-extrabold text-white"
-                    : "rounded-full bg-[var(--surface-soft)] px-3 py-1 text-xs font-extrabold text-[var(--dim)] ring-1 ring-[var(--border)]"
-                }
-              >
-                {f.label} ({counts[f.key]})
-              </button>
-            );
-          })}
-        </div>
-        {bookings.isPending ? (
-          <p className="mt-2 text-sm font-semibold text-[var(--dim)]">
-            Loading bookings…
-          </p>
-        ) : sortBookings(
-            searchBookings(
-              filterBookings(bookings.data?.bookings ?? [], bookingFilter),
-              bookingSearch,
-            ),
-            bookingFilter,
-          ).length === 0 ? (
-          <div className="mt-3">
-            <EmptyState
-              text={bookingEmptyText(
-                bookingFilter,
-                bookingSearch.trim() !== "",
-              )}
-            />
-          </div>
-        ) : (
-          <div className="mt-3 space-y-3">
-            {sortBookings(
-              searchBookings(
-                filterBookings(
-                  bookings.data?.bookings ?? [],
-                  bookingFilter,
-                ),
-                bookingSearch,
-              ),
-              bookingFilter,
-            ).map((b) => (
-              <div
-                key={b.id}
-                className="rounded-xl border border-[var(--border)] p-3"
-              >
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div>
-                    <p className="text-[15px] font-black text-[var(--text)]">
-                      {b.occupationName ?? b.occupation ?? "Exam"} ·{" "}
-                      {b.availableDate ?? "—"}
+      {pendingPayments.length > 0 ? (
+        <div className="mt-5 space-y-3">
+          {pendingPayments.map((b) => (
+            <div
+              key={b.id}
+              className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <p className="text-[15px] font-black text-[var(--text)]">
+                    {b.occupationName ?? b.occupation ?? "Exam"} · {b.availableDate ?? "—"}
+                  </p>
+                  <p className="text-sm font-semibold text-[var(--dim)]">
+                    {centreDisplayName(b.testCenterName)}
+                    {b.testCenterAddress ? ` — ${b.testCenterAddress}` : ""} · {b.testCenterCity ?? b.city ?? ""}
+                    {b.examTime ? ` · ${b.examTime}` : ""}
+                  </p>
+                  <p className="text-xs font-bold text-[var(--dim)]">
+                    Qiwa reservation {b.bookingId ?? "—"} · Language {b.examLanguage ?? "—"}
+                  </p>
+                  <p className="mt-1 text-xs font-bold text-[var(--dim)]">
+                    Payment pending — if you already paid, wait a moment and check again. Payment success hole Exam Booking Booking Info automatic khulbe ticket download er jonno.
+                  </p>
+                  {payNote[b.id] ? (
+                    <p className="mt-1 text-xs font-bold text-[var(--accent)]">
+                      {cleanBookingUiMessage(payNote[b.id])}
                     </p>
-                    <p className="text-sm font-semibold text-[var(--dim)]">
-                      {centreDisplayName(b.testCenterName)}
-                      {b.testCenterAddress
-                        ? ` — ${b.testCenterAddress}`
-                        : ""}{" "}
-                      · {b.testCenterCity ?? b.city ?? ""}
-                      {b.examTime ? ` · ${b.examTime}` : ""}
-                    </p>
-                    {b.paymentStatus === "draft" ? (
-                      <p className="text-xs font-bold text-[var(--dim)]">
-                        Draft created {draftAge(b.createdAt).label}
-                        {draftAge(b.createdAt).stale
-                          ? " — stale draft: Reserve this session above to book it, or cancel the draft so it does not pile up."
-                          : ""}
-                      </p>
-                    ) : null}
-                    <p className="text-xs font-bold text-[var(--dim)]">
-                      Qiwa reservation {b.bookingId ?? "—"} · Language{" "}
-                      {b.examLanguage ?? "—"}
-                      {b.verificationCode
-                        ? ` · Code ${b.verificationCode}`
-                        : ""}
-                    </p>
-                    {payNote[b.id] ? (
-                      <p className="mt-1 text-xs font-bold text-[var(--accent)]">
-                        {cleanBookingUiMessage(payNote[b.id])}
-                      </p>
-                    ) : null}
-                  </div>
-                  <StatusPill status={b.paymentStatus} />
+                  ) : null}
                 </div>
-
-                {bookingActions(b.paymentStatus).length > 0 ? (
-                  <div className="mt-2 flex flex-wrap items-center gap-2">
-                    {bookingActions(b.paymentStatus).includes("payNow") ? (
-                      <PrimaryButton
-                        type="button"
-                        disabled={payInitBusy === b.id}
-                        onClick={() => void openPayment(b.id)}
-                      >
-                        {payInitBusy === b.id ? "Opening…" : "Pay now"}
-                      </PrimaryButton>
-                    ) : null}
-                    {bookingActions(b.paymentStatus).includes("downloadSlip") ? (
-                      <PrimaryButton
-                        type="button"
-                        disabled={slipBusy === b.id}
-                        onClick={() => void downloadSlip(b.id)}
-                      >
-                        {slipBusy === b.id
-                          ? "Downloading…"
-                          : "Download slip"}
-                      </PrimaryButton>
-                    ) : null}
-                    {bookingActions(b.paymentStatus).includes(
-                      "cancelDraft",
-                    ) ? (
-                      <>
-                        <span className="text-xs font-bold text-[var(--dim)]">
-                          Centre-reveal draft — Reserve this session
-                          above to book it, or cancel the draft.
-                        </span>
-                        <GhostButton
-                          danger
-                          onClick={() => {
-                            setCancelFor(cancelFor === b.id ? null : b.id);
-                            setCancelReason("");
-                          }}
-                        >
-                          Cancel draft
-                        </GhostButton>
-                      </>
-                    ) : null}
-                    {bookingActions(b.paymentStatus).includes(
-                      "checkPayment",
-                    ) ? (
-                      <GhostButton
-                        onClick={() => void checkPayment(b.id)}
-                        disabled={payBusy === b.id}
-                      >
-                        {payBusy === b.id ? "Checking…" : "Check payment"}
-                      </GhostButton>
-                    ) : null}
-                    {b.paymentStatus === "pending" &&
-                    creditsAvailable !== null &&
-                    creditsAvailable > 0 &&
-                    b.occupation ? (
-                      <GhostButton
-                        disabled={creditBusy === b.id}
-                        onClick={() =>
-                          void applyCredit(b.id, b.occupation as string, { reservationId: b.bookingId, credentialId: b.credentialId })
-                        }
-                      >
-                        {creditBusy === b.id
-                          ? "Applying credit…"
-                          : "Apply credit"}
-                      </GhostButton>
-                    ) : null}
-                    {bookingActions(b.paymentStatus).includes("cancelRebook") && b.bookingId ? (
-                      <GhostButton
-                        onClick={() => {
-                          setRebookFor(rebookFor === b.id ? null : b.id);
-                          setRebookChecked(false);
-                        }}
-                      >
-                        Cancel &amp; rebook (Reschedule)
-                      </GhostButton>
-                    ) : null}
-                    {bookingActions(b.paymentStatus).includes(
-                      "reschedule",
-                    ) ? (
-                      <GhostButton
-                        onClick={() => {
-                          setRescheduleFor(
-                          rescheduleFor === b.id ? null : b.id,
-                        );
-                        setNewDate("");
-                        setNewSessionId("");
-                        if (b.credentialId !== null)
-                          setCredentialId(b.credentialId);
-                      }}
-                    >
-                        {rescheduleFor === b.id
-                          ? "Close reschedule"
-                          : "Reschedule"}
-                      </GhostButton>
-                    ) : null}
-                    {bookingActions(b.paymentStatus).includes("cancel") ? (
-                      <GhostButton
-                        danger
-                        onClick={() => {
-                          setCancelFor(cancelFor === b.id ? null : b.id);
-                          setCancelReason("");
-                        }}
-                      >
-                        Cancel
-                      </GhostButton>
-                    ) : null}
-                  </div>
-                ) : null}
-
-                {rebookFor === b.id && b.bookingId ? (
-                  <ListModal
-                    title="Cancel this slip and rebook through Exam Booking?"
-                    onClose={() => {
-                      setRebookFor(null);
-                      setRebookChecked(false);
-                    }}
-                  >
-                    <p className="mt-1 text-sm font-semibold text-[var(--text)]">
-                      This cancels Qiwa reservation {b.bookingId} (
-                      {b.occupationName ?? b.occupation ?? "Exam"} ·{" "}
-                      {b.availableDate ?? "—"} ·{" "}
-                      {centreDisplayName(b.testCenterName)}) on Qiwa. A
-                      reservation credit should appear on the account; you
-                      then choose the new centre/date/session in the booking
-                      flow above and Reserve, and the credit pays the new
-                      booking so the new slip downloads here. Qiwa allows
-                      reschedule only once and at least 72 hours before the
-                      exam — if Qiwa refuses the cancel, nothing changes.
-                      If the rebook or credit fails afterwards, the new
-                      booking stays pending in My Bookings and can be paid
-                      by card; the cancelled slip cannot be restored from
-                      here.
-                    </p>
-                    <label className="mt-2 flex items-center gap-2 text-sm font-bold text-[var(--text)]">
-                      <input
-                        type="checkbox"
-                        className="h-5 w-5 accent-[#0B2A5B]"
-                        checked={rebookChecked}
-                        onChange={(e) => setRebookChecked(e.target.checked)}
-                      />
-                      I understand — cancel slip {b.bookingId} and rebook
-                    </label>
-                    <div className="mt-2 flex flex-wrap gap-2">
-                      <PrimaryButton
-                        type="button"
-                        disabled={
-                          !rebookChecked ||
-                          cancelSlipForRebook.isPending ||
-                          b.credentialId === null ||
-                          !b.occupation
-                        }
-                        onClick={() => {
-                          if (b.credentialId !== null)
-                            setCredentialId(b.credentialId);
-                          const occ = occupations.data?.occupations.find(
-                            (o) => o.id === b.occupation,
-                          );
-                          if (occ) setOccupation(occ);
-                          if (b.city) setCity(b.city);
-                          if (b.examLanguage) setLanguage(b.examLanguage);
-                          setDate("");
-                          setSessionId("");
-                          setTestCenter(null);
-                          setResolvedSessions([]);
-                          resolveKeyRef.current = "";
-                          cancelSlipForRebook.mutate({
-                            id: b.id,
-                            bookingId: b.bookingId as string,
-                            credentialId: b.credentialId as number,
-                            occupation: b.occupation as string,
-                          });
-                        }}
-                      >
-                        {cancelSlipForRebook.isPending
-                          ? "Cancelling slip…"
-                          : "Confirm cancel & rebook"}
-                      </PrimaryButton>
-                      <GhostButton
-                        onClick={() => {
-                          setRebookFor(null);
-                          setRebookChecked(false);
-                        }}
-                      >
-                        Keep this slip
-                      </GhostButton>
-                    </div>
-                    {b.credentialId === null || !b.occupation ? (
-                      <p className="mt-1 text-xs font-bold text-red-700">
-                        This booking has no saved Qiwa credential/occupation
-                        in VEO — cancel and rebook on the real Qiwa site.
-                      </p>
-                    ) : null}
-                  </ListModal>
-                ) : null}
-
-                {cancelFor === b.id ? (
-                  <ListModal
-                    title={b.paymentStatus === "draft" ? "Cancel this draft?" : "Cancel this booking?"}
-                    onClose={() => setCancelFor(null)}
-                  >
-                    <p className="text-sm font-semibold text-[var(--text)]">
-                      This cancels Qiwa reservation {b.bookingId ?? "—"} (
-                      {b.occupationName ?? b.occupation ?? "Exam"} ·{" "}
-                      {b.availableDate ?? "—"} ·{" "}
-                      {centreDisplayName(b.testCenterName)}) on Qiwa. This
-                      cannot be undone from here.
-                    </p>
-                    <div className="mt-3">
-                      <input
-                        className={inputCls}
-                        placeholder="Cancellation reason (required by Qiwa)"
-                        value={cancelReason}
-                        onChange={(e) => setCancelReason(e.target.value)}
-                      />
-                    </div>
-                    <div className="mt-3 flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        disabled={cancel.isPending || cancelReason.trim() === ""}
-                        onClick={() =>
-                          cancel.mutate({
-                            id: b.id,
-                            reason: cancelReason.trim(),
-                          })
-                        }
-                        className="rounded-full bg-red-600 px-3 py-1.5 text-[13px] font-extrabold text-white transition hover:brightness-110 disabled:opacity-50"
-                      >
-                        {cancel.isPending ? "Cancelling…" : "Confirm cancel"}
-                      </button>
-                      <GhostButton onClick={() => setCancelFor(null)}>
-                        Keep booking
-                      </GhostButton>
-                    </div>
-                  </ListModal>
-                ) : null}
-
-                {rescheduleFor === b.id ? (
-                  <div className="mt-2 rounded-xl bg-[var(--surface-soft)] p-3 ring-1 ring-[var(--border)]">
-                    <p className="text-sm font-bold text-[var(--text)]">
-                      Move to a new session (same occupation, {b.city ?? "city"}
-                      )
-                    </p>
-                    {reschedCategoryId === null ? (
-                      <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
-                        Could not find this occupation&apos;s category — open
-                        the booking flow above and pick the occupation again.
-                      </p>
-                    ) : (
-                      <div className="mt-2 grid gap-3 md:grid-cols-2">
-                        <Field label="New date*">
-                          <select
-                            className={inputCls}
-                            value={newDate}
-                            onChange={(e) => {
-                              setNewDate(e.target.value);
-                              setNewSessionId("");
-                            }}
-                          >
-                            <option value="">
-                              {reschedDates.isPending
-                                ? "Loading dates…"
-                                : "Select date"}
-                            </option>
-                            {reschedDates.data?.dates.map((d) => (
-                              <option key={d} value={d}>
-                                {d}
-                              </option>
-                            ))}
-                          </select>
-                        </Field>
-                        <Field label="New session*">
-                          <select
-                            className={inputCls}
-                            value={newSessionId}
-                            onChange={(e) => setNewSessionId(e.target.value)}
-                            disabled={newDate === ""}
-                          >
-                            <option value="">
-                              {newDate === ""
-                                ? "Date select koro — centre load hobe"
-                                : reschedSessions.isPending
-                                  ? "Loading sessions…"
-                                  : "Select session"}
-                            </option>
-                            {reschedSessions.data?.sessions.map((s) => (
-                              <option key={s.selectionRef} value={s.selectionRef}>
-                                {s.time ?? s.startAt ?? s.date ?? newDate} —{" "}
-                                {centreDisplayName(s.testCenterName)} (
-                                {s.availableSeats === null
-                                  ? "—"
-                                  : `${s.availableSeats} seats`}
-                                )
-                              </option>
-                            ))}
-                          </select>
-                        </Field>
-                      </div>
-                    )}
-                    <div className="mt-2 flex flex-wrap gap-2">
-                      <PrimaryButton
-                        type="button"
-                        disabled={
-                          doReschedule.isPending || newSessionId === ""
-                        }
-                        onClick={() =>
-                          doReschedule.mutate({
-                            id: b.id,
-                            selectionRef: newSessionId,
-                          })
-                        }
-                      >
-                        {doReschedule.isPending
-                          ? "Moving…"
-                          : "Move booking"}
-                      </PrimaryButton>
-                      <GhostButton
-                        onClick={() => void confirmReschedule.mutate({ id: b.id, reservationId: b.bookingId, credentialId: b.credentialId })}
-                        disabled={confirmReschedule.isPending}
-                      >
-                        Confirm reschedule
-                      </GhostButton>
-                      <GhostButton
-                        danger
-                        onClick={() => void revertReschedule.mutate(b.id)}
-                        disabled={revertReschedule.isPending}
-                      >
-                        Revert to old session
-                      </GhostButton>
-                    </div>
-                    <p className="mt-1 text-xs font-semibold text-[var(--dim)]">
-                      Moving changes the session on Qiwa right away and
-                      leaves a pending reschedule — press Confirm reschedule
-                      to finalize it, or Revert to go back.
-                    </p>
-                  </div>
-                ) : null}
+                <StatusPill status={b.paymentStatus} />
               </div>
-            ))}
-          </div>
-        )}
-      </div>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <PrimaryButton
+                  type="button"
+                  disabled={payInitBusy === b.id}
+                  onClick={() => void openPayment(b.id)}
+                >
+                  {payInitBusy === b.id ? "Opening…" : "Pay now"}
+                </PrimaryButton>
+                <GhostButton
+                  onClick={() => void checkPayment(b.id)}
+                  disabled={payBusy === b.id}
+                >
+                  {payBusy === b.id ? "Checking…" : "Check payment"}
+                </GhostButton>
+                {creditsAvailable !== null && creditsAvailable > 0 && b.occupation ? (
+                  <GhostButton
+                    disabled={creditBusy === b.id}
+                    onClick={() =>
+                      void applyCredit(b.id, b.occupation as string, {
+                        reservationId: b.bookingId,
+                        credentialId: b.credentialId,
+                      })
+                    }
+                  >
+                    {creditBusy === b.id ? "Applying credit…" : "Apply credit"}
+                  </GhostButton>
+                ) : null}
+                <GhostButton
+                  danger
+                  onClick={() => {
+                    setCancelFor(cancelFor === b.id ? null : b.id);
+                    setCancelReason("");
+                  }}
+                >
+                  Cancel
+                </GhostButton>
+              </div>
+              {cancelFor === b.id ? (
+                <ListModal title="Cancel this booking?" onClose={() => setCancelFor(null)}>
+                  <p className="text-sm font-semibold text-[var(--text)]">
+                    This cancels Qiwa reservation {b.bookingId ?? "—"} ({b.occupationName ?? b.occupation ?? "Exam"} · {b.availableDate ?? "—"} · {centreDisplayName(b.testCenterName)}) on Qiwa. This cannot be undone from here.
+                  </p>
+                  <div className="mt-3">
+                    <input
+                      className={inputCls}
+                      placeholder="Cancellation reason (required by Qiwa)"
+                      value={cancelReason}
+                      onChange={(e) => setCancelReason(e.target.value)}
+                    />
+                  </div>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={cancel.isPending || cancelReason.trim() === ""}
+                      onClick={() => cancel.mutate({ id: b.id, reason: cancelReason.trim() })}
+                      className="rounded-full bg-red-600 px-3 py-1.5 text-[13px] font-extrabold text-white transition hover:brightness-110 disabled:opacity-50"
+                    >
+                      {cancel.isPending ? "Cancelling…" : "Confirm cancel"}
+                    </button>
+                    <GhostButton onClick={() => setCancelFor(null)}>Keep booking</GhostButton>
+                  </div>
+                </ListModal>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      ) : null}
 
       </div>
 
@@ -11556,8 +11033,8 @@ function RescheduleBookingView({ token, onConfirmedBooking }: { token: string; o
         // the centre stops before credit — the preview must never
         // claim "centre verified" for an unnamed centre.
         setError(check === "mismatch"
-          ? `Reserved on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa assigned ${centreDisplayName(r.booking.testCenterName)} on ${r.booking.availableDate ?? "—"} — not the chosen ${args.centreName ?? "centre"} on ${args.date}. No credit was used. Cancel it in Exam Booking My Bookings and pick another centre.`
-          : `Reserved on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa did not name the centre, so VEO cannot confirm it is the chosen ${args.centreName ?? "centre"}. No credit was used. Cancel it in Exam Booking My Bookings, or check it there before applying credit manually.`);
+          ? `Reserved on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa assigned ${centreDisplayName(r.booking.testCenterName)} on ${r.booking.availableDate ?? "—"} — not the chosen ${args.centreName ?? "centre"} on ${args.date}. No credit was used. Cancel it from the pending payment card in Exam Booking and pick another centre.`
+          : `Reserved on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa did not name the centre, so VEO cannot confirm it is the chosen ${args.centreName ?? "centre"}. No credit was used. Cancel it from the pending payment card in Exam Booking, or check it there before applying credit manually.`);
         setOk(null);
         return;
       }
@@ -11602,7 +11079,7 @@ function RescheduleBookingView({ token, onConfirmedBooking }: { token: string; o
       setOk("Preview cancelled — draft released, no credit was used.");
       void queryClient.invalidateQueries({ queryKey: ["pacco-bookings"] });
     },
-    onError: (e) => setError(e instanceof Error ? e.message : "Could not release the preview draft — cancel it in Exam Booking My Bookings."),
+    onError: (e) => setError(e instanceof Error ? e.message : "Could not release the preview draft — cancel it from the pending payment card in Exam Booking."),
   });
 
   return (
