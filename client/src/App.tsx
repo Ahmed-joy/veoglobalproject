@@ -3273,6 +3273,83 @@ function ListModal({
 
 
 
+// SVP Reservation balance gate popup (2026-12-17): agent/sub-agent
+// balance must cover the Price List fee before booking/reschedule
+// starts; the fee deducts once on confirm/payment success.
+type InsufficientFund = { required: number; balance: number; message: string };
+
+function insufficientFundFromError(e: unknown): InsufficientFund | null {
+  const message = e instanceof Error ? e.message : "";
+  if (!/insufficient fund/i.test(message)) return null;
+  const amounts = [...message.matchAll(/৳\s*([\d,]+)/g)].map((m) =>
+    Number((m[1] ?? "0").replace(/,/g, "")),
+  );
+  return {
+    required: amounts[0] ?? 0,
+    balance: amounts[1] ?? 0,
+    message,
+  };
+}
+
+function InsufficientFundModal({
+  fund,
+  onClose,
+}: {
+  fund: InsufficientFund | null;
+  onClose: () => void;
+}) {
+  if (!fund) return null;
+  return (
+    <ListModal title="Insufficient fund" onClose={onClose}>
+      <p className="text-sm font-semibold text-[var(--text)]">{fund.message}</p>
+      <div className="mt-3 grid grid-cols-2 gap-3">
+        <div className="rounded-xl bg-red-50 px-4 py-3">
+          <p className="text-xs font-extrabold uppercase tracking-wide text-red-500">Required</p>
+          <p className="text-lg font-black text-red-700">{taka(fund.required)}</p>
+        </div>
+        <div className="rounded-xl bg-[var(--accent-soft)] px-4 py-3">
+          <p className="text-xs font-extrabold uppercase tracking-wide text-[var(--dim)]">Your balance</p>
+          <p className="text-lg font-black text-[#0b2a5b]">{taka(fund.balance)}</p>
+        </div>
+      </div>
+      <p className="mt-3 text-sm font-semibold text-[var(--dim)]">
+        Balance top up kore abar try koro. Booking confirm / payment success holei balance theke fee katbe.
+      </p>
+      <div className="mt-4">
+        <PrimaryButton type="button" onClick={onClose}>OK</PrimaryButton>
+      </div>
+    </ListModal>
+  );
+}
+
+function useBookingBalanceGate(token: string) {
+  const [fund, setFund] = useState<InsufficientFund | null>(null);
+  const check = async (flow: "booking" | "reschedule"): Promise<boolean> => {
+    try {
+      const gate = await api.bookingBalanceGate({ token, flow });
+      if (gate.allowed) return true;
+      setFund({ required: gate.required, balance: gate.balance, message: gate.message });
+      return false;
+    } catch (e) {
+      const parsed = insufficientFundFromError(e);
+      if (parsed) {
+        setFund(parsed);
+        return false;
+      }
+      // Gate read failed: server Reserve/confirm still enforces, so
+      // do not strand the operator on a transient read error.
+      return true;
+    }
+  };
+  const showError = (e: unknown): boolean => {
+    const parsed = insufficientFundFromError(e);
+    if (!parsed) return false;
+    setFund(parsed);
+    return true;
+  };
+  return { fund, setFund, check, showError };
+}
+
 function RegPrimaryButton({
   children,
   disabled,
@@ -9237,6 +9314,7 @@ function CandidateBookingInfo({ token, credentialId, data, pending, error, expec
 
 function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmedTargetConsumed }: { token: string; onGoToReschedule?: () => void; confirmedTarget?: ConfirmedBookingTarget | null; onConfirmedTargetConsumed?: () => void }) {
   const queryClient = useQueryClient();
+  const balanceGate = useBookingBalanceGate(token);
   const [credentialId, setCredentialId] = useState<number | null>(confirmedTarget?.credentialId ?? null);
   const [occupation, setOccupation] = useState<BookingOccupation | null>(
     null,
@@ -9587,6 +9665,7 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
     setBookingInfoOpen(true);
     refreshBookings();
     void queryClient.invalidateQueries({ queryKey: ["pacco-candidate-booking-info"] });
+    void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
     window.scrollTo({ top: 0, behavior: "smooth" });
     return true;
   };
@@ -9822,6 +9901,7 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
         token,
         bookingId,
         occupationId,
+        balanceFlow: rebookMode ? "reschedule" : "booking",
       });
       setOk(r.note);
       setError(null);
@@ -9837,6 +9917,7 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
         });
       }
     } catch (e) {
+      if (balanceGate.showError(e)) return;
       const msg =
         e instanceof Error ? e.message : "Credit could not be applied.";
       setError(msg);
@@ -9856,11 +9937,15 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
         date,
         creditUnknown: selectedCreditUnknown,
       };
+      if (!(await balanceGate.check(rebookMode ? "reschedule" : "booking"))) {
+        throw new Error("Insufficient fund");
+      }
       const r = await api.paccoBookingReserve({
         token,
         selectionRef: sessionId,
         credentialId: credentialId as number,
         languageCode: language,
+        balanceFlow: rebookMode ? "reschedule" : "booking",
       });
       return { r, chosen };
     },
@@ -9923,8 +10008,11 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
         });
       }
     },
-    onError: (e) =>
-      setError(e instanceof Error ? e.message : "Booking failed."),
+    onError: (e) => {
+      if (balanceGate.showError(e)) return;
+      if (e instanceof Error && e.message === "Insufficient fund") return;
+      setError(e instanceof Error ? e.message : "Booking failed.");
+    },
   });
 
   const paymentReturnUrl = (bookingId: number) =>
@@ -9945,6 +10033,7 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
       });
       setError(null);
     } catch (e) {
+      if (balanceGate.showError(e)) return;
       setError(
         e instanceof Error
           ? e.message
@@ -10038,7 +10127,8 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
 
   const selectedCredential =
     savedCreds.find((c) => c.id === credentialId) ?? null;
-  const openBookingFor = (id: number) => {
+  const openBookingFor = async (id: number) => {
+    if (!(await balanceGate.check("booking"))) return;
     if (id !== credentialId) pickCredential(id);
     setConfirmedBooking(null);
     setCandidateNotice(null);
@@ -10064,6 +10154,7 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
 
   return (
     <div>
+      <InsufficientFundModal fund={balanceGate.fund} onClose={() => balanceGate.setFund(null)} />
       <PageTitle>Exam Booking</PageTitle>
       {onGoToReschedule ? (
         <div className="mb-5">
@@ -10081,7 +10172,7 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
         ) : null}
         <QiwaCandidatesPanel
           token={token}
-          onBooking={(c) => openBookingFor(c.id)}
+          onBooking={(c) => void openBookingFor(c.id)}
           onStartBooking={startBookingFromLogin}
           onCredentialDeleted={(id) => {
             if (id === credentialId) {
@@ -10110,7 +10201,7 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
             setBookingInfoNow(Date.now());
             void bookingInfo.refetch();
           }}
-          onNewAppointment={() => { setConfirmedBooking(null); setBookingInfoOpen(false); setBookingOpen(true); window.scrollTo({ top: 0, behavior: "smooth" }); }}
+          onNewAppointment={() => { void (async () => { if (!(await balanceGate.check(rebookMode ? "reschedule" : "booking"))) return; setConfirmedBooking(null); setBookingInfoOpen(false); setBookingOpen(true); window.scrollTo({ top: 0, behavior: "smooth" }); })(); }}
           onBack={() => { setConfirmedBooking(null); setBookingInfoOpen(false); }}
         />
       ) : null}
@@ -10709,6 +10800,12 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
 
 function RescheduleBookingView({ token, onConfirmedBooking }: { token: string; onConfirmedBooking?: (target: ConfirmedBookingTarget) => void }) {
   const queryClient = useQueryClient();
+  const balanceGate = useBookingBalanceGate(token);
+  useEffect(() => {
+    void balanceGate.check("reschedule");
+    // Popup on Reschedule start when balance is below the fee.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const [credentialId, setCredentialId] = useState<number | null>(null);
   const [occupation, setOccupation] = useState<BookingOccupation | null>(null);
   const [city, setCity] = useState("");
@@ -10822,9 +10919,12 @@ function RescheduleBookingView({ token, onConfirmedBooking }: { token: string; o
   };
   const availableDates = dates.data?.dates ?? [];
   const loadSessions = useMutation({
-    mutationFn: async () => await api.paccoRescheduleOwnSessions({ token, credentialId: credentialId as number, categoryId: categoryId as number, occupationId: occupation?.id as string, city, date, languageCode: language, countryId: cityCountryId }),
+    mutationFn: async () => {
+      if (!(await balanceGate.check("reschedule"))) throw new Error("Insufficient fund");
+      return await api.paccoRescheduleOwnSessions({ token, credentialId: credentialId as number, categoryId: categoryId as number, occupationId: occupation?.id as string, city, date, languageCode: language, countryId: cityCountryId });
+    },
     onSuccess: (r) => { setSessions(r.sessions); setCentreOptions(r.centreOptions); setPreferredCentre(r.centreOptions[0]?.name ?? ""); setSessionId(r.sessions[0]?.selectionRef ?? ""); setError(null); },
-    onError: (e) => setError(e instanceof Error ? e.message : "Could not load sessions."),
+    onError: (e) => { if (balanceGate.showError(e)) return; if (e instanceof Error && e.message === "Insufficient fund") return; setError(e instanceof Error ? e.message : "Could not load sessions."); },
   });
   const mergedCentre = mergeCentreSessions({
     stored: storedAll,
@@ -10856,11 +10956,13 @@ function RescheduleBookingView({ token, onConfirmedBooking }: { token: string; o
       centreName: string | null; centreAddress: string | null;
       seats: number | null; creditUnknown: boolean;
     }) => {
+      if (!(await balanceGate.check("reschedule"))) throw new Error("Insufficient fund");
       const r = await api.paccoBookingReserve({
         token,
         selectionRef: args.selectionRef,
         credentialId: credentialId as number,
         languageCode: language,
+        balanceFlow: "reschedule",
       });
       return { r, args };
     },
@@ -10896,25 +10998,29 @@ function RescheduleBookingView({ token, onConfirmedBooking }: { token: string; o
       setError(null); setOk(null);
     },
     onError: (e) => {
+      if (balanceGate.showError(e)) return;
+      if (e instanceof Error && e.message === "Insufficient fund") return;
       setError(`${e instanceof Error ? e.message : "Reserve failed."} This session may be full or gone — seats can change after verification. No credit was used.`);
     },
   });
   async function confirmCredit() {
     if (!preview || !occupation) return;
+    if (!(await balanceGate.check("reschedule"))) return;
     setCreditBusy(true);
     try {
       const r = await api.paccoRescheduleApplyCredit({
-        token, bookingId: preview.bookingId, occupationId: occupation.id, expectedCentre: preview.centreName,
+        token, bookingId: preview.bookingId, occupationId: occupation.id, expectedCentre: preview.centreName, balanceFlow: "reschedule",
       });
       setOk(r.note); setError(null);
       setPreview(null);
       void creditsQuery.refetch();
       void queryClient.invalidateQueries({ queryKey: ["pacco-bookings"] });
+      void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
       if (r.paidVerified) {
         onConfirmedBooking?.({ bookingId: preview.bookingId, reservationId: preview.reservationId, credentialId });
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Credit could not be applied.");
+      if (!balanceGate.showError(e)) setError(e instanceof Error ? e.message : "Credit could not be applied.");
     } finally { setCreditBusy(false); }
   }
   const cancelPreview = useMutation({
@@ -10930,6 +11036,7 @@ function RescheduleBookingView({ token, onConfirmedBooking }: { token: string; o
 
   return (
     <div>
+      <InsufficientFundModal fund={balanceGate.fund} onClose={() => balanceGate.setFund(null)} />
       <PageTitle>Reschedule Booking</PageTitle>
       <div className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
         {savedCreds.length === 0 ? (

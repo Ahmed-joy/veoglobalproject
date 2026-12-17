@@ -327,7 +327,8 @@ describe("candidate SVP Booking Info", () => {
     expect(app).toContain("Download Ticket");
     expect(app).toContain("ticketAvailable");
     expect(app).toContain("setBookingInfoOpen(true)");
-    expect(app).toContain("onNewAppointment={() => { setConfirmedBooking(null); setBookingInfoOpen(false); setBookingOpen(true);");
+    expect(app).toContain("onNewAppointment={() => { void (async () => { if (!(await balanceGate.check(");
+    expect(app).toContain("setConfirmedBooking(null); setBookingInfoOpen(false); setBookingOpen(true);");
     for (const label of ["Occupation Code", "Booking Status", "Methodology", "Available Seats", "Test Center", "Test Result"])
       expect(app).toContain(label);
   });

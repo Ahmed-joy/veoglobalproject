@@ -505,12 +505,33 @@ export const examBookings = sqliteTable("exam_bookings", {
   examTime: text("exam_time"),
   availableSeats: integer("available_seats"),
   verificationCode: text("verification_code"),
+  // Which balance-fee flow this reservation belongs to
+  // (booking | reschedule) so payment-success discovery paths
+  // deduct under the same idempotency key as the confirm path.
+  balanceFlow: text("balance_flow").notNull().default("booking"),
   cardId: integer("card_id"),
   paymentStatus: text("payment_status").notNull().default("pending"),
   amount: real("amount"),
   notes: text("notes"),
   createdAt: ts("created_at"),
   updatedAt: ts("updated_at"),
+});
+
+// SVP Reservation balance fee ledger (2026-12-17): one row per
+// user + Qiwa reservation + flow (booking | reschedule), written
+// only when the booking is confirmed / payment succeeds / slip is
+// ready. The unique index is the idempotency guard — check-payment
+// retries, refreshes and ticket downloads can never deduct twice.
+// The matching transactions row (type bill) powers reports.
+export const bookingBalanceCharges = sqliteTable("booking_balance_charges", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").notNull(),
+  reservationId: text("reservation_id").notNull(),
+  flow: text("flow").notNull(),
+  amount: integer("amount").notNull(),
+  balanceAfter: integer("balance_after"),
+  transactionId: integer("transaction_id"),
+  createdAt: ts("created_at"),
 });
 
 // Pending reschedule for a reserved booking. status: pending | confirmed.

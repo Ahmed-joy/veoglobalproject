@@ -19,6 +19,14 @@ import * as schema from "./schema";
 import { runOcrImage } from "./passport-ocr";
 import { PAYMENT_SUCCESS_LOG_ACTION, isPaymentSuccessLog, paymentSuccessLogDetail } from "./success-logs";
 import {
+  bookingBalanceGate,
+  bookingBalanceGateMessage,
+  bookingChargeNote,
+  resolveBookingPrice,
+  type BookingBalanceFlow,
+  type BookingBalanceGate,
+} from "./booking-balance";
+import {
   applyBookingInfoPaidEvidence,
   bookingInfoListItems,
   bookingInfoNeedsEvidenceCheck,
@@ -618,6 +626,133 @@ async function logPaymentSuccess(
     date: booking.availableDate,
     reservationId: booking.bookingId,
   }));
+}
+
+// ---------- SVP Reservation balance gate + fee (2026-12-17) ----------
+// Agent/sub-agent balance must cover the Price List SVP Reservation
+// price before booking/reschedule starts (popup in UI, enforced
+// here at Reserve/confirm). The fee deducts exactly once when the
+// booking is confirmed / payment succeeds / slip is ready, keyed
+// by user + reservation + flow in booking_balance_charges. Admin
+// own booking is exempt (admin is not funded by agent top-ups).
+
+async function bookingBalanceState(
+  db: Db,
+  user: UserRow,
+): Promise<BookingBalanceGate> {
+  const rows = await db
+    .select()
+    .from(schema.priceItems)
+    .orderBy(desc(schema.priceItems.id));
+  // Fresh balance read: the session user row can be stale after a
+  // top-up approval or an earlier deduction in this process.
+  const fresh = await db
+    .select({ balance: schema.users.balance })
+    .from(schema.users)
+    .where(eq(schema.users.id, user.id))
+    .limit(1);
+  return bookingBalanceGate({
+    role: user.role,
+    balance: fresh[0]?.balance ?? user.balance,
+    price: resolveBookingPrice(rows),
+  });
+}
+
+async function assertBookingBalance(
+  db: Db,
+  user: UserRow,
+  flow: BookingBalanceFlow,
+): Promise<BookingBalanceGate> {
+  const gate = await bookingBalanceState(db, user);
+  if (!gate.allowed) throw new Error(bookingBalanceGateMessage(gate, flow));
+  return gate;
+}
+
+// In-process mutex per user+reservation so a confirm path and a
+// payment-status/ticket discovery path racing each other still
+// deduct once (the DB unique index is the durable guard).
+const bookingChargeLocks = new Map<string, Promise<unknown>>();
+
+async function chargeBookingBalance(
+  db: Db,
+  user: UserRow,
+  reservationId: string | null,
+  flow: BookingBalanceFlow,
+): Promise<{ charged: boolean; amount: number; balance: number } | null> {
+  if (!reservationId || user.role === "admin") return null;
+  const key = `${user.id}:${reservationId}`;
+  const run = async () => {
+    const gate = await bookingBalanceState(db, user);
+    const amount = gate.required;
+    // Claim the charge first: only the insert winner deducts.
+    const claimed = await db
+      .insert(schema.bookingBalanceCharges)
+      .values({ userId: user.id, reservationId, flow, amount })
+      .onConflictDoNothing({
+        target: [
+          schema.bookingBalanceCharges.userId,
+          schema.bookingBalanceCharges.reservationId,
+          schema.bookingBalanceCharges.flow,
+        ],
+      })
+      .returning({ id: schema.bookingBalanceCharges.id });
+    if (!claimed[0]) {
+      const fresh = await db
+        .select({ balance: schema.users.balance })
+        .from(schema.users)
+        .where(eq(schema.users.id, user.id))
+        .limit(1);
+      return {
+        charged: false,
+        amount,
+        balance: fresh[0]?.balance ?? user.balance,
+      };
+    }
+    // Booking already confirmed on Qiwa: deduct even if the balance
+    // dropped below the fee after the gate (price change / race) —
+    // the debt stays visible instead of silently free. Normal path
+    // was gated, so balance covers it.
+    const debited = await db
+      .update(schema.users)
+      .set({ balance: sql`${schema.users.balance} - ${amount}` })
+      .where(eq(schema.users.id, user.id))
+      .returning({ balance: schema.users.balance });
+    const balance = debited[0]?.balance ?? user.balance - amount;
+    let transactionId: number | null = null;
+    if (amount > 0) {
+      const tx = await db
+        .insert(schema.transactions)
+        .values({
+          userId: user.id,
+          type: "bill",
+          amount,
+          note: bookingChargeNote(flow, reservationId),
+        })
+        .returning({ id: schema.transactions.id });
+      transactionId = tx[0]?.id ?? null;
+    }
+    await db
+      .update(schema.bookingBalanceCharges)
+      .set({ balanceAfter: balance, transactionId })
+      .where(eq(schema.bookingBalanceCharges.id, claimed[0].id));
+    return { charged: true, amount, balance };
+  };
+  const previous = bookingChargeLocks.get(key) ?? Promise.resolve();
+  const current = previous.then(run, run);
+  bookingChargeLocks.set(key, current);
+  try {
+    return await current;
+  } finally {
+    if (bookingChargeLocks.get(key) === current) {
+      bookingChargeLocks.delete(key);
+    }
+  }
+}
+
+function bookingFlowOf(
+  booking: typeof schema.examBookings.$inferSelect,
+): BookingBalanceFlow {
+  return booking.balanceFlow === "reschedule" ? "reschedule" : "booking";
 }
 
 async function sumTx(
@@ -9936,6 +10071,38 @@ export const Actions = {
     },
   }),
 
+  bookingBalanceGate: defineAction({
+    description:
+      "SVP Reservation balance gate for Exam Booking / Reschedule Booking: configured Price List price vs the caller's current balance. Admin exempt. Read-only; deduction happens once on booking confirm/payment success.",
+    request: z.object({
+      token: tokenArg,
+      flow: z.enum(["booking", "reschedule"]).default("booking"),
+    }),
+    response: z.object({
+      allowed: z.boolean(),
+      required: z.number(),
+      balance: z.number(),
+      service: z.string(),
+      enabled: z.boolean(),
+      exempt: z.boolean(),
+      reason: z.enum(["ok", "insufficient", "disabled", "admin"]),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const user = await requireUser(ctx, args.token);
+      const gate = await bookingBalanceState(db, user);
+      return {
+        ...gate,
+        message: gate.allowed
+          ? gate.exempt
+            ? "Admin booking — balance gate nai."
+            : "Balance enough ache."
+          : bookingBalanceGateMessage(gate, args.flow),
+      };
+    },
+  }),
+
   addPrice: defineAction({
     description: "Admin: adds a service to the price list.",
     request: z.object({
@@ -15658,6 +15825,7 @@ export const Actions = {
       selectionRef: z.string().trim().min(1).max(100),
       credentialId: z.number().int().positive(),
       languageCode: z.string().trim().min(1).max(20),
+      balanceFlow: z.enum(["booking", "reschedule"]).default("booking"),
     }),
     response: z.object({
       ok: z.literal(true),
@@ -15729,14 +15897,31 @@ export const Actions = {
         .orderBy(desc(schema.examBookings.id))
         .limit(1);
       const live = existing[0];
-      if (
-        live &&
-        (live.paymentStatus === "pending" || live.paymentStatus === "paid")
-      ) {
+      if (live && live.paymentStatus === "paid") {
+        // Already confirmed: deduct once under the row's flow
+        // (no gate block — the slip already exists).
+        await chargeBookingBalance(db, user, live.bookingId, bookingFlowOf(live));
+        await logPaymentSuccess(db, user.id, live);
         return {
           ok: true as const,
           alreadyBooked: true,
           booking: (markSelectionRefUsed(requestArgs.selectionRef), await paccoBookingPublic(db, live)),
+        };
+      }
+      // Balance gate (server-side): no Reserve/pending continuation
+      // while the agent/sub-agent balance is below the SVP
+      // Reservation price. Nothing is reserved or charged here.
+      await assertBookingBalance(db, user, requestArgs.balanceFlow);
+      if (live && live.paymentStatus === "pending") {
+        const updated = await db
+          .update(schema.examBookings)
+          .set({ balanceFlow: requestArgs.balanceFlow })
+          .where(eq(schema.examBookings.id, live.id))
+          .returning();
+        return {
+          ok: true as const,
+          alreadyBooked: true,
+          booking: (markSelectionRefUsed(requestArgs.selectionRef), await paccoBookingPublic(db, updated[0] ?? live)),
         };
       }
 
@@ -15891,7 +16076,7 @@ export const Actions = {
         if (provenPaid) {
           const updated = await db
             .update(schema.examBookings)
-            .set({ paymentStatus: "paid" })
+            .set({ paymentStatus: "paid", balanceFlow: requestArgs.balanceFlow })
             .where(eq(schema.examBookings.id, draft.id))
             .returning();
           // Verified-centres learning: a paid adopted draft proves
@@ -15924,6 +16109,7 @@ export const Actions = {
               languageCode: args.languageCode,
             });
           }
+          await chargeBookingBalance(db, user, draft.bookingId, requestArgs.balanceFlow);
           await logPaymentSuccess(db, user.id, updated[0] ?? draft);
           return {
             ok: true as const,
@@ -15971,6 +16157,7 @@ export const Actions = {
             .update(schema.examBookings)
             .set({
               paymentStatus: "pending",
+              balanceFlow: requestArgs.balanceFlow,
               testCenterName:
                 draft.testCenterName &&
                 draft.testCenterName !== "No Name Found"
@@ -16308,6 +16495,7 @@ export const Actions = {
             examTime,
             availableSeats,
             verificationCode: details.verificationCode,
+            balanceFlow: requestArgs.balanceFlow,
             cardId: null,
             paymentStatus: "pending",
             amount:
@@ -16779,6 +16967,8 @@ export const Actions = {
         );
       const token = cred.token;
       const reservationId = booking.bookingId;
+      // Balance gate before the reschedule move (server-side).
+      await assertBookingBalance(db, user, "reschedule");
 
       // Step 1: old reservation (Pacco fetches it first).
       const old = await paccoFetchReservation(token, reservationId);
@@ -16874,6 +17064,7 @@ export const Actions = {
                 ? d.availableSeats
                 : booking.availableSeats,
             verificationCode: d.verificationCode ?? booking.verificationCode,
+            balanceFlow: "reschedule",
           })
           .where(eq(schema.examBookings.id, booking.id));
       } else if (movedDate) {
@@ -16882,6 +17073,7 @@ export const Actions = {
           .set({
             examSession: args.newSessionId,
             availableDate: movedDate,
+            balanceFlow: "reschedule",
           })
           .where(eq(schema.examBookings.id, booking.id));
       }
@@ -16924,6 +17116,19 @@ export const Actions = {
       const booking = rows[0];
       if (!booking || !booking.bookingId)
         throw new Error("Booking not found.");
+      const pending = await db
+        .select()
+        .from(schema.reschedulePending)
+        .where(
+          and(
+            eq(schema.reschedulePending.veoUserId, user.id),
+            eq(schema.reschedulePending.reservationId, booking.bookingId),
+          ),
+        )
+        .limit(1);
+      if (pending[0]?.status === "pending") {
+        await assertBookingBalance(db, user, "reschedule");
+      }
       await db
         .update(schema.reschedulePending)
         .set({ status: "confirmed" })
@@ -16933,6 +17138,11 @@ export const Actions = {
             eq(schema.reschedulePending.reservationId, booking.bookingId),
           ),
         );
+      if (pending[0]) {
+        // Reschedule confirmed: deduct once per reservation+flow.
+        await chargeBookingBalance(db, user, booking.bookingId, "reschedule");
+        await logPaymentSuccess(db, user.id, booking);
+      }
       return { ok: true as const };
     },
   }),
@@ -17465,6 +17675,7 @@ export const Actions = {
       bookingId: z.number().int().positive(),
       occupationId: z.string().trim().min(1).max(50),
       expectedCentre: z.string().trim().max(200).nullable().optional(),
+      balanceFlow: z.enum(["booking", "reschedule"]).default("reschedule"),
     }),
     response: z.object({
       ok: z.literal(true),
@@ -17489,6 +17700,8 @@ export const Actions = {
       if (!booking || !booking.bookingId)
         throw new Error("Booking not found.");
       if (booking.paymentStatus === "paid") {
+        await chargeBookingBalance(db, user, booking.bookingId, bookingFlowOf(booking));
+        await logPaymentSuccess(db, user.id, booking);
         return {
           ok: true as const,
           paidVerified: true,
@@ -17496,6 +17709,13 @@ export const Actions = {
           note: "This booking is already paid — no credit was used.",
         };
       }
+      // Balance gate before credit confirm (server-side).
+      await assertBookingBalance(db, user, args.balanceFlow);
+      await db
+        .update(schema.examBookings)
+        .set({ balanceFlow: args.balanceFlow })
+        .where(eq(schema.examBookings.id, booking.id));
+      booking.balanceFlow = args.balanceFlow;
       const cred = booking.credentialId
         ? await paccoLoadCredential(ctx, user.id, booking.credentialId)
         : null;
@@ -17650,6 +17870,7 @@ export const Actions = {
         });
       }
       if (paidVerified) {
+        await chargeBookingBalance(db, user, row.bookingId, args.balanceFlow);
         await logPaymentSuccess(db, user.id, row, {
           centreName: d?.testCenterName ?? row.testCenterName,
           centreCity: d?.testCenterCity ?? row.testCenterCity,
@@ -17723,6 +17944,9 @@ export const Actions = {
         throw new Error(
           "This is still a centre-reveal draft — Reserve it first, then pay.",
         );
+      // Balance gate before card payment starts (server-side):
+      // success will deduct the SVP Reservation fee once.
+      await assertBookingBalance(db, user, bookingFlowOf(booking));
       const cred = booking.credentialId
         ? await paccoLoadCredential(ctx, user.id, booking.credentialId)
         : null;
@@ -17891,7 +18115,10 @@ export const Actions = {
           .returning();
         booking = updated[0] ?? booking;
       }
-      if (s.state === "paid") await logPaymentSuccess(db, user.id, booking);
+      if (s.state === "paid") {
+        await chargeBookingBalance(db, user, booking.bookingId, bookingFlowOf(booking));
+        await logPaymentSuccess(db, user.id, booking);
+      }
       return {
         state: s.state,
         amount: s.amount,
@@ -17950,6 +18177,7 @@ export const Actions = {
           );
         }
       }
+      await chargeBookingBalance(db, user, booking.bookingId, bookingFlowOf(booking));
       await logPaymentSuccess(db, user.id, booking);
       return paccoTicketPdf(cred.token, remoteId);
     },

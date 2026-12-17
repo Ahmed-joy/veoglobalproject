@@ -1,0 +1,102 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import {
+  bookingBalanceGate,
+  bookingBalanceGateMessage,
+  bookingChargeNote,
+  resolveBookingPrice,
+} from "../src/booking-balance";
+
+const actions = readFileSync(new URL("../src/actions.ts", import.meta.url), "utf8");
+const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
+const schema = readFileSync(new URL("../src/schema.ts", import.meta.url), "utf8");
+const migration = readFileSync(
+  new URL("../../drizzle/0027_booking_balance_charges.sql", import.meta.url),
+  "utf8",
+);
+
+describe("SVP Reservation balance price", () => {
+  test("configured price-list value wins, catalogue is fallback only", () => {
+    expect(resolveBookingPrice([])).toMatchObject({ price: 100, enabled: true, configured: false });
+    expect(
+      resolveBookingPrice([{ service: "SVP Reservation", price: 150, note: "", enabled: 1 }]),
+    ).toMatchObject({ price: 150, enabled: true, configured: true });
+    // Newest row first (listPrices order): first match wins.
+    expect(
+      resolveBookingPrice([
+        { service: "svp-reservation", price: 150, enabled: true },
+        { service: "SVP Reservation", price: 100, enabled: true },
+      ]).price,
+    ).toBe(150);
+  });
+
+  test("disabled service blocks agent/sub-agent, admin exempt", () => {
+    const price = resolveBookingPrice([
+      { service: "SVP Reservation", price: 150, enabled: 0 },
+    ]);
+    expect(bookingBalanceGate({ role: "agent", balance: 500, price }).allowed).toBe(false);
+    expect(bookingBalanceGate({ role: "sub_agent", balance: 500, price }).reason).toBe("disabled");
+    expect(bookingBalanceGate({ role: "admin", balance: 0, price })).toMatchObject({
+      allowed: true,
+      exempt: true,
+    });
+  });
+
+  test("insufficient fund message carries required and current balance", () => {
+    const gate = bookingBalanceGate({
+      role: "agent",
+      balance: 90,
+      price: resolveBookingPrice([{ service: "SVP Reservation", price: 150, enabled: 1 }]),
+    });
+    expect(gate.allowed).toBe(false);
+    const msg = bookingBalanceGateMessage(gate, "booking");
+    expect(msg).toContain("Insufficient fund");
+    expect(msg).toContain("৳150");
+    expect(msg).toContain("৳90");
+    expect(
+      bookingBalanceGate({
+        role: "sub_agent",
+        balance: 150,
+        price: resolveBookingPrice([{ service: "SVP Reservation", price: 150, enabled: 1 }]),
+      }).allowed,
+    ).toBe(true);
+  });
+
+  test("charge note names flow and reservation", () => {
+    expect(bookingChargeNote("booking", "6612051")).toContain("booking fee");
+    expect(bookingChargeNote("reschedule", "6612051")).toContain("reschedule fee");
+  });
+});
+
+describe("balance gate wiring", () => {
+  test("idempotent ledger schema + migration", () => {
+    expect(schema).toContain("bookingBalanceCharges");
+    expect(migration).toContain("CREATE UNIQUE INDEX booking_balance_charges_unique_idx");
+    expect(migration).toContain("(user_id, reservation_id, flow)");
+    expect(actions).toContain("onConflictDoNothing");
+    expect(actions).toContain('type: "bill"');
+  });
+
+  test("server enforces gate at reserve/confirm/payment-init", () => {
+    expect(actions).toContain("await assertBookingBalance(db, user, requestArgs.balanceFlow)");
+    expect(actions).toContain('await assertBookingBalance(db, user, "reschedule")');
+    expect(actions).toContain("await assertBookingBalance(db, user, args.balanceFlow)");
+    expect(actions).toContain("await assertBookingBalance(db, user, bookingFlowOf(booking))");
+  });
+
+  test("deduction only on success paths", () => {
+    // Reserve already-paid, proven-paid draft, native confirm,
+    // credit paid-verified/already-paid, payment status, ticket.
+    expect(actions.match(/chargeBookingBalance\(db/g)?.length).toBeGreaterThanOrEqual(7);
+    expect(actions).toContain("if (paidVerified) {\n        await chargeBookingBalance");
+    expect(actions).toContain('if (s.state === "paid") {\n        await chargeBookingBalance');
+  });
+
+  test("UI popup on Booking/New Appointment/Reschedule", () => {
+    expect(app).toContain('title="Insufficient fund"');
+    expect(app).toContain('balanceGate.check("booking")');
+    expect(app).toContain('balanceGate.check("reschedule")');
+    expect(app).toContain("Your balance");
+    expect(app).toContain("Required");
+  });
+});

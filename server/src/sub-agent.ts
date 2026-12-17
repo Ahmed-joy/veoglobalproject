@@ -56,6 +56,7 @@ export const SUB_AGENT_ALLOWED_ACTIONS = new Set<string>([
   "paccoProbeCleanup",
   "paccoProbeConfirmCleanup",
   "paccoBookingLanguages",
+  "bookingBalanceGate",
   "paccoBookingReserve",
   "paccoBookingList",
   "paccoCandidateBookingInfo",
