@@ -106,7 +106,6 @@ import {
   loadedLiveMismatchNote,
   matchLoadedSessionToLive,
   mergeLoadedLiveSessions,
-  pendingPaymentBookings,
   type ConfirmedBookingTarget,
 } from "./bookingList";
 import {
@@ -9275,11 +9274,6 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
   const [loadedMismatch, setLoadedMismatch] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [ok, setOk] = useState<string | null>(null);
-  const [cancelFor, setCancelFor] = useState<number | null>(null);
-  const [cancelReason, setCancelReason] = useState("");
-  const [payNote, setPayNote] = useState<Record<number, string>>({});
-  const [payBusy, setPayBusy] = useState<number | null>(null);
-  const [payInitBusy, setPayInitBusy] = useState<number | null>(null);
   const [paymentPanel, setPaymentPanel] = useState<{
     bookingId: number;
     checkoutId: string;
@@ -9293,7 +9287,6 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
     credits: number | null;
   } | null>(null);
   const [useCredit, setUseCredit] = useState(false);
-  const [creditBusy, setCreditBusy] = useState<number | null>(null);
   // Explicit operator confirmation for the credit-centre-unknown
   // flow: centre is verified only after Reserve + credit.
   const [creditUnknownConfirmed, setCreditUnknownConfirmed] =
@@ -9313,10 +9306,9 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
     number | null
   >(null);
   const [revealChecked, setRevealChecked] = useState(false);
-  // No My Bookings list (user 2026-12-17): paid/confirmed bookings
-  // live on candidate SVP Booking Info. Only a pending payment for
-  // the selected candidate stays actionable inside Exam Booking so
-  // Pay now / Check payment / Cancel / Apply credit are not stranded.
+  // No My Bookings list and no pending-payment card (user
+  // 2026-12-17): paid/confirmed bookings live on candidate SVP
+  // Booking Info, and payment success opens it automatically.
   // Page structure (2026-12-13): Exam Booking opens on the Qiwa login
   // + candidate list (the old Takamol Entry, moved inside). A
   // candidate's Booking button opens SVP Booking Info, then New
@@ -9523,10 +9515,6 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
     }),
     enabled: credentialId !== null && occupation !== null && categoryId !== null && city !== "" && date !== "" && language !== "",
   });
-  const bookings = useQuery({
-    queryKey: ["pacco-bookings", token],
-    queryFn: () => api.paccoBookingList({ token }),
-  });
   const bookingInfo = useQuery({
     queryKey: ["pacco-candidate-booking-info", token, credentialId],
     queryFn: () => api.paccoCandidateBookingInfo({ token, credentialId: credentialId as number }),
@@ -9707,8 +9695,7 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
         setProbeBlock(r.probeBlocked ? { blocked: true, unknown: r.probeUnknown } : null);
         setResolveError(null);
         // Resolution keeps probe reservations as draft bookings;
-        // without this the pending-payment card could stay stale after
-        // resolution created/changed draft bookings (live 2026-12-13).
+        // refresh the booking list after it creates/changes drafts.
         refreshBookings();
         void queryClient.invalidateQueries({
           queryKey: ["occupation-city-centres"],
@@ -9829,14 +9816,12 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
   });
 
   async function applyCredit(bookingId: number, occupationId: string, target?: Partial<ConfirmedBookingTarget>) {
-    setCreditBusy(bookingId);
     try {
       const r = await api.paccoRescheduleApplyCredit({
         token,
         bookingId,
         occupationId,
       });
-      setPayNote((prev) => ({ ...prev, [bookingId]: r.note }));
       setOk(r.note);
       setError(null);
       refreshBookings();
@@ -9853,11 +9838,8 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
     } catch (e) {
       const msg =
         e instanceof Error ? e.message : "Credit could not be applied.";
-      setPayNote((prev) => ({ ...prev, [bookingId]: msg }));
       setError(msg);
       refreshBookings();
-    } finally {
-      setCreditBusy(null);
     }
   }
 
@@ -9903,9 +9885,8 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
       // date is not the chosen one (or Qiwa gave no centre name),
       // stop here — never auto-apply the reschedule credit or open
       // the payment page for a centre the operator did not pick.
-      // The booking stays pending in Exam Booking with Qiwa's actual
-      // centre; the operator can cancel it or pay/apply credit
-      // manually after checking.
+      // The booking stays pending on Qiwa with its actual centre;
+      // no automatic payment/credit step runs for it.
       const centreCheck = reserveCentreCheck(chosen, r.booking);
       if (
         r.booking.paymentStatus === "pending" &&
@@ -9915,8 +9896,8 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
         setOk(null);
         setError(
           centreCheck === "mismatch"
-            ? `Booked on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa assigned ${centreDisplayName(r.booking.testCenterName)} on ${r.booking.availableDate ?? "—"} — not the chosen ${chosen.centreName ?? "centre"} on ${chosen.date}. Nothing was paid and no credit was used. Use the pending payment card below: cancel this booking and search again for the chosen centre, or pay/apply credit manually if this centre is acceptable.`
-            : `Booked on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa did not name the centre, so VEO cannot confirm it is the chosen ${chosen.centreName ?? "centre"}. Nothing was paid and no credit was used. Check the pending payment card below before paying or applying credit.`,
+            ? `Booked on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa assigned ${centreDisplayName(r.booking.testCenterName)} on ${r.booking.availableDate ?? "—"} — not the chosen ${chosen.centreName ?? "centre"} on ${chosen.date}. Nothing was paid and no credit was used. Search again for the chosen centre.`
+            : `Booked on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa did not name the centre, so VEO cannot confirm it is the chosen ${chosen.centreName ?? "centre"}. Nothing was paid and no credit was used.`,
         );
         return;
       }
@@ -9945,29 +9926,10 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
       setError(e instanceof Error ? e.message : "Booking failed."),
   });
 
-  const cancel = useMutation({
-    mutationFn: async (v: { id: number; reason: string }) =>
-      await api.paccoBookingCancel({
-        token,
-        bookingId: v.id,
-        reason: v.reason,
-      }),
-    onSuccess: () => {
-      setOk("Booking cancelled on Qiwa.");
-      setError(null);
-      setCancelFor(null);
-      setCancelReason("");
-      refreshBookings();
-    },
-    onError: (e) =>
-      setError(e instanceof Error ? e.message : "Cancel failed."),
-  });
-
   const paymentReturnUrl = (bookingId: number) =>
     `${window.location.origin}/?paymentReturn=1&bookingId=${bookingId}`;
 
   async function openPayment(bookingId: number, forceNew = false) {
-    setPayInitBusy(bookingId);
     try {
       const r = await api.paccoBookingPaymentInit({
         token,
@@ -9985,37 +9947,24 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
       setError(
         e instanceof Error
           ? e.message
-          : "Could not open the payment page — use Pay now on the pending payment card in Exam Booking.",
+          : "Could not open the payment page.",
       );
-    } finally {
-      setPayInitBusy(null);
     }
   }
 
   const checkPayment = async (id: number) => {
-    setPayBusy(id);
     try {
       const r = await api.paccoBookingPaymentStatus({ token, bookingId: id });
-      setPayNote((m) => ({
-        ...m,
-        [id]:
-          r.state === "paid"
-            ? "Payment confirmed paid — opening Exam Booking Booking Info for ticket download."
-            : `Payment ${r.state}${r.amount !== null ? ` · amount ${r.amount}` : ""} — if you already paid, wait a moment and check again.`,
-      }));
       if (r.state === "paid") {
+        setOk("Payment confirmed paid — opening Exam Booking Booking Info for ticket download.");
+        setError(null);
         refreshBookings();
         await openConfirmedBookingInfo({ bookingId: id, reservationId: null, credentialId: null });
       }
       return r.state;
     } catch (e) {
-      setPayNote((m) => ({
-        ...m,
-        [id]: e instanceof Error ? e.message : "Could not check payment.",
-      }));
+      setError(e instanceof Error ? e.message : "Could not check payment.");
       return "unknown" as const;
-    } finally {
-      setPayBusy(null);
     }
   };
 
@@ -10040,7 +9989,7 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
         if (row?.credentialId) setCredentialId(row.credentialId);
       } catch {
         // Payment status check below still runs; success opens
-        // Booking Info, failure keeps the pending card in Exam Booking.
+        // Booking Info automatically.
       }
       const state = await checkPayment(bookingId);
       if (state === "paid") {
@@ -10049,11 +9998,11 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
         refreshBookings();
       } else if (state === "failed") {
         setError(
-          "Payment did not complete. Use Pay now on the pending payment card in Exam Booking to try again.",
+          "Payment did not complete.",
         );
       } else {
         setOk(
-          "Payment is still pending on Qiwa. Use Check payment on the pending payment card in Exam Booking in a moment — Booking Info opens once Qiwa confirms paid.",
+          "Payment is still pending on Qiwa. Booking Info opens once Qiwa confirms paid.",
         );
       }
     })();
@@ -10088,10 +10037,6 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
 
   const selectedCredential =
     savedCreds.find((c) => c.id === credentialId) ?? null;
-  const pendingPayments = pendingPaymentBookings(
-    bookings.data?.bookings ?? [],
-    credentialId,
-  );
   const openBookingFor = (id: number) => {
     if (id !== credentialId) pickCredential(id);
     setConfirmedBooking(null);
@@ -10198,8 +10143,7 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
               : ""}{" "}
             will be applied to the new booking and Exam Booking will
             open Booking Info for ticket download. If the credit does
-            not apply, the booking stays pending below and you can pay
-            by card there — check payment first so you do not pay twice.
+            not apply, check payment first so you do not pay twice.
           </p>
           <div className="mt-2">
             <GhostButton
@@ -10720,105 +10664,6 @@ function ExamBookingView({ token, onGoToReschedule, confirmedTarget, onConfirmed
         </ListModal>
       ) : null}
 
-      {pendingPayments.length > 0 ? (
-        <div className="mt-5 space-y-3">
-          {pendingPayments.map((b) => (
-            <div
-              key={b.id}
-              className="rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]"
-            >
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div>
-                  <p className="text-[15px] font-black text-[var(--text)]">
-                    {b.occupationName ?? b.occupation ?? "Exam"} · {b.availableDate ?? "—"}
-                  </p>
-                  <p className="text-sm font-semibold text-[var(--dim)]">
-                    {centreDisplayName(b.testCenterName)}
-                    {b.testCenterAddress ? ` — ${b.testCenterAddress}` : ""} · {b.testCenterCity ?? b.city ?? ""}
-                    {b.examTime ? ` · ${b.examTime}` : ""}
-                  </p>
-                  <p className="text-xs font-bold text-[var(--dim)]">
-                    Qiwa reservation {b.bookingId ?? "—"} · Language {b.examLanguage ?? "—"}
-                  </p>
-                  <p className="mt-1 text-xs font-bold text-[var(--dim)]">
-                    Payment pending — if you already paid, wait a moment and check again. Payment success hole Exam Booking Booking Info automatic khulbe ticket download er jonno.
-                  </p>
-                  {payNote[b.id] ? (
-                    <p className="mt-1 text-xs font-bold text-[var(--accent)]">
-                      {cleanBookingUiMessage(payNote[b.id])}
-                    </p>
-                  ) : null}
-                </div>
-                <StatusPill status={b.paymentStatus} />
-              </div>
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                <PrimaryButton
-                  type="button"
-                  disabled={payInitBusy === b.id}
-                  onClick={() => void openPayment(b.id)}
-                >
-                  {payInitBusy === b.id ? "Opening…" : "Pay now"}
-                </PrimaryButton>
-                <GhostButton
-                  onClick={() => void checkPayment(b.id)}
-                  disabled={payBusy === b.id}
-                >
-                  {payBusy === b.id ? "Checking…" : "Check payment"}
-                </GhostButton>
-                {creditsAvailable !== null && creditsAvailable > 0 && b.occupation ? (
-                  <GhostButton
-                    disabled={creditBusy === b.id}
-                    onClick={() =>
-                      void applyCredit(b.id, b.occupation as string, {
-                        reservationId: b.bookingId,
-                        credentialId: b.credentialId,
-                      })
-                    }
-                  >
-                    {creditBusy === b.id ? "Applying credit…" : "Apply credit"}
-                  </GhostButton>
-                ) : null}
-                <GhostButton
-                  danger
-                  onClick={() => {
-                    setCancelFor(cancelFor === b.id ? null : b.id);
-                    setCancelReason("");
-                  }}
-                >
-                  Cancel
-                </GhostButton>
-              </div>
-              {cancelFor === b.id ? (
-                <ListModal title="Cancel this booking?" onClose={() => setCancelFor(null)}>
-                  <p className="text-sm font-semibold text-[var(--text)]">
-                    This cancels Qiwa reservation {b.bookingId ?? "—"} ({b.occupationName ?? b.occupation ?? "Exam"} · {b.availableDate ?? "—"} · {centreDisplayName(b.testCenterName)}) on Qiwa. This cannot be undone from here.
-                  </p>
-                  <div className="mt-3">
-                    <input
-                      className={inputCls}
-                      placeholder="Cancellation reason (required by Qiwa)"
-                      value={cancelReason}
-                      onChange={(e) => setCancelReason(e.target.value)}
-                    />
-                  </div>
-                  <div className="mt-3 flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      disabled={cancel.isPending || cancelReason.trim() === ""}
-                      onClick={() => cancel.mutate({ id: b.id, reason: cancelReason.trim() })}
-                      className="rounded-full bg-red-600 px-3 py-1.5 text-[13px] font-extrabold text-white transition hover:brightness-110 disabled:opacity-50"
-                    >
-                      {cancel.isPending ? "Cancelling…" : "Confirm cancel"}
-                    </button>
-                    <GhostButton onClick={() => setCancelFor(null)}>Keep booking</GhostButton>
-                  </div>
-                </ListModal>
-              ) : null}
-            </div>
-          ))}
-        </div>
-      ) : null}
-
       </div>
 
       {paymentPanel ? (
@@ -11033,8 +10878,8 @@ function RescheduleBookingView({ token, onConfirmedBooking }: { token: string; o
         // the centre stops before credit — the preview must never
         // claim "centre verified" for an unnamed centre.
         setError(check === "mismatch"
-          ? `Reserved on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa assigned ${centreDisplayName(r.booking.testCenterName)} on ${r.booking.availableDate ?? "—"} — not the chosen ${args.centreName ?? "centre"} on ${args.date}. No credit was used. Cancel it from the pending payment card in Exam Booking and pick another centre.`
-          : `Reserved on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa did not name the centre, so VEO cannot confirm it is the chosen ${args.centreName ?? "centre"}. No credit was used. Cancel it from the pending payment card in Exam Booking, or check it there before applying credit manually.`);
+          ? `Reserved on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa assigned ${centreDisplayName(r.booking.testCenterName)} on ${r.booking.availableDate ?? "—"} — not the chosen ${args.centreName ?? "centre"} on ${args.date}. No credit was used. Pick another centre.`
+          : `Reserved on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa did not name the centre, so VEO cannot confirm it is the chosen ${args.centreName ?? "centre"}. No credit was used.`);
         setOk(null);
         return;
       }
@@ -11079,7 +10924,7 @@ function RescheduleBookingView({ token, onConfirmedBooking }: { token: string; o
       setOk("Preview cancelled — draft released, no credit was used.");
       void queryClient.invalidateQueries({ queryKey: ["pacco-bookings"] });
     },
-    onError: (e) => setError(e instanceof Error ? e.message : "Could not release the preview draft — cancel it from the pending payment card in Exam Booking."),
+    onError: (e) => setError(e instanceof Error ? e.message : "Could not release the preview draft."),
   });
 
   return (

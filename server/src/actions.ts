@@ -17563,7 +17563,7 @@ export const Actions = {
       if (r.status < 200 || r.status >= 300) {
         paccoLogApiFailure("paccoRescheduleApplyCredit", r);
         throw new Error(
-          `Credit could not be applied. Qiwa answered HTTP ${r.status}: ${paccBookingMessage(r.data)} The booking is still pending — pay by card from the pending payment card in Exam Booking, or check the credit balance and try again.`,
+          `Credit could not be applied. Qiwa answered HTTP ${r.status}: ${paccBookingMessage(r.data)} The booking is still pending — check the credit balance and try again.`,
         );
       }
       const state = await paccoPaymentStateForBooking(
@@ -17667,7 +17667,7 @@ export const Actions = {
         booking: await paccoBookingPublic(db, row),
         note: paidVerified
           ? `Credit applied and Qiwa confirms the booking is paid.${centreNote}${creditNote} Exam Booking opens Booking Info for ticket download.`
-          : `Qiwa accepted the credit, but payment is not confirmed paid yet.${centreNote}${creditNote} Use Check payment on the pending payment card in Exam Booking in a minute — do not pay by card until you have checked, to avoid paying twice.`,
+          : `Qiwa accepted the credit, but payment is not confirmed paid yet.${centreNote}${creditNote} Do not pay by card until payment is checked, to avoid paying twice.`,
       };
     },
   }),

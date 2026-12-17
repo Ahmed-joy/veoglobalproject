@@ -79,26 +79,9 @@ export function filterOccupationOptions<T extends OccupationOptionLike>(
   });
 }
 
-// Exam Booking no longer has a My Bookings list (user 2026-12-17).
-// Paid/confirmed bookings are shown on candidate SVP Booking Info;
-// only pending payments for the selected candidate remain actionable
-// in Exam Booking (Pay now / Check payment / Cancel / Apply credit),
-// newest first. Drafts, paid and cancelled history never show here.
-export function pendingPaymentBookings<T extends BookingListRow>(
-  rows: T[],
-  credentialId: number | null,
-): T[] {
-  if (credentialId === null) return [];
-  return rows
-    .filter(
-      (b) => b.paymentStatus === "pending" && b.credentialId === credentialId,
-    )
-    .sort((a, b) => {
-      const t =
-        new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
-      return t !== 0 ? t : b.id - a.id;
-    });
-}
+// Exam Booking has no My Bookings list and no pending-payment
+// card (user 2026-12-17). Paid/confirmed bookings are shown on
+// candidate SVP Booking Info; payment success opens it directly.
 
 export function bookingFilterCounts<T extends BookingListRow>(
   rows: T[],
@@ -242,7 +225,7 @@ export function bookingEmptyText(
 // chosen name. Before any automatic next step spends money (credit
 // apply / payment page), confirm the booked centre + date are the
 // chosen ones; "unknown" (Qiwa gave no centre name) also blocks the
-// automatic step so the operator checks the pending card first.
+// automatic step for a centre the operator did not pick.
 // Credit-centre-unknown sessions (live 2026-12-13 21:45): Qiwa
 // refuses the payment lookup that reveals centres while the account
 // holds reservation credit, so a reschedule-rebook session can stay
