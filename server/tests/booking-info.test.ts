@@ -74,7 +74,7 @@ describe("candidate SVP Booking Info", () => {
     expect(sorted.map((x) => x.bookingNo)).toEqual(["2", "1"]);
   });
 
-  test("filter: confirmed + completed failed/pass keep, draft/pending/cancelled hide", () => {
+  test("filter: confirmed + completed + cancelled keep like Qiwa dashboard, draft/pending hide", () => {
     const cards = [
       { id: 1, reservation_status: "confirmed" },
       { id: 2, reservation_status: "completed", test_result: "failed" },
@@ -89,8 +89,14 @@ describe("candidate SVP Booking Info", () => {
     const kept = filterConfirmedBookingInfoCards(cards);
     // 9 = pending status but payment successful: paid dashboard
     // booking whose status has not flipped yet, so it shows.
-    expect(kept.map((c) => c.bookingNo)).toEqual(["1", "2", "3", "4", "9"]);
-    expect(kept.every((c) => c.confirmed && c.ticketAvailable)).toBe(true);
+    // 8 = Canceled on the Qiwa dashboard: visible with status,
+    // not confirmed, no ticket (no Qiwa ticket evidence), no cert.
+    expect(kept.map((c) => c.bookingNo)).toEqual(["1", "2", "3", "4", "8", "9"]);
+    expect(kept.filter((c) => !c.cancelled).every((c) => c.confirmed && c.ticketAvailable)).toBe(true);
+    expect(kept[4]).toMatchObject({
+      status: "Canceled", cancelled: true, visible: true,
+      confirmed: false, ticketAvailable: false, certificateAvailable: false,
+    });
     expect(kept[1]?.testResult).toBe("Failed");
     expect(kept[2]?.testResult).toBe("Passed");
   });
@@ -107,17 +113,23 @@ describe("candidate SVP Booking Info", () => {
       { id: 15, reservation_status: "completed", final_result: "failed" },
       { id: 16, reservation_status: "failed", final_result: "failed" },
       { id: 17, reservation_status: "pending", ticket_id: 901 },
-      // Still hidden: bare reserved draft, pending-unpaid, cancelled+ticket.
+      // Still hidden: bare reserved draft, pending-unpaid. Cancelled
+      // shows like Qiwa; ticket only with Qiwa ticket evidence.
       { id: 18, reservation_status: "reserved", paid: false },
       { id: 19, reservation_status: "pending", paid: false },
       { id: 20, reservation_status: "canceled", ticket: { id: 902 } },
       { id: 21, reservation_status: "draft", paid: true },
     ].map(parseBookingInfoItem);
     const kept = filterConfirmedBookingInfoCards(cards);
-    expect(kept.map((c) => c.bookingNo)).toEqual(["11", "12", "13", "14", "15", "16", "17"]);
+    expect(kept.map((c) => c.bookingNo)).toEqual(["11", "12", "13", "14", "15", "16", "17", "20"]);
     expect(kept[0]?.occupation).toBe("Offices and Facilities Cleaning Worker");
     expect(kept[4]?.testResult).toBe("Failed");
     expect(kept.every((c) => c.ticketAvailable)).toBe(true);
+    // Cancelled + Qiwa ticket object: ticket yes, certificate never.
+    expect(kept[7]).toMatchObject({
+      cancelled: true, confirmed: false,
+      ticketAvailable: true, certificateAvailable: false,
+    });
   });
 
 
@@ -186,7 +198,24 @@ describe("candidate SVP Booking Info", () => {
       paid: true, confirmed: true, ticketAvailable: true,
     });
     const cancelled = parseBookingInfoItem({ id: 62, reservation_status: "canceled", paid: false });
+    expect(cancelled).toMatchObject({ cancelled: true, visible: true, confirmed: false });
     expect(applyBookingInfoPaidEvidence(cancelled).confirmed).toBe(false);
+    expect(applyBookingInfoPaidEvidence(cancelled).visible).toBe(true);
+    // Merge: cancelled copy wins over stale confirmed copy; ticket
+    // only from the cancelled copy's own Qiwa ticket evidence.
+    const staleConfirmed = parseBookingInfoItem({ id: 63, reservation_status: "confirmed" });
+    const nowCancelled = parseBookingInfoItem({ id: 63, reservation_status: "canceled" });
+    expect(mergeBookingInfoCard(staleConfirmed, nowCancelled)).toMatchObject({
+      status: "Canceled", cancelled: true, confirmed: false,
+      visible: true, ticketAvailable: false, certificateAvailable: false,
+    });
+    const cancelledWithTicket = parseBookingInfoItem({
+      id: 63, reservation_status: "cancelled", final_result: "passed", ticket: { id: 963 },
+    });
+    expect(mergeBookingInfoCard(staleConfirmed, cancelledWithTicket)).toMatchObject({
+      cancelled: true, confirmed: false,
+      ticketAvailable: true, certificateAvailable: false,
+    });
 
     const deduped = dedupeBookingInfoCards([
       parseBookingInfoItem({ id: 70, reservation_status: "reserved", paid: false }),

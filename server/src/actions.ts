@@ -31,6 +31,7 @@ import {
   parseBookingInfoItem,
   sortBookingInfoCards,
 } from "./booking-info";
+import { qiwaTicketFilename } from "./ticket-filename";
 import {
   learnVerifiedSessions,
   parseVerifiedCentersImport,
@@ -3080,7 +3081,7 @@ function paccoCheckoutIdFromShape(data: unknown): string | null {
 async function paccoCallApiBinary(
   path: string,
   token: string,
-): Promise<{ status: number; bytes: Uint8Array; contentType: string }> {
+): Promise<{ status: number; bytes: Uint8Array; contentType: string; contentDisposition: string | null }> {
   const sep = path.includes("?") ? "&" : "?";
   const url = `${QIWA_API_BASE}${path}${sep}locale=en`;
   try {
@@ -3101,9 +3102,10 @@ async function paccoCallApiBinary(
       status: res.status,
       bytes: buf,
       contentType: res.headers.get("content-type") ?? "",
+      contentDisposition: res.headers.get("content-disposition"),
     };
   } catch {
-    return { status: 0, bytes: new Uint8Array(), contentType: "" };
+    return { status: 0, bytes: new Uint8Array(), contentType: "", contentDisposition: null };
   }
 }
 
@@ -3342,6 +3344,9 @@ async function paccoTicketPdf(
     );
   }
   const root = paccoReservationRoot(detail);
+  // Qiwa ticket title/filename candidates (2026-12-17): the slip
+  // downloads under Qiwa's own ticket title, not a VEO name.
+  const ticketObjects: unknown[] = [root.ticket, detail.ticket];
   let ticketId =
     paccIdStr(paccObj(root.ticket)?.id) ??
     paccIdStr(root.ticket_id) ??
@@ -3357,6 +3362,7 @@ async function paccoTicketPdf(
     );
     if (list.status >= 200 && list.status < 300) {
       const first = paccObj(paccArr(paccObj(list.data)?.data)[0]);
+      if (first) ticketObjects.push(first);
       ticketId = paccIdStr(first?.id);
     }
     ticketId = ticketId ?? paccIdStr(root.id);
@@ -3382,7 +3388,11 @@ async function paccoTicketPdf(
     );
   }
   return {
-    filename: `ticket_${reservationId}.pdf`,
+    filename: qiwaTicketFilename({
+      contentDisposition: pdf.contentDisposition,
+      ticketObjects,
+      reservationId,
+    }),
     contentType: "application/pdf",
     pdfBase64: Buffer.from(pdf.bytes).toString("base64"),
   };
@@ -16383,7 +16393,7 @@ export const Actions = {
   // VEO fallback.
   paccoCandidateBookingInfo: defineAction({
     description:
-      "Confirmed Qiwa dashboard bookings for one saved candidate (all pages of GET exam_reservations; confirmed/booked/scheduled plus reserved with paid/credit/ticket evidence and completed; draft/pending-unpaid/cancelled hidden) as Booking Info cards with ticket availability, plus reservation credits. Read-only.",
+      "Qiwa dashboard bookings for one saved candidate (all pages of GET exam_reservations; confirmed/booked/scheduled, completed and Cancelled like the Qiwa dashboard, plus reserved with paid/credit/ticket evidence; draft/pending-unpaid hidden) as Booking Info cards with ticket availability, plus reservation credits. Read-only.",
     request: z.object({ token: tokenArg, credentialId: z.number().int().positive() }),
     response: z.object({
       candidate: z.object({ id: z.number(), name: z.string(), passportNo: z.string() }),
@@ -16395,7 +16405,7 @@ export const Actions = {
         testDate: z.string().nullable(), testTime: z.string().nullable(),
         availableSeats: z.number().nullable(), testCenter: z.string().nullable(),
         city: z.string().nullable(), testResult: z.string().nullable(),
-        paid: z.boolean(), confirmed: z.boolean(), ticketAvailable: z.boolean(), certificateAvailable: z.boolean(),
+        paid: z.boolean(), confirmed: z.boolean(), cancelled: z.boolean(), visible: z.boolean(), ticketAvailable: z.boolean(), certificateAvailable: z.boolean(),
       })),
       note: z.string().nullable(),
     }),
@@ -16540,7 +16550,7 @@ export const Actions = {
 
   paccoCandidateBookingTicket: defineAction({
     description:
-      "Ticket PDF for one confirmed dashboard booking on a saved candidate: verify live paid/confirmed/completed (payment-state fallback), then show_pdf. Draft/pending-unpaid/cancelled refused. Read-only, never charges.",
+      "Ticket PDF for one dashboard booking on a saved candidate: verify live paid/confirmed/completed (payment-state fallback), or Cancelled with Qiwa-issued ticket evidence, then show_pdf under Qiwa ticket title/filename. Draft/pending-unpaid refused. Read-only, never charges.",
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
@@ -16560,7 +16570,9 @@ export const Actions = {
       );
       if (!detail) throw new Error("Booking not found on Qiwa — try again.");
       const card = parseBookingInfoItem(detail);
-      if (!card.confirmed) {
+      // Cancelled card: ticket only when Qiwa itself issued one
+      // (ticket evidence on the live detail); otherwise refused.
+      if (!card.confirmed && !(card.cancelled && card.ticketAvailable)) {
         const s = await paccoPaymentStateForBooking(
           cred.token as string,
           args.reservationId,

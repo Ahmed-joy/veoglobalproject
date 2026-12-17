@@ -9102,9 +9102,10 @@ function PaymentPanel({
 
 // Candidate SVP Booking Info (2026-12-15, screenshot layout): Booking
 // click opens only that candidate's main-Qiwa-dashboard confirmed
-// bookings (paid/confirmed + completed failed/pass), each with
-// ticket download where applicable. Draft/pending-unpaid/cancelled
-// and transaction rows never show. New Appointment opens booking;
+// bookings (paid/confirmed + completed failed/pass + Cancelled,
+// like the Qiwa dashboard), each with ticket download where Qiwa
+// issued one. Draft/pending-unpaid and transaction rows never
+// show. New Appointment opens booking;
 // Back to Entries returns to the candidate list.
 type BookingInfoData = ApiResponse<typeof api, "paccoCandidateBookingInfo">;
 function fmtBookingInfoDate(iso: string | null): string {
@@ -9192,7 +9193,7 @@ function CandidateBookingInfo({ token, credentialId, data, pending, error, expec
       ) : error && !data ? (
         <div className="mt-4"><FormError message={error} /></div>
       ) : !data || data.bookings.length === 0 ? (
-        <div className="mt-4"><EmptyState text="Ei candidate er kono confirmed booking nai ekhono — New Appointment diye booking koro." /></div>
+        <div className="mt-4"><EmptyState text="Ei candidate er kono booking nai ekhono — New Appointment diye booking koro." /></div>
       ) : (
         <div className="mt-4 space-y-4">
           {data.bookings.map((b, i) => (
@@ -9203,7 +9204,7 @@ function CandidateBookingInfo({ token, credentialId, data, pending, error, expec
               </div>
               <div className="mt-4 grid gap-x-6 gap-y-4 md:grid-cols-3">
                 <BookingInfoField label="Occupation Code" value={b.occupationCode ?? "—"} />
-                <BookingInfoField label="Booking Status" value={b.status ? `● ${b.status}` : "—"} tone={/complete/i.test(b.status ?? "") ? "text-emerald-600" : /cancel|withdraw|fail/i.test(b.status ?? "") ? "text-[var(--dim)]" : undefined} />
+                <BookingInfoField label="Booking Status" value={b.status ? `● ${b.status}` : "—"} tone={/complete/i.test(b.status ?? "") ? "text-emerald-600" : /cancel/i.test(b.status ?? "") ? "text-red-600" : /withdraw|fail/i.test(b.status ?? "") ? "text-[var(--dim)]" : undefined} />
                 <BookingInfoField label="Methodology" value={b.methodology ?? "—"} />
                 <BookingInfoField label="Online" value={b.online === null ? "—" : b.online ? "Yes" : "No"} />
                 <BookingInfoField label="Test Date" value={`${fmtBookingInfoDate(b.testDate)}${b.testTime ? ` | ${b.testTime}` : ""}`} />

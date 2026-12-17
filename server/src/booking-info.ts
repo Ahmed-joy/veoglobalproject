@@ -1,13 +1,14 @@
 // Candidate SVP Booking Info cards (screenshot layout, 2026-12-15).
 // Pure parser for live Qiwa exam_reservations list items — several
 // nested shapes are read, missing fields stay null (never invented).
-// Only main-dashboard confirmed bookings are shown. Confirmed/
-// booked/scheduled/active statuses show by status; "reserved" and
-// pending rows need paid, credit, ticket, certificate or result
-// evidence from Qiwa itself (a credit-paid booking can keep
-// paid=false). A bare reserved row is an unpaid draft and stays
-// hidden. Draft, pending-unpaid, cancelled and transaction-history
-// rows are hidden.
+// Main-dashboard bookings are shown like Qiwa's own dashboard
+// (2026-12-17 screenshot: Canceled + Completed cards): confirmed/
+// booked/scheduled/active statuses show by status and Cancelled
+// bookings show with their status. "reserved" and pending rows
+// need paid, credit, ticket, certificate or result evidence from
+// Qiwa itself (a credit-paid booking can keep paid=false). A bare
+// reserved row is an unpaid draft and stays hidden, as do draft,
+// pending-unpaid and transaction-history rows.
 
 export interface BookingInfoCard {
   bookingNo: string | null;
@@ -25,6 +26,11 @@ export interface BookingInfoCard {
   testResult: string | null;
   paid: boolean;
   confirmed: boolean;
+  // Qiwa dashboard shows Cancelled cards too (2026-12-17): visible
+  // with status, never confirmed, never a certificate; ticket only
+  // when Qiwa itself issued one (ticket evidence on the row).
+  cancelled: boolean;
+  visible: boolean;
   ticketAvailable: boolean;
   // Pass holei certificate download (user 2026-12-15); failed card
   // e ticket thakbe, certificate na. Server re-verifies the live
@@ -444,6 +450,32 @@ export function parseBookingInfoItem(item: unknown): BookingInfoCard {
   });
   const certificateObj =
     obj(reservation.certificate) ?? obj(root.certificate) ?? {};
+  const hasTicketEvidence =
+    ticketObjectIssued ||
+    truthy(reservation.has_ticket) ||
+    truthy(reservation.ticket_available) ||
+    truthy(reservation.ticket_issued) ||
+    truthy(root.has_ticket) ||
+    truthy(root.ticket_available) ||
+    truthy(root.ticket_issued) ||
+    Boolean(
+      first(
+        reservation.ticket_id,
+        reservation.ticket_number,
+        reservation.ticket_no,
+        reservation.ticket_code,
+        reservation.ticket_url,
+        reservation.slip_id,
+        reservation.slip_number,
+        root.ticket_id,
+        root.ticket_number,
+        root.ticket_no,
+        root.ticket_code,
+        root.ticket_url,
+        root.slip_id,
+        root.slip_number,
+      ),
+    );
   const hasTicket =
     ticketObjectIssued ||
     truthy(reservation.has_ticket) ||
@@ -507,11 +539,15 @@ export function parseBookingInfoItem(item: unknown): BookingInfoCard {
     ) ||
     paymentStatuses.some((s) => paidPaymentStatuses.has(s)) ||
     creditEvidence;
-  // Hard-hide only rows Qiwa itself ended/withdrew. "failed" as a
-  // reservation status is a completed exam result on the dashboard,
-  // not a failed payment, so it never hides a card by itself.
+  // Hard-hide only rows Qiwa dashboard does not list as bookings.
+  // Cancelled is NOT hidden: Qiwa shows Canceled cards (2026-12-17
+  // screenshot), so they show here too — visible, not confirmed.
+  // "failed" as a reservation status is a completed exam result on
+  // the dashboard, not a failed payment, so it never hides a card.
+  const cancelled = /cancel/.test(statusRaw);
   const hardHidden =
-    /cancel|withdraw|expired|rejected|draft|void|refunded/.test(statusRaw);
+    cancelled ||
+    /withdraw|expired|rejected|draft|void|refunded/.test(statusRaw);
   // Confirmed/booked/scheduled/active are confirmed dashboard
   // states by themselves. Bare "reserved" is also Qiwa's unpaid
   // draft state, so reserved/pending still need paid/credit/
@@ -621,7 +657,10 @@ export function parseBookingInfoItem(item: unknown): BookingInfoCard {
     testResult,
     paid,
     confirmed,
-    ticketAvailable: confirmed && Boolean(bookingNo),
+    cancelled,
+    visible: confirmed || cancelled,
+    ticketAvailable:
+      Boolean(bookingNo) && (confirmed || (cancelled && hasTicketEvidence)),
     certificateAvailable:
       confirmed && Boolean(bookingNo) && /^pass(ed)?$/i.test(testResult),
   };
@@ -662,23 +701,45 @@ export function mergeBookingInfoCard(
         ? base.testResult
         : extra.testResult,
     paid: base.paid || extra.paid,
-    confirmed: base.confirmed || extra.confirmed,
+    confirmed: false,
+    cancelled: base.cancelled || extra.cancelled,
+    visible: false,
     ticketAvailable: false,
     certificateAvailable: false,
   };
-  merged.ticketAvailable = merged.confirmed && Boolean(merged.bookingNo);
-  merged.certificateAvailable =
-    merged.confirmed &&
-    Boolean(merged.bookingNo) &&
-    /^pass(ed)?$/i.test(merged.testResult ?? "");
+  // A cancelled copy is the truth for the same reservation: it
+  // wins over a stale confirmed copy, keeps its status, and only
+  // carries a ticket when the cancelled copy itself had Qiwa
+  // ticket evidence. Certificate never shows on cancelled.
+  if (merged.cancelled) {
+    merged.status = base.cancelled ? base.status : extra.status;
+    merged.ticketAvailable = Boolean(
+      merged.bookingNo &&
+        ((base.cancelled && base.ticketAvailable) ||
+          (extra.cancelled && extra.ticketAvailable)),
+    );
+  } else {
+    merged.confirmed = base.confirmed || extra.confirmed;
+    merged.ticketAvailable = merged.confirmed && Boolean(merged.bookingNo);
+    merged.certificateAvailable =
+      merged.confirmed &&
+      Boolean(merged.bookingNo) &&
+      /^pass(ed)?$/i.test(merged.testResult ?? "");
+  }
+  merged.visible = merged.confirmed || merged.cancelled;
   return merged;
 }
 
-export function filterConfirmedBookingInfoCards(
+// Dashboard-visible cards: confirmed/completed plus Cancelled
+// (Qiwa dashboard parity). Draft/pending-unpaid stay hidden.
+export function filterVisibleBookingInfoCards(
   cards: BookingInfoCard[],
 ): BookingInfoCard[] {
-  return cards.filter((c) => c.confirmed);
+  return cards.filter((c) => c.visible);
 }
+
+// Back-compat name; now returns every dashboard-visible card.
+export const filterConfirmedBookingInfoCards = filterVisibleBookingInfoCards;
 
 // Newest booking first: reservation id is creation order, so a
 // just-confirmed booking leads even when its test date is earlier
@@ -803,7 +864,8 @@ export function bookingInfoPaidReservationIds(data: unknown): Set<string> {
 }
 
 // Apply live payment/credit evidence to the matching dashboard
-// card. Hard-hidden rows stay hidden even with a payment row.
+// card. Cancelled/hard-hidden rows never become confirmed even
+// with a payment row (a cancelled card stays visible as-is).
 export function applyBookingInfoPaidEvidence(
   card: BookingInfoCard,
 ): BookingInfoCard {
@@ -815,6 +877,7 @@ export function applyBookingInfoPaidEvidence(
     ...card,
     paid: true,
     confirmed,
+    visible: confirmed || card.cancelled,
     ticketAvailable: confirmed,
     certificateAvailable:
       confirmed && /^pass(ed)?$/i.test(card.testResult ?? ""),
