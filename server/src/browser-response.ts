@@ -111,6 +111,9 @@ export function sanitizeBrowserError(message: unknown): string {
     typeof message === "string" && message.trim()
       ? message.replace(/\s+/g, " ").trim()
       : "Request failed. Try again.";
+  if (/^invalid input\.?$/i.test(raw)) {
+    return "Not resolved — abar try koro.";
+  }
   // Keep short, plain operator messages. Anything carrying upstream
   // endpoints, hosts, diagnostics, credentials or implementation
   // detail becomes one generic message; wait/lock guidance that is

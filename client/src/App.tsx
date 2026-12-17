@@ -10138,7 +10138,6 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
             {date !== "" && language !== "" ? (
               <div className="md:col-span-2">
                 <h3 className="text-[15px] font-black text-[#0b2a5b]">Sessions — {occupation?.name} · {city} · {date}</h3>
-                <p className="mt-1 text-sm font-semibold text-[var(--dim)]">Admin loaded session select korle live verify hobe; exact centre+time match holei Reserve Preview. Loaded na thakle live session diyei booking hobe.</p>
                 {(sessions.isPending || resolvePending) && displaySessions.length === 0 ? (
                   <p className="mt-2 text-sm font-semibold text-[var(--dim)]">Qiwa live centre/time/seats load hocche…</p>
                 ) : displaySessions.length > 0 ? (
@@ -10146,24 +10145,21 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
                     <BookingSessionBoxes sessions={displaySessions.map((x) => ({ id: x.id, resolved: x.resolved, selectable: x.selectable && loadedVerifyKey === null && !resolvePending, creditCentreUnknown: x.creditCentreUnknown, time: x.time, startAt: x.startAt, testCenterName: x.testCenterName, testCenterAddress: x.testCenterAddress, testCenterCity: x.testCenterCity, availableSeats: x.availableSeats, badgeLabel: loadedVerifyKey === x.id ? "Live verify hocche…" : x.badge, metaLabel: x.meta, dateLabel: date }))} selectedId={sessionId} city={city} date={date} onSelect={(id) => { const x = displaySessions.find((y) => y.id === id); if (!x || !x.selectable) return; if (x.kind === "loaded") { void selectLoadedSession(x.id); return; } const live = x.live; if (!live || !liveExamSessionSelectable(live, creditContext)) return; setLoadedMismatch(false); setSessionId(live.id); setCreditUnknownConfirmed(false); setTestCenter(live.testCenterName ? { name: live.testCenterName, address: live.testCenterAddress, city: live.testCenterCity } : null); }} />
                   </div>
                 ) : (
-                  <p className="mt-2 text-sm font-semibold text-[var(--dim)]">Ei date/language e session paoa jai nai — Not resolved. Abar try koro ba onno date nao.</p>
+                  <p className="mt-2 text-sm font-semibold text-[var(--dim)]">Not resolved</p>
                 )}
               </div>
             ) : null}
-            {resolveError ? (
+            {resolveError && displaySessions.length === 0 && !resolvePending ? (
               <div className="md:col-span-2">
-                <p className="text-sm font-bold text-red-600">{cleanBookingUiMessage(resolveError)}</p>
-                <button
-                  type="button"
-                  className="mt-2 rounded-full border bg-white border-[#0b2a5b] px-3 py-1.5 text-xs font-extrabold text-[#0b2a5b]"
+                <GhostButton
                   onClick={() => {
                     setResolveError(null);
                     resolveKeyRef.current = "";
                     setResolveRetry((n) => n + 1);
                   }}
                 >
-                  Retry resolving
-                </button>
+                  Abar try koro
+                </GhostButton>
               </div>
             ) : null}
                         <p className="self-end text-xs font-semibold text-[var(--dim)]">
@@ -10182,16 +10178,9 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
                 const msg =
                   (occupations.error as Error | null)?.message ??
                   (cities.error as Error | null)?.message ??
-                  (centers.error as Error | null)?.message ??
                   (dates.error as Error | null)?.message ??
                   (languages.error as Error | null)?.message ??
                   cities.data?.note ??
-                  centers.data?.note ??
-                  // The centers `detail` ("N items but none named a
-                  // test center") is meaningless for load balancer —
-                  // the list is placeholders by design — so it is
-                  // only shown for non-LB countries.
-                  (!loadBalancer ? centers.data?.note : null) ??
                   null;
                 return msg ? ` ${msg}` : null;
               })()}
@@ -10231,25 +10220,15 @@ function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToRes
                 ? "Qiwa did not answer the test centers for this date — pick another date or try again."
                 : `Qiwa listed no test centers for ${city} on ${date} — try another date or city.`}
             </p>
-            <p className="mt-1 text-xs font-semibold text-red-600">
-              {(centers.error as Error | null)?.message ??
-                centers.data?.note ??
-                resolveError ??
-                "No centers came back from Qiwa for this date."}
-            </p>
           </div>
         ) : null}
 
-        {date !== "" && sessions.isError ? (
-          <p className="mt-4 text-sm font-bold text-red-600">
-            Sessions load hoi nai — abar try koro.
-          </p>
-        ) : date !== "" && (sessions.isPending || resolvePending) ? (
+        {date !== "" && (sessions.isPending || resolvePending) ? (
           <p className="mt-4 text-sm font-semibold text-[var(--dim)]">
             Loading sessions…
           </p>
         ) : null}
-        {date !== "" && !resolvePending && (loadedMismatch || resolvedSessions.some((s) => !s.resolved)) ? (
+        {date !== "" && !resolvePending && !resolveError && (loadedMismatch || resolvedSessions.some((s) => !s.resolved)) ? (
           <div className="mt-3 flex flex-wrap items-center gap-3">
             <GhostButton
               onClick={() => {

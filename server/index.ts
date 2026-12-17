@@ -107,10 +107,11 @@ const server = Bun.serve({
     }
 
     if (url.pathname === "/api/actions" && req.method === "POST") {
+      let actionName = "";
       try {
         const body = (await req.json()) as { action?: unknown; args?: unknown };
-        const name = typeof body.action === "string" ? body.action : "";
-        const def = (Actions as Record<string, { request: { parse: (a: unknown) => unknown }; response: { parse: (a: unknown) => unknown }; handler: (ctx: Ctx, args: never) => Promise<unknown> }>)[name];
+        actionName = typeof body.action === "string" ? body.action : "";
+        const def = (Actions as Record<string, { request: { parse: (a: unknown) => unknown }; response: { parse: (a: unknown) => unknown }; handler: (ctx: Ctx, args: never) => Promise<unknown> }>)[actionName];
         if (!def) {
           return Response.json(
             { error: "Request failed. Try again." },
@@ -124,9 +125,9 @@ const server = Bun.serve({
           typeof callTokenForLimit === "string"
             ? `session:${Bun.hash(callTokenForLimit).toString(16)}`
             : `ip:${ip}`;
-        const limit = actionRateLimit(name);
+        const limit = actionRateLimit(actionName);
         const rate = actionLimiter.check(
-          `${actor}|${name}`,
+          `${actor}|${actionName}`,
           limit.limit,
           limit.windowMs,
         );
@@ -147,7 +148,7 @@ const server = Bun.serve({
         // shell basics). Everything else is refused here, before the
         // handler runs — menu hiding alone is never the guard.
         const callToken = (args as { token?: unknown })?.token;
-        if (typeof callToken === "string" && !isSubAgentAllowedAction(name)) {
+        if (typeof callToken === "string" && !isSubAgentAllowedAction(actionName)) {
           const sessionRows = await db
             .select()
             .from(schema.sessions)
@@ -180,8 +181,14 @@ const server = Bun.serve({
       } catch (err) {
         // Zod validation failures come back as a JSON blob of issues —
         // show the first issue in plain words instead, never raw JSON.
-        const issues = (err as { issues?: { message?: unknown }[] })
+        const issues = (err as { issues?: { message?: unknown; path?: unknown[] }[] })
           ?.issues;
+        if (Array.isArray(issues) && issues.length > 0) {
+          // Server-side only: which field failed, never its value.
+          console.error(
+            `[action-validation] ${actionName} ${issues.map((i) => (i.path ?? []).join(".")).join(",")}`,
+          );
+        }
         const plain =
           Array.isArray(issues) && issues.length > 0
             ? String(issues[0]?.message ?? "")

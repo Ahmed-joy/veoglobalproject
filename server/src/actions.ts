@@ -135,13 +135,14 @@ import {
 // selection reference. A logged-in browser can still inspect the
 // visible data it receives; this prevents bulk/source/session-id
 // harvesting, it does not make UI data invisible.
+const browserNumber = z.number().nullable().catch(null);
 const browserSessionShape = z.object({
   selectionRef: z.string(),
-  startAt: z.string().nullable(),
-  time: z.string().nullable(),
-  date: z.string().nullable(),
-  durationMinutes: z.number().nullable(),
-  availableSeats: z.number().nullable(),
+  startAt: z.string().nullable().catch(null),
+  time: z.string().nullable().catch(null),
+  date: z.string().nullable().catch(null),
+  durationMinutes: browserNumber,
+  availableSeats: browserNumber,
   testCenterName: z.string().nullable(),
   testCenterAddress: z.string().nullable(),
   testCenterCity: z.string().nullable(),
@@ -14014,16 +14015,16 @@ export const Actions = {
       "Sessions for one occupation + city + date, exactly like the live site. The country's targeted flag decides the flow: non-targeted countries use the Prometric flow (GET prometric_scheduling/sites_availabilities for the day, then slots_availabilities, merged by site_id so every session carries its TEST CENTER NAME — the card title is the time range, never the session id). Targeted countries use GET /individual_labor_space/exam_sessions. LOAD-BALANCER countries (Bangladesh: targeted + load_balancer) are special — the live site shows NO session cards for them, only the alert that time and location are assigned automatically and randomly; the sessions returned are placeholders (id only) and the real centre/time/seats come from paccoBookingResolveSessions (probe-reservation, cached). For load balancer the available_seats filter is NOT sent (the live site omits it). A session with no seat count from the API reports null seats, never an invented 0.",
     request: z.object({
       token: tokenArg,
-      credentialId: z.number().int().positive(),
-      occupationId: z.string().trim().min(1).max(50).optional(),
-      categoryId: z.number().int(),
+      credentialId: z.coerce.number().int().positive(),
+      occupationId: z.union([z.string(), z.number()]).transform((v) => String(v).trim()).pipe(z.string().min(1).max(50)).optional(),
+      categoryId: z.coerce.number().int(),
       city: z.string().trim().min(1).max(100),
       date: z
         .string()
         .trim()
         .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
-      languageCode: z.string().trim().min(1).max(20).optional(),
-      countryId: z.number().int().nullable().optional(),
+      languageCode: z.string().trim().min(1).max(50).optional(),
+      countryId: z.coerce.number().int().nullable().optional(),
       // The chosen test center (from paccoBookingCenters): only
       // sessions at that center are listed. A load-balancer
       // placeholder (no time AND no center) passes through — its real
@@ -14770,16 +14771,16 @@ export const Actions = {
       "Resolve the picked date's sessions for Exam Booking through the same rebuilt Pacco centre/session core as Find Exam Center: shared DB, scanner backfill, batch probes in Pacco revealDateCenters phases (reserve all first, parallel payment-detail reveals, shared DB learning); probe reservations are kept as draft bookings with their checkout ready, and paccoBookingReserve adopts the chosen draft and cancels the rest, so the pending checkout lock never blocks Reserve. POST /payments creates a checkout object only to read detail; no card charge. Unresolved/credit-centre-unknown rows re-check the verified DB before serving (exact session/token merge); in credit context the exact Exam Booking resolver runs directly on the selected date on an auto-picked saved zero-credit candidate (5-minute guard) (configured preferred, credit credential excluded, probes released, no credit/card), then merges again — honest note when no zero-credit candidate is saved.",
     request: z.object({
       token: tokenArg,
-      credentialId: z.number().int().positive(),
-      categoryId: z.number().int(),
-      occupationId: z.string().trim().min(1).max(50),
+      credentialId: z.coerce.number().int().positive(),
+      categoryId: z.coerce.number().int(),
+      occupationId: z.union([z.string(), z.number()]).transform((v) => String(v).trim()).pipe(z.string().min(1).max(50)),
       city: z.string().trim().min(1).max(100),
       date: z
         .string()
         .trim()
         .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
-      languageCode: z.string().trim().min(1).max(20).optional(),
-      countryId: z.number().int().nullable().optional(),
+      languageCode: z.string().trim().min(1).max(50).optional(),
+      countryId: z.coerce.number().int().nullable().optional(),
       // Zip reschedule "Scan All Sessions (Reveal All Centers)":
       // operator-forced reveal of every session centre for the date.
       // Bypasses only the 5-minute rerun/reveal guards; probe caps,

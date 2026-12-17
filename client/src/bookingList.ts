@@ -575,6 +575,10 @@ export function cleanBookingUiMessage(
 ): string | null {
   if (!message) return null;
   let text = message.replace(/\s+/g, " ").trim();
+  // Stale server / validation detail must never reach the operator.
+  if (/^invalid input\.?$/i.test(text) || /Qiwa answered \d+ items? .*none named a test center/i.test(text)) {
+    return "Not resolved";
+  }
   const markers = [
     "Probe diagnostics:",
     "Run diagnostics:",

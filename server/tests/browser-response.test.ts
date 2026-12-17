@@ -128,6 +128,9 @@ describe("opaque selection references", () => {
     expect(
       sanitizeBrowserError("Qiwa rate limit, try again in 11 minutes"),
     ).toContain("11 minute");
+    expect(sanitizeBrowserError("Invalid input")).toBe(
+      "Not resolved — abar try koro.",
+    );
     expect(browserSecurityHeaders()["cache-control"]).toContain("no-store");
     expect(browserSecurityHeaders()["x-content-type-options"]).toBe("nosniff");
 
@@ -312,5 +315,10 @@ describe("representative browser responses strip sensitive fields", () => {
     expect(index).toContain("sanitizeBrowserError");
     expect(index).toContain("actionLimiter.check");
     expect(index).not.toContain("Unknown action:");
+    // The validation logger runs in catch, so the action name must
+    // be declared before try; a try-scoped const would log the
+    // runtime global `name` (undefined) instead of the action.
+    expect(index).toContain('let actionName = "";');
+    expect(index).toContain("[action-validation] ${actionName}");
   });
 });

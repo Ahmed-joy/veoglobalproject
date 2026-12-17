@@ -130,6 +130,8 @@ describe("merged stored + live sessions, diagnostics removed",()=>{
  test("diagnostics/all-data stripped from booking messages",()=>{
   expect(cleanBookingUiMessage("Session load hoi nai. Probe diagnostics: HTTP 200, response keys [id], parsed yes.")).toBe("Session load hoi nai.");
   expect(cleanBookingUiMessage("Reserve diagnostics: draft found yes, list HTTP 200")).toBeNull();
+  expect(cleanBookingUiMessage("Invalid input")).toBe("Not resolved");
+  expect(cleanBookingUiMessage("Qiwa answered 12 items for 2026-12-21 in Dhaka but none named a test center.")).toBe("Not resolved");
  });
  test("wiring merged list, no centre hiding, no diagnostics render",()=>{
   const app=readFileSync(new URL("../../client/src/App.tsx",import.meta.url),"utf8");
@@ -149,6 +151,11 @@ describe("merged stored + live sessions, diagnostics removed",()=>{
   expect(app).not.toContain("probe reservation (centre from payment detail)");
   expect(app).not.toContain("Live Search checks the shared session database");
   expect(app).not.toContain("resolved · ${r.unresolvedCount}");
+  expect(exam).not.toContain("Admin loaded session select korle");
+  expect(exam).not.toContain("Ei date/language e session paoa jai nai");
+  expect(exam).not.toContain("Retry resolving");
+  expect(exam).not.toContain("Sessions load hoi nai");
+  expect(exam).not.toContain("centers.data?.note");
  });
 });
 
