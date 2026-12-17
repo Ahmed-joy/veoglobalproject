@@ -32,15 +32,15 @@ describe("bottom NOTICE bar", () => {
     expect(hasNoticeBar([{ id: 1, text: "notice" }])).toBe(true);
   });
 
-  test("longer notices scroll slower, faster bounds (12-45s)", () => {
-    expect(noticeTickerDurationSeconds([{ id: 1, text: "choto" }])).toBe(12);
+  test("longer notices scroll slower, faster bounds (8-31s)", () => {
+    expect(noticeTickerDurationSeconds([{ id: 1, text: "choto" }])).toBe(8);
     const long = noticeTickerDurationSeconds([
       { id: 1, text: "x".repeat(200) },
     ]);
-    expect(long).toBe(29);
+    expect(long).toBe(20);
     expect(
       noticeTickerDurationSeconds([{ id: 1, text: "x".repeat(5000) }]),
-    ).toBe(45);
+    ).toBe(31);
   });
 
   test("navy NOTICE label, sky dot, pause on hover, no orange", () => {
