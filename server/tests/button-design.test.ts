@@ -18,7 +18,7 @@ describe("site-wide pill button design", () => {
     expect(theme).toContain("cursor: not-allowed");
     expect(theme).toContain("outline: 2px solid #0ea5e9");
     expect(bookingBoxes).toContain("veo-choice-card group relative");
-    expect(app).toContain("veo-choice-card min-h-[72px]");
+    expect(bookingBoxes).toContain("min-h-[72px]");
     expect(app).toContain("veo-choice-card rounded-2xl border p-4");
   });
 

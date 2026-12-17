@@ -1,0 +1,185 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import {
+  buildAdminLoadedSessionList,
+  buildLoadedExamSessions,
+  groupLoadedSessions,
+  isAdminLoadedKey,
+} from "../src/session-load";
+import {
+  loadedLiveMismatchNote,
+  matchLoadedSessionToLive,
+  mergeLoadedLiveSessions,
+} from "../../client/src/bookingList";
+import { isSubAgentAllowedAction } from "../src/sub-agent";
+
+const now = Date.parse("2026-12-17T10:00:00Z");
+const today = "2026-12-17";
+const row = (o: Record<string, unknown> = {}) => ({
+  id: 41,
+  session: "9001",
+  testCenterName: "Brahmanbaria TTC",
+  centreCity: "Brahmanbaria",
+  centreAddress: "Brahmanbaria address",
+  occupationId: "2061",
+  occupationName: "Load and Unload Worker",
+  categoryId: 159,
+  city: "Cumilla",
+  searchCity: "Cumilla",
+  date: "2026-12-22",
+  time: "09:30 AM",
+  language: "LOABB",
+  availableSeats: 13,
+  source: "admin_centre_store",
+  updatedAt: now - 3600_000,
+  ...o,
+});
+const q = {
+  occupationId: "2061",
+  city: "Cumilla",
+  date: "2026-12-22",
+  languageCode: "LOABB",
+};
+const live = (o: Record<string, unknown> = {}) => ({
+  id: "placeholder-1",
+  date: "2026-12-22",
+  time: "09:30 AM - 11:30 AM",
+  startAt: null,
+  testCenterName: "Brahmanbaria TTC",
+  testCenterId: null,
+  testCenterAddress: "Brahmanbaria address",
+  testCenterCity: "Brahmanbaria",
+  availableSeats: 5,
+  resolved: true,
+  source: "probe_payment_detail",
+  reservationId: "7001",
+  ...o,
+});
+
+describe("admin session load -> agent live verify", () => {
+  test("loaded rows exact occupation/searchCity/date/language; centre city separate", () => {
+    const rows = [
+      row(),
+      row({ id: 42, session: "9002", occupationId: "2063" }),
+      row({ id: 43, session: "9003", searchCity: "Dhaka", city: "Dhaka" }),
+      row({ id: 44, session: "9004", date: "2026-12-23" }),
+      row({ id: 45, session: "9005", language: "LOAEN" }),
+      row({ id: 46, session: "9006", source: "pacc_collect" }),
+      row({ id: 47, session: "pacc-collect:abc" }),
+      row({ id: 48, session: "9008", date: "2026-12-16" }),
+    ];
+    const loaded = buildLoadedExamSessions(rows as never, q, now, today);
+    expect(loaded).toHaveLength(1);
+    expect(loaded[0]).toMatchObject({
+      key: "admin-loaded:41",
+      searchCity: "Cumilla",
+      centreCity: "Brahmanbaria",
+      centreName: "Brahmanbaria TTC",
+      availableSeats: 13,
+      fresh: true,
+      source: "admin_centre_store",
+    });
+    expect(isAdminLoadedKey(loaded[0]!.key)).toBe(true);
+  });
+
+  test("stale loaded seats hidden, past dates expire, groups count", () => {
+    const stale = row({ updatedAt: now - 25 * 3600_000 });
+    const loaded = buildLoadedExamSessions([stale] as never, q, now, today);
+    expect(loaded[0]?.availableSeats).toBeNull();
+    expect(loaded[0]?.fresh).toBe(false);
+    expect(
+      buildLoadedExamSessions([row()] as never, { ...q, date: "2026-12-16" }, now, today),
+    ).toEqual([]);
+    const list = buildAdminLoadedSessionList(
+      [row(), stale, row({ id: 49, session: "9009", date: "2026-12-16" })] as never,
+      now,
+      today,
+    );
+    // Same centre+time dedupes to one; past row expires.
+    expect(list).toHaveLength(1);
+    expect(groupLoadedSessions(list)[0]).toMatchObject({ count: 1, searchCity: "Cumilla" });
+  });
+
+  test("loaded select live match exact centre+time; lower live seat wins", () => {
+    const loaded = buildLoadedExamSessions([row()] as never, q, now, today)[0]!;
+    const matched = matchLoadedSessionToLive(loaded, [live()]);
+    expect(matched?.id).toBe("placeholder-1");
+    expect(matched?.availableSeats).toBe(5);
+    const display = mergeLoadedLiveSessions([loaded], [live()], q.date, false);
+    expect(display).toHaveLength(1);
+    expect(display[0]).toMatchObject({
+      kind: "live",
+      badge: "Live verified",
+      availableSeats: 5,
+      selectable: true,
+    });
+  });
+
+  test("mismatch/unresolved/credit-unknown blocks reserve path", () => {
+    const loaded = buildLoadedExamSessions([row()] as never, q, now, today)[0]!;
+    expect(matchLoadedSessionToLive(loaded, [live({ testCenterName: "Other TTC" })])).toBeNull();
+    expect(matchLoadedSessionToLive(loaded, [live({ time: "11:00 AM - 01:00 PM" })])).toBeNull();
+    expect(
+      matchLoadedSessionToLive(loaded, [
+        live({ resolved: false, source: "credit_centre_unknown", testCenterName: null, time: null }),
+      ]),
+    ).toBeNull();
+    expect(loadedLiveMismatchNote(loaded, [live({ testCenterName: "Other TTC" })])).toContain(
+      "Slip/payment/credit hoi nai",
+    );
+    const display = mergeLoadedLiveSessions(
+      [loaded],
+      [live({ testCenterName: "Other TTC" })],
+      q.date,
+      false,
+    );
+    // One list, loaded + differing live both visible once.
+    expect(display.map((x) => x.kind).sort()).toEqual(["live", "loaded"]);
+    expect(display.find((x) => x.kind === "loaded")?.badge).toContain("live verify");
+  });
+
+  test("static pacc_collect never bookable in loaded list", () => {
+    const loaded = buildLoadedExamSessions([row()] as never, q, now, today)[0]!;
+    const display = mergeLoadedLiveSessions(
+      [{ ...loaded, key: "pacc-collect:abc", source: "pacc_collect" }],
+      [],
+      q.date,
+      false,
+    );
+    expect(display).toEqual([]);
+  });
+
+  test("admin-only load controls; agent/sub-agent loaded read only", () => {
+    expect(isSubAgentAllowedAction("loadedExamSessions")).toBe(true);
+    expect(isSubAgentAllowedAction("adminCentreStoreStatus")).toBe(false);
+    expect(isSubAgentAllowedAction("adminCentreStorePrepare")).toBe(false);
+    expect(isSubAgentAllowedAction("adminCentreStoreRunOnce")).toBe(false);
+    expect(isSubAgentAllowedAction("adminCentreStoreStart")).toBe(false);
+    const actions = readFileSync(new URL("../src/actions.ts", import.meta.url), "utf8");
+    for (const name of [
+      "adminCentreStoreStatus",
+      "adminCentreStoreSetCandidates",
+      "adminCentreStorePrepare",
+      "adminCentreStoreRunOnce",
+      "adminCentreStoreStart",
+    ]) {
+      const at = actions.indexOf(`${name}: defineAction`);
+      expect(actions.slice(at, at + 900)).toContain("requireAdmin");
+    }
+    expect(actions).toContain("isAdminLoadedKey(args.sessionId)");
+    const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
+    expect(app).toContain('label: "Session Load"');
+    expect(app).toContain("function SessionLoadPage");
+    expect(app).toContain("d.persistenceNote");
+    expect(actions).toContain("Railway Volume /data");
+    const agentNav = app.slice(app.indexOf("const AGENT_NAV_SECTIONS"), app.indexOf("const ADMIN_NAV_SECTIONS"));
+    expect(agentNav).not.toContain("Session Load");
+    const exam = app.slice(app.indexOf("function ExamBookingView"), app.indexOf("function RescheduleBookingView"));
+    expect(exam).toContain("api.loadedExamSessions");
+    expect(exam).toContain("selectLoadedSession");
+    expect(exam).toContain("forceScanAll: true");
+    expect(exam).toContain("matchLoadedSessionToLive");
+    expect(exam).not.toContain("AdminSessionLoadPanel");
+    expect(exam).not.toContain("pacc_collect");
+  });
+});

@@ -106,7 +106,8 @@ describe("collected 27 sessions (2026-12-16 PACC collect)", () => {
     expect(act).toContain("collectedCentreRows()");
     expect(act).toContain("mergeCollectedOccupationOptions(mergeOccupationOptions(");
     expect(act).toContain('args.sessionId.startsWith("pacc-collect:")');
-    expect(app).toContain('x.source === "pacc_collect" && !x.liveSessionId');
+    const exam = app.slice(app.indexOf("function ExamBookingView"), app.indexOf("function RescheduleBookingView"));
+    expect(exam).not.toContain("pacc_collect");
     expect(app).toContain('x.source==="pacc_collect"&&!x.liveSessionId');
   });
 });

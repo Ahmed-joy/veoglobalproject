@@ -100,7 +100,11 @@ import {
   mergeCentreSessions,
   cleanBookingUiMessage,
   reserveCentreCheck,
-  sessionSelectable,
+  liveExamBookingSessions,
+  liveExamSessionSelectable,
+  loadedLiveMismatchNote,
+  matchLoadedSessionToLive,
+  mergeLoadedLiveSessions,
   searchBookings,
   sortBookings,
   type BookingFilter,
@@ -949,12 +953,12 @@ function NoticesPage({ token }: { token: string }) {
 
 // ---------- centers ----------
 
-function AdminCentreStorePanel({ token }: { token: string }) {
+function AdminSessionLoadPanel({ token }: { token: string }) {
   const queryClient = useQueryClient();
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const status = useQuery({ queryKey: ["admin-centre-store", token], queryFn: () => api.adminCentreStoreStatus({ token }), refetchInterval: 5000 });
-  const refresh = () => void queryClient.invalidateQueries({ queryKey: ["admin-centre-store"] });
+  const status = useQuery({ queryKey: ["admin-session-load", token], queryFn: () => api.adminCentreStoreStatus({ token }), refetchInterval: 5000 });
+  const refresh = () => void queryClient.invalidateQueries({ queryKey: ["admin-session-load"] });
   const act = async (fn: () => Promise<{ note?: string } | unknown>) => {
     setBusy(true);
     try { const r = await fn() as { note?: string }; if (r?.note) setMsg(r.note); refresh(); }
@@ -964,19 +968,21 @@ function AdminCentreStorePanel({ token }: { token: string }) {
   const d = status.data;
   return (
     <div className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08)]">
-      <h3 className="text-[17px] font-black text-[var(--text)]">Admin Centre Store (backend)</h3>
-      <p className="mt-1 text-sm font-bold text-[var(--dim)]">Sob occupation/city/available date collect — age small prove, tarpor all. Candidate-charai search e sob saved session show, missing combo retry. Credit/card katbe na.</p>
+      <h3 className="text-[17px] font-black text-[var(--text)]">Session Load (Admin backend)</h3>
+      <p className="mt-1 text-sm font-bold text-[var(--dim)]">Admin Panel theke backend Active credit-charai candidate diye sob session load hobe — available date first, age Small prove, tarpor All. Agent Panel e loaded session select korle live verify kore exact centre+time match holei slip/Reserve hobe. Load e credit/card katbe na.</p>
       {d ? <>
-        <p className="mt-2 text-sm font-bold text-[var(--dim)]">Queue {d.queueTotal} · pending {d.queuePending} · done {d.queueDone} · no session {d.queueNoSession} · lock {d.queueLock} · rate {d.queueRateLimit} · failed {d.queueFailed} · expected {d.queueExpected} · saved {d.queueSaved} · missing {d.queueMissing} ({d.queueMissingCombos} combo) · stored fresh {d.storedFresh}/stale {d.storedStale} · {d.running ? `cholche (${d.scope})` : "bondho"}{d.currentCombo ? ` · ekhon: ${d.currentCombo}` : ""}</p>
-        <div className="mt-3 grid gap-2">
-          {d.candidates.length === 0 ? <p className="text-sm font-bold text-[var(--dim)]">Admin candidate nai — Exam Booking e candidate login kore Active koro, tarpor ekhane select koro.</p> :
+        <p className="mt-2 text-sm font-bold text-[var(--dim)]">Queue {d.queueTotal} · pending {d.queuePending} · done {d.queueDone} · no session {d.queueNoSession} · lock {d.queueLock} · rate {d.queueRateLimit} · failed {d.queueFailed} · expected {d.queueExpected} · saved {d.queueSaved} · missing {d.queueMissing} ({d.queueMissingCombos} combo) · stored fresh {d.storedFresh}/stale {d.storedStale} · {d.running ? `cholche (${d.scope})` : "bondho"}{d.currentCombo ? ` · ekhon: ${d.currentCombo}` : ""}{d.lastRunAt ? ` · last run: ${new Date(d.lastRunAt).toLocaleString()}` : ""}</p>
+        <p className="mt-2 rounded-xl bg-sky-50 p-3 text-sm font-bold text-[#0b2a5b]">{d.persistenceNote}</p>
+        <h4 className="mt-4 text-sm font-black text-[var(--text)]">Backend candidate (Active, credit run er age check hobe)</h4>
+        <div className="mt-2 grid gap-2">
+          {d.candidates.length === 0 ? <p className="text-sm font-bold text-[var(--dim)]">Admin candidate nai — My Exam Booking e candidate login kore Active koro, tarpor ekhane select koro.</p> :
             d.candidates.map(c => (
               <label key={c.id} className="flex items-center gap-2 text-sm font-bold">
-                <input type="checkbox" checked={c.selected} disabled={busy} onChange={(e) => {
+                <input type="checkbox" checked={c.selected} disabled={busy || !c.eligible} onChange={(e) => {
                   const ids = e.target.checked ? [...d.selectedIds, c.id] : d.selectedIds.filter(id => id !== c.id);
                   void act(() => api.adminCentreStoreSetCandidates({ token, credentialIds: ids }));
                 }} />
-                {c.name || `Candidate ${c.id}`} ({c.status})
+                {c.name || `Candidate ${c.id}`} ({c.status}){c.eligible ? "" : " — Active na, select hobe na"}
               </label>))}
         </div>
         <div className="mt-4 flex flex-wrap gap-2">
@@ -986,7 +992,28 @@ function AdminCentreStorePanel({ token }: { token: string }) {
           <PrimaryButton type="button" disabled={busy} onClick={() => void act(() => api.adminCentreStoreRunOnce({ token }))}>Run 1 Combo</PrimaryButton>
         </div>
         {msg || d.lastNote ? <p className="mt-2 text-sm font-semibold text-[var(--dim)]">{msg || d.lastNote}</p> : null}
+        <h4 className="mt-5 text-sm font-black text-[var(--text)]">Loaded sessions ({d.loadedSessions.length})</h4>
+        {d.loadedGroups.length ? <p className="mt-1 text-sm font-bold text-[var(--dim)]">{d.loadedGroups.map(g => `${g.occupationName ?? g.occupationId ?? "Occupation"} · ${g.searchCity} · ${g.date}: ${g.count} (fresh ${g.fresh}/stale ${g.stale})`).join(" · ")}</p> : <p className="mt-1 text-sm font-bold text-[var(--dim)]">Loaded session ekhono nai — Small prepare/run kore age ekta live row save prove koro.</p>}
+        {d.loadedSessions.length ? (
+          <div className="mt-3 grid gap-2 md:grid-cols-2">
+            {d.loadedSessions.slice(0, 60).map(x => (
+              <div key={x.key} className="rounded-xl border border-[var(--border)] p-3 text-sm font-semibold">
+                <b>{x.centreName}</b>
+                <p className="text-[var(--dim)]">{x.occupationName ?? x.occupationId} · search {x.searchCity}{x.centreCity ? ` · centre city ${x.centreCity}` : ""} · {x.date} · {x.time}{x.availableSeats !== null ? ` · ${x.availableSeats} seats` : " · seats stale/unknown"}{x.language ? ` · ${x.language}` : ""} · {x.fresh ? "fresh" : "stale"}{x.collectedAt ? ` · loaded ${new Date(x.collectedAt).toLocaleString()}` : ""}</p>
+              </div>
+            ))}
+          </div>
+        ) : null}
       </> : <p className="mt-2 text-sm font-bold text-[var(--dim)]">Loading…</p>}
+    </div>
+  );
+}
+
+function SessionLoadPage({ token }: { token: string }) {
+  return (
+    <div>
+      <PageTitle sub="Admin backend theke sob session load — agent slip er age live verify hobe.">Session Load</PageTitle>
+      <AdminSessionLoadPanel token={token} />
     </div>
   );
 }
@@ -994,7 +1021,7 @@ function AdminCentreStorePanel({ token }: { token: string }) {
 // Agent Takamol Center only. The admin centre-management section
 // was closed 2026-12-15 (user direction) — centre work lives in
 // Exam Booking (occupation + city sessions); the Admin Centre
-// Store panel sits minimal inside the admin's My Exam Booking.
+// Session Load lives on its own Admin Panel page (2026-12-17).
 function CentersView({
   token,
   onGoToExamBooking,
@@ -7901,6 +7928,7 @@ type ViewKey =
   | "adminTutorials"
   | "adminWorks"
   | "noticesAdmin"
+  | "sessionLoad"
   | "staff"
   | "menus"
   | "roles"
@@ -8116,6 +8144,12 @@ const ADMIN_NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
         key: "adminWorks",
         label: "Manage Choice Works",
         icon: <Briefcase size={19} />,
+        adminOnly: true,
+      },
+      {
+        key: "sessionLoad",
+        label: "Session Load",
+        icon: <CalendarCheck size={19} />,
         adminOnly: true,
       },
       {
@@ -8951,7 +8985,7 @@ function CandidateBookingInfo({ token, credentialId, data, pending, error, onNew
   );
 }
 
-function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { token: string; onGoToReschedule?: () => void; showAdminCentreStore?: boolean }) {
+function ExamBookingView({ token, onGoToReschedule }: { token: string; onGoToReschedule?: () => void }) {
   const queryClient = useQueryClient();
   const [credentialId, setCredentialId] = useState<number | null>(null);
   const [occupation, setOccupation] = useState<BookingOccupation | null>(
@@ -8969,12 +9003,10 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
   const [language, setLanguage] = useState("");
   const [date, setDate] = useState("");
   const [sessionId, setSessionId] = useState("");
-  // Occupation + city stored centre sessions (all dates) + date
-  // filter. Selecting one sets date/centre/session directly; the
-  // live resolve probe is suppressed for that combo so viewing a
-  // stored centre never burns a checkout lock.
-  const [storedDateFilter, setStoredDateFilter] = useState("");
-  const [storedSessionId, setStoredSessionId] = useState("");
+  // Admin-loaded + live Exam Booking (2026-12-17): loaded rows
+  // show once with live rows; selecting a loaded row runs live
+  // resolve and only exact centre+time live match can Reserve.
+  // Static collected text rows never enter this flow.
   // Load-balancer resolution result for the picked date. Rows keep
   // resolved/source so the UI can label Not resolved honestly and
   // name where centre/time/seats came from.
@@ -8989,6 +9021,8 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
   // this ref only stops duplicate calls from this page.
   const resolveKeyRef = useRef("");
   const [resolveRetry, setResolveRetry] = useState(0);
+  const [loadedVerifyKey, setLoadedVerifyKey] = useState<string | null>(null);
+  const [loadedMismatch, setLoadedMismatch] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [ok, setOk] = useState<string | null>(null);
   const [cancelFor, setCancelFor] = useState<number | null>(null);
@@ -9156,7 +9190,8 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
     const langs = languages.data?.languages ?? [];
     if (langs.length === 0) return;
     if (language === "") {
-      setLanguage(langs[0]?.code ?? "");
+      const bengali = langs.find((l) => /bengali|bangla/i.test(l.name));
+      setLanguage((bengali ?? langs[0])?.code ?? "");
       return;
     }
     if (!langs.some((l) => l.code === language)) {
@@ -9195,13 +9230,6 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
     enabled:
       credentialId !== null && categoryId !== null && city !== "",
   });
-  const storedCentres = useQuery({
-    queryKey: ["occupation-city-centres", token, occupation?.id, categoryId, city],
-    queryFn: () => api.occupationCityCentreSessions({ token, occupationId: occupation?.id as string, categoryId: categoryId as number, city }),
-    enabled: occupation !== null && categoryId !== null && city !== "",
-  });
-  const storedAll = storedCentres.data?.allSessions ?? [];
-  const selectedStored = storedAll.find((x) => x.sessionId === storedSessionId) ?? null;
   const sessions = useQuery({
     queryKey: [
       "pacco-booking-sessions",
@@ -9232,6 +9260,14 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
       city !== "" &&
       date !== "",
   });
+  const loadedSessions = useQuery({
+    queryKey: ["loaded-exam-sessions", token, occupation?.id, categoryId, city, date, language],
+    queryFn: () => api.loadedExamSessions({
+      token, occupationId: occupation?.id as string, categoryId: categoryId as number,
+      city, date, languageCode: language,
+    }),
+    enabled: occupation !== null && categoryId !== null && city !== "" && date !== "" && language !== "",
+  });
   const bookings = useQuery({
     queryKey: ["pacco-bookings", token],
     queryFn: () => api.paccoBookingList({ token }),
@@ -9255,8 +9291,8 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
     setResolvedSessions([]);
     setResolveError(null);
     setResolveRetry(0);
-    setStoredDateFilter("");
-    setStoredSessionId("");
+    setLoadedVerifyKey(null);
+    setLoadedMismatch(false);
     resolveKeyRef.current = "";
   };
 
@@ -9282,47 +9318,19 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
   // (empty/errored list), so centre/time/seats still show.
   const loadBalancer =
     (sessions.data?.loadBalancer ?? false) || resolvedSessions.length > 0;
-  const bookingSessions: ResolvedBookingSession[] = loadBalancer
+  const rawLiveSessions: ResolvedBookingSession[] = loadBalancer
     ? resolvedSessions
     : (sessions.data?.sessions ?? []).map((s) => ({
         ...s,
         resolved: Boolean(s.testCenterName && (s.time || s.startAt)),
         source: s.testCenterName ? "live_list" : "unresolved",
       }));
+  // Exact selected date only; stored/collected rows filtered out
+  // even if a server response ever mixed them in.
+  const bookingSessions = liveExamBookingSessions(rawLiveSessions, date);
   const selectedSession =
-    bookingSessions.find((s) => s.id === sessionId) ??
-    (selectedStored && sessionId === selectedStored.sessionId
-      ? {
-          id: selectedStored.sessionId,
-          startAt: null,
-          time: selectedStored.time,
-          date: selectedStored.date,
-          durationMinutes: null,
-          durationRaw: null,
-          availableSeats: selectedStored.availableSeats,
-          testCenterId: null,
-          testCenterName: selectedStored.centreName,
-          testCenterAddress: null,
-          testCenterCity: selectedStored.city,
-          siteId: null,
-          startDateTime: null,
-          resolved: true,
-          source: selectedStored.source,
-        }
-      : null);
-  // One merged occupation+city list: stored rows (sob date) +
-  // live rows for the selected date. Centre selection never hides
-  // other resolved sessions; date counts match merged rows.
-  const mergedCentre = mergeCentreSessions({
-    stored: storedAll,
-    live: bookingSessions,
-    liveDate: date,
-    city,
-  });
-  const mergedFiltered = storedDateFilter
-    ? mergedCentre.sessions.filter((x) => x.date === storedDateFilter)
-    : mergedCentre.sessions;
-  const visibleBookingSessions = bookingSessions;
+    bookingSessions.find((s) => s.id === sessionId) ?? null;
+  const visibleBookingSessions = bookingSessions; // live rows only; display merges loaded below
 
   // Auto-run the live zip resolver when a date is selected —
   // centre shows from Qiwa live data, no collect/store needed.
@@ -9334,7 +9342,6 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
     sessions.data.sessions.length > 0 &&
     sessions.data.sessions.every((x) => x.testCenterName && (x.time || x.startAt));
   const resolveKey =
-    storedSessionId === "" &&
     (sessions.isSuccess || sessions.isError) &&
     !listAlreadyResolved &&
     credentialId !== null &&
@@ -9424,10 +9431,49 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
     : false;
   const displaySession =
     selectedSession &&
-    (!loadBalancer ||
-      sessionSelectable(selectedSession, creditContext))
+    liveExamSessionSelectable(selectedSession, creditContext)
       ? selectedSession
       : null;
+  const displaySessions = mergeLoadedLiveSessions(
+    loadedSessions.data?.sessions ?? [], bookingSessions, date, creditContext,
+  );
+  const selectLoadedSession = async (loadedKey: string) => {
+    const loaded = (loadedSessions.data?.sessions ?? []).find((x) => x.key === loadedKey);
+    if (!loaded || credentialId === null || occupation === null || categoryId === null || loadedVerifyKey || resolvePending) return;
+    setLoadedVerifyKey(loadedKey);
+    setLoadedMismatch(false);
+    setSessionId("");
+    setError(null);
+    setOk(`Loaded session live verify hocche — ${loaded.centreName} · ${loaded.time}…`);
+    try {
+      const r = await api.paccoBookingResolveSessions({
+        token, credentialId, categoryId, occupationId: occupation.id,
+        city, date, languageCode: language, countryId: cityCountryId,
+        forceScanAll: true,
+      });
+      setResolvedSessions(r.sessions);
+      setProbeBlock(r.probeBlock);
+      setResolveError(null);
+      refreshBookings();
+      const live = matchLoadedSessionToLive(loaded, r.sessions);
+      if (!live) {
+        setLoadedMismatch(true);
+        setOk(null);
+        setError(loadedLiveMismatchNote(loaded, r.sessions));
+        return;
+      }
+      setSessionId(live.id);
+      setCreditUnknownConfirmed(false);
+      setTestCenter(live.testCenterName ? { id: live.testCenterId, name: live.testCenterName, address: live.testCenterAddress, city: live.testCenterCity } : null);
+      setOk(`Live verified — ${live.testCenterName} · ${live.time ?? live.startAt}${live.availableSeats !== null ? ` · ${live.availableSeats} seats (live)` : ""}. Reserve Preview dao.`);
+    } catch (e) {
+      setLoadedMismatch(true);
+      setOk(null);
+      setError(`Not resolved — loaded session live verify hoi nai (${e instanceof Error ? e.message : "live resolver failed"}). Slip/payment/credit hobe na, Abar try koro.`);
+    } finally {
+      setLoadedVerifyKey(null);
+    }
+  };
   const revealCentres = useMutation({
     mutationFn: async () =>
       await api.paccoRescheduleRevealCentres({
@@ -9873,11 +9919,10 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
     "Credential",
     "Occupation",
     "City",
-    "Test Center",
     "Date",
     "Language",
     "Session",
-    "Review",
+    "Reserve Preview",
   ];
   const stepNo =
     credentialId === null
@@ -9886,15 +9931,13 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
         ? 2
         : city === ""
           ? 3
-          : testCenter === null && storedSessionId === ""
+          : date === ""
             ? 4
-            : date === ""
+            : language === ""
               ? 5
-              : language === ""
+              : sessionId === ""
                 ? 6
-                : sessionId === ""
-                  ? 7
-                  : 8;
+                : 7;
 
   const selectedCredential =
     savedCreds.find((c) => c.id === credentialId) ?? null;
@@ -9924,7 +9967,6 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
   return (
     <div>
       <PageTitle>Exam Booking</PageTitle>
-      {showAdminCentreStore ? <AdminCentreStorePanel token={token} /> : null}
       {onGoToReschedule ? (
         <div className="mb-5">
           <GhostButton onClick={onGoToReschedule}>
@@ -10089,11 +10131,10 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
                   setTestCenter(null);
                   setDate("");
                   setSessionId("");
+                  setLoadedMismatch(false);
                   setResolvedSessions([]);
                   setResolveError(null);
                   setResolveRetry(0);
-                  setStoredDateFilter("");
-                  setStoredSessionId("");
                   resolveKeyRef.current = "";
                 }}
                 disabled={!occupation || cities.isPending}
@@ -10111,34 +10152,12 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
                   </option>
                 ))}
             </BookingSelectField>
-            {occupation && city ? (
-              <div className="md:col-span-2">
-                <h3 className="text-[15px] font-black text-[#0b2a5b]">Centre sessions — {occupation.name} · {city} (sob date)</h3>
-                {storedCentres.isPending ? <p className="mt-1 text-sm font-semibold text-[var(--dim)]">Loading…</p> : null}
-                {mergedCentre.sessions.length > 0 ? (<>
-                  <span className="mb-2 mt-3 block text-[13px] font-bold text-[var(--dim)]">Date filter</span>
-                  <div className="flex flex-wrap items-stretch gap-2.5">
-                    <button type="button" aria-pressed={storedDateFilter === ""} onClick={() => { setStoredDateFilter(""); setStoredSessionId(""); setSessionId(""); }} className={`veo-choice-card min-h-[72px] rounded-xl border px-3 py-2 text-center shadow-[0_1px_3px_rgba(11,42,91,0.07),0_10px_24px_rgba(11,42,91,0.05)] transition duration-200 hover:-translate-y-0.5 hover:border-[#0ea5e9] focus:outline-none focus-visible:ring-4 focus-visible:ring-[#0ea5e9]/30 ${storedDateFilter === "" ? "border-[#0b2a5b] bg-[#0b2a5b] text-white ring-4 ring-[#0ea5e9]/25" : "border-[var(--border)] bg-white text-[var(--text)]"}`}>
-                      <span className={`block text-[11px] font-black uppercase tracking-[0.16em] ${storedDateFilter === "" ? "text-sky-200" : "text-[#0ea5e9]"}`}>All</span>
-                      <span className="mt-0.5 block text-[20px] font-black leading-none">Dates</span>
-                      <span className={`mt-1 block text-[11px] font-extrabold ${storedDateFilter === "" ? "text-sky-100" : "text-[var(--dim)]"}`}>{mergedCentre.sessions.length} sessions</span>
-                    </button>
-                    <div className="min-w-[240px] flex-1">
-                      <BookingDateBoxes dates={mergedCentre.dates.map((d) => d.date)} counts={Object.fromEntries(mergedCentre.dates.map((d) => [d.date, d.count]))} selectedDate={storedDateFilter} emptyText="No sessions yet." onSelect={(nextDate) => { setStoredDateFilter(nextDate); setStoredSessionId(""); setSessionId(""); setCreditUnknownConfirmed(false); if (nextDate !== date) { setDate(nextDate); setTestCenter(null); setResolvedSessions([]); setResolveError(null); setResolveRetry(0); resolveKeyRef.current = ""; } else if (resolvedSessions.some((x) => !x.resolved)) { resolveKeyRef.current = ""; setResolveRetry((n) => n + 1); } }} />
-                    </div>
-                  </div>
-                  <div className="mt-3">
-                    <BookingSessionBoxes sessions={mergedFiltered.map((x) => ({ ...x, selectable: sessionSelectable(x, creditContext), dateLabel: x.date }))} selectedId={sessionId} city={city} date={storedDateFilter || date} onSelect={(id) => { const x = mergedFiltered.find((y) => y.id === id); if (!x) return; const collectedOnly = x.source === "pacc_collect" && !x.liveSessionId; setStoredSessionId(collectedOnly ? "" : (x.storedSessionId ?? "")); setSessionId(collectedOnly ? "" : x.id); setCreditUnknownConfirmed(false); setStoredDateFilter(x.date); setTestCenter(x.testCenterName ? { id: null, name: x.testCenterName, address: x.testCenterAddress, city: x.testCenterCity } : null); if (x.date !== date || collectedOnly) { setDate(x.date); setResolvedSessions([]); setResolveError(null); resolveKeyRef.current = ""; } }} />
-                  </div>
-                </>) : null}
-              </div>
-            ) : null}
             <div className="md:col-span-2">
               <span className="mb-2 block text-[13px] font-bold text-[var(--dim)]">
                 Date*
               </span>
               <BookingDateBoxes
-                dates={[...new Set([...(dates.data?.dates ?? []), ...mergedCentre.dates.map((d) => d.date)])].sort()}
+                dates={dates.data?.dates ?? []}
                 selectedDate={date}
                 disabled={!city || dates.isPending}
                 emptyText={
@@ -10150,18 +10169,16 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
                 }
                 onSelect={(nextDate) => {
                   if (nextDate === date && resolvedSessions.some((x) => !x.resolved)) {
-                    setStoredDateFilter(nextDate);
                     resolveKeyRef.current = "";
                     setResolveRetry((n) => n + 1);
                     return;
                   }
-                  if (selectedStored && selectedStored.date !== nextDate) setStoredSessionId("");
-                  setStoredDateFilter(nextDate);
                   setDate(nextDate);
                   // The center list depends on the date — clear it
                   // so it reloads for the new date.
                   setTestCenter(null);
                   setSessionId("");
+                  setLoadedMismatch(false);
                   setResolvedSessions([]);
                   setResolveError(null);
                   setResolveRetry(0);
@@ -10175,7 +10192,7 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
                 value={language}
                 onChange={(e) => {
                   setLanguage(e.target.value);
-                  if (storedSessionId === "") { setTestCenter(null); setSessionId(""); }
+                  setTestCenter(null); setSessionId(""); setCreditUnknownConfirmed(false); setLoadedMismatch(false);
                   setResolvedSessions([]);
                   setResolveError(null);
                   resolveKeyRef.current = "";
@@ -10196,6 +10213,21 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
                 ))}
               </select>
             </Field>
+            {date !== "" && language !== "" ? (
+              <div className="md:col-span-2">
+                <h3 className="text-[15px] font-black text-[#0b2a5b]">Sessions — {occupation?.name} · {city} · {date}</h3>
+                <p className="mt-1 text-sm font-semibold text-[var(--dim)]">Admin loaded session select korle live verify hobe; exact centre+time match holei Reserve Preview. Loaded na thakle live session diyei booking hobe.</p>
+                {(sessions.isPending || resolvePending) && displaySessions.length === 0 ? (
+                  <p className="mt-2 text-sm font-semibold text-[var(--dim)]">Qiwa live centre/time/seats load hocche…</p>
+                ) : displaySessions.length > 0 ? (
+                  <div className="mt-3">
+                    <BookingSessionBoxes sessions={displaySessions.map((x) => ({ id: x.id, resolved: x.resolved, selectable: x.selectable && loadedVerifyKey === null && !resolvePending, creditCentreUnknown: x.creditCentreUnknown, time: x.time, startAt: x.startAt, testCenterName: x.testCenterName, testCenterAddress: x.testCenterAddress, testCenterCity: x.testCenterCity, availableSeats: x.availableSeats, source: x.source, badgeLabel: loadedVerifyKey === x.id ? "Live verify hocche…" : x.badge, metaLabel: x.meta, dateLabel: date }))} selectedId={sessionId} city={city} date={date} onSelect={(id) => { const x = displaySessions.find((y) => y.id === id); if (!x || !x.selectable) return; if (x.kind === "loaded") { void selectLoadedSession(x.id); return; } const live = x.live; if (!live || !liveExamSessionSelectable(live, creditContext)) return; setLoadedMismatch(false); setSessionId(live.id); setCreditUnknownConfirmed(false); setTestCenter(live.testCenterName ? { id: live.testCenterId, name: live.testCenterName, address: live.testCenterAddress, city: live.testCenterCity } : null); }} />
+                  </div>
+                ) : (
+                  <p className="mt-2 text-sm font-semibold text-[var(--dim)]">Ei date/language e session paoa jai nai — Not resolved. Abar try koro ba onno date nao.</p>
+                )}
+              </div>
+            ) : null}
             {resolveError ? (
               <div className="md:col-span-2">
                 <p className="text-sm font-bold text-red-600">{cleanBookingUiMessage(resolveError)}</p>
@@ -10296,7 +10328,7 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
             Loading sessions…
           </p>
         ) : null}
-        {date !== "" && !resolvePending && resolvedSessions.some((s) => !s.resolved) ? (
+        {date !== "" && !resolvePending && (loadedMismatch || resolvedSessions.some((s) => !s.resolved)) ? (
           <div className="mt-3 flex flex-wrap items-center gap-3">
             <GhostButton
               onClick={() => {
@@ -10394,25 +10426,18 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
               disabled={
                 reserve.isPending ||
                 language === "" ||
-                (loadBalancer &&
-                  (resolvePending ||
-                    !sessionSelectable(displaySession, creditContext))) ||
+                resolvePending ||
+                !liveExamSessionSelectable(displaySession, creditContext) ||
                 (selectedCreditUnknown && !creditUnknownConfirmed)
               }
               onClick={() => {
-                if (creditContext) {
-                  setSessionPreview(displaySession);
-                  setSessionPreviewChecked(false);
-                } else {
-                  reserve.mutate();
-                }
+                setSessionPreview(displaySession);
+                setSessionPreviewChecked(false);
               }}
             >
               {reserve.isPending
                 ? "Reserving on Qiwa…"
-                : creditContext
-                  ? "Preview centre + credit"
-                  : "Reserve / Book"}
+                : "Reserve preview"}
             </PrimaryButton>
           </BookingReviewBox>
         ) : null}
@@ -10502,7 +10527,7 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
 
       {sessionPreview ? (
         <ListModal
-          title="Preview — confirm credit"
+          title="Reserve preview — live session"
           onClose={() => {
             setSessionPreview(null);
             setSessionPreviewChecked(false);
@@ -10524,11 +10549,11 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
 .
           </p>
           <p className="mt-2 text-sm font-semibold text-[var(--text)]">
-            Confirm reserves this session, verifies Qiwa booked this
-            centre, then applies 1 reservation credit and downloads
-            the slip. If Qiwa assigned a different centre, VEO stops
-            before credit is used and the booking stays pending in
-            My Bookings for you to cancel or check.
+            Confirm reserves this exact live Qiwa session and
+            verifies Qiwa booked this centre. Credit thakle centre
+            match holei credit apply hobe; credit na thakle payment
+            page khulbe, card operator nije dibe. Centre mismatch
+            hole VEO payment/credit er age theme jabe.
           </p>
           <label className="mt-2 flex items-center gap-2 text-sm font-bold text-[var(--text)]">
             <input
@@ -10537,7 +10562,7 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
               checked={sessionPreviewChecked}
               onChange={(e) => setSessionPreviewChecked(e.target.checked)}
             />
-            I understand — reserve this session and apply 1 credit
+            I understand — reserve this live session
           </label>
           <div className="mt-3 flex flex-wrap gap-2">
             <PrimaryButton
@@ -10547,7 +10572,7 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
             >
               {reserve.isPending
                 ? "Reserving on Qiwa…"
-                : "Confirm — reserve + apply credit"}
+                : "Confirm Reserve"}
             </PrimaryButton>
             <GhostButton
               onClick={() => {
@@ -10555,7 +10580,7 @@ function ExamBookingView({ token, onGoToReschedule, showAdminCentreStore }: { to
                 setSessionPreviewChecked(false);
               }}
             >
-              Not now — no credit
+              Not now
             </GhostButton>
           </div>
         </ListModal>
@@ -11496,9 +11521,9 @@ export function formatFinderDate(iso: string): string {
 
 // ---------- no-Qiwa-login centre search (Takamol Center) ----------
 // User 2026-12-13 23:33 +06: occupation + city + date search
-// shows centre without any ID login. Shows verified DB sessions
-// (exact date, then nearby dates labelled) + Qiwa public centre
-// list. The login-based centre search below stays unchanged.
+// shows centre without any ID login. Shows collected/verified
+// centre sessions only — user 2026-12-16 removed the unverified
+// public centre list below them. Login-based search unchanged.
 function NoLoginCentreSearch({ token }: { token: string }) {
   const [occupationId, setOccupationId] = useState("");
   const [city, setCity] = useState("");
@@ -11656,40 +11681,6 @@ function NoLoginCentreSearch({ token }: { token: string }) {
       {error ? (
         <div className="mt-4">
           <FormError message={cleanBookingUiMessage(error)} />
-        </div>
-      ) : null}
-      {result && searched ? (
-        <div className="mt-5">
-          <h4 className="text-[15px] font-black text-[var(--text)]">
-            {searched.city} • {searched.occupationName} •{" "}
-            {formatFinderDate(searched.date)}
-          </h4>
-          {result.exact.length === 0 && result.publicCentres.length > 0 ? (
-            <>
-              <h5 className="mt-4 text-sm font-black text-[var(--text)]">
-                Centres in {searched.city} — centre list, session not
-                verified for this date
-              </h5>
-              <div className="mt-2 grid gap-3 md:grid-cols-2">
-                {result.publicCentres.map((c) => (
-                  <article
-                    key={c.name}
-                    className="rounded-2xl border border-[var(--border)] bg-white p-4"
-                  >
-                    <h4 className="text-[15px] font-black text-[var(--text)]">
-                      {c.name}
-                    </h4>
-                    {c.address ? (
-                      <p className="mt-1 text-sm font-semibold text-[var(--dim)]">
-                        {c.address}
-                        {c.city ? `, ${c.city}` : ""}
-                      </p>
-                    ) : null}
-                  </article>
-                ))}
-              </div>
-            </>
-          ) : null}
         </div>
       ) : null}
     </div>
@@ -12378,10 +12369,12 @@ function AdminPanel({
         <TutorialsAdmin token={token} />
       ) : view === "adminWorks" ? (
         <WorksView token={token} manage />
+      ) : view === "sessionLoad" ? (
+        <SessionLoadPage token={token} />
       ) : view === "noticesAdmin" ? (
         <NoticesPage token={token} />
       ) : view === "myExamBooking" ? (
-        <ExamBookingView token={token} showAdminCentreStore onGoToReschedule={() => setView("myRescheduleBooking")} />
+        <ExamBookingView token={token} onGoToReschedule={() => setView("myRescheduleBooking")} />
       ) : view === "myRescheduleBooking" ? (
         <RescheduleBookingView token={token} />
       ) : view === "myRegistration" ? (

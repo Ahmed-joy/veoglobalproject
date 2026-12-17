@@ -31,30 +31,35 @@ describe("occupation+city centre date filter",()=>{
   expect(app).toContain("Centre sessions —");
   expect(app).toContain("Date filter");
   expect(app).toContain("Reserve — preview (live centre verify)");
-  expect(app).toContain("Admin Centre Store (backend)");
+  expect(app).toContain("Session Load (Admin backend)");
  });
 });
-describe("exam booking occupation+city centre-first flow",()=>{
- test("stepper centre before date, stored select suppresses live resolve, reserve preview verify",()=>{
+describe("exam booking admin-loaded + live flow",()=>{
+ test("candidate occupation city date language loaded/live session reserve preview; static rows absent",()=>{
   const app=readFileSync(new URL("../../client/src/App.tsx",import.meta.url),"utf8");
   const exam=app.slice(app.indexOf("function ExamBookingView"),app.indexOf("function RescheduleBookingView"));
-  expect(exam.indexOf('"Test Center"')).toBeLessThan(exam.indexOf('"Date"'));
-  expect(exam).toContain("Centre sessions — {occupation.name} · {city} (sob date)");
-  expect(exam).toContain("Date filter");
-  expect(exam).toContain('storedSessionId === ""');
-  expect(exam).not.toContain('"Select date first"');
+  expect(exam.indexOf('"Date"')).toBeLessThan(exam.indexOf('"Language"'));
+  expect(exam.indexOf('"Language"')).toBeLessThan(exam.indexOf('"Session"'));
+  expect(exam).toContain("Sessions — {occupation?.name}");
+  expect(exam).toContain("liveExamBookingSessions(rawLiveSessions, date)");
+  expect(exam).toContain("liveExamSessionSelectable(live, creditContext)");
+  expect(exam).not.toContain("Centre sessions — {occupation.name} · {city} (sob date)");
+  expect(exam).not.toContain("occupationCityCentreSessions");
+  expect(exam).not.toContain("storedSessionId");
+  expect(exam).not.toContain("mergedFiltered");
  });
 });
 describe("manage centers section closed, exam booking focus",()=>{
- test("no manage centers menu/page, admin store minimal in exam booking, takamol center + reschedule kept",()=>{
+ test("no manage centers menu/page, session load admin page, takamol center + reschedule kept",()=>{
   const app=readFileSync(new URL("../../client/src/App.tsx",import.meta.url),"utf8");
   expect(app).not.toContain("Manage Centers");
   expect(app).not.toContain("adminCenters");
   expect(app).toContain("Takamol Center");
   expect(app).toContain("Reschedule Booking");
   const exam=app.slice(app.indexOf("function ExamBookingView"),app.indexOf("function RescheduleBookingView"));
-  expect(exam).toContain("showAdminCentreStore ? <AdminCentreStorePanel");
-  expect(app).toContain("<ExamBookingView token={token} showAdminCentreStore");
+  expect(exam).not.toContain("AdminSessionLoadPanel");
+  expect(app).toContain('label: "Session Load"');
+  expect(app).toContain("function SessionLoadPage");
   expect(app).toContain("Centre sessions — {occupation.name} · {city} (sob date)");
  });
 });
@@ -72,14 +77,12 @@ describe("exam booking ui: no dashboard, passport text, boxes",()=>{
   expect(app).toContain("veo-modal-pop");
   expect(theme).toContain("@keyframes veo-modal-pop");
   const exam=app.slice(app.indexOf("function ExamBookingView"),app.indexOf("function RescheduleBookingView"));
-  expect(exam).toContain("Centre sessions — {occupation.name} · {city} (sob date)");
-  expect(exam).toContain("<BookingDateBoxes dates={mergedCentre.dates.map");
-  expect(exam).toContain("<BookingSessionBoxes sessions={mergedFiltered.map");
-  // Single centre sessions list only: no duplicate lower Test
-  // center/session section under Date/language.
+  expect(exam).toContain("Sessions — {occupation?.name}");
+  expect(exam).toContain("dates={dates.data?.dates ?? []}");
+  expect(exam).toContain("<BookingSessionBoxes sessions={displaySessions.map");
   expect(exam).not.toContain("<BookingCentreBoxes");
   expect(exam).not.toContain("Test center*");
-  expect(exam.split("Centre sessions — {occupation.name} · {city} (sob date)").length - 1).toBe(1);
+  expect(exam.split("Sessions — {occupation?.name}").length - 1).toBe(1);
   expect(boxes).toContain("dateLabel");
  });
 });
@@ -132,15 +135,16 @@ describe("merged stored + live sessions, diagnostics removed",()=>{
   const app=readFileSync(new URL("../../client/src/App.tsx",import.meta.url),"utf8");
   const exam=app.slice(app.indexOf("function ExamBookingView"),app.indexOf("function RescheduleBookingView"));
   const resched=app.slice(app.indexOf("function RescheduleBookingView"),app.indexOf("function NoLoginCentreSearch"));
+  expect(resched).toContain("mergeCentreSessions({");
+  expect(resched).toContain("mergedCentre.dates.map");
+  expect(exam).not.toContain("mergeCentreSessions({");
   for(const view of [exam,resched]){
-   expect(view).toContain("mergeCentreSessions({");
-   expect(view).toContain("mergedCentre.dates.map");
    expect(view).toContain("cleanBookingUiMessage(error)");
    expect(view).not.toContain("diagnostics:");
    expect(view).not.toContain("{resolveNote}");
    expect(view).not.toContain("{loadNote}");
   }
-  expect(exam).toContain("const visibleBookingSessions = bookingSessions;");
+  expect(exam).toContain("const visibleBookingSessions = bookingSessions; // live rows only");
   expect(exam).not.toContain("storedSessionId !== \"\" ? null : sessions.data");
   expect(app).not.toContain("probe reservation (centre from payment detail)");
   expect(app).not.toContain("Live Search checks the shared session database");
@@ -249,5 +253,18 @@ describe("22 Dec Cumilla 5 sessions 3 resolved 2 not — force retry",()=>{
   expect(app).toContain("Abar try koro");
   const act=readFileSync(new URL("../src/actions.ts",import.meta.url),"utf8");
   expect(act).toContain("selectProbeTargets(orderProbeTargets(rows.filter(needsProbe)), probeCap)");
+ });
+});
+
+describe("find exam center: unverified centre list removed",()=>{
+ test("no-login search shows collected sessions only, no public centre list below",()=>{
+  const app=readFileSync(new URL("../../client/src/App.tsx",import.meta.url),"utf8");
+  const finder=app.slice(app.indexOf("function NoLoginCentreSearch"),app.indexOf("function CenterFinderView"));
+  expect(finder).toContain("Centre sessions — sob date");
+  expect(finder).toContain("Show Centres (occupation + city)");
+  expect(finder).toContain("Search Exam Centers (live)");
+  expect(finder).not.toContain("publicCentres");
+  expect(finder).not.toContain("session not");
+  expect(finder).not.toContain("Centres in {searched.city}");
  });
 });

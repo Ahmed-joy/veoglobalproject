@@ -48,6 +48,7 @@ export const SUB_AGENT_ALLOWED_ACTIONS = new Set<string>([
   "paccoBookingSessions",
   "centerFinderFixSearch",
   "occupationCityCentreSessions",
+  "loadedExamSessions",
   "takamolCentreSearchOptions",
   "takamolCentreSearch",
   "centerFinderSessions",

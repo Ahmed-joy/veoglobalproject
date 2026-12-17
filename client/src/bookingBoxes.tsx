@@ -40,6 +40,9 @@ export type BookingSessionBoxData = {
   // Stored centre sessions (occupation+city, sob date): show the
   // session date + collect age on the box itself.
   dateLabel?: string | null;
+  // Admin-loaded / live-verified badge + provenance line.
+  badgeLabel?: string | null;
+  metaLabel?: string | null;
 };
 
 export type BookingReviewRow = {
@@ -395,7 +398,9 @@ export function BookingSessionBoxes({
               >
                 {selected
                   ? "Selected"
-                  : session.resolved
+                  : session.badgeLabel
+                    ? session.badgeLabel
+                    : session.resolved
                     ? "Resolved"
                     : session.creditCentreUnknown
                       ? "Credit — centre after Reserve"
@@ -435,6 +440,12 @@ export function BookingSessionBoxes({
                 <Users className="h-3.5 w-3.5 text-[#0ea5e9]" aria-hidden="true" />
                 {seats}
               </span>
+              {session.metaLabel ? (
+                <span className="inline-flex items-center gap-1">
+                  <CalendarDays className="h-3.5 w-3.5 text-[#0ea5e9]" aria-hidden="true" />
+                  {session.metaLabel}
+                </span>
+              ) : null}
               {session.dateLabel ? (
                 <span className="inline-flex items-center gap-1">
                   <CalendarDays className="h-3.5 w-3.5 text-[#0ea5e9]" aria-hidden="true" />

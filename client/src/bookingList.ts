@@ -196,6 +196,63 @@ export function sessionSelectable(
   );
 }
 
+// Exam Booking is live-only (2026-12-16): candidate -> occupation
+// -> city -> date -> language -> Qiwa live sessions for that exact
+// date. Stored/collected text rows (pacc_collect keys, admin store
+// or occupation+city centre list) may power candidate-free search,
+// but they are never rendered as bookable Exam Booking sessions
+// and can never be selected for Reserve. A live row is selectable
+// only when the resolver read centre + time for its real Qiwa
+// session id, except the established credit-centre-unknown kept
+// draft, whose centre is verified after Reserve + credit.
+export interface LiveExamSessionLike extends CreditSessionLike {
+  id: string;
+  date?: string | null;
+  time: string | null;
+  startAt?: string | null;
+  testCenterName: string | null;
+  availableSeats?: number | null;
+}
+
+export function isStoredCollectedSession(session: {
+  id: string;
+  source: string;
+}): boolean {
+  return (
+    session.id.startsWith("pacc-collect:") ||
+    session.source === "pacc_collect" ||
+    session.source === "admin_store" ||
+    session.source === "admin_centre_store"
+  );
+}
+
+export function liveExamBookingSessions<T extends LiveExamSessionLike>(
+  sessions: T[],
+  date: string,
+): T[] {
+  if (!date) return [];
+  return sessions.filter(
+    (s) =>
+      !isStoredCollectedSession(s) &&
+      ((s.date ?? "").slice(0, 10) === "" ||
+        (s.date ?? "").slice(0, 10) === date),
+  );
+}
+
+export function liveExamSessionSelectable(
+  session: LiveExamSessionLike,
+  creditContext: boolean,
+): boolean {
+  if (isStoredCollectedSession(session)) return false;
+  if (creditContext && isCreditCentreUnknown(session)) return true;
+  return Boolean(
+    session.resolved &&
+      session.testCenterName &&
+      session.testCenterName !== "No Name Found" &&
+      (session.time || session.startAt),
+  );
+}
+
 // Credit context must survive the shared booking/reschedule page
 // state being reset (redeploy wipe + Qiwa re-login loses the
 // in-memory rebookMode/useCredit flags — live 2026-12-13 22:06:
@@ -541,4 +598,228 @@ export function cleanBookingUiMessage(
     .trim();
   if (!text) return null;
   return text.length > 360 ? `${text.slice(0, 357).trim()}…` : text;
+}
+
+// ---------- admin-loaded -> live verify (2026-12-17) ----------
+// Admin Panel loads sessions backend-side; Agent Exam Booking shows
+// loaded rows for the exact occupation/searchCity/date/language
+// once, in the same list as live rows. A loaded row is selectable
+// only to START live verification: selecting it runs the agent
+// candidate's live resolver, and only an exact centre + start-time
+// live match may reach Reserve Preview. Mismatch/unresolved/lock/
+// rate-limit = no slip, no payment, no credit. The loaded key is a
+// VEO row key and is never sent to Qiwa as a session id. Static
+// pacc_collect rows are candidate-free search only and never enter
+// this list.
+export interface LoadedExamSessionLike {
+  key: string;
+  searchCity: string;
+  centreName: string;
+  centreCity: string | null;
+  centreAddress: string | null;
+  date: string;
+  time: string;
+  availableSeats: number | null;
+  language: string | null;
+  source: string;
+  collectedAt: string | null;
+  ageHours: number | null;
+  fresh: boolean;
+}
+
+export interface LoadedLiveDisplaySession<T extends LiveExamSessionLike> {
+  // Display id: live Qiwa session id for live rows, loaded VEO key
+  // for loaded-only rows (never a Reserve session id).
+  id: string;
+  kind: "loaded" | "live";
+  loaded: LoadedExamSessionLike | null;
+  live: T | null;
+  date: string;
+  time: string | null;
+  startAt: string | null;
+  testCenterName: string | null;
+  testCenterAddress: string | null;
+  testCenterCity: string | null;
+  availableSeats: number | null;
+  resolved: boolean;
+  selectable: boolean;
+  creditCentreUnknown: boolean;
+  source: string;
+  badge: string;
+  meta: string | null;
+}
+
+const loadedCentreKey = (v: string | null | undefined) =>
+  (v ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+
+export function isAdminLoadedSessionKey(
+  value: string | null | undefined,
+): boolean {
+  return (value ?? "").startsWith("admin-loaded:");
+}
+
+export function loadedSessionAgeLabel(
+  loaded: LoadedExamSessionLike,
+): string {
+  if (loaded.ageHours === null) return "Admin loaded";
+  if (loaded.ageHours < 1) return "Admin loaded · just now";
+  if (loaded.ageHours < 24)
+    return `Admin loaded · ${Math.round(loaded.ageHours)}h ago`;
+  return `Admin loaded · ${Math.round(loaded.ageHours / 24)}d ago · seats stale`;
+}
+
+/**
+ * Exact live match for a selected loaded row: resolved live row,
+ * same date (when the live row carries one), exact centre name,
+ * exact start time. Seat count always comes from the live row, so
+ * a main-server drop shows the lower live count, never the loaded
+ * count. Credit-centre-unknown rows never match a loaded row.
+ */
+export function matchLoadedSessionToLive<T extends LiveExamSessionLike>(
+  loaded: LoadedExamSessionLike,
+  liveSessions: T[],
+): T | null {
+  const loadedStart = sessionStartMinutes(loaded.time);
+  if (loadedStart === null) return null;
+  const matches = liveSessions.filter((s) => {
+    if (isStoredCollectedSession(s)) return false;
+    if (!s.resolved || isCreditCentreUnknown(s)) return false;
+    const liveDate = (s.date ?? "").slice(0, 10);
+    if (liveDate && liveDate !== loaded.date) return false;
+    if (loadedCentreKey(s.testCenterName) !== loadedCentreKey(loaded.centreName))
+      return false;
+    return sessionStartMinutes(s.time ?? s.startAt) === loadedStart;
+  });
+  if (matches.length === 0) return null;
+  // Same centre+time duplicates: prefer a kept draft (Reserve can
+  // adopt it), then the lower live seat count.
+  return [...matches].sort((a, b) => {
+    const draftA = (a as { reservationId?: string | null }).reservationId
+      ? 0
+      : 1;
+    const draftB = (b as { reservationId?: string | null }).reservationId
+      ? 0
+      : 1;
+    if (draftA !== draftB) return draftA - draftB;
+    return (
+      (normalizeSeatCount(a.availableSeats) ?? 9999) -
+      (normalizeSeatCount(b.availableSeats) ?? 9999)
+    );
+  })[0]!;
+}
+
+export function loadedLiveMismatchNote(
+  loaded: LoadedExamSessionLike,
+  liveSessions: LiveExamSessionLike[],
+): string {
+  const liveResolved = liveSessions.filter(
+    (s) => s.resolved && s.testCenterName && (s.time || s.startAt),
+  );
+  if (liveResolved.length === 0)
+    return `Not resolved — loaded session (${loaded.centreName} · ${loaded.time}) live verify hoi nai. Slip/payment/credit hobe na, Abar try koro.`;
+  const liveText = liveResolved
+    .slice(0, 3)
+    .map(
+      (s) =>
+        `${s.testCenterName} · ${s.time ?? s.startAt}${
+          normalizeSeatCount(s.availableSeats) !== null
+            ? ` · ${normalizeSeatCount(s.availableSeats)} seats`
+            : ""
+        }`,
+    )
+    .join("; ");
+  return `Loaded session live er sathe mile nai — loaded: ${loaded.centreName} · ${loaded.time}; live ekhon: ${liveText}. Live row select koro, na hole Abar try koro. Slip/payment/credit hoi nai.`;
+}
+
+/**
+ * One session list for Exam Booking: admin-loaded rows + live rows,
+ * deduped by exact centre + start time (live row wins, live seats
+ * win). Loaded-only rows stay selectable for live verification;
+ * live rows follow the existing live/credit selectable rules.
+ */
+export function mergeLoadedLiveSessions<T extends LiveExamSessionLike>(
+  loaded: LoadedExamSessionLike[],
+  live: T[],
+  date: string,
+  creditContext: boolean,
+): LoadedLiveDisplaySession<T>[] {
+  const usableLoaded = loaded.filter(
+    (r) =>
+      r.source === "admin_centre_store" &&
+      r.date === date &&
+      isAdminLoadedSessionKey(r.key),
+  );
+  const liveRows = liveExamBookingSessions(live, date);
+  const matchedLoadedKeys = new Set<string>();
+  const out: LoadedLiveDisplaySession<T>[] = [];
+
+  for (const s of liveRows) {
+    const hit = usableLoaded.find(
+      (r) => matchLoadedSessionToLive(r, [s]) !== null,
+    );
+    if (hit) matchedLoadedKeys.add(hit.key);
+    out.push({
+      id: s.id,
+      kind: "live",
+      loaded: hit ?? null,
+      live: s,
+      date,
+      time: s.time,
+      startAt: s.startAt ?? null,
+      testCenterName: s.testCenterName,
+      testCenterAddress:
+        (s as { testCenterAddress?: string | null }).testCenterAddress ??
+        hit?.centreAddress ??
+        null,
+      testCenterCity:
+        (s as { testCenterCity?: string | null }).testCenterCity ??
+        hit?.centreCity ??
+        null,
+      // Live seats only — a drop on the main server must show.
+      availableSeats: normalizeSeatCount(s.availableSeats),
+      resolved: s.resolved,
+      selectable: liveExamSessionSelectable(s, creditContext),
+      creditCentreUnknown: isCreditCentreUnknown(s),
+      source: s.source,
+      badge: hit
+        ? "Live verified"
+        : s.resolved
+          ? "Resolved"
+          : isCreditCentreUnknown(s)
+            ? "Credit — centre after Reserve"
+            : "Not resolved",
+      meta: hit ? loadedSessionAgeLabel(hit) : null,
+    });
+  }
+
+  for (const r of usableLoaded) {
+    if (matchedLoadedKeys.has(r.key)) continue;
+    out.push({
+      id: r.key,
+      kind: "loaded",
+      loaded: r,
+      live: null,
+      date: r.date,
+      time: r.time,
+      startAt: null,
+      testCenterName: r.centreName,
+      testCenterAddress: r.centreAddress,
+      testCenterCity: r.centreCity,
+      availableSeats: r.fresh ? normalizeSeatCount(r.availableSeats) : null,
+      resolved: false,
+      selectable: true,
+      creditCentreUnknown: false,
+      source: r.source,
+      badge: "Admin loaded — live verify",
+      meta: loadedSessionAgeLabel(r),
+    });
+  }
+
+  return out.sort(
+    (a, b) =>
+      (sessionStartMinutes(a.time ?? a.startAt) ?? 9999) -
+        (sessionStartMinutes(b.time ?? b.startAt) ?? 9999) ||
+      (a.testCenterName ?? "").localeCompare(b.testCenterName ?? "") ||
+      a.kind.localeCompare(b.kind),
+  );
 }

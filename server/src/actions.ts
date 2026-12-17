@@ -105,6 +105,11 @@ import {
   type CollectScope,
 } from "./session-collect";
 import {
+  buildAdminLoadedSessionList, buildLoadedExamSessions,
+  groupLoadedSessions, isAdminLoadedKey,
+  type LoadedSessionRowLike,
+} from "./session-load";
+import {
   ADMIN_RECOVERY_GLOBAL_MAX_FAILURES,
   ADMIN_RECOVERY_GLOBAL_RATE_LIMIT_KEY,
   AdminRecoveryRateLimiter,
@@ -7978,7 +7983,7 @@ async function centerFinderRunFixSearch(
 // power candidate-free search. Exam Booking date-select live
 // resolver is unchanged and never gated on this queue.
 const ADMIN_STORE_SETTING = "admin_centre_store_candidates";
-const adminStoreState = { running: false, processed: 0, saved: 0, lastNote: "", currentCombo: "", lastUsedId: null as number | null, scope: "small" as CollectScope };
+const adminStoreState = { running: false, processed: 0, saved: 0, lastNote: "", currentCombo: "", lastUsedId: null as number | null, scope: "small" as CollectScope, lastRunAt: null as number | null };
 let adminStoreTimer: ReturnType<typeof setTimeout> | null = null;
 async function adminStoreSelectedIds(db: Db): Promise<number[]> {
   const rows = await db.select().from(schema.settings).where(eq(schema.settings.key, ADMIN_STORE_SETTING)).limit(1);
@@ -7990,23 +7995,60 @@ async function adminStoreOwnCandidates(db: Db, adminId: number) {
     .filter(c => selectedIds.includes(c.id) && c.status === "Active" && c.token);
   return { selectedIds, own };
 }
+async function loadedSessionRows(db: Db): Promise<LoadedSessionRowLike[]> {
+  const [examRows, centreRows, occupationRows, queueRows] = await Promise.all([
+    db.select().from(schema.examSessions),
+    db.select().from(schema.testCenters),
+    db.select().from(schema.occupations),
+    db.select().from(schema.sessionCollectQueue),
+  ]);
+  const centreById = new Map(centreRows.map(c => [c.id, c]));
+  const centreByUniqueName = new Map<string, (typeof centreRows)[number] | null>();
+  for (const c of centreRows) {
+    const key = (c.name ?? "").trim().toLowerCase();
+    centreByUniqueName.set(key, centreByUniqueName.has(key) ? null : c);
+  }
+  const occupationNameById = new Map<string, string>();
+  for (const o of occupationRows) if (o.paccId && o.name) occupationNameById.set(o.paccId, o.name);
+  for (const o of ADMIN_CENTRE_STORE_POPULAR) if (!occupationNameById.has(o.id)) occupationNameById.set(o.id, o.name);
+  for (const q of queueRows) if (!occupationNameById.has(q.occupationId)) occupationNameById.set(q.occupationId, q.occupationName);
+  return examRows.map(r => {
+    const centre = (r.testCenterId ? centreById.get(r.testCenterId) : null)
+      ?? centreByUniqueName.get((r.testCenterName ?? "").trim().toLowerCase()) ?? null;
+    return {
+      ...r,
+      centreCity: centre?.city?.trim() || null,
+      centreAddress: centre?.address?.trim() || null,
+      occupationName: r.occupationId ? occupationNameById.get(r.occupationId) ?? null : null,
+    };
+  });
+}
 async function adminStoreStatusData(db: Db, adminId: number) {
   const selectedIds = await adminStoreSelectedIds(db);
   const own = await db.select().from(schema.qiwaCredentials).where(eq(schema.qiwaCredentials.userId, adminId));
-  const counters = adminStoreCounters(await db.select().from(schema.examSessions), Date.now(), paccoDhakaToday());
+  const examRows = await db.select().from(schema.examSessions);
+  const counters = adminStoreCounters(examRows, Date.now(), paccoDhakaToday());
   const queue = await db.select().from(schema.sessionCollectQueue);
   const q = collectQueueCounters(queue.map(r => ({ ...r, date: r.examDate })), Date.now());
+  const loadedSessions = buildAdminLoadedSessionList(await loadedSessionRows(db), Date.now(), paccoDhakaToday());
   return {
-    candidates: own.map(c => ({ id: c.id, name: c.name, status: c.status, selected: selectedIds.includes(c.id) })),
+    // Backend candidate data is admin-only; browser gets name/status
+    // + eligibility only, never token/password/email/passport.
+    candidates: own.map(c => ({ id: c.id, name: c.name, status: c.status, selected: selectedIds.includes(c.id), eligible: c.status === "Active" && Boolean(c.token) })),
     selectedIds, ...counters, ...q,
     running: adminStoreState.running, processed: adminStoreState.processed,
     savedThisRun: adminStoreState.saved, currentCombo: adminStoreState.currentCombo,
     lastNote: adminStoreState.lastNote, scope: adminStoreState.scope,
+    lastRunAt: adminStoreState.lastRunAt,
+    loadedSessions,
+    loadedGroups: groupLoadedSessions(loadedSessions),
+    persistenceNote: "Queue, loaded rows ar backend candidate Railway Volume /data chara redeploy e wipe hote pare; collect loop in-memory, redeploy hole theme jabe. All session / ajkei sesh / offline complete guarantee nai — lock/rate-limit e retry hobe.",
     popular: ADMIN_CENTRE_STORE_POPULAR.map(o => o.name), city: ADMIN_CENTRE_STORE_CITY,
     cities: collectCitiesForScope("all"),
   };
 }
 async function adminStorePrepareQueue(db: Db, adminId: number, scope: CollectScope): Promise<{ note: string; queued: number; combos: number; waitMinutes: number }> {
+  adminStoreState.lastRunAt = Date.now();
   const { own } = await adminStoreOwnCandidates(db, adminId);
   if (own.length === 0) return { note: "Collect: candidate select kora nai ba Active nai — candidate login kore select koro.", queued: 0, combos: 0, waitMinutes: 0 };
   adminStoreState.scope = scope;
@@ -8070,6 +8112,7 @@ async function adminStorePrepareQueue(db: Db, adminId: number, scope: CollectSco
   return { note, queued, combos: plan.length, waitMinutes };
 }
 async function adminStoreRunOnce(db: Db, adminId: number): Promise<{ note: string; saved: number; combo: string; waitMinutes: number }> {
+  adminStoreState.lastRunAt = Date.now();
   const { own } = await adminStoreOwnCandidates(db, adminId);
   if (own.length === 0) return { note: "Collect: candidate select kora nai ba Active nai — candidate login kore select koro.", saved: 0, combo: "", waitMinutes: 0 };
   const today = paccoDhakaToday();
@@ -8106,23 +8149,50 @@ async function adminStoreRunOnce(db: Db, adminId: number): Promise<{ note: strin
   const cred = own.find(c => c.id === pick.candidate.id)!;
   adminStoreState.lastUsedId = cred.id;
   await db.update(schema.sessionCollectQueue).set({ status: "running", attempts: combo.attempts + 1, updatedAt: new Date() }).where(eq(schema.sessionCollectQueue.id, combo.id));
+  // Loaded rows carry the exact exam-engine language they were
+  // read with (Bengali first when Qiwa lists it), so Agent Booking
+  // can match occupation/searchCity/date/language exactly. No
+  // code anywhere = honest stop, no bare-ISO probe.
+  const probeLanguage = await paccoResolveProbeLanguage(db, cred.token as string, {
+    categoryId: combo.categoryId, occupationId: combo.occupationId, languageCode: null,
+  });
+  if (!probeLanguage) {
+    const note = `Collect: ${comboLabel} — in-person exam-engine language code paoa jai nai, probe hoi nai. Missing combo retry queue te ache.`;
+    await db.update(schema.sessionCollectQueue).set({
+      status: "failed", lastError: "no exam-engine language code",
+      nextRunAt: Date.now() + 60 * 60 * 1000, updatedAt: new Date(),
+    }).where(eq(schema.sessionCollectQueue.id, combo.id));
+    adminStoreState.lastNote = note;
+    return { note, saved: 0, combo: comboLabel, waitMinutes: 0 };
+  }
   const result = await centerFinderRunFixSearch(db, adminId, cred, {
     credentialId: cred.id, categoryId: combo.categoryId, occupationId: combo.occupationId,
     city: combo.city, date: combo.examDate, countryId: 78, keepProbeDrafts: false,
+    languageCode: probeLanguage.code,
   });
   const expected = result.sessions.length;
-  const resolvedIds = new Set(result.sessions.filter(r => r.resolved && r.centerName).map(r => r.sessionId));
+  const resolvedRows = result.sessions.filter(r => r.resolved && r.centerName && (r.examTime || r.startAt));
+  const resolvedById = new Map(resolvedRows.map(r => [r.sessionId, r]));
   let saved = 0;
   const rowsNow = await db.select().from(schema.examSessions);
   for (const row of rowsNow) {
-    if (row.date !== combo.examDate || !row.testCenterName || !resolvedIds.has(row.session)) continue;
-    if (!(row.occupationId === combo.occupationId || row.categoryId === combo.categoryId)) continue;
+    const live = resolvedById.get(row.session) ?? (row.token ? resolvedById.get(row.token) : undefined);
+    if (!live || !/^\d+$/.test(row.session)) continue;
+    // Save only what this live run actually read, with full
+    // provenance. Centre city stays in test_centers; searchCity
+    // is the Qiwa search hub and never filters by centre city.
     await db.update(schema.examSessions).set({
-      source: ADMIN_CENTRE_STORE_SOURCE, searchCity: combo.city, updatedAt: new Date(),
+      source: ADMIN_CENTRE_STORE_SOURCE,
+      occupationId: combo.occupationId, categoryId: combo.categoryId,
+      city: combo.city, searchCity: combo.city, date: combo.examDate,
+      testCenterName: live.centerName, time: live.examTime ?? live.startAt,
+      availableSeats: normalizeAvailableSeats(live.availableSeats),
+      language: probeLanguage.code, updatedAt: new Date(),
     }).where(eq(schema.examSessions.id, row.id));
     saved++;
   }
-  if (saved === 0 && resolvedIds.size > 0) saved = resolvedIds.size;
+  // Resolved in the response but no numeric DB row learned =
+  // missing, never counted saved. Partial combo stays retry.
   revealCheckoutLockUntil.set(revealLockKey(adminId, cred.id, combo.categoryId), Date.now() + ADMIN_CENTRE_STORE_LOCK_MS);
   const outcome = classifyCollectOutcome({ saved, expected, note: result.note });
   await db.update(schema.sessionCollectQueue).set({
@@ -8147,13 +8217,27 @@ function adminStoreLoop(db: Db, adminId: number) {
   }, 10);
 }
 const adminStoreStatusShape = z.object({
-  candidates: z.array(z.object({ id: z.number(), name: z.string(), status: z.string(), selected: z.boolean() })),
+  candidates: z.array(z.object({ id: z.number(), name: z.string(), status: z.string(), selected: z.boolean(), eligible: z.boolean() })),
   selectedIds: z.array(z.number()), storedTotal: z.number(), storedFresh: z.number(), storedStale: z.number(),
   queueTotal: z.number(), queuePending: z.number(), queueDone: z.number(), queueNoSession: z.number(),
   queueLock: z.number(), queueRateLimit: z.number(), queueFailed: z.number(), queueSkippedFresh: z.number(),
   queueSaved: z.number(), queueExpected: z.number(), queueMissing: z.number(), queueMissingCombos: z.number(), queueDue: z.number(),
   running: z.boolean(), processed: z.number(), savedThisRun: z.number(),
   currentCombo: z.string(), lastNote: z.string(), scope: z.enum(["small", "all"]),
+  lastRunAt: z.number().nullable(),
+  loadedSessions: z.array(z.object({
+    key: z.string(), occupationId: z.string().nullable(), occupationName: z.string().nullable(),
+    categoryId: z.number().nullable(), searchCity: z.string(), centreName: z.string(),
+    centreCity: z.string().nullable(), centreAddress: z.string().nullable(), date: z.string(),
+    time: z.string(), availableSeats: z.number().nullable(), language: z.string().nullable(),
+    source: z.literal("admin_centre_store"), collectedAt: z.string().nullable(),
+    ageHours: z.number().nullable(), fresh: z.boolean(),
+  })),
+  loadedGroups: z.array(z.object({
+    occupationId: z.string().nullable(), occupationName: z.string().nullable(),
+    searchCity: z.string(), date: z.string(), count: z.number(), fresh: z.number(), stale: z.number(),
+  })),
+  persistenceNote: z.string(),
   popular: z.array(z.string()), city: z.string(), cities: z.array(z.string()),
 });
 
@@ -14437,7 +14521,7 @@ export const Actions = {
     async handler(ctx, args) {
       const admin = await requireAdmin(ctx, args.token); const db = ctx.db<typeof schema>();
       const own = await db.select().from(schema.qiwaCredentials).where(eq(schema.qiwaCredentials.userId, admin.id));
-      const valid = args.credentialIds.filter(id => own.some(c => c.id === id));
+      const valid = args.credentialIds.filter(id => own.some(c => c.id === id && c.status === "Active" && Boolean(c.token)));
       await db.insert(schema.settings).values({ key: ADMIN_STORE_SETTING, value: JSON.stringify(valid) })
         .onConflictDoUpdate({ target: schema.settings.key, set: { value: JSON.stringify(valid) } });
       return adminStoreStatusData(db, admin.id);
@@ -14474,6 +14558,35 @@ export const Actions = {
       if (args.running) { adminStoreState.lastNote = `Collect start (${adminStoreState.scope}) — available date queue, small age, missing retry.`; adminStoreLoop(db, admin.id); }
       else { if (adminStoreTimer) clearTimeout(adminStoreTimer); adminStoreState.lastNote = "Admin centre store pause kora hoiche."; }
       return adminStoreStatusData(db, admin.id);
+    },
+  }),
+
+  loadedExamSessions: defineAction({
+    description: "Agent Exam Booking loaded sessions: admin-loaded (source=admin_centre_store) rows for exact occupation + search city + date + exam-engine language, DB read only, no Qiwa call/booking/payment/credit. Loaded key is a VEO row key, never a Qiwa session id; selecting a loaded row must live-resolve on the agent candidate and match exact centre+time before Reserve Preview. Static pacc_collect rows never appear here. No backend candidate/token data is returned.",
+    request: z.object({ token: z.string().min(1), occupationId: z.string().trim().min(1).max(50), categoryId: z.number().int(), city: z.string().trim().min(1).max(100), date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/), languageCode: z.string().trim().min(1).max(20) }),
+    response: z.object({
+      sessions: z.array(z.object({
+        key: z.string(), occupationId: z.string().nullable(), occupationName: z.string().nullable(),
+        categoryId: z.number().nullable(), searchCity: z.string(), centreName: z.string(),
+        centreCity: z.string().nullable(), centreAddress: z.string().nullable(), date: z.string(),
+        time: z.string(), availableSeats: z.number().nullable(), language: z.string().nullable(),
+        source: z.literal("admin_centre_store"), collectedAt: z.string().nullable(),
+        ageHours: z.number().nullable(), fresh: z.boolean(),
+      })),
+      note: z.string(),
+    }),
+    async handler(ctx, args) {
+      await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const sessions = buildLoadedExamSessions(await loadedSessionRows(db), {
+        occupationId: args.occupationId, city: args.city, date: args.date, languageCode: args.languageCode,
+      }, Date.now(), paccoDhakaToday());
+      return {
+        sessions,
+        note: sessions.length
+          ? `Admin loaded ${sessions.length} session — select korle live verify hobe, exact centre+time match holei Reserve Preview.`
+          : "Ei occupation/city/date/language e admin loaded session nai — live session diye booking hobe.",
+      };
     },
   }),
 
@@ -15245,6 +15358,9 @@ export const Actions = {
       // pacc-collect:<hash> key must never reach Qiwa. Live
       // verify first (date select resolver / Load Sessions),
       // then Reserve the live session row.
+      if (isAdminLoadedKey(args.sessionId)) {
+        throw new Error("Admin loaded session — age live verify kore exact centre+time match live session select koro, tarpor Reserve koro. Booking/payment/credit hoi nai.");
+      }
       if (args.sessionId.startsWith("pacc-collect:")) {
         throw new Error("Collected session — age live verify koro (date select / Load Sessions), tarpor live session select kore Reserve koro. Booking/payment/credit hoi nai.");
       }
