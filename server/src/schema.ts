@@ -73,6 +73,7 @@ export const priceItems = sqliteTable("price_items", {
   service: text("service").notNull(),
   price: integer("price").notNull().default(0),
   note: text("note").notNull().default(""),
+  enabled: integer("enabled").notNull().default(1),
   createdAt: ts("created_at"),
 });
 

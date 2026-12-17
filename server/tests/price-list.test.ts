@@ -35,6 +35,18 @@ describe("price list screenshot catalogue", () => {
     expect(merged[10]).toMatchObject({ service: "Custom Work", status: "disabled", badge: "Disabled" });
   });
 
+  test("persisted enabled flag toggles catalogue and custom services", () => {
+    const merged = mergePriceServices([
+      { id: 11, service: "SVP Reservation", price: 100, note: "", enabled: false },
+      { id: 12, service: "Result Marksheet", price: 0, note: "Disabled", enabled: true },
+      { id: 13, service: "Certificate", price: 3, note: "Choice Work Free", enabled: false },
+    ]);
+    expect(merged[0]).toMatchObject({ status: "disabled", badge: "Disabled" });
+    expect(merged[4]).toMatchObject({ status: "available", badge: "Enabled" });
+    expect(merged[5]).toMatchObject({ status: "disabled", badge: "Disabled" });
+    expect(priceTotal(merged, [merged[0].key, merged[4].key])).toBe(0);
+  });
+
   test("search filter and total only count selected available services", () => {
     const services = mergePriceServices([]);
     expect(filterPriceServices(services, "disabled", "").map((s) => s.service)).toEqual([
@@ -69,6 +81,10 @@ describe("price list screenshot catalogue", () => {
       "Details",
       "Clear",
       "Manage Price List — Add Price Item",
+      "Service status",
+      "setPriceEnabled",
+      '"Enable"',
+      '"Disable"',
     ]) {
       expect(view).toContain(text);
     }

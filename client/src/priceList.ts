@@ -19,6 +19,7 @@ export interface PriceDbRow {
   service: string;
   price: number;
   note: string;
+  enabled?: boolean;
 }
 
 export interface PriceService extends PriceCatalogueItem {
@@ -55,10 +56,15 @@ function statusFromNote(note: string, fallback: PriceServiceStatus): PriceServic
 
 function badgeFromNote(note: string, fallback: string | null, status: PriceServiceStatus): string | null {
   const trimmed = note.trim();
-  if (/choice work free/i.test(trimmed)) return "Choice Work Free";
   if (status === "disabled") return "Disabled";
-  if (/\benabled\b/i.test(trimmed)) return "Enabled";
+  if (/choice work free/i.test(trimmed)) return "Choice Work Free";
+  if (/\benabled\b/i.test(trimmed) || fallback === "Disabled") return "Enabled";
   return fallback;
+}
+
+function statusFromRow(row: PriceDbRow, fallback: PriceServiceStatus): PriceServiceStatus {
+  if (typeof row.enabled === "boolean") return row.enabled ? "available" : "disabled";
+  return statusFromNote(row.note, fallback);
 }
 
 export function mergePriceServices(rows: PriceDbRow[]): PriceService[] {
@@ -79,7 +85,7 @@ export function mergePriceServices(rows: PriceDbRow[]): PriceService[] {
       };
     }
     used.add(row.id);
-    const status = statusFromNote(row.note, item.status);
+    const status = statusFromRow(row, item.status);
     return {
       service: item.service,
       price: row.price,
@@ -92,7 +98,7 @@ export function mergePriceServices(rows: PriceDbRow[]): PriceService[] {
   });
   for (const row of rows) {
     if (used.has(row.id)) continue;
-    const status = statusFromNote(row.note, "available");
+    const status = statusFromRow(row, "available");
     services.push({
       service: row.service,
       price: row.price,

@@ -9870,6 +9870,7 @@ export const Actions = {
           service: z.string(),
           price: z.number(),
           note: z.string(),
+          enabled: z.boolean(),
         }),
       ),
     }),
@@ -9886,6 +9887,7 @@ export const Actions = {
           service: p.service,
           price: p.price,
           note: p.note,
+          enabled: p.enabled !== 0,
         })),
       };
     },
@@ -9898,6 +9900,7 @@ export const Actions = {
       service: z.string().trim().min(2).max(80),
       price: z.number().int().min(0).max(10000000),
       note: z.string().trim().max(120),
+      enabled: z.boolean().optional(),
     }),
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
@@ -9905,7 +9908,7 @@ export const Actions = {
       const admin = await requireAdmin(ctx, args.token);
       const inserted = await db
         .insert(schema.priceItems)
-        .values({ service: args.service, price: args.price, note: args.note })
+        .values({ service: args.service, price: args.price, note: args.note, enabled: args.enabled === false ? 0 : 1 })
         .returning({ id: schema.priceItems.id });
       const row = inserted[0];
       if (!row) throw new Error("Could not add the price item.");
@@ -9923,6 +9926,7 @@ export const Actions = {
       service: z.string().trim().min(2).max(80),
       price: z.number().int().min(0).max(10000000),
       note: z.string().trim().max(120),
+      enabled: z.boolean().optional(),
     }),
     response: z.object({ ok: z.literal(true) }),
     handler: async (ctx, args): Promise<{ ok: true }> => {
@@ -9930,10 +9934,42 @@ export const Actions = {
       await requireAdmin(ctx, args.token);
       await db
         .update(schema.priceItems)
-        .set({ service: args.service, price: args.price, note: args.note })
+        .set({ service: args.service, price: args.price, note: args.note, ...(args.enabled === undefined ? {} : { enabled: args.enabled ? 1 : 0 }) })
         .where(eq(schema.priceItems.id, args.id));
       ctx.invalidateQueries();
       return { ok: true };
+    },
+  }),
+
+  setPriceEnabled: defineAction({
+    description: "Admin: enables/disables a price service, creating a DB override for catalogue-only services.",
+    request: z.object({
+      token: tokenArg,
+      service: z.string().trim().min(2).max(80),
+      price: z.number().int().min(0).max(10000000),
+      note: z.string().trim().max(120),
+      enabled: z.boolean(),
+    }),
+    response: z.object({ ok: z.literal(true), id: z.number() }),
+    handler: async (ctx, args): Promise<{ ok: true; id: number }> => {
+      const db = ctx.db<typeof schema>();
+      const admin = await requireAdmin(ctx, args.token);
+      const normalize = (name: string) => name.trim().toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+      const rows = await db.select().from(schema.priceItems).orderBy(desc(schema.priceItems.id));
+      const existing = rows.find((row) => normalize(row.service) === normalize(args.service));
+      let id: number;
+      if (existing) {
+        id = existing.id;
+        await db.update(schema.priceItems).set({ enabled: args.enabled ? 1 : 0 }).where(eq(schema.priceItems.id, id));
+      } else {
+        const inserted = await db.insert(schema.priceItems).values({ service: args.service, price: args.price, note: args.note, enabled: args.enabled ? 1 : 0 }).returning({ id: schema.priceItems.id });
+        const row = inserted[0];
+        if (!row) throw new Error("Could not save the price service status.");
+        id = row.id;
+      }
+      await logActivity(db, admin.id, args.enabled ? "Price enabled" : "Price disabled", args.service);
+      ctx.invalidateQueries();
+      return { ok: true, id };
     },
   }),
 

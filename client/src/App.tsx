@@ -1181,6 +1181,7 @@ function PricesView({ token, manage }: { token: string; manage: boolean }) {
   const [service, setService] = useState("");
   const [price, setPrice] = useState("");
   const [note, setNote] = useState("");
+  const [enabled, setEnabled] = useState(true);
   const [editing, setEditing] = useState<PriceService | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
@@ -1201,14 +1202,30 @@ function PricesView({ token, manage }: { token: string; manage: boolean }) {
       // Editing a catalogue-only service saves an admin row that then
       // overrides the catalogue price/note (mergePriceServices).
       return editing?.dbId
-        ? await api.updatePrice({ token, id: editing.dbId, service, price: amount, note })
-        : await api.addPrice({ token, service, price: amount, note });
+        ? await api.updatePrice({ token, id: editing.dbId, service, price: amount, note, enabled })
+        : await api.addPrice({ token, service, price: amount, note, enabled });
     },
     onSuccess: () => {
       setEditing(null);
       setService("");
       setPrice("");
       setNote("");
+      setEnabled(true);
+      refresh();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+  });
+  const toggleEnabled = useMutation({
+    mutationFn: async (item: PriceService) =>
+      await api.setPriceEnabled({
+        token,
+        service: item.service,
+        price: item.price,
+        note: item.note,
+        enabled: item.status === "disabled",
+      }),
+    onSuccess: (_data, item) => {
+      if (item.status !== "disabled") setSelected((prev) => prev.filter((key) => key !== item.key));
       refresh();
     },
     onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
@@ -1314,6 +1331,17 @@ function PricesView({ token, manage }: { token: string; manage: boolean }) {
               />
             </Field>
           </div>
+          <div className="mt-4 flex items-center justify-between gap-3 rounded-2xl bg-[#f4f8fc] px-4 py-3">
+            <span className="text-sm font-extrabold text-[#0b2a5b]">Service status</span>
+            <button
+              type="button"
+              aria-pressed={enabled}
+              onClick={() => setEnabled((value) => !value)}
+              className={enabled ? "rounded-full bg-[#16a34a] px-5 py-2 text-sm font-extrabold text-white" : "rounded-full bg-[#dc2626] px-5 py-2 text-sm font-extrabold text-white"}
+            >
+              {enabled ? "Enabled" : "Disabled"}
+            </button>
+          </div>
           <div className="mt-3 flex gap-2">
             <PrimaryButton disabled={save.isPending}>
               {editing ? "Save Changes" : "Add Item"}
@@ -1325,6 +1353,7 @@ function PricesView({ token, manage }: { token: string; manage: boolean }) {
                   setService("");
                   setPrice("");
                   setNote("");
+                  setEnabled(true);
                 }}
               >
                 Cancel
@@ -1426,17 +1455,27 @@ function PricesView({ token, manage }: { token: string; manage: boolean }) {
                   </button>
                 )}
                 {manage ? (
-                  <div className="mt-3 flex gap-2">
+                  <div className="mt-3 flex flex-wrap gap-2">
                     <GhostButton
                       onClick={() => {
                         setEditing(item);
                         setService(item.service);
                         setPrice(String(item.price));
                         setNote(item.note);
+                        setEnabled(item.status === "available");
                       }}
                     >
                       Edit
                     </GhostButton>
+                    <button
+                      type="button"
+                      disabled={toggleEnabled.isPending}
+                      aria-pressed={!disabled}
+                      onClick={() => toggleEnabled.mutate(item)}
+                      className={disabled ? "rounded-full bg-[#16a34a] px-4 py-2 text-sm font-extrabold text-white disabled:opacity-60" : "rounded-full bg-[#dc2626] px-4 py-2 text-sm font-extrabold text-white disabled:opacity-60"}
+                    >
+                      {disabled ? "Enable" : "Disable"}
+                    </button>
                     {item.dbId ? (
                       <GhostButton danger onClick={() => del.mutate(item.dbId as number)}>
                         Delete
