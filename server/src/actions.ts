@@ -27,6 +27,16 @@ import {
   type BookingBalanceGate,
 } from "./booking-balance";
 import {
+  AUTO_PAYMENT_FIRST_ENABLE_CHARGE_KEY,
+  appPaymentChargeKey,
+  resolveServicePrice,
+  serviceBalanceGate as evaluateServiceBalanceGate,
+  serviceBalanceGateMessage,
+  serviceChargeNote,
+  type ServiceBalanceGate,
+  type ServiceKey,
+} from "./service-balance";
+import {
   applyBookingInfoPaidEvidence,
   bookingInfoListItems,
   bookingInfoNeedsEvidenceCheck,
@@ -750,6 +760,136 @@ async function chargeBookingBalance(
       bookingChargeLocks.delete(key);
     }
   }
+}
+
+
+// ---------- Price List service balance gates (2026-12-17) ----------
+// Admin Manage Price List price/enabled controls each real service
+// button. Gate before action; deduct exactly once only after the
+// service succeeds, keyed user + service + chargeKey in
+// service_balance_charges with a bill transaction. Free = no gate
+// deduction; disabled blocks. Admin/agent/sub-agent alike.
+//
+// Safe semantics (2026-12-18): SVP Auto Payment gates/deducts only
+// on the first enable ever per user — a fixed charge-key ledger row
+// (or a pre-gate "Auto payment enabled" activity log, for users who
+// first enabled before this fee existed) means later OFF -> ON is
+// never gated or charged again. Only AppPayment gates before the
+// checkout opens but deducts only on proven payment success.
+async function autoPaymentAlreadyFirstEnabled(
+  db: Db,
+  user: UserRow,
+): Promise<boolean> {
+  const charged = await db.select({ id: schema.serviceBalanceCharges.id })
+    .from(schema.serviceBalanceCharges)
+    .where(and(
+      eq(schema.serviceBalanceCharges.userId, user.id),
+      eq(schema.serviceBalanceCharges.serviceKey, "svp-auto-payment"),
+      eq(schema.serviceBalanceCharges.chargeKey, AUTO_PAYMENT_FIRST_ENABLE_CHARGE_KEY),
+    ))
+    .limit(1);
+  if (charged[0]) return true;
+  const priorEnable = await db.select({ id: schema.activityLogs.id })
+    .from(schema.activityLogs)
+    .where(and(
+      eq(schema.activityLogs.userId, user.id),
+      eq(schema.activityLogs.action, "Auto payment enabled"),
+    ))
+    .limit(1);
+  return !!priorEnable[0];
+}
+
+async function serviceBalanceState(
+  db: Db,
+  user: UserRow,
+  key: ServiceKey,
+): Promise<ServiceBalanceGate> {
+  const rows = await db.select().from(schema.priceItems).orderBy(desc(schema.priceItems.id));
+  const fresh = await db.select({ balance: schema.users.balance }).from(schema.users)
+    .where(eq(schema.users.id, user.id)).limit(1);
+  const balance = fresh[0]?.balance ?? user.balance;
+  const price = resolveServicePrice(key, rows);
+  if (key === "svp-auto-payment" && await autoPaymentAlreadyFirstEnabled(db, user)) {
+    // First enable already happened (and was charged then, or
+    // predates the fee): no gate, no deduction, ever again.
+    return {
+      allowed: true, required: 0, balance,
+      service: price.service, serviceKey: key,
+      enabled: price.enabled, reason: "ok",
+    };
+  }
+  return evaluateServiceBalanceGate({ balance, price });
+}
+
+async function assertServiceBalance(
+  db: Db,
+  user: UserRow,
+  key: ServiceKey,
+): Promise<ServiceBalanceGate> {
+  const gate = await serviceBalanceState(db, user, key);
+  if (!gate.allowed) throw new Error(serviceBalanceGateMessage(gate));
+  return gate;
+}
+
+const serviceChargeLocks = new Map<string, Promise<unknown>>();
+
+async function chargeServiceBalance(
+  db: Db,
+  user: UserRow,
+  key: ServiceKey,
+  chargeKey: string,
+  opts: { recordZero?: boolean } = {},
+): Promise<{ charged: boolean; amount: number; balance: number }> {
+  const lockKey = `${user.id}:${key}:${chargeKey}`;
+  const run = async () => {
+    const gate = await serviceBalanceState(db, user, key);
+    const amount = gate.required;
+    if (amount <= 0) {
+      // recordZero: a free first Auto Payment enable still claims
+      // the fixed charge key (amount 0, no debit, no bill row) so
+      // a later price rise can never charge that user.
+      if (opts.recordZero) {
+        await db.insert(schema.serviceBalanceCharges)
+          .values({ userId: user.id, serviceKey: key, service: gate.service, chargeKey, amount: 0, balanceAfter: gate.balance })
+          .onConflictDoNothing({ target: [
+            schema.serviceBalanceCharges.userId,
+            schema.serviceBalanceCharges.serviceKey,
+            schema.serviceBalanceCharges.chargeKey,
+          ] });
+      }
+      return { charged: false, amount: 0, balance: gate.balance };
+    }
+    const claimed = await db.insert(schema.serviceBalanceCharges)
+      .values({ userId: user.id, serviceKey: key, service: gate.service, chargeKey, amount })
+      .onConflictDoNothing({ target: [
+        schema.serviceBalanceCharges.userId,
+        schema.serviceBalanceCharges.serviceKey,
+        schema.serviceBalanceCharges.chargeKey,
+      ] })
+      .returning({ id: schema.serviceBalanceCharges.id });
+    if (!claimed[0]) {
+      const fresh = await db.select({ balance: schema.users.balance }).from(schema.users)
+        .where(eq(schema.users.id, user.id)).limit(1);
+      return { charged: false, amount, balance: fresh[0]?.balance ?? user.balance };
+    }
+    const debited = await db.update(schema.users)
+      .set({ balance: sql`${schema.users.balance} - ${amount}` })
+      .where(eq(schema.users.id, user.id))
+      .returning({ balance: schema.users.balance });
+    const balance = debited[0]?.balance ?? user.balance - amount;
+    const tx = await db.insert(schema.transactions)
+      .values({ userId: user.id, type: "bill", amount, note: serviceChargeNote(gate.service, chargeKey) })
+      .returning({ id: schema.transactions.id });
+    await db.update(schema.serviceBalanceCharges)
+      .set({ balanceAfter: balance, transactionId: tx[0]?.id ?? null })
+      .where(eq(schema.serviceBalanceCharges.id, claimed[0].id));
+    return { charged: true, amount, balance };
+  };
+  const previous = serviceChargeLocks.get(lockKey) ?? Promise.resolve();
+  const current = previous.then(run, run);
+  serviceChargeLocks.set(lockKey, current);
+  try { return await current; }
+  finally { if (serviceChargeLocks.get(lockKey) === current) serviceChargeLocks.delete(lockKey); }
 }
 
 function bookingFlowOf(
@@ -4376,6 +4516,15 @@ function paccSortExamLanguages(
   });
 }
 
+function paccLanguageIsoFromName(name: string | null): string | null {
+  const n = (name ?? "").trim().toLowerCase();
+  const map: Record<string, string> = {
+    bengali: "bn", bangla: "bn", english: "en", arabic: "ar",
+    hindi: "hi", urdu: "ur", nepali: "ne",
+  };
+  return map[n] ?? null;
+}
+
 function paccExtractInPersonLanguages(
   engineCodes: unknown,
   preferredEngine: string | null,
@@ -4395,7 +4544,9 @@ function paccExtractInPersonLanguages(
     )
       continue;
     const code = paccStr(o.code);
-    const languageCode = paccStr(o.language_code)?.toLowerCase();
+    const languageCode =
+      paccStr(o.language_code)?.toLowerCase() ??
+      paccLanguageIsoFromName(paccStr(o.english_name));
     if (!code || !languageCode) continue;
     inPerson.push({
       code,
@@ -4478,7 +4629,9 @@ async function paccoResolveProbeLanguage(
         .replace(/[\s-]+/g, "_");
       if (methodology && methodology !== "in_person") continue;
       const code = paccStr(o.code);
-      const languageCode = paccStr(o.language_code)?.toLowerCase();
+      const languageCode =
+        paccStr(o.language_code)?.toLowerCase() ??
+        paccLanguageIsoFromName(paccStr(o.english_name));
       if (!code || !languageCode || byLang.has(languageCode)) continue;
       byLang.set(languageCode, {
         code,
@@ -4521,7 +4674,7 @@ async function paccoResolveProbeLanguage(
   try {
     const r = await paccoCallApi(
       "GET",
-      `/individual_labor_space/occupations/${encodeURIComponent(args.occupationId)}`,
+      `/individual_labor_space/occupations/${encodeURIComponent(args.occupationId)}?locale=en`,
       null,
       token,
       { retries: 0, timeoutMs: 20_000 },
@@ -4556,9 +4709,7 @@ async function paccoResolveProbeLanguage(
         token,
         { retries: 0, timeoutMs: 20_000 },
       );
-      const count = paccNum(
-        paccObj(paccObj(countRes.data)?.pagination)?.count,
-      );
+      const count = occupationPaginationState(countRes.data, 1).count;
       if (
         countRes.status >= 200 &&
         countRes.status < 300 &&
@@ -4577,40 +4728,65 @@ async function paccoResolveProbeLanguage(
           raw = occupationListItems(one.data) as PaccObj[];
         }
       }
-      if (raw.length === 0) {
-        // Paged fallback (zip shape), stop once the match with
-        // codes is in hand.
-        for (let page = 1; page <= 25; page++) {
-          const r = await paccoCallApi(
-            "GET",
-            `/individual_labor_space/occupations?per_page=100&page=${page}&locale=en`,
-            null,
-            token,
-            { retries: 0, timeoutMs: 20_000 },
-          );
-          if (r.status < 200 || r.status >= 300) break;
-          const items = occupationListItems(r.data) as PaccObj[];
-          if (items.length === 0) break;
-          raw.push(...items);
-          const hit = findOccupationForLanguage(
+      const langsFromRaw = (rows: PaccObj[]) => {
+        const hit = findOccupationForLanguage(
+          rows,
+          args.occupationId,
+          args.categoryId,
+        );
+        return hit
+          ? langsFromCategory(occupationCategory(hit) as PaccObj | null)
+          : [];
+      };
+      // Booking's exact completeness rule: Qiwa may cap
+      // per_page=count at 100, so a non-empty one-fetch can still
+      // miss Load and Unload Worker / its category codes. The old
+      // collect resolver only paged when raw was EMPTY, hence
+      // Session Load failed saved 0 while Exam Booking (which
+      // tops up incomplete lists) resolved LOABB. Top up whenever
+      // incomplete OR the target category still has no code.
+      if (!occupationListComplete(raw, count) || langsFromRaw(raw).length === 0) {
+        try {
+          raw = mergeOccupationListRows(
             raw,
-            args.occupationId,
-            args.categoryId,
+            await paccoFetchOccupations(token),
           );
-          if (hit && langsFromCategory(occupationCategory(hit) as PaccObj | null).length > 0)
-            break;
-          if (items.length < 100) break;
+        } catch {
+          // Keep whatever the one-fetch returned; synced table next.
         }
       }
-      const hit = findOccupationForLanguage(
-        raw,
-        args.occupationId,
-        args.categoryId,
-      );
-      if (hit) {
-        langs = langsFromCategory(
-          occupationCategory(hit) as PaccObj | null,
-        );
+      langs = langsFromRaw(raw);
+      // Mirror Pacco fetchOccupationsAndSyncLanguages: sync every
+      // category in the live list, not only this combo, so the
+      // next collect combos hit occupation_languages instead of
+      // re-failing on an empty table (fresh VPS).
+      const syncedCategories = new Set<number>();
+      for (const occ of raw) {
+        const cat = occupationCategory(occ) as PaccObj | null;
+        const categoryId =
+          paccNum(paccObj(occ.category)?.id) ?? paccNum(occ.category_id);
+        if (!cat || categoryId === null || syncedCategories.has(categoryId))
+          continue;
+        const catLangs = langsFromCategory(cat);
+        if (catLangs.length === 0) continue;
+        syncedCategories.add(categoryId);
+        try {
+          await db
+            .delete(schema.occupationLanguages)
+            .where(eq(schema.occupationLanguages.categoryId, categoryId));
+          await db.insert(schema.occupationLanguages).values(
+            catLangs.map((l) => ({
+              categoryId,
+              prometricCode: l.code,
+              languageName: l.name,
+              languageCode: l.languageCode,
+              isActive: 1,
+              updatedAt: new Date(),
+            })),
+          );
+        } catch {
+          // Best effort only.
+        }
       }
     } catch {
       // Fall through to the synced table below.
@@ -8633,6 +8809,12 @@ async function adminStorePrepareQueue(db: Db, adminId: number, scope: CollectSco
       await db.update(schema.sessionCollectQueue).set({
         occupationName: combo.occupationName, categoryId: combo.categoryId,
         phase: Math.min(row.phase, combo.phase), priority: combo.priority, updatedAt: new Date(),
+        // Re-Prepare is the operator retry: failed combos (e.g.
+        // no-language-code before the resolver fix) become due
+        // now instead of waiting out the 1h failed backoff.
+        ...(row.status === "failed"
+          ? { status: "pending" as const, nextRunAt: null, lastError: "" }
+          : {}),
       }).where(eq(schema.sessionCollectQueue.id, row.id));
     }
   }
@@ -8684,14 +8866,26 @@ async function adminStoreRunOnce(db: Db, adminId: number): Promise<{ note: strin
   // read with (Bengali first when Qiwa lists it), so Agent Booking
   // can match occupation/searchCity/date/language exactly. No
   // code anywhere = honest stop, no bare-ISO probe.
-  const probeLanguage = await paccoResolveProbeLanguage(db, cred.token as string, {
+  let probeLanguage = await paccoResolveProbeLanguage(db, cred.token as string, {
     categoryId: combo.categoryId, occupationId: combo.occupationId, languageCode: null,
   });
   if (!probeLanguage) {
+    // Language-code read is read-only: another selected Active
+    // backend candidate may have a fresher token/context. Probe
+    // itself still runs only on the picked credit-less candidate.
+    for (const other of own) {
+      if (other.id === cred.id || !other.token) continue;
+      probeLanguage = await paccoResolveProbeLanguage(db, other.token as string, {
+        categoryId: combo.categoryId, occupationId: combo.occupationId, languageCode: null,
+      });
+      if (probeLanguage) break;
+    }
+  }
+  if (!probeLanguage) {
     const note = `Collect: ${comboLabel} — in-person exam-engine language code paoa jai nai, probe hoi nai. Missing combo retry queue te ache.`;
     await db.update(schema.sessionCollectQueue).set({
-      status: "failed", lastError: "no exam-engine language code",
-      nextRunAt: Date.now() + 60 * 60 * 1000, updatedAt: new Date(),
+      status: "pending", lastError: "no exam-engine language code",
+      nextRunAt: Date.now() + 5 * 60 * 1000, updatedAt: new Date(),
     }).where(eq(schema.sessionCollectQueue.id, combo.id));
     adminStoreState.lastNote = note;
     return { note, saved: 0, combo: comboLabel, waitMinutes: 0 };
@@ -10112,6 +10306,31 @@ export const Actions = {
     },
   }),
 
+
+  serviceBalanceGate: defineAction({
+    description:
+      "Price List service balance gate: configured admin price/enabled vs caller balance for one real service button. Read-only; deduction happens once on successful completion.",
+    request: z.object({
+      token: tokenArg,
+      serviceKey: z.enum([
+        "svp-registration", "passport-ocr", "svp-auto-payment", "certificate",
+        "choice-work", "only-apppayment", "result-marksheet",
+        "3-times-failedpay", "reset-search-count", "takamol-work",
+      ]),
+    }),
+    response: z.object({
+      allowed: z.boolean(), required: z.number(), balance: z.number(),
+      service: z.string(), serviceKey: z.string(), enabled: z.boolean(),
+      reason: z.enum(["ok", "insufficient", "disabled"]), message: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const user = await requireUser(ctx, args.token);
+      const gate = await serviceBalanceState(db, user, args.serviceKey);
+      return { ...gate, message: gate.allowed ? "Balance enough ache." : serviceBalanceGateMessage(gate) };
+    },
+  }),
+
   addPrice: defineAction({
     description: "Admin: adds a service to the price list.",
     request: z.object({
@@ -10502,6 +10721,7 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const user = await requireUser(ctx, args.token);
+      await assertServiceBalance(db, user, "svp-registration");
       const passport = args.passportNo.toUpperCase();
       const firstName =
         args.firstName || args.candidateName.split(/\s+/)[0] || "";
@@ -10573,6 +10793,7 @@ export const Actions = {
         .returning({ id: schema.registrations.id });
       const row = inserted[0];
       if (!row) throw new Error("Could not save the registration.");
+      await chargeServiceBalance(db, user, "svp-registration", `registration:${row.id}`);
       await logActivity(
         db,
         user.id,
@@ -11074,6 +11295,7 @@ export const Actions = {
       token: tokenArg,
       dataBase64: z.string().min(1).max(12000000),
       mimeType: z.string(),
+      chargeKey: z.string().trim().min(8).max(120).optional(),
     }),
     response: z.object({
       engineAvailable: z.boolean(),
@@ -11096,7 +11318,10 @@ export const Actions = {
       issues: z.array(z.string()),
     }),
     async handler(ctx, args) {
-      await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      const user = await requireUser(ctx, args.token);
+      await assertServiceBalance(db, user, "passport-ocr");
+      const ocrChargeKey = `ocr:${args.chargeKey ?? args.dataBase64.slice(0, 64)}`;
       if (args.mimeType !== "image/png" && args.mimeType !== "image/jpeg")
         throw new Error("Passport upload must be a PNG or JPG/JPEG image");
       const bytes = Buffer.from(args.dataBase64, "base64");
@@ -11156,6 +11381,7 @@ export const Actions = {
             issues.push(
               "NID and mobile are not returned by Qiwa recognition — fill them in if you have them.",
             );
+            await chargeServiceBalance(db, user, "passport-ocr", ocrChargeKey);
             return {
               engineAvailable: true,
               reason: "Parsed by Qiwa's own passport recognition (main server).",
@@ -11203,6 +11429,9 @@ export const Actions = {
         issues.push(
           "Qiwa's own recognition could not read this photo either — try a clearer, straight-on photo of the data page only (not the open booklet), or fill the form manually.",
         );
+      }
+      if (localFields > 0) {
+        await chargeServiceBalance(db, user, "passport-ocr", ocrChargeKey);
       }
       return {
         engineAvailable: true,
@@ -12248,6 +12477,7 @@ export const Actions = {
         .limit(1);
       const work = rows[0];
       if (!work) throw new Error("Work not found.");
+      await assertServiceBalance(db, user, "choice-work");
       if (work.status !== "open") throw new Error("This work is closed.");
       const claims = await db
         .select()
@@ -12301,14 +12531,16 @@ export const Actions = {
         .limit(1);
       const work = works[0];
       if (!work) throw new Error("Work not found.");
+      await assertServiceBalance(db, user, "choice-work");
       await db
         .update(schema.workClaims)
         .set({ status: "completed", billedAmount: work.rate })
         .where(eq(schema.workClaims.id, claim.id));
+      await chargeServiceBalance(db, user, "choice-work", `work-claim:${claim.id}`);
       if (work.rate > 0) {
         await db
           .update(schema.users)
-          .set({ balance: user.balance - work.rate })
+          .set({ balance: sql`${schema.users.balance} - ${work.rate}` })
           .where(eq(schema.users.id, user.id));
         await db.insert(schema.transactions).values({
           userId: user.id,
@@ -12619,10 +12851,22 @@ export const Actions = {
     handler: async (ctx, args): Promise<{ ok: true }> => {
       const db = ctx.db<typeof schema>();
       const user = await requireUser(ctx, args.token);
+      const enabling = args.enabled && user.autoPaymentEnabled !== 1;
+      // Gate + fee only on the first enable ever; serviceBalanceState
+      // returns required 0 once that first enable is on record, so
+      // later OFF -> ON neither blocks nor deducts.
+      if (enabling) await assertServiceBalance(db, user, "svp-auto-payment");
       await db
         .update(schema.users)
         .set({ autoPaymentEnabled: args.enabled ? 1 : 0 })
         .where(eq(schema.users.id, user.id));
+      if (enabling) {
+        await chargeServiceBalance(
+          db, user, "svp-auto-payment",
+          AUTO_PAYMENT_FIRST_ENABLE_CHARGE_KEY,
+          { recordZero: true },
+        );
+      }
       await logActivity(
         db,
         user.id,
@@ -16948,7 +17192,7 @@ export const Actions = {
   // pdf_url|id} -> certificates/{id}/show_pdf. Read-only.
   paccoCandidateBookingCertificate: defineAction({
     description:
-      "Certificate PDF for one PASSED dashboard booking on a saved candidate: verify live passed result + active certificate on the reservation detail, then certificates/{id}/show_pdf (or the same-host pdf_url Qiwa sent). Failed/no-result refused. Read-only, never charges.",
+      "Certificate PDF for one PASSED dashboard booking on a saved candidate: verify live passed result + active certificate on the reservation detail, then certificates/{id}/show_pdf (or the same-host pdf_url Qiwa sent). Failed/no-result refused. Certificate Price List fee deducts once per reservation after a valid PDF is returned.",
     request: z.object({
       token: tokenArg,
       credentialId: z.number().int().positive(),
@@ -16961,6 +17205,8 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      await assertServiceBalance(db, user, "certificate");
       const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
       const detail = await paccoFetchReservation(
         cred.token as string,
@@ -17006,6 +17252,7 @@ export const Actions = {
           `Qiwa did not return the certificate PDF (HTTP ${pdf.status}) — try again shortly.`,
         );
       }
+      await chargeServiceBalance(db, user, "certificate", `certificate:${args.reservationId}`);
       return {
         filename: `certificate_${args.reservationId}.pdf`,
         contentType: "application/pdf",
@@ -18106,9 +18353,12 @@ export const Actions = {
         throw new Error(
           "This is still a centre-reveal draft — Reserve it first, then pay.",
         );
-      // Balance gate before card payment starts (server-side):
-      // success will deduct the SVP Reservation fee once.
+      // Balance gates before card payment starts (server-side).
+      // Opening/reusing/closing/failing this checkout deducts
+      // NOTHING: SVP Reservation + Only AppPayment fees deduct
+      // only on proven payment success (paccoBookingPaymentStatus).
       await assertBookingBalance(db, user, bookingFlowOf(booking));
+      await assertServiceBalance(db, user, "only-apppayment");
       const cred = booking.credentialId
         ? await paccoLoadCredential(ctx, user.id, booking.credentialId)
         : null;
@@ -18208,7 +18458,7 @@ export const Actions = {
           const cand = paccoCheckoutIdFromShape(po);
           if (cand) {
             const saved = await saveCheckout(cand);
-            return {
+                return {
               checkoutId: cand,
               hyperpayUrl: "https://eu-prod.oppwa.com",
               reused: true,
@@ -18279,6 +18529,13 @@ export const Actions = {
       }
       if (s.state === "paid") {
         await chargeBookingBalance(db, user, booking.bookingId, bookingFlowOf(booking));
+        // Only AppPayment fee: proven payment success only, once
+        // per reservation. CheckoutId proves the VEO HyperPay
+        // checkout was used; credit-paid bookings without one are
+        // never charged this fee.
+        if (paccoValidCheckoutId(booking.checkoutId)) {
+          await chargeServiceBalance(db, user, "only-apppayment", appPaymentChargeKey(booking.bookingId as string));
+        }
         await logPaymentSuccess(db, user.id, booking);
       }
       return {
@@ -18340,6 +18597,12 @@ export const Actions = {
         }
       }
       await chargeBookingBalance(db, user, booking.bookingId, bookingFlowOf(booking));
+      // Paid is proven above (live state or recorded paid): catch
+      // up the Only AppPayment fee if the status watcher never ran.
+      // Idempotent once per reservation; no checkout, no fee.
+      if (paccoValidCheckoutId(booking.checkoutId)) {
+        await chargeServiceBalance(db, user, "only-apppayment", appPaymentChargeKey(remoteId));
+      }
       await logPaymentSuccess(db, user.id, booking);
       return paccoTicketPdf(cred.token, remoteId, cred);
     },

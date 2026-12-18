@@ -58,8 +58,15 @@ export function collectOccupationsForScope(
     (o) => o.id.trim() && o.name.trim() && o.categoryId !== null,
   );
   if (scope === "all") return usable;
-  const popularIds = new Set(ADMIN_CENTRE_STORE_POPULAR.map((o) => o.id));
-  const picked = usable.filter((o) => popularIds.has(o.id));
+  const popularById = new Map(
+    ADMIN_CENTRE_STORE_POPULAR.map((o) => [o.id, o]),
+  );
+  // Known popular mapping wins over a stale cached categoryId:
+  // queue category drives language-code resolution, and a wrong
+  // cached category made Load and Unload Worker fail no-code.
+  const picked = usable
+    .filter((o) => popularById.has(o.id))
+    .map((o) => ({ ...o, categoryId: popularById.get(o.id)!.categoryId }));
   // Fresh DB before an occupations sync: the static popular
   // mapping is still a real occupation list, not session data.
   return picked.length

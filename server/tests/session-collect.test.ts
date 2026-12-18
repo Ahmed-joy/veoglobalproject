@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
-  buildCollectPlan, classifyCollectOutcome, collectAvailableKey,
+  buildCollectPlan, classifyCollectOutcome, collectAvailableKey, collectOccupationsForScope,
   collectCitiesForScope, collectQueueCounters, pickNextCollectRow,
 } from "../src/session-collect";
 const today = "2026-12-16", now = Date.parse("2026-12-16T10:00:00Z");
@@ -35,6 +35,21 @@ describe("all session collect", () => {
     ];
     expect(collectQueueCounters(rows, now)).toMatchObject({ queueTotal: 3, queueExpected: 14, queueSaved: 8, queueMissing: 6, queueMissingCombos: 2, queueDue: 1 });
     expect(pickNextCollectRow(rows, now, today)?.missingCount).toBe(2);
+  });
+  test("small scope known category wins over stale cache; resolver tops up capped list", () => {
+    expect(collectOccupationsForScope(
+      [{ id: "2061", name: "Load and Unload Worker", categoryId: 999 }],
+      "small",
+    )[0]?.categoryId).toBe(159);
+    const act = readFileSync(new URL("../src/actions.ts", import.meta.url), "utf8");
+    // Same completeness top-up Exam Booking uses; old collect
+    // resolver only paged when the one-fetch was empty.
+    expect(act).toContain("!occupationListComplete(raw, count) || langsFromRaw(raw).length === 0");
+    expect(act).toContain("mergeOccupationListRows(\n            raw,\n            await paccoFetchOccupations(token)");
+    expect(act).toContain("occupationPaginationState(countRes.data, 1).count");
+    expect(act).toContain("Re-Prepare is the operator retry");
+    expect(act).toContain("Language-code read is read-only");
+    expect(act).toContain('status: "pending", lastError: "no exam-engine language code"');
   });
   test("wiring queue migration prepare all search counters booking unchanged", () => {
     const act = readFileSync(new URL("../src/actions.ts", import.meta.url), "utf8");

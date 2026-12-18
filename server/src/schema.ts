@@ -534,6 +534,21 @@ export const bookingBalanceCharges = sqliteTable("booking_balance_charges", {
   createdAt: ts("created_at"),
 });
 
+// Price List service fee ledger (2026-12-17): one row per user +
+// service + charge key, written only on successful service
+// completion. Unique index makes retries/refreshes deduct once.
+export const serviceBalanceCharges = sqliteTable("service_balance_charges", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: integer("user_id").notNull(),
+  serviceKey: text("service_key").notNull(),
+  service: text("service").notNull(),
+  chargeKey: text("charge_key").notNull(),
+  amount: integer("amount").notNull(),
+  balanceAfter: integer("balance_after"),
+  transactionId: integer("transaction_id"),
+  createdAt: ts("created_at"),
+});
+
 // Pending reschedule for a reserved booking. status: pending | confirmed.
 export const reschedulePending = sqliteTable("reschedule_pending", {
   id: integer("id").primaryKey({ autoIncrement: true }),

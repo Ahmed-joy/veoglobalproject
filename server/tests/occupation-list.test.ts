@@ -6,6 +6,7 @@ import {
   occupationDisplayName,
   occupationListComplete,
   occupationPaginationState,
+  findOccupationForLanguage,
 } from "../src/centre-search";
 import { filterOccupationOptions } from "../../client/src/bookingList";
 
@@ -56,6 +57,17 @@ describe("occupation list completeness (Musned Car Driver)", () => {
         1,
       ),
     ).toEqual({ count: 180, pages: 2, current: 1 });
+  });
+});
+
+describe("collect language occupation match", () => {
+  test("occupation_id variant and category codes match Load worker", () => {
+    const hit = findOccupationForLanguage(
+      [{ occupation_id: 2061, category: { id: 159, exam_engine_codes: [{ code: "LOABB", language_code: "bn", methodology: "in_person" }] } }],
+      "2061",
+      159,
+    );
+    expect(hit?.occupation_id).toBe(2061);
   });
 });
 

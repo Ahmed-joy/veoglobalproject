@@ -15,7 +15,8 @@ describe("price list screenshot catalogue", () => {
       ["Passport OCR", 3, null, "available"],
       ["SVP Auto Payment", 11200, "Enabled", "available"],
       ["Result Marksheet", 0, "Disabled", "disabled"],
-      ["Certificate", 3, "Choice Work Free", "available"],
+      ["Certificate", 3, null, "available"],
+      ["Choice Work", 0, "Free", "available"],
       ["Only AppPayment", 20, null, "available"],
       ["3 Times FailedPay", 0, "Disabled", "disabled"],
       ["Reset Search Count", 100, null, "available"],
@@ -29,10 +30,10 @@ describe("price list screenshot catalogue", () => {
       { id: 8, service: "Result Marksheet", price: 5, note: "Enabled" },
       { id: 9, service: "Custom Work", price: 50, note: "Disabled" },
     ]);
-    expect(merged).toHaveLength(11);
+    expect(merged).toHaveLength(12);
     expect(merged[0]).toMatchObject({ service: "SVP Reservation", price: 120, dbId: 7 });
     expect(merged[4]).toMatchObject({ price: 5, status: "available", badge: "Enabled" });
-    expect(merged[10]).toMatchObject({ service: "Custom Work", status: "disabled", badge: "Disabled" });
+    expect(merged[11]).toMatchObject({ service: "Custom Work", status: "disabled", badge: "Disabled" });
   });
 
   test("persisted enabled flag toggles catalogue and custom services", () => {

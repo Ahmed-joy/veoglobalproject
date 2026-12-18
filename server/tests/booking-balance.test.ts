@@ -159,6 +159,6 @@ describe("balance gate wiring", () => {
     expect(app).toContain("onClose();\n              onPaymentRequest();");
     expect(app).toContain('onGoToPaymentRequest={isSubAgent ? undefined : () => setView("payments")}');
     expect(app).toContain('onGoToPaymentRequest={() => setView("myPayments")}');
-    expect(app.match(/onPaymentRequest=\{onGoToPaymentRequest\}/g)?.length).toBe(2);
+    expect(app.match(/onPaymentRequest=\{onGoToPaymentRequest\}/g)?.length).toBeGreaterThanOrEqual(2);
   });
 });

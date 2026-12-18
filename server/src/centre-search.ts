@@ -1261,7 +1261,10 @@ export function findOccupationForLanguage(
 ): Obj | null {
   const wantedId = occupationId.trim();
   const byId = list.filter(
-    (o) => String(asNum(o.id) ?? o.id ?? "").trim() === wantedId,
+    (o) =>
+      String(asNum(o.id) ?? o.id ?? "").trim() === wantedId ||
+      String(asNum(o.occupation_id) ?? o.occupation_id ?? "").trim() ===
+        wantedId,
   );
   const byCategory = list.filter(
     (o) => occupationCategoryId(o) === categoryId,

@@ -3318,7 +3318,7 @@ function InsufficientFundModal({
         </div>
       </div>
       <p className="mt-3 text-sm font-semibold text-[var(--dim)]">
-        Balance top up kore abar try koro. Booking confirm / payment success holei balance theke fee katbe.
+        Balance top up kore abar try koro. Service success holei balance theke fee katbe.
       </p>
       <div className="mt-4 flex flex-wrap gap-2">
         <PrimaryButton type="button" onClick={onClose}>OK</PrimaryButton>
@@ -3337,8 +3337,25 @@ function InsufficientFundModal({
   );
 }
 
-function useBookingBalanceGate(token: string) {
+type ServiceKey =
+  | "svp-registration" | "passport-ocr" | "svp-auto-payment" | "certificate"
+  | "choice-work" | "only-apppayment" | "result-marksheet"
+  | "3-times-failedpay" | "reset-search-count" | "takamol-work";
+
+function useServiceBalanceGate(token: string) {
   const [fund, setFund] = useState<InsufficientFund | null>(null);
+  const checkService = async (serviceKey: ServiceKey): Promise<boolean> => {
+    try {
+      const gate = await api.serviceBalanceGate({ token, serviceKey });
+      if (gate.allowed) return true;
+      setFund({ required: gate.required, balance: gate.balance, message: gate.message });
+      return false;
+    } catch (e) {
+      const parsed = insufficientFundFromError(e);
+      if (parsed) { setFund(parsed); return false; }
+      return true; // server action still enforces
+    }
+  };
   const check = async (flow: "booking" | "reschedule"): Promise<boolean> => {
     try {
       const gate = await api.bookingBalanceGate({ token, flow });
@@ -3347,12 +3364,7 @@ function useBookingBalanceGate(token: string) {
       return false;
     } catch (e) {
       const parsed = insufficientFundFromError(e);
-      if (parsed) {
-        setFund(parsed);
-        return false;
-      }
-      // Gate read failed: server Reserve/confirm still enforces, so
-      // do not strand the operator on a transient read error.
+      if (parsed) { setFund(parsed); return false; }
       return true;
     }
   };
@@ -3362,7 +3374,11 @@ function useBookingBalanceGate(token: string) {
     setFund(parsed);
     return true;
   };
-  return { fund, setFund, check, showError };
+  return { fund, setFund, check, checkService, showError };
+}
+
+function useBookingBalanceGate(token: string) {
+  return useServiceBalanceGate(token);
 }
 
 function RegPrimaryButton({
@@ -3619,11 +3635,13 @@ function PassportEntryModal({
   defaultNationality,
   onClose,
   onCreated,
+  onGoToPaymentRequest,
 }: {
   token: string;
   user: SessionUser;
   defaultNationality: string;
   onClose: () => void;
+  onGoToPaymentRequest?: () => void;
   onCreated: (email: string, name: string, id: number) => void;
 }) {
   const [manual, setManual] = useState(false);
@@ -3668,6 +3686,7 @@ function PassportEntryModal({
   const pictureRef = useRef<HTMLInputElement | null>(null);
   const cropImgRef = useRef<HTMLImageElement | null>(null);
   const cropDrag = useRef<{ x: number; y: number } | null>(null);
+  const serviceGate = useServiceBalanceGate(token);
 
   const takeFile = async (file: File | undefined) => {
     if (!file) return;
@@ -3696,6 +3715,7 @@ function PassportEntryModal({
       setError("Upload a passport image first.");
       return;
     }
+    if (!(await serviceGate.checkService("passport-ocr"))) return;
     setError(null);
     setEngineNote(null);
     setExtracting(true);
@@ -3704,6 +3724,7 @@ function PassportEntryModal({
         token,
         dataBase64: img.dataUrl.split(",")[1] ?? "",
         mimeType: img.mimeType,
+        chargeKey: crypto.randomUUID(),
       });
       if (!res.engineAvailable) {
         setEngineNote(res.reason);
@@ -3728,7 +3749,7 @@ function PassportEntryModal({
       if (!res.isPassport)
         setError("This image does not look like a passport data page.");
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Extraction failed.");
+      if (!serviceGate.showError(e)) setError(e instanceof Error ? e.message : "Extraction failed.");
     } finally {
       setExtracting(false);
     }
@@ -3804,6 +3825,7 @@ function PassportEntryModal({
       `${noFirstName ? "" : givenName} ${noLastName ? "" : surname}`
         .trim()
         .replace(/\s+/g, " ") || passport.trim().toUpperCase();
+    if (!(await serviceGate.checkService("svp-registration"))) return;
     setSaving(true);
     try {
       const res = await api.createRegistration({
@@ -3831,7 +3853,7 @@ function PassportEntryModal({
       });
       onCreated(res.email, fullName, res.id);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not save the entry.");
+      if (!serviceGate.showError(e)) setError(e instanceof Error ? e.message : "Could not save the entry.");
     } finally {
       setSaving(false);
     }
@@ -4323,6 +4345,7 @@ function PassportEntryModal({
           </button>
         </div>
       </div>
+      <InsufficientFundModal fund={serviceGate.fund} onClose={() => serviceGate.setFund(null)} onPaymentRequest={onGoToPaymentRequest} />
     </div>
   );
 }
@@ -4981,10 +5004,12 @@ function RegistrationView({
   token,
   user,
   adminPanel = false,
+  onGoToPaymentRequest,
 }: {
   token: string;
   user: SessionUser;
   adminPanel?: boolean;
+  onGoToPaymentRequest?: () => void;
 }) {
   const queryClient = useQueryClient();
   const isAdmin = adminPanel && user.role === "admin";
@@ -5550,6 +5575,7 @@ function RegistrationView({
 
       {entryOpen ? (
         <PassportEntryModal
+          onGoToPaymentRequest={onGoToPaymentRequest}
           token={token}
           user={user}
           defaultNationality={nationality}
@@ -5941,11 +5967,14 @@ function LogsView({ token }: { token: string }) {
 function WorksView({
   token,
   manage,
+  onGoToPaymentRequest,
 }: {
   token: string;
   manage: boolean;
+  onGoToPaymentRequest?: () => void;
 }) {
   const queryClient = useQueryClient();
+  const serviceGate = useServiceBalanceGate(token);
   const isAdmin = manage;
   const [title, setTitle] = useState("");
   const [center, setCenter] = useState("");
@@ -5980,24 +6009,29 @@ function WorksView({
       setSlots("");
       refresh();
     },
-    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+    onError: (e) => { if (!serviceGate.showError(e) && !(e instanceof Error && e.message === "Insufficient fund")) setError(e instanceof Error ? e.message : "Failed."); },
   });
   const claim = useMutation({
-    mutationFn: async (workId: number) => await api.claimWork({ token, workId }),
+    mutationFn: async (workId: number) => {
+      if (!(await serviceGate.checkService("choice-work"))) throw new Error("Insufficient fund");
+      return await api.claimWork({ token, workId });
+    },
     onSuccess: () => {
       setOk("Work claimed. Finish the job, then mark it complete to bill it.");
       refresh();
     },
-    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+    onError: (e) => { if (!serviceGate.showError(e) && !(e instanceof Error && e.message === "Insufficient fund")) setError(e instanceof Error ? e.message : "Failed."); },
   });
   const complete = useMutation({
-    mutationFn: async (workId: number) =>
-      await api.completeWork({ token, workId }),
+    mutationFn: async (workId: number) => {
+      if (!(await serviceGate.checkService("choice-work"))) throw new Error("Insufficient fund");
+      return await api.completeWork({ token, workId });
+    },
     onSuccess: (res) => {
       setOk(`Work completed. ${taka(res.billed)} billed to your account.`);
       refresh();
     },
-    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+    onError: (e) => { if (!serviceGate.showError(e) && !(e instanceof Error && e.message === "Insufficient fund")) setError(e instanceof Error ? e.message : "Failed."); },
   });
   const setStatus = useMutation({
     mutationFn: async (v: { id: number; status: "open" | "closed" }) =>
@@ -6007,7 +6041,7 @@ function WorksView({
   const del = useMutation({
     mutationFn: async (id: number) => await api.deleteWork({ token, id }),
     onSuccess: refresh,
-    onError: (e) => setError(e instanceof Error ? e.message : "Failed."),
+    onError: (e) => { if (!serviceGate.showError(e) && !(e instanceof Error && e.message === "Insufficient fund")) setError(e instanceof Error ? e.message : "Failed."); },
   });
 
   return (
@@ -6169,6 +6203,7 @@ function WorksView({
           ))}
         </div>
       )}
+      <InsufficientFundModal fund={serviceGate.fund} onClose={() => serviceGate.setFund(null)} onPaymentRequest={onGoToPaymentRequest} />
     </div>
   );
 }
@@ -6436,8 +6471,9 @@ function TransactionsView({
 
 // ---------- card management ----------
 
-function CardsView({ token }: { token: string }) {
+function CardsView({ token, onGoToPaymentRequest }: { token: string; onGoToPaymentRequest?: () => void }) {
   const queryClient = useQueryClient();
+  const serviceGate = useServiceBalanceGate(token);
   const [label, setLabel] = useState("");
   const [cardNumber, setCardNumber] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -6466,9 +6502,12 @@ function CardsView({ token }: { token: string }) {
     onSuccess: refresh,
   });
   const toggle = useMutation({
-    mutationFn: async (enabled: boolean) =>
-      await api.setAutoPayment({ token, enabled }),
+    mutationFn: async (enabled: boolean) => {
+      if (enabled && !(await serviceGate.checkService("svp-auto-payment"))) throw new Error("Insufficient fund");
+      return await api.setAutoPayment({ token, enabled });
+    },
     onSuccess: refresh,
+    onError: (e) => { serviceGate.showError(e); },
   });
 
   const enabled = cards.data?.autoPaymentEnabled ?? false;
@@ -6582,6 +6621,7 @@ function CardsView({ token }: { token: string }) {
           ))}
         </div>
       )}
+      <InsufficientFundModal fund={serviceGate.fund} onClose={() => serviceGate.setFund(null)} onPaymentRequest={onGoToPaymentRequest} />
     </div>
   );
 }
@@ -9213,18 +9253,20 @@ function BookingInfoField({ label, value, tone }: { label: string; value: string
     </div>
   );
 }
-function CandidateBookingInfo({ token, credentialId, data, pending, error, expectedReservationId, syncing, syncDelayed, onRetrySync, onNewAppointment, onBack }: {
+function CandidateBookingInfo({ token, credentialId, data, pending, error, expectedReservationId, syncing, syncDelayed, onRetrySync, onNewAppointment, onBack, onGoToPaymentRequest }: {
   token: string; credentialId: number | null;
   data: BookingInfoData | undefined; pending: boolean; error: string | null;
   expectedReservationId?: string | null; syncing?: boolean; syncDelayed?: boolean;
   onRetrySync?: () => void;
-  onNewAppointment: () => void; onBack: () => void;
+  onNewAppointment: () => void; onBack: () => void; onGoToPaymentRequest?: () => void;
 }) {
+  const serviceGate = useServiceBalanceGate(token);
   const candidate = data?.candidate;
   const [ticketBusy, setTicketBusy] = useState<string | null>(null);
   const [ticketError, setTicketError] = useState<string | null>(null);
   const downloadPdf = async (kind: "ticket" | "certificate", reservationId: string) => {
     if (credentialId === null) return;
+    if (kind === "certificate" && !(await serviceGate.checkService("certificate"))) return;
     setTicketBusy(`${kind}:${reservationId}`);
     setTicketError(null);
     try {
@@ -9241,7 +9283,7 @@ function CandidateBookingInfo({ token, credentialId, data, pending, error, expec
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 5000);
     } catch (e) {
-      setTicketError(e instanceof Error ? e.message : "Download hoi nai.");
+      if (!serviceGate.showError(e)) setTicketError(e instanceof Error ? e.message : "Download hoi nai.");
     } finally {
       setTicketBusy(null);
     }
@@ -9323,6 +9365,7 @@ function CandidateBookingInfo({ token, credentialId, data, pending, error, expec
           ))}
         </div>
       )}
+      <InsufficientFundModal fund={serviceGate.fund} onClose={() => serviceGate.setFund(null)} onPaymentRequest={onGoToPaymentRequest} />
     </div>
   );
 }
@@ -10057,6 +10100,7 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
     `${window.location.origin}/?paymentReturn=1&bookingId=${bookingId}`;
 
   async function openPayment(bookingId: number, forceNew = false) {
+    if (!(await balanceGate.checkService("only-apppayment"))) return;
     try {
       const r = await api.paccoBookingPaymentInit({
         token,
@@ -10302,7 +10346,7 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
       </div>
 
       {bookingInfoOpen && !bookingOpen ? (
-        <CandidateBookingInfo
+        <CandidateBookingInfo onGoToPaymentRequest={onGoToPaymentRequest}
           token={token}
           credentialId={credentialId}
           data={bookingInfo.data}
@@ -12094,11 +12138,11 @@ function AgentPanel({
       ) : view === "rescheduleBooking" ? (
         <RescheduleBookingView token={token} onGoToPaymentRequest={isSubAgent ? undefined : () => setView("payments")} onConfirmedBooking={(target) => { setConfirmedTarget(target); setView("examBooking"); }} />
       ) : view === "registration" ? (
-        <RegistrationView token={token} user={user} />
+        <RegistrationView token={token} user={user} onGoToPaymentRequest={isSubAgent ? undefined : () => setView("payments")} />
       ) : view === "logs" ? (
         <LogsView token={token} />
       ) : view === "works" ? (
-        <WorksView token={token} manage={false} />
+        <WorksView token={token} manage={false} onGoToPaymentRequest={isSubAgent ? undefined : () => setView("payments")} />
       ) : view === "bills" ? (
         <TransactionsView token={token} billsOnly />
       ) : view === "payments" ? (
@@ -12106,7 +12150,7 @@ function AgentPanel({
       ) : view === "transactions" ? (
         <TransactionsView token={token} billsOnly={false} />
       ) : view === "cards" ? (
-        <CardsView token={token} />
+        <CardsView token={token} onGoToPaymentRequest={() => setView("payments")} />
       ) : view === "monitor" ? (
         <MonitorView token={token} user={user} />
       ) : view === "subAgents" ? (
@@ -12224,7 +12268,7 @@ function AdminPanel({
       ) : view === "adminEntries" ? (
         <EntryView token={token} user={user} stats={stats} />
       ) : view === "adminRegistrations" ? (
-        <RegistrationView token={token} user={user} adminPanel />
+        <RegistrationView token={token} user={user} adminPanel onGoToPaymentRequest={() => setView("myPayments")} />
       ) : view === "adminPayments" ? (
         <MonitorView token={token} user={user} adminPanel />
       ) : view === "adminTransactions" ? (
@@ -12234,7 +12278,7 @@ function AdminPanel({
       ) : view === "adminTutorials" ? (
         <TutorialsAdmin token={token} />
       ) : view === "adminWorks" ? (
-        <WorksView token={token} manage />
+        <WorksView token={token} manage onGoToPaymentRequest={() => setView("myPayments")} />
       ) : view === "sessionLoad" ? (
         <SessionLoadPage token={token} />
       ) : view === "noticesAdmin" ? (
@@ -12244,7 +12288,7 @@ function AdminPanel({
       ) : view === "myRescheduleBooking" ? (
         <RescheduleBookingView token={token} onGoToPaymentRequest={() => setView("myPayments")} onConfirmedBooking={(target) => { setConfirmedTarget(target); setView("myExamBooking"); }} />
       ) : view === "myRegistration" ? (
-        <RegistrationView token={token} user={user} />
+        <RegistrationView token={token} user={user} onGoToPaymentRequest={() => setView("myPayments")} />
       ) : view === "myPayments" ? (
         <PaymentsView token={token} />
       ) : view === "myTransactions" ? (
