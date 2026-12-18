@@ -208,15 +208,38 @@ export function pickNextCollectRow<T extends CollectQueueRowLike>(
   now: number,
   today: string,
 ): T | null {
-  const due = rows
-    .filter((r) => r.date > today && collectRowDue(r, now))
+  return pickNextCollectRows(rows, now, today, 1)[0] ?? null;
+}
+
+/**
+ * Due combos in claim order for parallel workers. Running rows
+ * are never due, so a claimed combo cannot be handed out twice;
+ * actions.ts additionally claims with a conditional DB update
+ * under a mutex. excludeIds lets one worker skip combos it
+ * cannot run (its candidate locked / has credit) while other
+ * workers may still claim them.
+ */
+export function pickNextCollectRows<T extends CollectQueueRowLike & { id?: number }>(
+  rows: T[],
+  now: number,
+  today: string,
+  limit: number,
+  excludeIds?: ReadonlySet<number>,
+): T[] {
+  return rows
+    .filter(
+      (r) =>
+        r.date > today &&
+        collectRowDue(r, now) &&
+        !(r.id !== undefined && excludeIds?.has(r.id)),
+    )
     .sort(
       (a, b) =>
         a.phase - b.phase ||
         a.priority - b.priority ||
         a.date.localeCompare(b.date),
-    );
-  return due[0] ?? null;
+    )
+    .slice(0, Math.max(0, limit));
 }
 
 export function classifyCollectOutcome(args: {

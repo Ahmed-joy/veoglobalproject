@@ -116,7 +116,7 @@ import {
   type AvailableDatesDiag,
   ADMIN_CENTRE_STORE_POPULAR, ADMIN_CENTRE_STORE_SOURCE,
   ADMIN_CENTRE_STORE_LOCK_MS, filterAdminStoredCentres,
-  adminStoredRowFresh, adminStoreCounters, pickAdminStoreCandidate, adminStoreCreditGate,
+  adminStoredRowFresh, adminStoreCounters, adminStoreCreditGate,
   buildOccupationCityCentreList, filterCentreSessionsByDate,
   normalizeAvailableSeats, freshLearnedSeats, STATIC_CENTRE_SEARCH_OCCUPATIONS,
 } from "./centre-search";
@@ -134,9 +134,13 @@ import {
 import {
   buildCollectPlan, classifyCollectOutcome, collectAvailableKey,
   collectCitiesForScope, collectOccupationsForScope, collectQueueCounters,
-  collectWaitMinutes, pickNextCollectRow, COLLECT_FRESH_MS, COLLECT_PACE_MS,
+  collectRowDue, collectWaitMinutes, pickNextCollectRows,
+  COLLECT_FRESH_MS, COLLECT_PACE_MS,
   type CollectScope,
 } from "./session-collect";
+import {
+  createAsyncMutex, planCollectWorkers, runParallelCollectWorkers,
+} from "./session-collect-parallel";
 import {
   buildAdminLoadedSessionList, buildLoadedExamSessions,
   groupLoadedSessions,
@@ -8667,17 +8671,17 @@ async function centerFinderRunFixSearch(
 // Admin-selected candidate IDs only (agents never see them).
 // Available dates first, small popular/Dhaka phase proves rows,
 // then every occupation/city/available-date combo queues in
-// session_collect_queue. Sequential paced runs rotate credit-
-// less candidates, rest checkout locks, stop/wait on rate
-// limits, and record expected/saved/missing per combo so a
+// session_collect_queue. Parallel workers (one per selected
+// credit-less candidate, cap 5) claim combos atomically, rest
+// checkout locks per candidate, wait out rate limits per
+// worker, and record expected/saved/missing per combo so a
 // partial combo retries instead of silently missing sessions.
 // Live rows land in exam_sessions source=admin_centre_store
 // with searchCity/language/seats/updatedAt provenance and
 // power candidate-free search. Exam Booking date-select live
 // resolver is unchanged and never gated on this queue.
 const ADMIN_STORE_SETTING = "admin_centre_store_candidates";
-const adminStoreState = { running: false, processed: 0, saved: 0, lastNote: "", currentCombo: "", lastUsedId: null as number | null, scope: "small" as CollectScope, lastRunAt: null as number | null };
-let adminStoreTimer: ReturnType<typeof setTimeout> | null = null;
+const adminStoreState = { running: false, workers: 0, generation: 0, processed: 0, saved: 0, lastNote: "", currentCombo: "", lastUsedId: null as number | null, scope: "small" as CollectScope, lastRunAt: null as number | null };
 async function adminStoreSelectedIds(db: Db): Promise<number[]> {
   const rows = await db.select().from(schema.settings).where(eq(schema.settings.key, ADMIN_STORE_SETTING)).limit(1);
   try { const v = JSON.parse(rows[0]?.value ?? "[]"); return Array.isArray(v) ? v.filter((n: unknown) => Number.isInteger(n) && (n as number) > 0) : []; } catch { return []; }
@@ -8743,6 +8747,7 @@ async function adminStoreStatusData(db: Db, adminId: number) {
     queueSaved: q.queueSaved, queueMissing: q.queueMissing,
     queueMissingCombos: q.queueMissingCombos,
     running: adminStoreState.running,
+    workers: adminStoreState.workers,
     scope: adminStoreState.scope,
     lastRunAt: adminStoreState.lastRunAt,
     note: browserNote(adminStoreState.lastNote),
@@ -8754,7 +8759,7 @@ async function adminStoreStatusData(db: Db, adminId: number) {
     persistenceWarning: true,
   };
 }
-async function adminStorePrepareQueue(db: Db, adminId: number, scope: CollectScope): Promise<{ note: string; queued: number; combos: number; waitMinutes: number }> {
+async function adminStorePrepareQueueInner(db: Db, adminId: number, scope: CollectScope): Promise<{ note: string; queued: number; combos: number; waitMinutes: number }> {
   adminStoreState.lastRunAt = Date.now();
   const { own } = await adminStoreOwnCandidates(db, adminId);
   if (own.length === 0) return { note: "Collect: candidate select kora nai ba Active nai — candidate login kore select koro.", queued: 0, combos: 0, waitMinutes: 0 };
@@ -8824,44 +8829,123 @@ async function adminStorePrepareQueue(db: Db, adminId: number, scope: CollectSco
   adminStoreState.lastNote = note;
   return { note, queued, combos: plan.length, waitMinutes };
 }
-async function adminStoreRunOnce(db: Db, adminId: number): Promise<{ note: string; saved: number; combo: string; waitMinutes: number }> {
-  adminStoreState.lastRunAt = Date.now();
-  const { own } = await adminStoreOwnCandidates(db, adminId);
-  if (own.length === 0) return { note: "Collect: candidate select kora nai ba Active nai — candidate login kore select koro.", saved: 0, combo: "", waitMinutes: 0 };
+const adminStoreClaimMutex = createAsyncMutex();
+const adminStorePrepareMutex = createAsyncMutex();
+// Prepare is mutex-serialized: parallel workers + manual Prepare
+// can never insert the same combo twice.
+function adminStorePrepareQueue(db: Db, adminId: number, scope: CollectScope) {
+  return adminStorePrepareMutex(() => adminStorePrepareQueueInner(db, adminId, scope));
+}
+
+// Parallel collect (2026-12-18): one worker per selected Active
+// credit-less candidate (cap 5), each claiming its own combo.
+// Claim = mutex + conditional update (status must still be the
+// due status read), so no combo is ever run twice. Lock/rate on
+// one candidate waits only that worker; combos that candidate
+// cannot run (category lock / has credit) stay pending for the
+// other workers instead of being marked lock/failed.
+type CollectQueueRow = typeof schema.sessionCollectQueue.$inferSelect;
+type CollectCreditCache = Map<string, { credits: number | null; at: number }>;
+
+async function adminStoreClaimForCandidate(
+  db: Db,
+  adminId: number,
+  cred: QiwaCredentialRow,
+  creditCache: CollectCreditCache,
+): Promise<
+  | { combo: CollectQueueRow; reason: "claimed"; waitMinutes: number }
+  | { combo: null; reason: "none" | "locked" | "credit"; waitMinutes: number }
+> {
   const today = paccoDhakaToday();
-  let queue = await db.select().from(schema.sessionCollectQueue);
-  let next = pickNextCollectRow(queue.map(r => ({ ...r, date: r.examDate })), Date.now(), today);
-  if (!next) {
-    const prep = await adminStorePrepareQueue(db, adminId, adminStoreState.scope);
-    if (prep.combos === 0) return { note: prep.note, saved: 0, combo: "", waitMinutes: prep.waitMinutes };
-    queue = await db.select().from(schema.sessionCollectQueue);
-    next = pickNextCollectRow(queue.map(r => ({ ...r, date: r.examDate })), Date.now(), today);
-    if (!next) return { note: "Collect: due combo nai — fresh row skip, lock/missing retry time e asbe.", saved: 0, combo: "", waitMinutes: 0 };
+  const exclude = new Set<number>();
+  let reason: "none" | "locked" | "credit" = "none";
+  let waitMinutes = 0;
+  for (let attempt = 0; attempt < 12; attempt++) {
+    const queue = await db.select().from(schema.sessionCollectQueue);
+    const due = pickNextCollectRows(
+      queue.map((r) => ({ ...r, date: r.examDate })),
+      Date.now(),
+      today,
+      50,
+      exclude,
+    );
+    if (due.length === 0) return { combo: null, reason, waitMinutes };
+    // Skip combos this candidate is checkout-locked for; another
+    // candidate (or another category) can still run now.
+    const now = Date.now();
+    const unlocked = due.filter((r) => {
+      const lockedUntil = revealCheckoutLockUntil.get(
+        revealLockKey(adminId, cred.id, r.categoryId),
+      );
+      if (lockedUntil && lockedUntil > now) {
+        reason = "locked";
+        const wait = Math.max(1, Math.ceil((lockedUntil - now) / 60000));
+        waitMinutes = waitMinutes === 0 ? wait : Math.min(waitMinutes, wait);
+        return false;
+      }
+      return true;
+    });
+    const combo = unlocked[0];
+    if (!combo) return { combo: null, reason, waitMinutes };
+    // Credit check before claim, per worker candidate + occupation
+    // (cached 5 min per worker). Credit/unknown = this worker
+    // skips the combo; it stays pending for a credit-less worker.
+    const cached = creditCache.get(combo.occupationId);
+    let credits: number | null;
+    if (cached && now - cached.at < 5 * 60 * 1000) {
+      credits = cached.credits;
+    } else {
+      credits = (await paccoReservationCredits(cred.token as string, combo.occupationId)).credits;
+      creditCache.set(combo.occupationId, { credits, at: now });
+    }
+    if (credits !== 0) {
+      reason = "credit";
+      exclude.add(combo.id);
+      continue;
+    }
+    const claimed = await adminStoreClaimMutex(async () => {
+      const fresh = (
+        await db
+          .select()
+          .from(schema.sessionCollectQueue)
+          .where(eq(schema.sessionCollectQueue.id, combo.id))
+          .limit(1)
+      )[0];
+      if (!fresh || fresh.examDate <= today) return null;
+      if (!collectRowDue({ ...fresh, date: fresh.examDate }, Date.now())) return null;
+      const lockedUntil = revealCheckoutLockUntil.get(
+        revealLockKey(adminId, cred.id, fresh.categoryId),
+      );
+      if (lockedUntil && lockedUntil > Date.now()) return null;
+      const updated = await db
+        .update(schema.sessionCollectQueue)
+        .set({ status: "running", attempts: fresh.attempts + 1, updatedAt: new Date() })
+        .where(
+          and(
+            eq(schema.sessionCollectQueue.id, fresh.id),
+            eq(schema.sessionCollectQueue.status, fresh.status),
+          ),
+        )
+        .returning();
+      return updated[0] ?? null;
+    });
+    if (claimed) return { combo: claimed, reason: "claimed", waitMinutes: 0 };
+    exclude.add(combo.id);
   }
-  const combo = next;
+  return { combo: null, reason, waitMinutes };
+}
+
+async function adminStoreRunClaimedCombo(
+  db: Db,
+  adminId: number,
+  cred: QiwaCredentialRow,
+  own: QiwaCredentialRow[],
+  combo: CollectQueueRow,
+): Promise<{ note: string; saved: number; combo: string; waitMinutes: number }> {
+  adminStoreState.lastRunAt = Date.now();
   const comboLabel = `${combo.occupationName} · ${combo.city} · ${combo.examDate}`;
   adminStoreState.currentCombo = comboLabel;
-  const candInfo = [];
-  for (const c of own) {
-    const rc = await paccoReservationCredits(c.token as string, combo.occupationId);
-    candInfo.push({ id: c.id, status: c.status, hasToken: Boolean(c.token), credits: rc.credits, lockedUntil: revealCheckoutLockUntil.get(revealLockKey(adminId, c.id, combo.categoryId)) ?? null });
-  }
-  const pick = pickAdminStoreCandidate(candInfo, Date.now(), adminStoreState.lastUsedId);
-  if (pick.kind !== "picked") {
-    const status = pick.kind === "all_locked" ? "lock" : "failed";
-    const waitMinutes = pick.kind === "all_locked" ? pick.waitMinutes : 0;
-    await db.update(schema.sessionCollectQueue).set({
-      status, lastError: pick.kind, nextRunAt: Date.now() + Math.max(waitMinutes, 1) * 60000, updatedAt: new Date(),
-    }).where(eq(schema.sessionCollectQueue.id, combo.id));
-    const note = pick.kind === "all_locked"
-      ? `Collect wait: sob candidate lock e ache, aro ~${waitMinutes} minute por retry. Combo ${comboLabel}.`
-      : "Collect: credit-charai candidate pai nai — onno candidate select koro.";
-    adminStoreState.lastNote = note;
-    return { note, saved: 0, combo: comboLabel, waitMinutes };
-  }
-  const cred = own.find(c => c.id === pick.candidate.id)!;
   adminStoreState.lastUsedId = cred.id;
-  await db.update(schema.sessionCollectQueue).set({ status: "running", attempts: combo.attempts + 1, updatedAt: new Date() }).where(eq(schema.sessionCollectQueue.id, combo.id));
   // Loaded rows carry the exact exam-engine language they were
   // read with (Bengali first when Qiwa lists it), so Agent Booking
   // can match occupation/searchCity/date/language exactly. No
@@ -8931,15 +9015,101 @@ async function adminStoreRunOnce(db: Db, adminId: number): Promise<{ note: strin
   adminStoreState.lastNote = note;
   return { note, saved, combo: comboLabel, waitMinutes: collectWaitMinutes(outcome.status) };
 }
-function adminStoreLoop(db: Db, adminId: number) {
-  if (!adminStoreState.running) return;
-  adminStoreTimer = setTimeout(async () => {
-    if (!adminStoreState.running) return;
-    let delay = COLLECT_PACE_MS;
-    try { const r = await adminStoreRunOnce(db, adminId); if (r.waitMinutes > 0) delay = Math.min(r.waitMinutes, 30) * 60_000; }
-    catch (e) { adminStoreState.lastNote = `Collect error: ${e instanceof Error ? e.message : "unknown"}`; delay = 60_000; }
-    if (adminStoreState.running) { adminStoreTimer = setTimeout(() => adminStoreLoop(db, adminId), delay); }
-  }, 10);
+
+async function adminStoreRunOnce(db: Db, adminId: number): Promise<{ note: string; saved: number; combo: string; waitMinutes: number }> {
+  adminStoreState.lastRunAt = Date.now();
+  const { own } = await adminStoreOwnCandidates(db, adminId);
+  if (own.length === 0) return { note: "Collect: candidate select kora nai ba Active nai — candidate login kore select koro.", saved: 0, combo: "", waitMinutes: 0 };
+  // Manual Run 1 Combo: first candidate (rotation order) that can
+  // claim a due combo runs it; safe alongside parallel workers.
+  const ordered = [...own].sort((a, b) => (a.id === adminStoreState.lastUsedId ? 1 : 0) - (b.id === adminStoreState.lastUsedId ? 1 : 0));
+  let waitMinutes = 0;
+  let blockedReason: "none" | "locked" | "credit" = "none";
+  for (let round = 0; round < 2; round++) {
+    for (const cred of ordered) {
+      const claim = await adminStoreClaimForCandidate(db, adminId, cred, new Map());
+      if (claim.combo) return adminStoreRunClaimedCombo(db, adminId, cred, own, claim.combo);
+      if (claim.reason !== "none") blockedReason = claim.reason;
+      if (claim.waitMinutes > 0) waitMinutes = waitMinutes === 0 ? claim.waitMinutes : Math.min(waitMinutes, claim.waitMinutes);
+    }
+    if (blockedReason !== "none") break;
+    // Nothing due: prepare once (available dates first), then retry.
+    const prep = await adminStorePrepareQueue(db, adminId, adminStoreState.scope);
+    if (prep.combos === 0) return { note: prep.note, saved: 0, combo: "", waitMinutes: prep.waitMinutes };
+  }
+  const note = blockedReason === "locked"
+    ? `Collect wait: sob candidate lock e ache, aro ~${Math.max(waitMinutes, 1)} minute por retry.`
+    : blockedReason === "credit"
+      ? "Collect: credit-charai candidate pai nai — onno candidate select koro."
+      : "Collect: due combo nai — fresh row skip, lock/missing retry time e asbe.";
+  adminStoreState.lastNote = note;
+  return { note, saved: 0, combo: "", waitMinutes };
+}
+
+function adminStoreStartWorkers(db: Db, adminId: number) {
+  const generation = ++adminStoreState.generation;
+  const creditCaches = new Map<number, CollectCreditCache>();
+  void (async () => {
+    try {
+      // Restart/resume safe: no worker of this process is running
+      // yet, so any `running` row is stale from a restart/crash —
+      // make it due again instead of losing the combo forever.
+      await db.update(schema.sessionCollectQueue)
+        .set({ status: "pending", nextRunAt: null, updatedAt: new Date() })
+        .where(eq(schema.sessionCollectQueue.status, "running"));
+      const { own } = await adminStoreOwnCandidates(db, adminId);
+      const candidateIds = planCollectWorkers(own.map((c) => c.id));
+      if (candidateIds.length === 0) {
+        adminStoreState.lastNote = "Collect: candidate select kora nai ba Active nai — candidate login kore select koro.";
+        adminStoreState.running = false;
+        return;
+      }
+      adminStoreState.workers = candidateIds.length;
+      adminStoreState.lastNote = `Collect start (${adminStoreState.scope}) — ${candidateIds.length} candidate parallel worker, available date queue, small age, missing retry.`;
+      await runParallelCollectWorkers({
+        candidateIds,
+        paceMs: COLLECT_PACE_MS,
+        staggerMs: 2000,
+        shouldContinue: () => adminStoreState.running && generation === adminStoreState.generation,
+        runOnce: async (candidateId) => {
+          const { own: freshOwn } = await adminStoreOwnCandidates(db, adminId);
+          const cred = freshOwn.find((c) => c.id === candidateId);
+          if (!cred) return { claimed: false, stopWorker: true };
+          const cache = creditCaches.get(candidateId) ?? new Map();
+          creditCaches.set(candidateId, cache);
+          const claim = await adminStoreClaimForCandidate(db, adminId, cred, cache);
+          if (!claim.combo) {
+            if (claim.reason === "none") {
+              // Queue empty / nothing due: one prepare (mutex-
+              // serialized) refills from Qiwa available dates.
+              const queue = await db.select().from(schema.sessionCollectQueue);
+              if (queue.length === 0) {
+                const prep = await adminStorePrepareQueue(db, adminId, adminStoreState.scope);
+                return { claimed: false, waitMs: Math.max(prep.waitMinutes, 1) * 60_000 };
+              }
+              return { claimed: false, waitMs: 60_000 };
+            }
+            // Locked/credit for this candidate only: poll again
+            // soon; other workers keep claiming meanwhile.
+            return { claimed: false, waitMs: Math.min(Math.max(claim.waitMinutes, 1), 1) * 60_000 };
+          }
+          const r = await adminStoreRunClaimedCombo(db, adminId, cred, freshOwn, claim.combo);
+          // Lock/rate outcome pauses only this worker for its
+          // retry window; pacing applies per candidate otherwise.
+          return { claimed: true, waitMs: r.waitMinutes > 0 ? Math.min(r.waitMinutes, 30) * 60_000 : undefined };
+        },
+        onWorkerEnd: () => {
+          if (generation === adminStoreState.generation && adminStoreState.workers > 0) {
+            adminStoreState.workers--;
+          }
+        },
+      });
+    } catch (e) {
+      adminStoreState.lastNote = `Collect error: ${e instanceof Error ? e.message : "unknown"}`;
+    } finally {
+      if (generation === adminStoreState.generation) adminStoreState.workers = 0;
+    }
+  })();
 }
 const adminStoreStatusShape = z.object({
   candidates: z.array(z.object({
@@ -8952,7 +9122,7 @@ const adminStoreStatusShape = z.object({
   queueRateLimit: z.number(), queueFailed: z.number(),
   queueExpected: z.number(), queueSaved: z.number(),
   queueMissing: z.number(), queueMissingCombos: z.number(),
-  running: z.boolean(), scope: z.enum(["small", "all"]),
+  running: z.boolean(), workers: z.number(), scope: z.enum(["small", "all"]),
   lastRunAt: z.number().nullable(), note: z.string().nullable(),
   loadedSessions: z.array(browserLoadedSessionShape),
   loadedGroups: z.array(z.object({
@@ -15310,7 +15480,7 @@ export const Actions = {
     },
   }),
   adminCentreStoreRunOnce: defineAction({
-    description: "Admin only: run ONE due collect combo (small phase first, then all occupation/city/date) on a rotated credit-less admin candidate. Expected/saved/missing recorded; partial combo retries. No card, no payment, no credit.",
+    description: "Admin only: run ONE due collect combo (small phase first, then all occupation/city/date) on a rotated credit-less admin candidate; atomic claim, safe alongside parallel workers. Expected/saved/missing recorded; partial combo retries. No card, no payment, no credit.",
     request: z.object({ token: z.string().min(1) }),
     response: z.object({ note: z.string(), saved: z.number(), waitMinutes: z.number(), status: adminStoreStatusShape }),
     async handler(ctx, args) {
@@ -15320,15 +15490,21 @@ export const Actions = {
     },
   }),
   adminCentreStoreStart: defineAction({
-    description: "Admin only: start/pause all-session collect loop (sequential paced, lock/rate-aware candidate rotation, missing retry). Redeploy stops it; queue/rows need Railway Volume /data to survive.",
+    description: "Admin only: start/pause all-session collect (parallel worker per selected credit-less candidate, cap 5, atomic combo claim, per-worker lock/rate wait + pacing, missing retry). Pause stops new claims, in-flight combo finishes. Redeploy stops it; stale running rows resume on next start.",
     request: z.object({ token: z.string().min(1), running: z.boolean(), scope: z.enum(["small", "all"]).optional() }),
     response: adminStoreStatusShape,
     async handler(ctx, args) {
       const admin = await requireAdmin(ctx, args.token); const db = ctx.db<typeof schema>();
-      adminStoreState.running = args.running;
       if (args.scope) adminStoreState.scope = args.scope;
-      if (args.running) { adminStoreState.lastNote = `Collect start (${adminStoreState.scope}) — available date queue, small age, missing retry.`; adminStoreLoop(db, admin.id); }
-      else { if (adminStoreTimer) clearTimeout(adminStoreTimer); adminStoreState.lastNote = "Admin centre store pause kora hoiche."; }
+      if (args.running) {
+        if (!adminStoreState.running) { adminStoreState.running = true; adminStoreStartWorkers(db, admin.id); }
+      } else {
+        // Pause all workers: generation bump + running=false stops
+        // new claims; in-flight combos finish and record outcome.
+        adminStoreState.running = false;
+        adminStoreState.generation++;
+        adminStoreState.lastNote = "Admin centre store pause kora hoiche.";
+      }
       return adminStoreStatusData(db, admin.id);
     },
   }),

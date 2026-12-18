@@ -173,8 +173,8 @@ describe("admin session load -> agent live verify", () => {
     const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
     expect(app).toContain('label: "Session Load"');
     expect(app).toContain("function SessionLoadPage");
-    expect(app).toContain("Railway Volume /data chara redeploy e wipe hote pare");
-    expect(actions).toContain("Railway Volume /data");
+    expect(app).toContain("VPS database e save thake");
+    expect(actions).toContain("stale running rows resume on next start");
     const agentNav = app.slice(app.indexOf("const AGENT_NAV_SECTIONS"), app.indexOf("const ADMIN_NAV_SECTIONS"));
     expect(agentNav).not.toContain("Session Load");
     const exam = app.slice(app.indexOf("function ExamBookingView"), app.indexOf("function RescheduleBookingView"));

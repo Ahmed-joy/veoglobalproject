@@ -265,8 +265,9 @@ describe("representative browser responses strip sensitive fields", () => {
       queueSaved: 1,
       queueMissing: 0,
       queueMissingCombos: 0,
-      running: false,
-      scope: "small",
+      running: true,
+      workers: 5,
+      scope: "all",
       lastRunAt: null,
       note: null,
       loadedSessions: [{
