@@ -47,6 +47,8 @@ import {
   bookingPaymentStateFromPayments,
   dedupeBookingInfoCards,
   filterConfirmedBookingInfoCards,
+  localBookingProvenPaid,
+  localProvenBookingInfoCard,
   mergeBookingInfoCard,
   parseBookingInfoItem,
   sortBookingInfoCards,
@@ -849,11 +851,19 @@ async function chargeServiceBalance(
   user: UserRow,
   key: ServiceKey,
   chargeKey: string,
-  opts: { recordZero?: boolean } = {},
+  opts: { recordZero?: boolean; skipIfDisabled?: boolean } = {},
 ): Promise<{ charged: boolean; amount: number; balance: number }> {
   const lockKey = `${user.id}:${key}:${chargeKey}`;
   const run = async () => {
     const gate = await serviceBalanceState(db, user, key);
+    // Only AppPayment disabled in the Price List: the checkout
+    // button was blocked, so its fee must not deduct even when
+    // payment success is later proven through another route.
+    // The SVP Reservation booking fee is separate and still
+    // deducts on proven confirm (chargeBookingBalance).
+    if (opts.skipIfDisabled && !gate.enabled) {
+      return { charged: false, amount: 0, balance: gate.balance };
+    }
     const amount = gate.required;
     if (amount <= 0) {
       // recordZero: a free first Auto Payment enable still claims
@@ -17217,13 +17227,45 @@ export const Actions = {
           }
         }
       }
-      // Exact post-confirm reservation: the dashboard list can lag
-      // or paginate the just-confirmed booking out of the rows
-      // read above. Read that one reservation detail directly and
-      // merge it; proven local paid state / live payment state is
-      // evidence, never a synthesized ticket.
+      // Local-row reconciliation (2026-12-19 live bug: booking
+      // confirmed, but balance not deducted and no card/ticket on
+      // candidate SVP Booking Info). The confirm watcher can be
+      // stranded before it starts (Only AppPayment disabled blocked
+      // payment-init), the page can close, or Booking Info can be
+      // opened manually with no expectedReservationId — in every
+      // case this read must still prove the operator's own local
+      // booking, deduct the SVP Reservation fee once, and show the
+      // exact card even while the Qiwa dashboard list lags.
+      // Bounded: newest local paid/pending rows for this candidate,
+      // expected reservation first; live payment-state checks only
+      // for the expected row + newest pending rows.
       const expectedReservationId = args.expectedReservationId ?? null;
-      if (expectedReservationId) {
+      const localRowsRaw = await db
+        .select()
+        .from(schema.examBookings)
+        .where(
+          and(
+            eq(schema.examBookings.veoUserId, user.id),
+            eq(schema.examBookings.credentialId, cred.id),
+            inArray(schema.examBookings.paymentStatus, ["paid", "pending"]),
+          ),
+        )
+        .orderBy(desc(schema.examBookings.id))
+        .limit(20);
+      const localRows = localRowsRaw
+        .filter((r) => r.bookingId)
+        .sort((a, b) => {
+          const rank = (r: typeof a) =>
+            expectedReservationId && r.bookingId === expectedReservationId ? 0 : 1;
+          return rank(a) - rank(b) || b.id - a.id;
+        });
+      // Expected reservation with no local row (e.g. confirmed in
+      // another panel): detail + live payment proof still charges
+      // once and shows the exact card.
+      if (
+        expectedReservationId &&
+        !localRows.some((r) => r.bookingId === expectedReservationId)
+      ) {
         let expected = allCards.find(
           (c) => c.bookingNo === expectedReservationId,
         );
@@ -17234,6 +17276,9 @@ export const Actions = {
           );
           if (detail) {
             const detailCard = parseBookingInfoItem(detail);
+            // Detail fetched by id: a wrapper omitting the id must
+            // not lose the exact card.
+            if (!detailCard.bookingNo) detailCard.bookingNo = expectedReservationId;
             if (detailCard.bookingNo === expectedReservationId) {
               expected = expected
                 ? mergeBookingInfoCard(expected, detailCard)
@@ -17247,20 +17292,8 @@ export const Actions = {
             }
           }
         }
-        if (expected && !expected.confirmed && !expected.cancelled) {
-          const localPaid = await db
-            .select()
-            .from(schema.examBookings)
-            .where(
-              and(
-                eq(schema.examBookings.veoUserId, user.id),
-                eq(schema.examBookings.credentialId, cred.id),
-                eq(schema.examBookings.bookingId, expectedReservationId),
-                eq(schema.examBookings.paymentStatus, "paid"),
-              ),
-            )
-            .limit(1);
-          let provenPaid = localPaid.length > 0;
+        if (expected && !expected.cancelled) {
+          let provenPaid = Boolean(expected.confirmed || expected.paid);
           if (!provenPaid) {
             const state = await paccoPaymentStateForBooking(
               cred.token as string,
@@ -17272,12 +17305,11 @@ export const Actions = {
             // Deduction is tied to proven payment success, not to
             // dashboard visibility: charge once even while the
             // Qiwa dashboard card is still delayed.
-            const localRow = localPaid[0];
             await chargeBookingBalance(
               db,
               user,
               expectedReservationId,
-              localRow ? bookingFlowOf(localRow) : "booking",
+              "booking",
             );
             expected = applyBookingInfoPaidEvidence(expected);
             allCards = allCards.map((c) =>
@@ -17285,52 +17317,94 @@ export const Actions = {
             );
           }
         }
-        if (!expected) {
-          const localPaid = await db
-            .select()
-            .from(schema.examBookings)
-            .where(
-              and(
-                eq(schema.examBookings.veoUserId, user.id),
-                eq(schema.examBookings.credentialId, cred.id),
-                eq(schema.examBookings.bookingId, expectedReservationId),
-                eq(schema.examBookings.paymentStatus, "paid"),
-              ),
-            )
-            .orderBy(desc(schema.examBookings.id))
-            .limit(1);
-          const row = localPaid[0];
-          if (row) {
-            await chargeBookingBalance(
-              db,
-              user,
-              expectedReservationId,
-              bookingFlowOf(row),
-            );
-            // Qiwa list+detail both lagging: show the proven-paid
-            // booking from the live Reserve response fields, but
-            // ticketAvailable stays false until Qiwa dashboard /
-            // detail actually carries it, so sync keeps polling.
-            const localCard = parseBookingInfoItem({
-              id: expectedReservationId,
-              reservation_status: "confirmed",
-              paid: true,
-              occupation_id: row.occupation,
-              city: row.city,
-              exam_session: {
-                exam_date: row.availableDate,
-                start_time: row.examTime,
-                available_seats: row.availableSeats,
-                test_center: {
-                  name: row.testCenterName,
-                  address: row.testCenterAddress,
-                  city: row.testCenterCity,
-                },
-              },
-            });
-            localCard.ticketAvailable = false;
-            allCards = [...allCards, localCard];
+      }
+      let liveStateChecks = 0;
+      for (const row of localRows) {
+        const reservationId = row.bookingId as string;
+        let card = allCards.find((c) => c.bookingNo === reservationId);
+        if (card?.cancelled) continue;
+        const isExpected = reservationId === expectedReservationId;
+        // Detail read for the exact expected row, or a paid local
+        // row missing from the lagging list (cancelled truth check
+        // + centre/ticket fields), bounded by the row limit above.
+        if (!card || (isExpected && bookingInfoNeedsEvidenceCheck(card))) {
+          const detail = await paccoFetchReservation(
+            cred.token as string,
+            reservationId,
+          );
+          if (detail) {
+            const detailCard = parseBookingInfoItem(detail);
+            if (!detailCard.bookingNo) detailCard.bookingNo = reservationId;
+            if (detailCard.bookingNo === reservationId) {
+              card = card ? mergeBookingInfoCard(card, detailCard) : detailCard;
+              allCards = [
+                ...allCards.filter((c) => c.bookingNo !== reservationId),
+                card,
+              ];
+              if (card.cancelled) continue;
+            }
           }
+        }
+        let provenPaid = localBookingProvenPaid({
+          localPaymentStatus: row.paymentStatus,
+          card,
+        });
+        if (!provenPaid && (isExpected || liveStateChecks < 3)) {
+          liveStateChecks++;
+          const state = await paccoPaymentStateForBooking(
+            cred.token as string,
+            reservationId,
+          );
+          provenPaid = localBookingProvenPaid({
+            localPaymentStatus: row.paymentStatus,
+            card,
+            livePaymentState: state.state,
+          });
+          if (provenPaid && row.paymentStatus !== "paid") {
+            await db
+              .update(schema.examBookings)
+              .set({ paymentStatus: "paid" })
+              .where(eq(schema.examBookings.id, row.id));
+            row.paymentStatus = "paid";
+          }
+        }
+        if (!provenPaid) continue;
+        // Proven confirm: deduct SVP Reservation price exactly
+        // once (ledger-idempotent) regardless of which path proved
+        // it — card payment, credit, native reschedule, disabled
+        // AppPayment, or this reconciliation read. Admin/agent/
+        // sub-agent alike; no exemption.
+        await chargeBookingBalance(
+          db,
+          user,
+          reservationId,
+          bookingFlowOf(row),
+        );
+        await logPaymentSuccess(db, user.id, row);
+        if (card) {
+          const provenCard = applyBookingInfoPaidEvidence(card);
+          allCards = allCards.map((c) =>
+            c.bookingNo === reservationId ? provenCard : c,
+          );
+        } else {
+          // Qiwa list+detail both lagging: show the proven-paid
+          // booking from the live Reserve response fields with
+          // Download Ticket; the ticket action re-verifies live.
+          allCards = [
+            ...allCards,
+            localProvenBookingInfoCard({
+              bookingId: reservationId,
+              occupation: row.occupation,
+              city: row.city,
+              availableDate: row.availableDate,
+              examTime: row.examTime,
+              availableSeats: row.availableSeats,
+              testCenterName: row.testCenterName,
+              testCenterAddress: row.testCenterAddress,
+              testCenterCity: row.testCenterCity,
+              updatedAt: row.updatedAt,
+            }),
+          ];
         }
       }
       let cards = sortBookingInfoCards(
@@ -17385,14 +17459,20 @@ export const Actions = {
         if (!c.occupation && c.occupationId) {
           const occ = await db.select().from(schema.occupations)
             .where(eq(schema.occupations.paccId, c.occupationId)).limit(1);
-          c.occupation = occ[0]?.name ?? null;
+          c.occupation =
+            occ[0]?.name ??
+            STATIC_CENTRE_SEARCH_OCCUPATIONS.find(
+              (o) => o.id === c.occupationId,
+            )?.name ??
+            null;
         }
       }
       if (list.items.length === 0 && (list.status < 200 || list.status >= 300)) {
-        // Main dashboard data only — never substitute local
-        // draft/pending/transaction rows when Qiwa does not answer.
+        // Qiwa list did not answer: keep proven-paid reconciled
+        // cards (never bare local draft/pending rows) instead of
+        // blanking Booking Info — that wipe hid the just-confirmed
+        // booking and its Download Ticket (2026-12-19).
         note = "Qiwa dashboard booking load hoi nai — abar try koro.";
-        cards = [];
       } else if (list.partial || !list.complete) {
         // Rows already read stay visible; only completeness is
         // unproven, so say so instead of blanking the dashboard.
@@ -18827,7 +18907,7 @@ export const Actions = {
         // checkout was used; credit-paid bookings without one are
         // never charged this fee.
         if (paccoValidCheckoutId(booking.checkoutId)) {
-          await chargeServiceBalance(db, user, "only-apppayment", appPaymentChargeKey(booking.bookingId as string));
+          await chargeServiceBalance(db, user, "only-apppayment", appPaymentChargeKey(booking.bookingId as string), { skipIfDisabled: true });
         }
         await logPaymentSuccess(db, user.id, booking);
       }
@@ -18894,7 +18974,7 @@ export const Actions = {
       // up the Only AppPayment fee if the status watcher never ran.
       // Idempotent once per reservation; no checkout, no fee.
       if (paccoValidCheckoutId(booking.checkoutId)) {
-        await chargeServiceBalance(db, user, "only-apppayment", appPaymentChargeKey(remoteId));
+        await chargeServiceBalance(db, user, "only-apppayment", appPaymentChargeKey(remoteId), { skipIfDisabled: true });
       }
       await logPaymentSuccess(db, user.id, booking);
       return paccoTicketPdf(cred.token, remoteId, cred);

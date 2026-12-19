@@ -9296,6 +9296,7 @@ function CandidateBookingInfo({ token, credentialId, data, pending, error, expec
   onNewAppointment: () => void; onBack: () => void; onGoToPaymentRequest?: () => void;
 }) {
   const serviceGate = useServiceBalanceGate(token);
+  const queryClient = useQueryClient();
   const candidate = data?.candidate;
   const [ticketBusy, setTicketBusy] = useState<string | null>(null);
   const [ticketError, setTicketError] = useState<string | null>(null);
@@ -9317,6 +9318,9 @@ function CandidateBookingInfo({ token, credentialId, data, pending, error, expec
       a.click();
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+      // Ticket download can catch up a missed balance deduction
+      // server-side; refresh the displayed balance.
+      void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
     } catch (e) {
       if (!serviceGate.showError(e)) setTicketError(e instanceof Error ? e.message : "Download hoi nai.");
     } finally {
@@ -10043,6 +10047,14 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
         e instanceof Error ? e.message : "Credit could not be applied.";
       setError(msg);
       refreshBookings();
+      // Qiwa may have accepted the credit before the error/timeout:
+      // keep polling read-only status so a proven confirm still
+      // deducts balance and opens Booking Info.
+      startPaymentWatch({
+        bookingId,
+        reservationId: target?.reservationId ?? null,
+        credentialId: target?.credentialId ?? credentialId,
+      });
     }
   }
 
@@ -10120,7 +10132,10 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
           { reservationId: r.booking.bookingId ?? null, credentialId },
         );
       } else if (r.booking.paymentStatus === "pending") {
-        void openPayment(r.booking.id);
+        void openPayment(r.booking.id, false, {
+          reservationId: r.booking.bookingId ?? null,
+          credentialId,
+        });
       } else if (r.booking.paymentStatus === "paid") {
         void openConfirmedBookingInfo({
           bookingId: r.booking.id,
@@ -10139,7 +10154,21 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
   const paymentReturnUrl = (bookingId: number) =>
     `${window.location.origin}/?paymentReturn=1&bookingId=${bookingId}`;
 
-  async function openPayment(bookingId: number, forceNew = false) {
+  async function openPayment(
+    bookingId: number,
+    forceNew = false,
+    target?: Partial<ConfirmedBookingTarget>,
+  ) {
+    // Watcher first (2026-12-19 live bug): Only AppPayment disabled
+    // / insufficient balance blocked payment-init before any watch
+    // started, so a booking confirmed through another route never
+    // deducted balance or opened Booking Info. The read-only
+    // status poll runs regardless of the gate outcome.
+    startPaymentWatch({
+      bookingId,
+      reservationId: target?.reservationId ?? null,
+      credentialId: target?.credentialId ?? credentialId,
+    });
     if (!(await balanceGate.checkService("only-apppayment"))) return;
     try {
       const r = await api.paccoBookingPaymentInit({
@@ -11233,6 +11262,15 @@ function RescheduleBookingView({ token, onConfirmedBooking, onGoToPaymentRequest
       }
     } catch (e) {
       if (!balanceGate.showError(e)) setError(e instanceof Error ? e.message : "Credit could not be applied.");
+      // Credit may have been accepted before the error/timeout:
+      // poll status so proven confirm deducts + opens Booking Info.
+      setCreditWatch({
+        bookingId: preview.bookingId,
+        reservationId: preview.reservationId,
+        credentialId,
+        startedAt: Date.now(),
+        state: "pending",
+      });
     } finally { setCreditBusy(false); }
   }
   const checkCreditWatch = async (watch: NonNullable<typeof creditWatch>) => {

@@ -103,9 +103,32 @@ describe("Price List service balance gates", () => {
       actions.indexOf("paccoBookingTicket: defineAction"),
     );
     expect(status).toContain('if (s.state === "paid")');
-    expect(status).toContain('chargeServiceBalance(db, user, "only-apppayment", appPaymentChargeKey(booking.bookingId as string))');
+    expect(status).toContain('chargeServiceBalance(db, user, "only-apppayment", appPaymentChargeKey(booking.bookingId as string), { skipIfDisabled: true })');
     // Ticket download (paid proven) catches up idempotently.
     const ticket = actions.slice(actions.indexOf("paccoBookingTicket: defineAction"));
-    expect(ticket).toContain('chargeServiceBalance(db, user, "only-apppayment", appPaymentChargeKey(remoteId))');
+    expect(ticket).toContain('chargeServiceBalance(db, user, "only-apppayment", appPaymentChargeKey(remoteId), { skipIfDisabled: true })');
+  });
+});
+
+describe("disabled Only AppPayment (2026-12-19 live bug)", () => {
+  test("disabled gate blocks checkout but fee never deducts; booking fee separate", () => {
+    const disabled = resolveServicePrice("only-apppayment", [
+      { service: "Only AppPayment", price: 20, enabled: 0 },
+    ]);
+    // Balance 200,000 still blocked: disabled, not insufficient.
+    expect(serviceBalanceGate({ balance: 200000, price: disabled })).toMatchObject({
+      allowed: false, reason: "disabled", required: 20, balance: 200000,
+    });
+    const act = readFileSync(new URL("../src/actions.ts", import.meta.url), "utf8");
+    // Success-path AppPayment charges skip when disabled...
+    expect(act).toContain("skipIfDisabled");
+    expect(act.match(/skipIfDisabled: true/g)?.length).toBe(2);
+    // ...while the SVP Reservation fee still deducts on proven
+    // confirm in the same payment-status path.
+    const status = act.slice(
+      act.indexOf("paccoBookingPaymentStatus: defineAction"),
+      act.indexOf("paccoBookingTicket: defineAction"),
+    );
+    expect(status).toContain("await chargeBookingBalance(db, user, booking.bookingId, bookingFlowOf(booking));");
   });
 });

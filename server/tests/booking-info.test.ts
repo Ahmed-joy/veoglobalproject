@@ -11,6 +11,8 @@ import {
   bookingPaymentStateFromPayments,
   dedupeBookingInfoCards,
   filterConfirmedBookingInfoCards,
+  localBookingProvenPaid,
+  localProvenBookingInfoCard,
   mergeBookingInfoCard,
   parseBookingInfoItem,
   sortBookingInfoCards,
@@ -426,6 +428,109 @@ describe("payment confirmation lag (confirmed booking must return)", () => {
     expect(act).toContain("expectedReservationId: z.string()");
     expect(act).toContain("bookingPaymentStateFromPayments(r.data, reservationId)");
     expect(act).toContain("expectedReservationId,\n          );");
-    expect(act).toContain("localCard.ticketAvailable = false");
+    expect(act).not.toContain("localCard.ticketAvailable = false");
+  });
+});
+
+describe("local-row reconciliation (confirmed but no deduction/card, 2026-12-19)", () => {
+  const row = {
+    bookingId: "6612051",
+    occupation: "2061",
+    city: "Dhaka",
+    availableDate: "2026-12-31",
+    examTime: "2026-12-31T15:00:00",
+    availableSeats: 2,
+    testCenterName: "Arkan Al-Taameer Dhaka",
+    testCenterAddress: "Khilkhet, Dhaka",
+    testCenterCity: "Dhaka",
+  };
+
+  test("proven local row shows exact card + Download Ticket while Qiwa list lags", () => {
+    const now = Date.now();
+    const card = localProvenBookingInfoCard({ ...row, updatedAt: now }, now);
+    expect(card).toMatchObject({
+      bookingNo: "6612051",
+      status: "Confirmed",
+      paid: true,
+      confirmed: true,
+      visible: true,
+      ticketAvailable: true,
+      testDate: "2026-12-31",
+      testCenter: "Arkan Al-Taameer Dhaka",
+      city: "Dhaka",
+      availableSeats: 2,
+    });
+    // Exact-card sync is satisfied by the reconciled card.
+    expect(bookingInfoHasConfirmedBooking([card], "6612051")).toBe(true);
+    // Stale seat count never poses as live (seat freshness).
+    const stale = localProvenBookingInfoCard(
+      { ...row, updatedAt: now - 31 * 60 * 1000 },
+      now,
+    );
+    expect(stale.availableSeats).toBeNull();
+    expect(stale.ticketAvailable).toBe(true);
+  });
+
+  test("proof rules: pending+live paid proves; bare pending/cancelled/draft never", () => {
+    // Disabled AppPayment stranded the watcher; local row stayed
+    // pending while Qiwa confirmed — live state proof reconciles.
+    expect(localBookingProvenPaid({
+      localPaymentStatus: "pending", card: null, livePaymentState: "paid",
+    })).toBe(true);
+    expect(localBookingProvenPaid({
+      localPaymentStatus: "pending", card: null, livePaymentState: "pending",
+    })).toBe(false);
+    expect(localBookingProvenPaid({
+      localPaymentStatus: "pending", card: null, livePaymentState: null,
+    })).toBe(false);
+    expect(localBookingProvenPaid({ localPaymentStatus: "paid", card: null })).toBe(true);
+    expect(localBookingProvenPaid({
+      localPaymentStatus: "paid",
+      card: { confirmed: false, paid: true, cancelled: true },
+    })).toBe(false);
+    expect(localBookingProvenPaid({
+      localPaymentStatus: "draft", card: null, livePaymentState: "paid",
+    })).toBe(false);
+    expect(localBookingProvenPaid({
+      localPaymentStatus: "cancelled", card: null, livePaymentState: "paid",
+    })).toBe(false);
+  });
+
+  test("wiring: Booking Info reconciles local rows, charges once, list failure keeps cards", () => {
+    const act = readFileSync(new URL("../src/actions.ts", import.meta.url), "utf8");
+    const info = act.slice(
+      act.indexOf("paccoCandidateBookingInfo: defineAction"),
+      act.indexOf("paccoCandidateBookingTicket: defineAction"),
+    );
+    expect(info).toContain("Local-row reconciliation");
+    expect(info).toContain('inArray(schema.examBookings.paymentStatus, ["paid", "pending"])');
+    expect(info).toContain("localBookingProvenPaid({");
+    expect(info).toContain("localProvenBookingInfoCard({");
+    expect(info).toContain("await chargeBookingBalance(");
+    expect(info).toContain("bookingFlowOf(row)");
+    // Manual Booking Info open (no expected id) reconciles too:
+    // local rows are read unconditionally, not inside expected if.
+    expect(info.indexOf("const localRowsRaw")).toBeLessThan(
+      info.indexOf("if (\n        expectedReservationId &&"),
+    );
+    // Qiwa list failure must not blank reconciled cards.
+    expect(info).not.toContain("cards = [];");
+    // Detail wrapper omitting id keeps the exact card.
+    expect(info).toContain("if (!detailCard.bookingNo) detailCard.bookingNo = reservationId;");
+  });
+
+  test("wiring: payment watcher starts before Only AppPayment gate", () => {
+    const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
+    const openPayment = app.slice(
+      app.indexOf("async function openPayment("),
+      app.indexOf("const checkPayment"),
+    );
+    expect(openPayment.indexOf("startPaymentWatch({")).toBeGreaterThan(-1);
+    expect(openPayment.indexOf("startPaymentWatch({")).toBeLessThan(
+      openPayment.indexOf('checkService("only-apppayment")'),
+    );
+    // Credit-apply errors also keep a status watch.
+    expect(app).toContain("Qiwa may have accepted the credit before the error/timeout");
+    expect(app).toContain("Credit may have been accepted before the error/timeout");
   });
 });

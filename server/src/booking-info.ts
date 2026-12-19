@@ -1014,6 +1014,92 @@ export function bookingPaymentStateFromPayments(
   return best;
 }
 
+// Local VEO booking row reconciliation (2026-12-19 live bug:
+// booking confirmed on Qiwa, but balance not deducted and the
+// candidate SVP Booking Info card/ticket never appeared). The
+// confirm watcher can be stranded before it starts — e.g. Only
+// AppPayment disabled in the Price List blocked payment-init, so
+// no watcher ever polled — or the operator closed the page /
+// opened Booking Info manually without an expectedReservationId.
+// Booking Info therefore reconciles the operator's own local
+// exam_bookings rows for this candidate: a proven-paid local row
+// (recorded paid, or live payment-state proof for a pending row)
+// charges the SVP Reservation fee once and shows its card even
+// while the Qiwa dashboard list still lags. Only rows the caller
+// has proven paid may be passed here; a bare pending/draft row
+// never becomes a card through this helper.
+export interface LocalBookingInfoRow {
+  bookingId: string;
+  occupation: string | null;
+  city: string | null;
+  availableDate: string | null;
+  examTime: string | null;
+  availableSeats: number | null;
+  testCenterName: string | null;
+  testCenterAddress: string | null;
+  testCenterCity: string | null;
+  updatedAt?: Date | number | string | null;
+}
+
+export function localProvenBookingInfoCard(
+  row: LocalBookingInfoRow,
+  now: number = Date.now(),
+): BookingInfoCard {
+  const card = parseBookingInfoItem({
+    id: row.bookingId,
+    reservation_status: "confirmed",
+    paid: true,
+    methodology: "in_person",
+    occupation_id: row.occupation,
+    city: row.city,
+    exam_session: {
+      exam_date: row.availableDate,
+      start_time: row.examTime,
+      // Seat freshness (2026-12-19): a load-time seat count must
+      // not pose as live. Only a row touched within the freshness
+      // window carries its seats; older rows show seats unknown
+      // until a live Qiwa read replaces this card.
+      available_seats:
+        row.updatedAt !== null &&
+        row.updatedAt !== undefined &&
+        now - new Date(row.updatedAt).getTime() <= 30 * 60 * 1000
+          ? row.availableSeats
+          : null,
+      test_center: {
+        name: row.testCenterName,
+        address: row.testCenterAddress,
+        city: row.testCenterCity,
+      },
+    },
+  });
+  // Paid is proven (recorded paid or live payment-state proof),
+  // so the Download Ticket button shows: the ticket action itself
+  // re-verifies live on Qiwa before returning the PDF. The old
+  // ticketAvailable=false kept polling forever with no download
+  // button when the dashboard list lagged.
+  card.ticketAvailable = true;
+  return card;
+}
+
+// Whether a local row + dashboard card + live payment state prove
+// the booking confirmed. Cancelled dashboard truth always wins;
+// a bare pending row with no paid proof never proves.
+export function localBookingProvenPaid(args: {
+  localPaymentStatus: string;
+  card?: Pick<BookingInfoCard, "confirmed" | "paid" | "cancelled"> | null;
+  livePaymentState?: "paid" | "pending" | "failed" | "unknown" | null;
+}): boolean {
+  if (args.card?.cancelled) return false;
+  if (args.localPaymentStatus === "cancelled" || args.localPaymentStatus === "draft")
+    return false;
+  return Boolean(
+    args.localPaymentStatus === "paid" ||
+      args.card?.confirmed ||
+      args.card?.paid ||
+      args.livePaymentState === "paid",
+  );
+}
+
 // Reservation-detail proof that a booking is confirmed/paid even
 // when the payments list lags: confirmed/booked/scheduled status,
 // paid/credit evidence, or an issued ticket on the detail. A bare
