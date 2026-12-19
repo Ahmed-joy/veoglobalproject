@@ -232,7 +232,8 @@ describe("22 Dec Cumilla 2 not resolved + login list + compact dates",()=>{
   expect(orderProbeTargets(rows).map(r=>r.id)).toEqual(["u1","u2","u3","u4","r1","r2","r3"]);
   expect(probeCapForRun({unresolvedCount:7})).toBe(7);
   expect(probeCapForRun({unresolvedCount:2})).toBe(5);
-  expect(probeCapForRun({unresolvedCount:20})).toBe(10);
+  expect(probeCapForRun({unresolvedCount:20})).toBe(20);
+  expect(probeCapForRun({unresolvedCount:40})).toBe(25);
   expect(probeCapForRun({unresolvedCount:7,budgetRemaining:5})).toBe(5);
   const act=readFileSync(new URL("../src/actions.ts",import.meta.url),"utf8");
   expect(act).toContain("orderProbeTargets(rows.filter(needsProbe))");
@@ -287,5 +288,48 @@ describe("find exam center: unverified centre list removed",()=>{
   expect(finder).not.toContain("publicCentres");
   expect(finder).not.toContain("session not");
   expect(finder).not.toContain("Centres in {searched.city}");
+ });
+});
+
+import { detailCapForRun, sessionsPageHasMore, secondPassProbeTargets, MAX_DATED_SESSION_RESOLVE } from "../src/centre-search";
+describe("4 sessions only 2 centre — resolve all dated sessions (2026-12-19)",()=>{
+ test("caps cover every dated session, budget still bounds caller",()=>{
+  expect(MAX_DATED_SESSION_RESOLVE).toBe(25);
+  expect(probeCapForRun({unresolvedCount:4})).toBe(5);
+  expect(probeCapForRun({unresolvedCount:4,budgetRemaining:25})).toBe(5);
+  expect(detailCapForRun(4)).toBe(4);
+  expect(detailCapForRun(9)).toBe(9);
+  expect(detailCapForRun(40)).toBe(25);
+  const rows=[1,2,3,4].map(i=>({id:String(i),resolved:false}));
+  expect(selectProbeTargets(orderProbeTargets(rows),probeCapForRun({unresolvedCount:4})).map(r=>r.id)).toEqual(["1","2","3","4"]);
+ });
+ test("short capped page is not last page; pagination block decides",()=>{
+  // Qiwa caps per_page: 2 returned of 4 total must page again.
+  expect(sessionsPageHasMore({data:{pagination:{count:4,pages:2,current:1}},page:1,returned:2,uniqueSoFar:2})).toBe(true);
+  expect(sessionsPageHasMore({data:{pagination:{count:4,pages:2,current:2}},page:2,returned:2,uniqueSoFar:4})).toBe(false);
+  expect(sessionsPageHasMore({data:{pagination:{count:4}},page:1,returned:2,uniqueSoFar:2})).toBe(true);
+  expect(sessionsPageHasMore({data:{},page:1,returned:2,uniqueSoFar:2})).toBe(true);
+  expect(sessionsPageHasMore({data:{},page:2,returned:0,uniqueSoFar:4})).toBe(false);
+ });
+ test("second pass only never-attempted, never into lock/limit/block",()=>{
+  const rows=[1,2,3,4].map(i=>({sessionId:String(i),resolved:i<=2,source:"unresolved"}));
+  const base={rows,attemptedIds:new Set(["1","2"]),placeholderIds:new Set(["1","2","3","4"]),pendingLock:false,authOrLimitStop:false,examCodeStop:false,probeBlocked:false};
+  expect(secondPassProbeTargets(base).map(r=>r.sessionId)).toEqual(["3","4"]);
+  expect(secondPassProbeTargets({...base,pendingLock:true})).toEqual([]);
+  expect(secondPassProbeTargets({...base,authOrLimitStop:true})).toEqual([]);
+  expect(secondPassProbeTargets({...base,examCodeStop:true})).toEqual([]);
+  expect(secondPassProbeTargets({...base,probeBlocked:true})).toEqual([]);
+  const credit=[{sessionId:"9",resolved:false,source:"credit_centre_unknown"}];
+  expect(secondPassProbeTargets({...base,rows:credit,attemptedIds:new Set<string>(),placeholderIds:new Set(["9"])})).toEqual([]);
+ });
+ test("resolver wiring: pagination, detail all, second pass, post-probe exact recheck",()=>{
+  const act=readFileSync(new URL("../src/actions.ts",import.meta.url),"utf8");
+  expect(act).toContain("sessionsPageHasMore({ data: r.data, page, returned: sessions.length, uniqueSoFar: all.length })");
+  expect(act).toContain("const detailCap = detailCapForRun(detailTargets.length);");
+  expect(act).toContain("secondPassProbeTargets({");
+  expect(act).toContain("for (let pass = 0; pass < 2; pass++)");
+  expect(act).toContain("MAX_DATED_SESSION_RESOLVE");
+  expect(act).not.toContain("const PROBE_RESERVATION_MAX_PER_RUN = 5;");
+  expect(act).not.toContain("if (sessions.length < 100) break;");
  });
 });

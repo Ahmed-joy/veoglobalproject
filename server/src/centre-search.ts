@@ -2831,9 +2831,14 @@ export function filterCentreSessionsByDate<T extends { date: string }>(sessions:
 // without a kept draft also need a probe for Reserve adoption, but
 // they must never eat the cap before unresolved rows — unresolved
 // (centre unknown) first, resolved-no-draft after. Single-date run
-// cap covers every unresolved session up to 10 (zip reserve-all
-// phases, sequential creates, stop on lock/auth/limit); a shared
-// multi-date scan budget still limits scans.
+// cap covers every unresolved dated session up to 25 (zip
+// reserve-all phases, sequential creates, stop on lock/auth/
+// limit). The old cap of 10 — and the shared 5-probe budget the
+// scan/manual-reveal callers passed — left e.g. 2 of 4 sessions
+// centre-unknown when earlier dates had already spent part of
+// the budget (2026-12-19: "4 ta thakle 2 ta center show kore").
+// 25 still bounds one run; a shared budget, when a caller passes
+// one, still limits that caller.
 export function orderProbeTargets<T extends { resolved: boolean }>(rows: T[]): T[] {
   return [...rows.filter(r => !r.resolved), ...rows.filter(r => r.resolved)];
 }
@@ -2849,9 +2854,64 @@ export function selectProbeTargets<T extends { resolved: boolean }>(rows: T[], c
   const pool = unresolved.length > 0 ? unresolved : rows;
   return pool.slice(0, Math.max(0, cap));
 }
+export const MAX_DATED_SESSION_RESOLVE = 25;
 export function probeCapForRun(args: { unresolvedCount: number; budgetRemaining?: number | null }): number {
-  const wanted = Math.min(10, Math.max(5, args.unresolvedCount));
+  const wanted = Math.min(MAX_DATED_SESSION_RESOLVE, Math.max(5, args.unresolvedCount));
   return args.budgetRemaining === null || args.budgetRemaining === undefined
     ? wanted
     : Math.min(wanted, Math.max(0, args.budgetRemaining));
+}
+
+// Session-detail reads are read-only (no reservation/payment/
+// hold/credit), so every dated row gets one — the old cap of 5
+// skipped the 6th+ unresolved session entirely and it could
+// stay Not resolved even though its detail names the centre.
+export function detailCapForRun(targetCount: number): number {
+  return Math.min(MAX_DATED_SESSION_RESOLVE, Math.max(0, targetCount));
+}
+
+// exam_sessions pagination: Qiwa may cap per_page below the
+// requested 100 (proven for occupations), so "returned fewer
+// than 100" does NOT mean last page — that silently dropped
+// every session after a capped first page. Trust the pagination
+// block when present; otherwise keep paging while pages return
+// rows (caller stops on an empty page or a page with no new
+// session ids, so a server ignoring `page` cannot loop).
+export function sessionsPageHasMore(args: {
+  data: unknown;
+  page: number;
+  returned: number;
+  uniqueSoFar: number;
+}): boolean {
+  if (args.returned <= 0) return false;
+  const pg = occupationPaginationState(args.data, args.page);
+  if (pg.pages !== null && pg.pages > 0) return args.page < pg.pages;
+  if (pg.count !== null && pg.count > 0) return args.uniqueSoFar < pg.count;
+  return true;
+}
+
+// Second probe pass planning: rows still unresolved that were
+// NEVER attempted (cap/budget truncation) may probe in the same
+// run, but only when nothing proved a wall — pending-checkout
+// lock, auth/rate-limit, exam-code stop or a probe block means
+// retrying now only burns Qiwa limits. Attempted rows are not
+// re-created (a kept draft / pending checkout may already exist
+// for them); they get read-only detail/DB re-checks instead.
+export function secondPassProbeTargets<T extends { sessionId: string; resolved: boolean; source: string }>(args: {
+  rows: T[];
+  attemptedIds: ReadonlySet<string>;
+  placeholderIds: ReadonlySet<string>;
+  pendingLock: boolean;
+  authOrLimitStop: boolean;
+  examCodeStop: boolean;
+  probeBlocked: boolean;
+}): T[] {
+  if (args.pendingLock || args.authOrLimitStop || args.examCodeStop || args.probeBlocked) return [];
+  return args.rows.filter(
+    (r) =>
+      !r.resolved &&
+      r.source !== "credit_centre_unknown" &&
+      args.placeholderIds.has(r.sessionId) &&
+      !args.attemptedIds.has(r.sessionId),
+  );
 }

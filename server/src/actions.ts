@@ -124,6 +124,10 @@ import {
   orderProbeTargets,
   selectProbeTargets,
   probeCapForRun,
+  detailCapForRun,
+  sessionsPageHasMore,
+  secondPassProbeTargets,
+  MAX_DATED_SESSION_RESOLVE,
   type AvailableDatesDiag,
   ADMIN_CENTRE_STORE_POPULAR, ADMIN_CENTRE_STORE_SOURCE,
   ADMIN_CENTRE_STORE_LOCK_MS, filterAdminStoredCentres,
@@ -2379,11 +2383,22 @@ async function paccoFetchSessions(
       );
     }
     const sessions = paccArr(paccObj(r.data)?.exam_sessions);
+    const seenIds = new Set(all.map((o) => paccIdStr(o.id)).filter(Boolean));
+    let added = 0;
     for (const s of sessions) {
       const o = paccObj(s);
-      if (o) all.push(o);
+      if (!o) continue;
+      const id = paccIdStr(o.id);
+      if (id && seenIds.has(id)) continue;
+      if (id) seenIds.add(id);
+      all.push(o);
+      added++;
     }
-    if (sessions.length < 100) break;
+    // Qiwa may cap per_page below 100: a short page is not proof
+    // of the last page. Page until the pagination block says
+    // done, a page is empty, or a page adds no new session ids.
+    if (added === 0) break;
+    if (!sessionsPageHasMore({ data: r.data, page, returned: sessions.length, uniqueSoFar: all.length })) break;
     page++;
   }
   return all.slice(0, maxSessions);
@@ -4563,7 +4578,11 @@ function paccoReservationDetails(
 // diagnostics. POST /payments creates a Qiwa payment/checkout object so
 // its detail can be read; it does not enter a card or charge anything.
 
-const PROBE_RESERVATION_MAX_PER_RUN = 5;
+// One dated run resolves every session on the date (cap 25,
+// sequential creates, stop on lock/auth/limit). The old shared
+// budget of 5 left part of a 4-session date centre-unknown when
+// earlier scan dates had spent it (2026-12-19).
+const PROBE_RESERVATION_MAX_PER_RUN = MAX_DATED_SESSION_RESOLVE;
 const PROBE_CANCEL_REASON = "Probe reservation released by VEO";
 
 type PaccoCentreInfo = {
@@ -5582,7 +5601,7 @@ async function paccoScanCitySessions(
       });
       learned++;
     }
-    if (sessions.length < 100) {
+    if (!sessionsPageHasMore({ data: r.data, page, returned: sessions.length, uniqueSoFar: found })) {
       complete = true;
       break;
     }
@@ -7397,9 +7416,11 @@ async function paccoProbePaymentPhase(state: ProbeState): Promise<void> {
     { knownCredits: state.args.knownCredits ?? null },
   );
   state.paymentDiagnostic = viaPayment.diagnostic;
-  state.paymentCreated = viaPayment.paymentCreated;
-  state.checkoutId = viaPayment.checkoutId;
-  state.creditBlocked = viaPayment.creditBlocked;
+  // Retry-safe: a second reveal attempt must not erase proof a
+  // checkout was already created / credit already blocked.
+  state.paymentCreated = state.paymentCreated || viaPayment.paymentCreated;
+  state.checkoutId = viaPayment.checkoutId ?? state.checkoutId;
+  state.creditBlocked = state.creditBlocked || viaPayment.creditBlocked;
   // Payment detail is the live reservation session: it wins
   // over centre/time/seats filled earlier from the learned DB
   // (stale centre or seat count must not override live data).
@@ -8036,7 +8057,7 @@ async function centerFinderRunFixSearchOnce(
     // that probing then resolves. Without this the resolver threw
     // before ever probing.
     const dated = await paccoFetchSessionsResilient(token, datedParams, {
-      maxPages: 2,
+      maxPages: 10,
       maxSessions: 200,
       retryEmpty: true,
     });
@@ -8048,7 +8069,7 @@ async function centerFinderRunFixSearchOnce(
       const undated = await paccoFetchSessions(
         token,
         { category_id: args.categoryId, city: args.city },
-        { maxPages: 2, maxSessions: 200 },
+        { maxPages: 10, maxSessions: 200 },
       );
       list = undated.filter((s) => {
         const date =
@@ -8163,7 +8184,7 @@ async function centerFinderRunFixSearchOnce(
       ];
       // Detail reads are read-only (no probe/hold/credit), so a
       // seat refresh may check more rows than the probe cap.
-      const detailCap = args.refreshSeats ? 20 : PROBE_RESERVATION_MAX_PER_RUN;
+      const detailCap = detailCapForRun(detailTargets.length);
       for (const row of detailTargets) {
         if (checked >= detailCap) break;
         checked++;
@@ -8409,30 +8430,50 @@ async function centerFinderRunFixSearchOnce(
         if (!probeLanguage) {
           notes.push(probeLanguageNoneNote(args.languageCode));
         }
-        // Unresolved first + cap covers all unresolved (max 10):
-        // resolved-no-draft rows must not eat the cap and leave
-        // centre-unknown sessions Not resolved (22 Dec Cumilla).
+        // Unresolved first + cap covers every unresolved dated
+        // session (max 25): resolved-no-draft rows must not eat
+        // the cap and leave centre-unknown sessions Not resolved
+        // (22 Dec Cumilla; 2026-12-19 4 sessions, 2 centre).
+        // Two passes: pass 2 probes rows still unresolved that
+        // pass 1 never attempted (cap/budget truncation), only
+        // when no lock/auth/limit/exam-code/probe-block wall was
+        // hit. Attempted rows are never re-created.
+        let stopNote: string | null = null;
+        let examCodeStop = false;
+        let paymentLockNoted = false;
+        const attemptedIds = new Set<string>();
+        let knownCredits: number | null = null;
+        let knownCreditsRead = false;
+        for (let pass = 0; pass < 2; pass++) {
         const probeCap = probeCapForRun({
           unresolvedCount: rows.filter((r) => !r.resolved).length,
           budgetRemaining: args.probeBudget?.remaining ?? null,
         });
-        const targets = probeLanguage
-          ? selectProbeTargets(orderProbeTargets(rows.filter(needsProbe)), probeCap)
-          : [];
-        if (probeLanguage && targets.length > 0) {
-          notes.push(probeLanguageNote(probeLanguage));
-        }
+        const targets = !probeLanguage
+          ? []
+          : pass === 0
+            ? selectProbeTargets(orderProbeTargets(rows.filter(needsProbe)), probeCap)
+            : secondPassProbeTargets({
+                rows,
+                attemptedIds,
+                placeholderIds,
+                pendingLock: probePendingLock,
+                authOrLimitStop: probeAuthOrLimitStop,
+                examCodeStop,
+                probeBlocked: probeBlock !== null,
+              }).slice(0, probeCap);
+        if (targets.length === 0) break;
+        if (pass === 0) notes.push(probeLanguageNote(probeLanguage!));
         const probesUsed = targets.length;
         if (args.probeBudget) args.probeBudget.remaining -= probesUsed;
         // Refunded below for targets never attempted (create-phase
         // stop), so a multi-date scan does not burn its whole
         // shared budget on sessions it never probed.
-        const knownCredits = targets.length > 0
-          ? (await paccoReservationCredits(token, args.occupationId)).credits
-          : null;
+        if (!knownCreditsRead) {
+          knownCredits = (await paccoReservationCredits(token, args.occupationId)).credits;
+          knownCreditsRead = true;
+        }
         const states: { row: CenterFinderRow; state: ProbeState }[] = [];
-        let stopNote: string | null = null;
-        let examCodeStop = false;
         for (const row of targets) {
           const state = await paccoProbeCreatePhase({
             db,
@@ -8449,6 +8490,7 @@ async function centerFinderRunFixSearchOnce(
             knownCredits,
           });
           states.push({ row, state });
+          attemptedIds.add(row.sessionId);
           const msg = paccBookingMessage(state.postData);
           if (paccPendingTransaction(msg)) {
             probePendingLock = true;
@@ -8495,6 +8537,18 @@ async function centerFinderRunFixSearchOnce(
         await Promise.all(
           states.map(({ state }) => paccoProbePaymentPhase(state)),
         );
+        // Parallel payment reveals can collide (pending-transaction
+        // / recovery-list miss) and leave some rows centre-unknown
+        // while others resolve — the 2-of-4 pattern. One sequential
+        // retry of the read/recovery path for still-unknown rows
+        // (never credit-blocked, never into an auth/limit wall)
+        // exhausts the reveal before honest Not resolved.
+        for (const { state } of states) {
+          if (probeAuthOrLimitStop) break;
+          if (state.centre || !state.reservationId || state.creditBlocked) continue;
+          if (state.postStatus < 200 || state.postStatus >= 300) continue;
+          await paccoProbePaymentPhase(state);
+        }
         // PHASE 2b: temporary-seat preview only as a post-payment
         // fallback (credit-blocked centre-unknown probes; skipped
         // when the reveal created the pending checkout). Detail
@@ -8507,7 +8561,6 @@ async function centerFinderRunFixSearchOnce(
           }
         }
         // PHASE 3: learn + keep/release each, in order.
-        let paymentLockNoted = false;
         for (const { row, state } of states) {
           const probe = await paccoProbeFinishPhase(state, {
             keepDraft: args.keepProbeDrafts === true,
@@ -8613,17 +8666,49 @@ async function centerFinderRunFixSearchOnce(
             );
           }
         }
-        if (stopNote) notes.push(stopNote);
         if (
+          pass === 1 &&
           rows.some((r) => !r.resolved) &&
           probeCap > 0 &&
           probesUsed >= probeCap &&
-          targets.length < rows.filter((r) => !r.resolved).length &&
           !notes.some((n) => n.includes("probe limit"))
         ) {
           notes.push(
             `Live Search used its ${probeCap}-probe limit for this run — remaining sessions stay Not resolved and may resolve on a later run. Diagnostics: ${scannerDiagnostic}; ${safetyListDiagnostic}.`,
           );
+        }
+        } // end probe passes
+        if (stopNote) notes.push(stopNote);
+        // Probes learned numeric/token/centre mappings into the
+        // shared DB; re-run exact DB enrichment + read-only
+        // session detail for rows still unresolved, so a mapping
+        // learned by one probe resolves its exact sibling row in
+        // the same run instead of the next search. Exact match
+        // only — no centre borrowing.
+        if (rows.some((r) => !r.resolved) && !probeAuthOrLimitStop) {
+          await centerFinderApplyDatabase(db, args, rows, rawById);
+          for (const row of rows.filter((r) => !r.resolved)) {
+            const detail = await paccoFetchSessionDetailCentre(token, row.sessionId);
+            if (detail.centre && liveSeatCheckApplies(row.centerName, detail.centre.name)) {
+              row.centerId = detail.centre.id;
+              row.centerName = detail.centre.name;
+              row.centerAddress = detail.centre.address;
+              row.centerCity = detail.centre.city ?? null;
+              row.source = "session_detail";
+            }
+            if (liveSeatCheckApplies(row.centerName, detail.centre?.name)) {
+              row.examTime = row.examTime ?? detail.time;
+              row.startAt = row.startAt ?? detail.startAt;
+              if (detail.status >= 200 && detail.status < 300)
+                row.availableSeats = normalizeAvailableSeats(detail.seats) ?? row.availableSeats;
+            }
+            row.resolved = Boolean(row.centerName && (row.examTime || row.startAt));
+            if (detail.status === 401 || detail.status === 403 || paccProbeLimitReached(detail.status, detail.message)) {
+              probeAuthOrLimitStop = true;
+              break;
+            }
+          }
+          await centerFinderApplyDatabase(db, args, rows, rawById);
         }
       }
     }
@@ -8836,6 +8921,12 @@ async function centerFinderRunFixSearchOnce(
       }
     }
 
+    // Last exact-match chance: anything learned by post-probe
+    // paths (available_dates / temporary hold) merges onto its
+    // exact session/token row before the result is cached.
+    if (loadBalancer && rows.some((r) => !r.resolved)) {
+      await centerFinderApplyDatabase(db, args, rows, rawById);
+    }
     const now = Date.now();
     await db
       .delete(schema.centerFinderSessions)
