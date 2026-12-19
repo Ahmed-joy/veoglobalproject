@@ -186,6 +186,13 @@ import {
 // visible data it receives; this prevents bulk/source/session-id
 // harvesting, it does not make UI data invisible.
 const browserNumber = z.number().nullable().catch(null);
+// Qiwa exam-engine language codes can exceed 20 chars for some
+// occupations (Vehicle Cleaner, live 2026-12-19: sessions/resolve
+// accepted the code at max 50 but Reserve rejected it at max 20,
+// "Too big: expected string to have <=20 characters"). One shared
+// bound everywhere a language code crosses the browser boundary;
+// Reserve still requires it to match the server-issued selection.
+const examLanguageCode = z.string().trim().min(1).max(50);
 const browserSessionShape = z.object({
   selectionRef: z.string(),
   startAt: z.string().nullable().catch(null),
@@ -7810,7 +7817,7 @@ const centerFinderRequestShape = {
     .trim()
     .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
   countryId: z.number().int().nullable().optional(),
-  languageCode: z.string().trim().min(1).max(20).optional(),
+  languageCode: examLanguageCode.optional(),
 };
 
 async function centerFinderReadCenters(
@@ -15323,7 +15330,7 @@ export const Actions = {
         .string()
         .trim()
         .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
-      languageCode: z.string().trim().min(1).max(50).optional(),
+      languageCode: examLanguageCode.optional(),
       countryId: z.coerce.number().int().nullable().optional(),
       // The chosen test center (from paccoBookingCenters): only
       // sessions at that center are listed. A load-balancer
@@ -15612,7 +15619,7 @@ export const Actions = {
 
   occupationCityCentreSessions: defineAction({
     description: "Occupation + city centre sessions all dates (stored admin centre store + live-learned + collected pacc_collect rows, provenance + age), optional date filter. DB read only, no Qiwa call/checkout/booking/payment/credit. Collected rows carry no Qiwa session id and match by occupation name when id/category is unproven; stale collected seats are hidden. Session select then Reserve preview live-verifies centre; mismatch/unknown stops before payment/credit.",
-    request: z.object({ token: z.string().min(1), occupationId: z.string().trim().min(1).max(50), categoryId: z.number().int().nullable(), city: z.string().trim().min(1).max(100), date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(), credentialId: z.number().int().positive().optional(), languageCode: z.string().trim().min(1).max(20).optional() }),
+    request: z.object({ token: z.string().min(1), occupationId: z.string().trim().min(1).max(50), categoryId: z.number().int().nullable(), city: z.string().trim().min(1).max(100), date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(), credentialId: z.number().int().positive().optional(), languageCode: examLanguageCode.optional() }),
     response: z.object({
       sessions: z.array(z.object({ selectionRef: z.string(), centreName: z.string(), centreAddress: z.string().nullable(), city: z.string().nullable(), date: z.string(), time: z.string().nullable(), availableSeats: z.number().nullable(), language: z.string().nullable(), collectedOnly: z.boolean(), fresh: z.boolean() })),
       allSessions: z.array(z.object({ selectionRef: z.string(), centreName: z.string(), centreAddress: z.string().nullable(), city: z.string().nullable(), date: z.string(), time: z.string().nullable(), availableSeats: z.number().nullable(), language: z.string().nullable(), collectedOnly: z.boolean(), fresh: z.boolean() })),
@@ -15997,7 +16004,7 @@ export const Actions = {
 
   loadedExamSessions: defineAction({
     description: "Agent Exam Booking loaded sessions: admin-loaded (source=admin_centre_store) rows for exact occupation + search city + date + exam-engine language, DB read only, no Qiwa call/booking/payment/credit. Loaded key is a VEO row key, never a Qiwa session id; selecting a loaded row must live-resolve on the agent candidate and match exact centre+time before Reserve Preview. Static pacc_collect rows never appear here. No backend candidate/token data is returned.",
-    request: z.object({ token: z.string().min(1), occupationId: z.string().trim().min(1).max(50), categoryId: z.number().int(), city: z.string().trim().min(1).max(100), date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/), languageCode: z.string().trim().min(1).max(20), credentialId: z.number().int().positive().optional() }),
+    request: z.object({ token: z.string().min(1), occupationId: z.string().trim().min(1).max(50), categoryId: z.number().int(), city: z.string().trim().min(1).max(100), date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/), languageCode: examLanguageCode, credentialId: z.number().int().positive().optional() }),
     response: z.object({
       sessions: z.array(browserLoadedSessionShape),
       note: z.string(),
@@ -16019,7 +16026,7 @@ export const Actions = {
 
   paccoRescheduleOwnSessions: defineAction({
     description: "Reschedule own system (2026-12-14): sessions date/city/language + centre options from live public test_centers and available_dates. No reveal candidate, no probe, no payment, no credit use on load. Reserve preview then booking complete applies credit and Qiwa verifies centre.",
-    request: z.object({ token: z.string().min(1), credentialId: z.number().int().positive(), categoryId: z.number().int(), occupationId: z.string().trim().min(1).max(50), city: z.string().trim().min(1).max(100), date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/), languageCode: z.string().trim().min(1).max(20), countryId: z.number().int().nullable().optional() }),
+    request: z.object({ token: z.string().min(1), credentialId: z.number().int().positive(), categoryId: z.number().int(), occupationId: z.string().trim().min(1).max(50), city: z.string().trim().min(1).max(100), date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/), languageCode: examLanguageCode, countryId: z.number().int().nullable().optional() }),
     response: z.object({
       sessions: z.array(z.object({ selectionRef: z.string(), date: z.string(), city: z.string(), languageCode: z.string(), time: z.string().nullable(), availableSeats: z.number().nullable(), centreName: z.string().nullable(), centreAddress: z.string().nullable() })),
       centreOptions: z.array(z.object({ name: z.string(), address: z.string().nullable(), city: z.string().nullable() })),
@@ -16119,7 +16126,7 @@ export const Actions = {
         .string()
         .trim()
         .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
-      languageCode: z.string().trim().min(1).max(50).optional(),
+      languageCode: examLanguageCode.optional(),
       countryId: z.coerce.number().int().nullable().optional(),
       // Zip reschedule "Scan All Sessions (Reveal All Centers)":
       // operator-forced reveal of every session centre for the date.
@@ -16773,7 +16780,7 @@ export const Actions = {
       token: tokenArg,
       selectionRef: z.string().trim().min(1).max(100),
       credentialId: z.number().int().positive(),
-      languageCode: z.string().trim().min(1).max(20),
+      languageCode: examLanguageCode,
       balanceFlow: z.enum(["booking", "reschedule"]).default("booking"),
     }),
     response: z.object({
@@ -18140,7 +18147,7 @@ export const Actions = {
         .trim()
         .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD")
         .optional(),
-      languageCode: z.string().trim().min(1).max(20).optional(),
+      languageCode: examLanguageCode.optional(),
     }),
     response: z.object({
       ok: z.literal(true),
@@ -18531,7 +18538,7 @@ export const Actions = {
       occupationId: z.string().trim().min(1).max(50),
       categoryId: z.number().int(),
       city: z.string().trim().min(1).max(100),
-      languageCode: z.string().trim().min(1).max(20).optional(),
+      languageCode: examLanguageCode.optional(),
       countryId: z.number().int().nullable().optional(),
       // Selected booking date: scanned first so remaining session
       // rows on that date can learn centres.
@@ -18697,7 +18704,7 @@ export const Actions = {
       categoryId: z.number().int(),
       city: z.string().trim().min(1).max(100),
       date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/),
-      languageCode: z.string().trim().min(1).max(20).optional(),
+      languageCode: examLanguageCode.optional(),
       countryId: z.number().int().nullable().optional(),
       confirmed: z.literal(true),
       currentRefs: z.array(z.string().trim().min(1).max(100)).max(100).optional(),
