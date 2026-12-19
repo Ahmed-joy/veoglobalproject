@@ -30,14 +30,14 @@ describe("occupation+city centre date filter",()=>{
   expect(app).toContain("Show Centres (occupation + city)");
   expect(app).toContain("Centre sessions —");
   expect(app).toContain("Date filter");
-  expect(app).toContain("Reserve preview"); // Exam Booking (separate Reschedule page removed)
+  expect(app).toContain("Reserve preview"); // Exam Booking + restored Reschedule page
   expect(app).toContain("Session Load (Admin backend)");
  });
 });
 describe("exam booking admin-loaded + live flow",()=>{
  test("candidate occupation city date language loaded/live session reserve preview; static rows absent",()=>{
   const app=readFileSync(new URL("../../client/src/App.tsx",import.meta.url),"utf8");
-  const exam=app.slice(app.indexOf("function ExamBookingView"),app.indexOf("function NoLoginCentreSearch"));
+  const exam=app.slice(app.indexOf("function ExamBookingView"),app.indexOf("function RescheduleBookingView"));
   expect(exam.indexOf('"Date"')).toBeLessThan(exam.indexOf('"Language"'));
   expect(exam.indexOf('"Language"')).toBeLessThan(exam.indexOf('"Session"'));
   expect(exam).toContain("Sessions — {occupation?.name}");
@@ -50,15 +50,17 @@ describe("exam booking admin-loaded + live flow",()=>{
  });
 });
 describe("manage centers section closed, exam booking focus",()=>{
- test("no manage centers menu/page, session load admin page, takamol center kept, separate reschedule page removed",()=>{
+ test("no manage centers menu/page, session load admin page, takamol center kept, separate reschedule page restored",()=>{
   const app=readFileSync(new URL("../../client/src/App.tsx",import.meta.url),"utf8");
   expect(app).not.toContain("Manage Centers");
   expect(app).not.toContain("adminCenters");
   expect(app).toContain("Takamol Center");
-  expect(app).not.toContain("Reschedule Booking");
-  expect(app).not.toContain("RescheduleBookingView");
-  expect(app).not.toContain("myRescheduleBooking");
-  const exam=app.slice(app.indexOf("function ExamBookingView"),app.indexOf("function NoLoginCentreSearch"));
+  expect(app).toContain("Reschedule Booking");
+  expect(app).toContain("function RescheduleBookingView");
+  expect(app).toContain("myRescheduleBooking");
+  expect(app).toContain('onGoToReschedule={() => setView("rescheduleBooking")}');
+  expect(app).toContain('onGoToReschedule={() => setView("myRescheduleBooking")}');
+  const exam=app.slice(app.indexOf("function ExamBookingView"),app.indexOf("function RescheduleBookingView"));
   expect(exam).not.toContain("AdminSessionLoadPanel");
   expect(app).toContain('label: "Session Load"');
   expect(app).toContain("function SessionLoadPage");
@@ -78,7 +80,7 @@ describe("exam booking ui: no dashboard, passport text, boxes",()=>{
   expect(app).toContain("Passport click kore view koro");
   expect(app).toContain("veo-modal-pop");
   expect(theme).toContain("@keyframes veo-modal-pop");
-  const exam=app.slice(app.indexOf("function ExamBookingView"),app.indexOf("function NoLoginCentreSearch"));
+  const exam=app.slice(app.indexOf("function ExamBookingView"),app.indexOf("function RescheduleBookingView"));
   expect(exam).toContain("Sessions — {occupation?.name}");
   expect(exam).toContain("dates={dates.data?.dates ?? []}");
   expect(exam).toContain("<BookingSessionBoxes sessions={displaySessions.map");
@@ -139,11 +141,10 @@ describe("merged stored + live sessions, diagnostics removed",()=>{
  });
  test("wiring merged list, no centre hiding, no diagnostics render",()=>{
   const app=readFileSync(new URL("../../client/src/App.tsx",import.meta.url),"utf8");
-  const exam=app.slice(app.indexOf("function ExamBookingView"),app.indexOf("function NoLoginCentreSearch"));
-  // Separate Reschedule Booking page removed 2026-12-19: reschedule/
-  // credit runs inside Exam Booking; merged centre list stays in
-  // Takamol Center centre search.
-  expect(app).not.toContain("function RescheduleBookingView");
+  const exam=app.slice(app.indexOf("function ExamBookingView"),app.indexOf("function RescheduleBookingView"));
+  // Separate Reschedule Booking page restored 2026-12-19; Exam
+  // Booking credit flow stays too, merged centre list in Reschedule.
+  expect(app).toContain("function RescheduleBookingView");
   expect(app).toContain("mergeCentreSessions({");
   expect(app).toContain("mergedCentre.dates.map");
   expect(exam).not.toContain("mergeCentreSessions({");

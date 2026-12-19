@@ -92,7 +92,7 @@ describe("searchable occupation selector filter", () => {
     const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
     const boxes = readFileSync(new URL("../../client/src/bookingBoxes.tsx", import.meta.url), "utf8");
     const actions = readFileSync(new URL("../src/actions.ts", import.meta.url), "utf8");
-    expect(app.split("<OccupationSearchSelect").length - 1).toBe(3); // Exam Booking + centre finder + centre search (separate Reschedule page removed)
+    expect(app.split("<OccupationSearchSelect").length - 1).toBe(4); // Exam Booking + Reschedule + centre finder + centre search
     expect(boxes).toContain("data-occupation-search-select");
     expect(boxes).toContain("Search occupation — car driver / musned / code");
     expect(boxes).toContain("No occupation found");

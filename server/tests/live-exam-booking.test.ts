@@ -62,7 +62,7 @@ describe("live Exam Booking sessions only", () => {
     );
     const exam = app.slice(
       app.indexOf("function ExamBookingView"),
-      app.indexOf("function NoLoginCentreSearch"),
+      app.indexOf("function RescheduleBookingView"),
     );
     expect(exam).toContain("api.paccoBookingDates");
     expect(exam).toContain(".paccoBookingResolveSessions({");

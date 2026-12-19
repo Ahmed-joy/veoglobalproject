@@ -1,23 +1,24 @@
 // Sub Agent rules (2026-12-15): a parent agent creates sub-agent
-// accounts that may ONLY use Exam Booking (reschedule/credit
-// included) and SVP Registration. The sidebar shows just those menus and the
+// accounts that may ONLY use Exam Booking, Reschedule Booking and
+// SVP Registration. The sidebar shows just those menus and the
 // server dispatch (server/index.ts) refuses every other action for a
 // sub-agent session, so hiding menus is never the only guard.
 
 export const SUB_AGENT_MENUS = [
   "examBooking",
+  "rescheduleBooking",
   "registration",
 ] as const;
 
 // Actions a sub-agent session may call: shell/account basics plus the
-// exact actions behind Exam Booking (reschedule/credit included)
-// and SVP Registration (Qiwa candidate login included — credentials stay
+// exact actions behind Exam Booking, Reschedule Booking and SVP
+// Registration (Qiwa candidate login included — credentials stay
 // scoped to the sub-agent's own user id in every handler).
 export const SUB_AGENT_ALLOWED_ACTIONS = new Set<string>([
   "getBootstrap",
   "logout",
   "changePassword",
-  // Qiwa candidate login (Exam Booking)
+  // Qiwa candidate login (Exam Booking / Reschedule)
   "qiwaSvpWarmUp",
   "qiwaSvpLogin",
   "qiwaSvpOtp",
@@ -66,7 +67,7 @@ export const SUB_AGENT_ALLOWED_ACTIONS = new Set<string>([
   "paccoBookingPaymentInit",
   "paccoBookingPaymentStatus",
   "paccoBookingTicket",
-  // Reschedule/credit inside Exam Booking (server actions kept)
+  // Reschedule Booking
   "paccoRescheduleOwnSessions",
   "paccoBookingReschedule",
   "paccoBookingConfirmReschedule",

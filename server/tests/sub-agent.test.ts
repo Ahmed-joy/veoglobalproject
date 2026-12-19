@@ -26,13 +26,14 @@ const migration = readFileSync(
 );
 
 describe("sub agent access", () => {
-  test("only Exam Booking (reschedule/credit inside) and SVP Registration menus", () => {
+  test("only Exam Booking, Reschedule Booking and SVP Registration menus", () => {
     expect([...SUB_AGENT_MENUS]).toEqual([
       "examBooking",
+      "rescheduleBooking",
       "registration",
     ]);
-    expect(app).not.toContain("Reschedule Booking");
-    expect(app).not.toContain("RescheduleBookingView");
+    expect(app).toContain("Reschedule Booking");
+    expect(app).toContain("function RescheduleBookingView");
     expect(actions).toContain('user.role === "sub_agent"');
     expect(actions).toContain("[...SUB_AGENT_MENUS]");
     expect(app).toContain('user.role === "sub_agent"');

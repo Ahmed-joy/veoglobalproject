@@ -212,7 +212,7 @@ describe("admin session load -> agent live verify", () => {
     expect(actions).toContain("stale running rows resume on next start");
     const agentNav = app.slice(app.indexOf("const AGENT_NAV_SECTIONS"), app.indexOf("const ADMIN_NAV_SECTIONS"));
     expect(agentNav).not.toContain("Session Load");
-    const exam = app.slice(app.indexOf("function ExamBookingView"), app.indexOf("function NoLoginCentreSearch"));
+    const exam = app.slice(app.indexOf("function ExamBookingView"), app.indexOf("function RescheduleBookingView"));
     expect(exam).toContain("api.loadedExamSessions");
     expect(exam).toContain("selectLoadedSession");
     expect(exam).toContain("forceScanAll: true");

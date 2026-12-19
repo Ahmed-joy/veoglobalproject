@@ -1030,6 +1030,7 @@ export const AGENT_MENU_KEYS = [
   "tutorial",
   "registration",
   "examBooking",
+  "rescheduleBooking",
   "logs",
   "works",
   "bills",
@@ -1057,9 +1058,10 @@ async function getAgentMenus(db: Db): Promise<string[]> {
         (k): k is string =>
           typeof k === "string" && AGENT_MENU_KEYS.includes(k),
       );
-      // Reschedule/credit lives inside Exam Booking (separate
-      // Reschedule Booking page removed 2026-12-19); a saved
-      // "rescheduleBooking" menu key is dropped by the filter above.
+      // Reschedule Booking (separate page, restored 2026-12-19)
+      // follows Exam Booking for menus saved before it existed.
+      if (keys.includes("examBooking") && !keys.includes("rescheduleBooking"))
+        keys.push("rescheduleBooking");
       // Sub Management (2026-12-15) follows the same rule: menus saved
       // before it existed have no "sub" key, which hid the whole Sub
       // Management section (sub agent add hoi ni). Show it unless the
@@ -14106,7 +14108,7 @@ export const Actions = {
     },
   }),
   // ---------- Sub Management (parent agent) ----------
-  // A parent agent creates sub-agent accounts (Exam Booking (reschedule/credit
+  // A parent agent creates sub-agent accounts (Exam Booking, Reschedule Booking and SVP Registration only — enforced at dispatch
   // included), SVP Registration only — enforced at dispatch
   // in server/index.ts via SUB_AGENT_ALLOWED_ACTIONS) and shares
   // balance to them. Every read/write below is scoped to
@@ -14309,7 +14311,7 @@ export const Actions = {
 
   createSubAgent: defineAction({
     description:
-      "Parent agent: creates a sub-agent account under the caller. The sub-agent can only use Exam Booking (reschedule/credit included) and SVP Registration.",
+      "Parent agent: creates a sub-agent account under the caller. The sub-agent can only use Exam Booking, Reschedule Booking and SVP Registration.",
     request: z.object({
       token: tokenArg,
       name: z.string().trim().min(2).max(60),
