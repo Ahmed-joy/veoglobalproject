@@ -2,8 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
   buildCollectPlan, classifyCollectOutcome, collectAvailableKey, collectOccupationsForScope,
-  collectCitiesForScope, collectQueueCounters, pickNextCollectRow, COLLECT_PACE_MS,
+  collectCitiesForScope, collectQueueCounters, orderCollectPrepareGroups,
+  pickNextCollectRow, COLLECT_PACE_MS,
+  COLLECT_PREPARE_BATCH_CATEGORIES, COLLECT_PREPARE_FETCH_TIMEOUT_MS,
 } from "../src/session-collect";
+import { mapWithConcurrency } from "../src/session-collect-parallel";
 const today = "2026-12-16", now = Date.parse("2026-12-16T10:00:00Z");
 const occupations = [
   { id: "2061", name: "Load and Unload Worker", categoryId: 159 },
@@ -28,7 +31,7 @@ describe("all session collect", () => {
     expect(all[1]).toMatchObject({ occupationId: "2061", city: "Dhaka" });
     expect(all[2]).toMatchObject({ occupationId: "2061", city: "Chattogram" });
     expect(all[all.length - 1]!.occupationId).toBe("9999");
-    expect(COLLECT_PACE_MS).toBe(5_000);
+    expect(COLLECT_PACE_MS).toBe(1_000);
   });
   test("missing partial retries, counters expected saved missing", () => {
     expect(classifyCollectOutcome({ saved: 3, expected: 5, note: "pending checkout lock" }))
@@ -69,5 +72,60 @@ describe("all session collect", () => {
     expect(app.includes("Start All Collect")).toBe(true);
     expect(app.includes("queueMissing")).toBe(true);
     expect(app.includes("Date select -> centre show")).toBe(true);
+  });
+});
+
+describe("prepare small batches fast load", () => {
+  test("popular categories first, one group per category", () => {
+    const groups = orderCollectPrepareGroups([
+      { id: "9999", name: "Other Worker", categoryId: 999 },
+      { id: "2063", name: "Offices and Facilities Cleaning Worker", categoryId: 160 },
+      { id: "2061", name: "Load and Unload Worker", categoryId: 159 },
+      { id: "8888", name: "Same Category Worker", categoryId: 159 },
+      { id: "7777", name: "No Category", categoryId: null },
+    ]);
+    expect(groups.map(g => g.categoryId)).toEqual([159, 160, 999]);
+    expect(groups[0]!.popular).toBe(true);
+    expect(groups[0]!.occupations.map(o => o.id)).toEqual(["2061", "8888"]);
+    expect(groups[2]!.popular).toBe(false);
+    expect(COLLECT_PREPARE_BATCH_CATEGORIES).toBe(4);
+    expect(COLLECT_PREPARE_FETCH_TIMEOUT_MS).toBe(10_000);
+  });
+
+  test("bounded concurrency never exceeds limit, order preserved", async () => {
+    let active = 0, maxActive = 0;
+    const out = await mapWithConcurrency([1, 2, 3, 4, 5, 6, 7, 8], 3, async (n) => {
+      active++; maxActive = Math.max(maxActive, active);
+      await new Promise(r => setTimeout(r, 5));
+      active--;
+      return n * 2;
+    });
+    expect(out).toEqual([2, 4, 6, 8, 10, 12, 14, 16]);
+    expect(maxActive).toBeLessThanOrEqual(3);
+    expect(maxActive).toBeGreaterThanOrEqual(2);
+  });
+
+  test("prepare is background/incremental, Start not blocked", () => {
+    const act = readFileSync(new URL("../src/actions.ts", import.meta.url), "utf8");
+    const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
+    // Returns immediately, progress in status, first batch only
+    // awaited (bounded) by RunOnce/workers on an empty queue.
+    expect(act).toContain("adminStorePrepareQueueJob");
+    expect(act).toContain("adminStoreAwaitFirstPrepareBatch");
+    expect(act).toContain("prepareRunning: adminStoreState.prepare.running");
+    expect(act).toContain("Start ekhoni dite paro");
+    // One fetch per category for all cities, bounded timeout,
+    // batched inserts — no category x city sequential walk.
+    expect(act).toContain("orderCollectPrepareGroups(scopedOccupations)");
+    expect(act).toContain("timeoutMs: COLLECT_PREPARE_FETCH_TIMEOUT_MS, retries: 0");
+    expect(act).toContain("inserts.slice(i, i + 200)");
+    expect(act).not.toContain("byCategoryCity");
+    // Collect speed: language cache + filtered saved-row lookup.
+    expect(act).toContain("collectLanguageCache");
+    expect(act).toContain("inArray(schema.examSessions.session, resolvedIds)");
+    // Client: Start/Pause/RunOnce stay enabled during prepare.
+    expect(app).toContain("disabled={busy || d.prepareRunning}");
+    expect(app).toContain("Prepare cholche");
+    expect(app).toContain("Start All Collect");
   });
 });

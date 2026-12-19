@@ -167,7 +167,7 @@ describe("parallel session load collect", () => {
     expect(app).toContain("(max 30)");
     // Bounded claim query + fresh-loaded skip + candidate cache:
     // 30 workers never scan the whole queue per claim.
-    expect(act).toContain(".limit(300)");
+    expect(act).toContain(".limit(1000)");
     expect(act).toContain("freshLoaded.get(key)");
     expect(act).toContain("freshOwnCandidates");
     expect(act).toContain("staggerMs: COLLECT_WORKER_STAGGER_MS");

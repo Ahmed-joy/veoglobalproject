@@ -287,6 +287,12 @@ describe("representative browser responses strip sensitive fields", () => {
       running: true,
       workers: 5,
       scope: "all",
+      prepareRunning: true,
+      prepareScope: "all",
+      prepareDone: 4,
+      prepareTotal: 40,
+      prepareQueued: 120,
+      prepareCombos: 300,
       lastRunAt: null,
       note: null,
       loadedSessions: [{

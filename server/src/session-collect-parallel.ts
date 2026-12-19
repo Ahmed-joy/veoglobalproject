@@ -112,3 +112,23 @@ export async function runParallelCollectWorkers(args: {
   await Promise.all(ids.map((id, i) => worker(id, i)));
   return { workers: ids.length, claimed };
 }
+
+/** Bounded-concurrency map: at most `limit` fn calls in flight. */
+export async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const lanes = Math.max(1, Math.min(limit, items.length || 1));
+  await Promise.all(
+    Array.from({ length: lanes }, async () => {
+      while (next < items.length) {
+        const i = next++;
+        out[i] = await fn(items[i]!, i);
+      }
+    }),
+  );
+  return out;
+}

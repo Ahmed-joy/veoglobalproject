@@ -1025,7 +1025,7 @@ function AdminSessionLoadPanel({ token }: { token: string }) {
   const queryClient = useQueryClient();
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const status = useQuery({ queryKey: ["admin-session-load", token], queryFn: () => api.adminCentreStoreStatus({ token }), refetchInterval: 5000 });
+  const status = useQuery({ queryKey: ["admin-session-load", token], queryFn: () => api.adminCentreStoreStatus({ token }), refetchInterval: (q) => (q.state.data?.running || q.state.data?.prepareRunning ? 3000 : 10000) });
   const refresh = () => void queryClient.invalidateQueries({ queryKey: ["admin-session-load"] });
   const act = async (fn: () => Promise<{ note?: string } | unknown>) => {
     setBusy(true);
@@ -1055,9 +1055,10 @@ function AdminSessionLoadPanel({ token }: { token: string }) {
                 {c.name || "Candidate"} ({c.status}){c.eligible ? "" : " — Active na, select hobe na"}
               </label>))}
         </div>
+        {d.prepareRunning ? <p className="mt-3 rounded-xl bg-amber-50 p-3 text-sm font-bold text-[#7c4a03]">Prepare cholche ({d.prepareScope}): {d.prepareDone}/{d.prepareTotal || "?"} category · {d.prepareCombos} combo queue · {d.prepareQueued} new — popular small batch age, background e expand hocche. Start ekhoni dite paro, wait lagbe na.</p> : null}
         <div className="mt-4 flex flex-wrap gap-2">
-          <PrimaryButton type="button" disabled={busy} onClick={() => void act(() => api.adminCentreStorePrepare({ token, scope: "small" }))}>Prepare Small</PrimaryButton>
-          <PrimaryButton type="button" disabled={busy} onClick={() => void act(() => api.adminCentreStorePrepare({ token, scope: "all" }))}>Prepare All</PrimaryButton>
+          <PrimaryButton type="button" disabled={busy || d.prepareRunning} onClick={() => void act(() => api.adminCentreStorePrepare({ token, scope: "small" }))}>Prepare Small</PrimaryButton>
+          <PrimaryButton type="button" disabled={busy || d.prepareRunning} onClick={() => void act(() => api.adminCentreStorePrepare({ token, scope: "all" }))}>Prepare All</PrimaryButton>
           <PrimaryButton type="button" disabled={busy} onClick={() => void act(() => api.adminCentreStoreStart({ token, running: !d.running, scope: "all" }))}>{d.running ? "Pause Collect" : "Start All Collect"}</PrimaryButton>
           <PrimaryButton type="button" disabled={busy} onClick={() => void act(() => api.adminCentreStoreRunOnce({ token }))}>Run 1 Combo</PrimaryButton>
         </div>

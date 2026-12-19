@@ -138,12 +138,16 @@ import {
 import {
   buildCollectPlan, classifyCollectOutcome, collectAvailableKey,
   collectCitiesForScope, collectOccupationsForScope, collectQueueCounters,
-  collectRowDue, collectWaitMinutes, pickNextCollectRows,
+  collectRowDue, collectWaitMinutes, orderCollectPrepareGroups,
+  pickNextCollectRows,
   COLLECT_FRESH_MS, COLLECT_PACE_MS,
+  COLLECT_PREPARE_BATCH_CATEGORIES, COLLECT_PREPARE_DEADLINE_MS,
+  COLLECT_PREPARE_FETCH_CONCURRENCY, COLLECT_PREPARE_FETCH_TIMEOUT_MS,
   type CollectScope,
 } from "./session-collect";
 import {
-  createAsyncMutex, planCollectWorkers, runParallelCollectWorkers,
+  createAsyncMutex, mapWithConcurrency, planCollectWorkers,
+  runParallelCollectWorkers,
   COLLECT_WORKER_STAGGER_MS,
 } from "./session-collect-parallel";
 import {
@@ -2806,10 +2810,11 @@ async function paccoCreateTemporaryReservation(
 async function paccoFetchAvailableDates(
   token: string,
   params: Record<string, string | number>,
+  opts?: { timeoutMs?: number; retries?: number; maxPages?: number },
 ): Promise<PaccObj[]> {
   const all: PaccObj[] = [];
   let page = 1;
-  while (page <= 3) {
+  while (page <= (opts?.maxPages ?? 3)) {
     const qs = new URLSearchParams({
       ...Object.fromEntries(
         Object.entries(params).map(([k, v]) => [k, String(v)]),
@@ -2823,6 +2828,7 @@ async function paccoFetchAvailableDates(
       `/individual_labor_space/exam_sessions/available_dates?${qs}`,
       null,
       token,
+      { retries: opts?.retries ?? 2, timeoutMs: opts?.timeoutMs ?? PACCO_API_TIMEOUT_MS },
     );
     if (r.status < 200 || r.status >= 300) {
       if (all.length > 0) break;
@@ -8763,7 +8769,22 @@ async function centerFinderRunFixSearch(
 // power candidate-free search. Exam Booking date-select live
 // resolver is unchanged and never gated on this queue.
 const ADMIN_STORE_SETTING = "admin_centre_store_candidates";
-const adminStoreState = { running: false, workers: 0, generation: 0, processed: 0, saved: 0, lastNote: "", currentCombo: "", lastUsedId: null as number | null, scope: "small" as CollectScope, lastRunAt: null as number | null };
+type AdminStorePrepareState = {
+  running: boolean; scope: CollectScope;
+  doneCategories: number; totalCategories: number;
+  queued: number; combos: number; startedAt: number | null;
+};
+const adminStoreState = {
+  running: false, workers: 0, generation: 0, processed: 0, saved: 0,
+  lastNote: "", currentCombo: "", lastUsedId: null as number | null,
+  scope: "small" as CollectScope, lastRunAt: null as number | null,
+  // Background prepare progress (2026-12-19): Prepare All used
+  // to block the request (and every button) for >5 minutes.
+  prepare: {
+    running: false, scope: "small", doneCategories: 0,
+    totalCategories: 0, queued: 0, combos: 0, startedAt: null,
+  } as AdminStorePrepareState,
+};
 async function adminStoreSelectedIds(db: Db): Promise<number[]> {
   const rows = await db.select().from(schema.settings).where(eq(schema.settings.key, ADMIN_STORE_SETTING)).limit(1);
   try { const v = JSON.parse(rows[0]?.value ?? "[]"); return Array.isArray(v) ? v.filter((n: unknown) => Number.isInteger(n) && (n as number) > 0) : []; } catch { return []; }
@@ -8774,9 +8795,17 @@ async function adminStoreOwnCandidates(db: Db, adminId: number) {
     .filter(c => selectedIds.includes(c.id) && c.status === "Active" && c.token);
   return { selectedIds, own };
 }
-async function loadedSessionRows(db: Db): Promise<LoadedSessionRowLike[]> {
+async function loadedSessionRows(
+  db: Db,
+  filter?: { adminLoadedFutureFrom?: string },
+): Promise<LoadedSessionRowLike[]> {
   const [examRows, centreRows, occupationRows, queueRows] = await Promise.all([
-    db.select().from(schema.examSessions),
+    filter?.adminLoadedFutureFrom
+      ? db.select().from(schema.examSessions).where(and(
+          eq(schema.examSessions.source, ADMIN_CENTRE_STORE_SOURCE),
+          gte(schema.examSessions.date, filter.adminLoadedFutureFrom),
+        ))
+      : db.select().from(schema.examSessions),
     db.select().from(schema.testCenters),
     db.select().from(schema.occupations),
     db.select().from(schema.sessionCollectQueue),
@@ -8805,11 +8834,12 @@ async function loadedSessionRows(db: Db): Promise<LoadedSessionRowLike[]> {
 async function adminStoreStatusData(db: Db, adminId: number) {
   const selectedIds = await adminStoreSelectedIds(db);
   const own = await db.select().from(schema.qiwaCredentials).where(eq(schema.qiwaCredentials.userId, adminId));
-  const examRows = await db.select().from(schema.examSessions);
-  const counters = adminStoreCounters(examRows, Date.now(), paccoDhakaToday());
+  const today = paccoDhakaToday();
+  const loadedRows = await loadedSessionRows(db, { adminLoadedFutureFrom: today });
+  const counters = adminStoreCounters(loadedRows, Date.now(), today);
   const queue = await db.select().from(schema.sessionCollectQueue);
   const q = collectQueueCounters(queue.map(r => ({ ...r, date: r.examDate })), Date.now());
-  const loaded = buildAdminLoadedSessionList(await loadedSessionRows(db), Date.now(), paccoDhakaToday());
+  const loaded = buildAdminLoadedSessionList(loadedRows, Date.now(), today);
   return {
     // Admin sees aggregate load progress and candidate names only.
     // Backend candidate ids travel as opaque refs; collect queue
@@ -8830,6 +8860,12 @@ async function adminStoreStatusData(db: Db, adminId: number) {
     queueMissingCombos: q.queueMissingCombos,
     running: adminStoreState.running,
     workers: adminStoreState.workers,
+    prepareRunning: adminStoreState.prepare.running,
+    prepareScope: adminStoreState.prepare.scope,
+    prepareDone: adminStoreState.prepare.doneCategories,
+    prepareTotal: adminStoreState.prepare.totalCategories,
+    prepareQueued: adminStoreState.prepare.queued,
+    prepareCombos: adminStoreState.prepare.combos,
     scope: adminStoreState.scope,
     lastRunAt: adminStoreState.lastRunAt,
     note: browserNote(adminStoreState.lastNote),
@@ -8841,104 +8877,266 @@ async function adminStoreStatusData(db: Db, adminId: number) {
     persistenceWarning: true,
   };
 }
-async function adminStorePrepareQueueInner(db: Db, adminId: number, scope: CollectScope): Promise<{ note: string; queued: number; combos: number; waitMinutes: number }> {
-  adminStoreState.lastRunAt = Date.now();
-  const { own } = await adminStoreOwnCandidates(db, adminId);
-  if (own.length === 0) return { note: "Collect: candidate select kora nai ba Active nai — candidate login kore select koro.", queued: 0, combos: 0, waitMinutes: 0 };
-  adminStoreState.scope = scope;
-  const cached = await db.select().from(schema.occupations);
-  const occupations = mergeOccupationOptions(
-    cached.filter(r => r.paccId && r.name).map(r => ({ id: r.paccId as string, name: r.name, categoryId: r.categoryId })),
-    [],
-  );
-  const scopedOccupations = collectOccupationsForScope(occupations, scope);
-  const cities = collectCitiesForScope(scope);
-  const today = paccoDhakaToday();
-  const availableDates: Record<string, string[]> = {};
-  // Available dates are category+city reads; occupations sharing
-  // a category reuse one read. Sequential = paced, never parallel.
-  const byCategoryCity = new Map<string, string[]>();
+// Prepare as a background job in small batches (2026-12-19).
+// Root cause of the >5min hang: the old prepare walked every
+// occupation category x 9 cities SEQUENTIALLY on one candidate,
+// each read repeating the same category available-dates fetch
+// (items carry every city) plus a sessions fallback, with the
+// default 120s timeout x3 retries — then wrote thousands of
+// queue rows one await at a time. The request (and, via the
+// client's shared busy flag, Start) blocked the whole time.
+//
+// Now: the action returns immediately. Popular categories queue
+// first in small batches (phase 1, nearest dates first) so
+// collect can start and saved rows show quickly; the long tail
+// expands behind them. One available-dates fetch per category
+// covers all cities, fetches run with bounded concurrency
+// across the selected candidates with a 10s no-retry timeout,
+// queue writes are batched multi-row inserts with no-op updates
+// skipped, and a deadline bounds the whole job. Progress lives
+// in adminStoreState.prepare and shows in the status poll.
+type AdminStorePrepareResult = {
+  note: string; queued: number; combos: number;
+  waitMinutes: number; preparing: boolean;
+};
+let adminStorePrepareJob: {
+  promise: Promise<AdminStorePrepareResult>;
+  firstBatch: Promise<void>;
+} | null = null;
+
+async function adminStorePrepareQueueJob(
+  db: Db,
+  adminId: number,
+  scope: CollectScope,
+  markFirstBatch: () => void,
+): Promise<AdminStorePrepareResult> {
+  const prep = adminStoreState.prepare;
+  const deadline = Date.now() + COLLECT_PREPARE_DEADLINE_MS;
   let waitMinutes = 0;
-  for (const occ of scopedOccupations) {
-    if (occ.categoryId === null) continue;
-    for (const city of cities) {
-      const cacheKey = `${occ.categoryId}|${city.toLowerCase()}`;
-      let dates = byCategoryCity.get(cacheKey);
-      if (!dates) {
-        const diag = await paccoVerifiedAvailableDatesDiag(own[0]!.token as string, { categoryId: occ.categoryId, city, countryId: 78 });
-        dates = diag.dates;
-        byCategoryCity.set(cacheKey, dates);
-        const outcome = classifyCollectOutcome({ saved: dates.length, expected: dates.length, note: diag.source });
-        if (outcome.status === "rate_limit") waitMinutes = collectWaitMinutes(outcome.status);
+  let rateLimited = false;
+  try {
+    const { own } = await adminStoreOwnCandidates(db, adminId);
+    if (own.length === 0) {
+      const note = "Collect: candidate select kora nai ba Active nai — candidate login kore select koro.";
+      adminStoreState.lastNote = note;
+      return { note, queued: 0, combos: 0, waitMinutes: 0, preparing: false };
+    }
+    adminStoreState.scope = scope;
+    const cached = await db.select().from(schema.occupations);
+    const occupations = mergeOccupationOptions(
+      cached.filter(r => r.paccId && r.name).map(r => ({ id: r.paccId as string, name: r.name, categoryId: r.categoryId })),
+      [],
+    );
+    const scopedOccupations = collectOccupationsForScope(occupations, scope);
+    const cities = collectCitiesForScope(scope);
+    const today = paccoDhakaToday();
+    const groups = orderCollectPrepareGroups(scopedOccupations);
+    prep.totalCategories = groups.length;
+
+    // Preload queue + fresh-loaded map once; batches diff
+    // against these instead of re-reading whole tables.
+    const existing = await db.select().from(schema.sessionCollectQueue);
+    const byCombo = new Map(existing.map(r => [`${r.occupationId}|${r.city.toLowerCase()}|${r.examDate}`, r]));
+    const freshLoaded = new Map<string, { count: number; newest: number }>();
+    const loadedRows = await db.select().from(schema.examSessions)
+      .where(eq(schema.examSessions.source, ADMIN_CENTRE_STORE_SOURCE));
+    for (const r of loadedRows) {
+      if (!r.occupationId || !r.date) continue;
+      if (!r.testCenterName?.trim() || !r.time) continue;
+      const at = r.updatedAt?.getTime() ?? 0;
+      if (Date.now() - at > COLLECT_FRESH_MS) continue;
+      const key = `${r.occupationId}|${(r.searchCity ?? r.city ?? "").toLowerCase()}|${r.date}`;
+      const cur = freshLoaded.get(key) ?? { count: 0, newest: 0 };
+      cur.count++; cur.newest = Math.max(cur.newest, at);
+      freshLoaded.set(key, cur);
+    }
+
+    let priorityOffset = 0;
+    let firstBatchDone = false;
+    for (let start = 0; start < groups.length; start += COLLECT_PREPARE_BATCH_CATEGORIES) {
+      if (rateLimited || Date.now() > deadline) break;
+      const batch = groups.slice(start, start + COLLECT_PREPARE_BATCH_CATEGORIES);
+      // One fetch per category covers every city; rotate across
+      // selected candidates so no single account takes the burst.
+      const fetched = await mapWithConcurrency(
+        batch,
+        Math.min(COLLECT_PREPARE_FETCH_CONCURRENCY, own.length),
+        async (group, i) => {
+          const cred = own[(start + i) % own.length]!;
+          const datesByCity = new Map<string, string[]>();
+          try {
+            const items = await paccoFetchAvailableDates(
+              cred.token as string,
+              {
+                category_id: group.categoryId,
+                country_id: 78,
+                start_at_date_from: today,
+                available_seats: "greater_than::0",
+                status: "scheduled",
+              },
+              { timeoutMs: COLLECT_PREPARE_FETCH_TIMEOUT_MS, retries: 0, maxPages: 3 },
+            );
+            for (const city of cities) {
+              datesByCity.set(city, parseAvailableDatesItems(items, { city, today }).dates);
+            }
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : "";
+            if (/429|rate.?limit|too many/i.test(msg)) rateLimited = true;
+            // Timeout/auth/empty for one category never blocks the
+            // batch; its combos simply queue on a later prepare.
+          }
+          return { group, datesByCity };
+        },
+      );
+      const availableDates: Record<string, string[]> = {};
+      const batchOccupations = batch.flatMap(g => g.occupations);
+      for (const { group, datesByCity } of fetched) {
+        for (const occ of group.occupations) {
+          for (const city of cities) {
+            availableDates[collectAvailableKey(occ.id, city)] =
+              datesByCity.get(city) ?? [];
+          }
+        }
       }
-      availableDates[collectAvailableKey(occ.id, city)] = dates;
-    }
-    if (waitMinutes > 0) break;
-  }
-  const plan = buildCollectPlan({ occupations, cities, availableDates, today, scope });
-  const existing = await db.select().from(schema.sessionCollectQueue);
-  // Skip combos already fresh/loaded (e.g. learned by an earlier
-  // collect or a live booking read): re-probing them wastes a
-  // candidate lock window. Fresh = admin-loaded row with centre
-  // + time updated inside the collect freshness window.
-  const freshLoaded = new Map<string, { count: number; newest: number }>();
-  for (const r of await db.select().from(schema.examSessions)) {
-    if (r.source !== ADMIN_CENTRE_STORE_SOURCE || !r.occupationId || !r.date) continue;
-    if (!r.testCenterName?.trim() || !r.time) continue;
-    const at = r.updatedAt?.getTime() ?? 0;
-    if (Date.now() - at > COLLECT_FRESH_MS) continue;
-    const key = `${r.occupationId}|${(r.searchCity ?? r.city ?? "").toLowerCase()}|${r.date}`;
-    const cur = freshLoaded.get(key) ?? { count: 0, newest: 0 };
-    cur.count++; cur.newest = Math.max(cur.newest, at);
-    freshLoaded.set(key, cur);
-  }
-  const byCombo = new Map(existing.map(r => [`${r.occupationId}|${r.city.toLowerCase()}|${r.examDate}`, r]));
-  const now = Date.now();
-  let queued = 0;
-  for (const combo of plan) {
-    const key = `${combo.occupationId}|${combo.city.toLowerCase()}|${combo.date}`;
-    const row = byCombo.get(key);
-    const loaded = freshLoaded.get(key);
-    if (!row) {
-      await db.insert(schema.sessionCollectQueue).values({
-        occupationId: combo.occupationId, occupationName: combo.occupationName,
-        categoryId: combo.categoryId, city: combo.city, examDate: combo.date,
-        phase: combo.phase, priority: combo.priority,
-        ...(loaded
-          ? { status: "skipped_fresh" as const, savedCount: loaded.count, expectedCount: loaded.count, missingCount: 0, collectedAt: loaded.newest, nextRunAt: loaded.newest + COLLECT_FRESH_MS }
-          : { status: "pending" as const }),
+      const plan = buildCollectPlan({
+        occupations: batchOccupations, cities, availableDates, today,
+        // buildCollectPlan caps small scope at 24; batching is
+        // the cap here, so plan in "all" shape and assign phase
+        // by batch: popular/first batches claim before the tail.
+        scope: "all",
       });
-      if (!loaded) queued++;
-    } else if (loaded && row.status !== "running" && row.missingCount === 0 && (row.status === "pending" || row.status === "done" || row.status === "skipped_fresh")) {
-      await db.update(schema.sessionCollectQueue).set({ status: "skipped_fresh", savedCount: Math.max(row.savedCount, loaded.count), collectedAt: Math.max(row.collectedAt ?? 0, loaded.newest), nextRunAt: loaded.newest + COLLECT_FRESH_MS, phase: Math.min(row.phase, combo.phase), priority: combo.priority, updatedAt: new Date() }).where(eq(schema.sessionCollectQueue.id, row.id));
-    } else if (row.status === "done" && row.collectedAt && now - row.collectedAt < COLLECT_FRESH_MS && row.missingCount === 0) {
-      await db.update(schema.sessionCollectQueue).set({ status: "skipped_fresh", phase: Math.min(row.phase, combo.phase), priority: combo.priority, updatedAt: new Date() }).where(eq(schema.sessionCollectQueue.id, row.id));
-    } else if (row.status !== "running") {
-      await db.update(schema.sessionCollectQueue).set({
-        occupationName: combo.occupationName, categoryId: combo.categoryId,
-        phase: Math.min(row.phase, combo.phase), priority: combo.priority, updatedAt: new Date(),
-        // Re-Prepare is the operator retry: failed combos (e.g.
-        // no-language-code before the resolver fix) become due
-        // now instead of waiting out the 1h failed backoff.
-        ...(row.status === "failed"
-          ? { status: "pending" as const, nextRunAt: null, lastError: "" }
-          : {}),
-      }).where(eq(schema.sessionCollectQueue.id, row.id));
+      // Small scope keeps its prove-first cap across batches.
+      const cappedPlan = scope === "small"
+        ? plan.slice(0, Math.max(0, 24 - prep.combos))
+        : plan;
+      const phase = scope === "small" || batch.some(g => g.popular) ? 1 : 2;
+      const now = Date.now();
+      const inserts: (typeof schema.sessionCollectQueue.$inferInsert)[] = [];
+      const updates: { id: number; set: Partial<typeof schema.sessionCollectQueue.$inferInsert> }[] = [];
+      for (const combo of cappedPlan) {
+        const key = `${combo.occupationId}|${combo.city.toLowerCase()}|${combo.date}`;
+        const row = byCombo.get(key);
+        const loaded = freshLoaded.get(key);
+        const priority = priorityOffset + combo.priority;
+        if (!row) {
+          inserts.push({
+            occupationId: combo.occupationId, occupationName: combo.occupationName,
+            categoryId: combo.categoryId, city: combo.city, examDate: combo.date,
+            phase, priority,
+            ...(loaded
+              ? { status: "skipped_fresh", savedCount: loaded.count, expectedCount: loaded.count, missingCount: 0, collectedAt: loaded.newest, nextRunAt: loaded.newest + COLLECT_FRESH_MS }
+              : { status: "pending" }),
+          });
+          if (!loaded) prep.queued++;
+          // Reserve the key so a later batch never re-inserts it.
+          byCombo.set(key, { id: -1 } as unknown as (typeof existing)[number]);
+        } else if (row.id > 0 && row.status !== "running") {
+          // Only write when something actually changes; the old
+          // prepare updated every existing row on every run.
+          if (loaded && row.missingCount === 0 && (row.status === "pending" || row.status === "done" || row.status === "skipped_fresh")) {
+            if (row.status !== "skipped_fresh" || row.phase > phase) {
+              updates.push({ id: row.id, set: { status: "skipped_fresh", savedCount: Math.max(row.savedCount, loaded.count), collectedAt: Math.max(row.collectedAt ?? 0, loaded.newest), nextRunAt: loaded.newest + COLLECT_FRESH_MS, phase: Math.min(row.phase, phase), priority, updatedAt: new Date() } });
+            }
+          } else if (row.status === "done" && row.collectedAt && now - row.collectedAt < COLLECT_FRESH_MS && row.missingCount === 0) {
+            updates.push({ id: row.id, set: { status: "skipped_fresh", phase: Math.min(row.phase, phase), priority, updatedAt: new Date() } });
+          } else if (row.status === "failed") {
+            // Re-Prepare is the operator retry: failed combos
+            // become due now instead of waiting out the backoff.
+            updates.push({ id: row.id, set: { status: "pending", nextRunAt: null, lastError: "", occupationName: combo.occupationName, categoryId: combo.categoryId, phase: Math.min(row.phase, phase), priority, updatedAt: new Date() } });
+          } else if (row.phase > phase) {
+            updates.push({ id: row.id, set: { phase, priority, updatedAt: new Date() } });
+          }
+        }
+      }
+      for (let i = 0; i < inserts.length; i += 200) {
+        await db.insert(schema.sessionCollectQueue).values(inserts.slice(i, i + 200));
+      }
+      for (const u of updates) {
+        await db.update(schema.sessionCollectQueue).set(u.set)
+          .where(eq(schema.sessionCollectQueue.id, u.id));
+      }
+      priorityOffset += cappedPlan.length;
+      prep.combos += cappedPlan.length;
+      prep.doneCategories += batch.length;
+      adminStoreState.lastNote =
+        `Prepare cholche (${scope}): ${prep.doneCategories}/${prep.totalCategories} category, ` +
+        `${prep.combos} combo queue, ${prep.queued} new — popular age, Start ekhoni dite paro.`;
+      if (!firstBatchDone) { firstBatchDone = true; markFirstBatch(); }
+      if (scope === "small" && prep.combos >= 24) break;
+      // Yield so status polls / collect claims interleave.
+      await new Promise(r => setTimeout(r, 50));
     }
+    if (rateLimited) waitMinutes = collectWaitMinutes("rate_limit");
+    const partial = prep.doneCategories < prep.totalCategories;
+    const note = prep.combos
+      ? `Collect queue ready (${scope}): ${prep.combos} available combo, ${prep.queued} new${partial ? ` — ${prep.doneCategories}/${prep.totalCategories} category hoice, baki pore Prepare dile expand hobe` : ""}. Missing combo retry hobe.`
+      : `Collect queue (${scope}): Qiwa available date pai nai — combo queue hoi nai, pore retry.`;
+    adminStoreState.lastNote = note;
+    return { note, queued: prep.queued, combos: prep.combos, waitMinutes, preparing: false };
+  } catch (e) {
+    const note = `Prepare error: ${e instanceof Error ? e.message : "unknown"} — queue te ja ache tai diye Start dite paro.`;
+    adminStoreState.lastNote = note;
+    return { note, queued: prep.queued, combos: prep.combos, waitMinutes, preparing: false };
+  } finally {
+    prep.running = false;
+    markFirstBatch();
   }
-  const note = plan.length
-    ? `Collect queue ready (${scope}): ${plan.length} available combo, ${queued} new. ${scope === "small" ? "Age small prove, tarpor All collect." : "Sob occupation/city/date queue te ache; missing combo retry hobe."}`
-    : `Collect queue (${scope}): Qiwa available date pai nai — combo queue hoi nai, pore retry.`;
-  adminStoreState.lastNote = note;
-  return { note, queued, combos: plan.length, waitMinutes };
+}
+
+/**
+ * Kick prepare off in the background and return immediately —
+ * Start Collect never waits on prepare. A second Prepare while
+ * one runs just reports progress. Internal callers that need
+ * combos (Run 1 Combo / workers on an empty queue) await only
+ * the first small batch, bounded, via the returned job.
+ */
+function adminStorePrepareQueue(
+  db: Db,
+  adminId: number,
+  scope: CollectScope,
+): AdminStorePrepareResult & { firstBatch: Promise<void> } {
+  adminStoreState.lastRunAt = Date.now();
+  const prep = adminStoreState.prepare;
+  if (prep.running && adminStorePrepareJob) {
+    return {
+      note: `Prepare cholche (${prep.scope}): ${prep.doneCategories}/${prep.totalCategories} category, ${prep.combos} combo queue — Start ekhoni dite paro.`,
+      queued: prep.queued, combos: prep.combos, waitMinutes: 0,
+      preparing: true, firstBatch: adminStorePrepareJob.firstBatch,
+    };
+  }
+  prep.running = true;
+  prep.scope = scope;
+  prep.doneCategories = 0;
+  prep.totalCategories = 0;
+  prep.queued = 0;
+  prep.combos = 0;
+  prep.startedAt = Date.now();
+  let markFirstBatch!: () => void;
+  const firstBatch = new Promise<void>(resolve => { markFirstBatch = resolve; });
+  const promise = adminStorePrepareQueueJob(db, adminId, scope, markFirstBatch)
+    .finally(() => { adminStorePrepareJob = null; });
+  adminStorePrepareJob = { promise, firstBatch };
+  adminStoreState.lastNote =
+    `Prepare start (${scope}) — popular small batch age queue hocche, ` +
+    `background e expand hobe. Start ekhoni dite paro.`;
+  return {
+    note: adminStoreState.lastNote,
+    queued: 0, combos: 0, waitMinutes: 0, preparing: true, firstBatch,
+  };
+}
+
+/** Wait (bounded) for prepare's first batch to queue combos. */
+async function adminStoreAwaitFirstPrepareBatch(
+  job: { firstBatch: Promise<void> },
+  timeoutMs = 25_000,
+): Promise<void> {
+  await Promise.race([
+    job.firstBatch,
+    new Promise<void>(r => setTimeout(r, timeoutMs)),
+  ]);
 }
 const adminStoreClaimMutex = createAsyncMutex();
-const adminStorePrepareMutex = createAsyncMutex();
-// Prepare is mutex-serialized: parallel workers + manual Prepare
-// can never insert the same combo twice.
-function adminStorePrepareQueue(db: Db, adminId: number, scope: CollectScope) {
-  return adminStorePrepareMutex(() => adminStorePrepareQueueInner(db, adminId, scope));
-}
+
 
 // Parallel collect (2026-12-18): one worker per selected Active
 // credit-less candidate (cap 30), each claiming its own combo.
@@ -8971,12 +9169,12 @@ async function adminStoreClaimForCandidate(
         or(isNull(schema.sessionCollectQueue.nextRunAt), lte(schema.sessionCollectQueue.nextRunAt, Date.now())),
       ))
       .orderBy(asc(schema.sessionCollectQueue.phase), asc(schema.sessionCollectQueue.priority))
-      .limit(300);
+      .limit(1000);
     const due = pickNextCollectRows(
       queue.map((r) => ({ ...r, date: r.examDate })),
       Date.now(),
       today,
-      50,
+      200,
       exclude,
     );
     if (due.length === 0) return { combo: null, reason, waitMinutes };
@@ -9045,6 +9243,13 @@ async function adminStoreClaimForCandidate(
   return { combo: null, reason, waitMinutes };
 }
 
+// Exam-engine language per category, cached: resolving it can
+// walk occupation detail + the full occupations list, and every
+// worker combo in the same category paid that cost. Positive
+// 30 min, negative 5 min (a fresher candidate may still find it
+// after the negative window; the probe itself is unchanged).
+const collectLanguageCache = new Map<number, { pick: ProbeLanguagePick | null; at: number }>();
+
 async function adminStoreRunClaimedCombo(
   db: Db,
   adminId: number,
@@ -9060,9 +9265,15 @@ async function adminStoreRunClaimedCombo(
   // read with (Bengali first when Qiwa lists it), so Agent Booking
   // can match occupation/searchCity/date/language exactly. No
   // code anywhere = honest stop, no bare-ISO probe.
-  let probeLanguage = await paccoResolveProbeLanguage(db, cred.token as string, {
-    categoryId: combo.categoryId, occupationId: combo.occupationId, languageCode: null,
-  });
+  const langCached = collectLanguageCache.get(combo.categoryId);
+  const langCacheFresh = langCached &&
+    Date.now() - langCached.at < (langCached.pick ? 30 * 60_000 : 5 * 60_000);
+  let probeLanguage = langCacheFresh ? langCached.pick : null;
+  if (!langCacheFresh) {
+    probeLanguage = await paccoResolveProbeLanguage(db, cred.token as string, {
+      categoryId: combo.categoryId, occupationId: combo.occupationId, languageCode: null,
+    });
+  }
   if (!probeLanguage) {
     // Language-code read is read-only: another selected Active
     // backend candidate may have a fresher token/context. Probe
@@ -9075,6 +9286,7 @@ async function adminStoreRunClaimedCombo(
       if (probeLanguage) break;
     }
   }
+  collectLanguageCache.set(combo.categoryId, { pick: probeLanguage, at: Date.now() });
   if (!probeLanguage) {
     const note = `Collect: ${comboLabel} — in-person exam-engine language code paoa jai nai, probe hoi nai. Missing combo retry queue te ache.`;
     await db.update(schema.sessionCollectQueue).set({
@@ -9093,7 +9305,15 @@ async function adminStoreRunClaimedCombo(
   const resolvedRows = result.sessions.filter(r => r.resolved && r.centerName && (r.examTime || r.startAt));
   const resolvedById = new Map(resolvedRows.map(r => [r.sessionId, r]));
   let saved = 0;
-  const rowsNow = await db.select().from(schema.examSessions);
+  // Only this combo's resolved rows — the old full-table scan
+  // ran per combo per worker and grew with every saved session.
+  const resolvedIds = [...resolvedById.keys()];
+  const rowsNow = resolvedIds.length
+    ? await db.select().from(schema.examSessions).where(or(
+        inArray(schema.examSessions.session, resolvedIds),
+        inArray(schema.examSessions.token, resolvedIds),
+      ))
+    : [];
   for (const row of rowsNow) {
     const live = resolvedById.get(row.session) ?? (row.token ? resolvedById.get(row.token) : undefined);
     if (!live || !/^\d+$/.test(row.session)) continue;
@@ -9165,9 +9385,11 @@ async function adminStoreRunOnce(db: Db, adminId: number): Promise<{ note: strin
       if (claim.waitMinutes > 0) waitMinutes = waitMinutes === 0 ? claim.waitMinutes : Math.min(waitMinutes, claim.waitMinutes);
     }
     if (blockedReason !== "none") break;
-    // Nothing due: prepare once (available dates first), then retry.
-    const prep = await adminStorePrepareQueue(db, adminId, adminStoreState.scope);
-    if (prep.combos === 0) return { note: prep.note, saved: 0, combo: "", waitMinutes: prep.waitMinutes };
+    // Nothing due: kick background prepare and wait only for
+    // its first small (popular) batch, bounded — never the
+    // whole Prepare All walk.
+    const prep = adminStorePrepareQueue(db, adminId, adminStoreState.scope);
+    await adminStoreAwaitFirstPrepareBatch(prep);
   }
   const note = blockedReason === "locked"
     ? `Collect wait: sob candidate lock e ache, aro ~${Math.max(waitMinutes, 1)} minute por retry.`
@@ -9221,18 +9443,23 @@ function adminStoreStartWorkers(db: Db, adminId: number) {
           const claim = await adminStoreClaimForCandidate(db, adminId, cred, cache);
           if (!claim.combo) {
             if (claim.reason === "none") {
-              // Queue empty / nothing due: one prepare (mutex-
-              // serialized) refills from Qiwa available dates.
-              const queue = await db.select().from(schema.sessionCollectQueue);
+              // Queue empty: kick background prepare; this
+              // worker waits only for the first small batch
+              // while other workers keep claiming. Nothing due
+              // (all retry timers future): short poll so newly
+              // prepared batches are picked up quickly.
+              const queue = await db.select({ id: schema.sessionCollectQueue.id })
+                .from(schema.sessionCollectQueue).limit(1);
               if (queue.length === 0) {
-                const prep = await adminStorePrepareQueue(db, adminId, adminStoreState.scope);
-                return { claimed: false, waitMs: Math.max(prep.waitMinutes, 1) * 60_000 };
+                const prep = adminStorePrepareQueue(db, adminId, adminStoreState.scope);
+                await adminStoreAwaitFirstPrepareBatch(prep, 15_000);
+                return { claimed: false, waitMs: 2_000 };
               }
-              return { claimed: false, waitMs: 60_000 };
+              return { claimed: false, waitMs: 15_000 };
             }
             // Locked/credit for this candidate only: poll again
             // soon; other workers keep claiming meanwhile.
-            return { claimed: false, waitMs: Math.min(Math.max(claim.waitMinutes, 1), 1) * 60_000 };
+            return { claimed: false, waitMs: 15_000 };
           }
           const r = await adminStoreRunClaimedCombo(db, adminId, cred, freshOwn, claim.combo);
           // Lock/rate outcome pauses only this worker for its
@@ -9264,6 +9491,9 @@ const adminStoreStatusShape = z.object({
   queueExpected: z.number(), queueSaved: z.number(),
   queueMissing: z.number(), queueMissingCombos: z.number(),
   running: z.boolean(), workers: z.number(), scope: z.enum(["small", "all"]),
+  prepareRunning: z.boolean(), prepareScope: z.enum(["small", "all"]),
+  prepareDone: z.number(), prepareTotal: z.number(),
+  prepareQueued: z.number(), prepareCombos: z.number(),
   lastRunAt: z.number().nullable(), note: z.string().nullable(),
   loadedSessions: z.array(browserLoadedSessionShape),
   loadedGroups: z.array(z.object({
@@ -15595,7 +15825,7 @@ export const Actions = {
   }),
   adminCentreStoreSetCandidates: defineAction({
     description: "Admin only: select which of the admin's own saved Qiwa candidates the backend centre store may use (credit-less rotation). IDs must belong to the admin.",
-    request: z.object({ token: z.string().min(1), candidateRefs: z.array(z.string().trim().min(1).max(100)).max(20) }),
+    request: z.object({ token: z.string().min(1), candidateRefs: z.array(z.string().trim().min(1).max(100)).max(30) }),
     response: adminStoreStatusShape,
     async handler(ctx, args) {
       const admin = await requireAdmin(ctx, args.token); const db = ctx.db<typeof schema>();
@@ -15611,13 +15841,13 @@ export const Actions = {
     },
   }),
   adminCentreStorePrepare: defineAction({
-    description: "Admin only: available-dates first collect queue prepare. small = popular occupations + Dhaka cap 24 prove-first; all = every occupation/city/available-date combo. Sequential category/city reads, no probe/booking/payment/credit.",
+    description: "Admin only: start background collect queue prepare in small batches (popular categories first, phase 1, then expand). Returns immediately with progress in status; Start Collect never waits on prepare. One available-dates fetch per category covers all cities, bounded concurrency/timeout/deadline, no probe/booking/payment/credit.",
     request: z.object({ token: z.string().min(1), scope: z.enum(["small", "all"]) }),
-    response: z.object({ note: z.string(), queued: z.number(), combos: z.number(), waitMinutes: z.number(), status: adminStoreStatusShape }),
+    response: z.object({ note: z.string(), queued: z.number(), combos: z.number(), waitMinutes: z.number(), preparing: z.boolean(), status: adminStoreStatusShape }),
     async handler(ctx, args) {
       const admin = await requireAdmin(ctx, args.token); const db = ctx.db<typeof schema>();
-      const r = await adminStorePrepareQueue(db, admin.id, args.scope);
-      return { ...r, note: browserNote(r.note) ?? "", status: await adminStoreStatusData(db, admin.id) };
+      const r = adminStorePrepareQueue(db, admin.id, args.scope);
+      return { note: browserNote(r.note) ?? "", queued: r.queued, combos: r.combos, waitMinutes: r.waitMinutes, preparing: r.preparing, status: await adminStoreStatusData(db, admin.id) };
     },
   }),
   adminCentreStoreRunOnce: defineAction({

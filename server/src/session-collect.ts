@@ -48,12 +48,26 @@ export const COLLECT_LOCK_RETRY_MS = 10 * 60 * 1000;
 export const COLLECT_RATE_RETRY_MS = 30 * 60 * 1000;
 export const COLLECT_NO_SESSION_RETRY_MS = 6 * 60 * 60 * 1000;
 export const COLLECT_FAILED_RETRY_MS = 60 * 60 * 1000;
-// Per-candidate pace after a claimed combo. 5s (was 20s): each
-// candidate is a separate Qiwa account and lock/rate waits still
-// pause that worker for the full retry window, so throughput
-// scales with the 30 logged-in candidates without hammering one
-// account.
-export const COLLECT_PACE_MS = 5_000;
+// Per-candidate pace after a claimed combo. 1s: each candidate
+// is a separate Qiwa account, the resolver run itself is the
+// long pole, and lock/rate waits still pause that worker for
+// the full retry window — a 5s idle tail per combo only slowed
+// 14-30 workers down.
+export const COLLECT_PACE_MS = 1_000;
+
+// Prepare runs as a background job in small batches: popular
+// occupation categories first (their combos queue + collect +
+// show saved within the first batch), then the long tail
+// expands behind them. Each batch fetches available-dates for
+// a few categories with bounded concurrency and a short
+// per-call timeout — Prepare All used to walk every
+// category x city sequentially on ONE candidate with the
+// default 120s x3-retry API timeout, hanging >5 minutes with
+// every button disabled.
+export const COLLECT_PREPARE_BATCH_CATEGORIES = 4;
+export const COLLECT_PREPARE_FETCH_CONCURRENCY = 4;
+export const COLLECT_PREPARE_FETCH_TIMEOUT_MS = 10_000;
+export const COLLECT_PREPARE_DEADLINE_MS = 10 * 60 * 1000;
 
 // Popular search cities first (Dhaka hub carries most demand),
 // then the rest. Claim order = popular occupation, popular
@@ -293,4 +307,59 @@ export function collectWaitMinutes(status: CollectQueueStatus): number {
   if (status === "lock") return COLLECT_LOCK_RETRY_MS / 60000;
   if (status === "rate_limit") return COLLECT_RATE_RETRY_MS / 60000;
   return 0;
+}
+
+export type CollectPrepareGroup = {
+  categoryId: number;
+  occupations: CollectOccupation[];
+  popular: boolean;
+};
+
+/**
+ * Group occupations by category for incremental prepare.
+ * Available-dates is a category read (items carry every city),
+ * so one fetch per category covers all cities — the old
+ * category x city walk repeated the same fetch up to 9x.
+ * Popular categories first so the first small batch queues the
+ * combos operators actually book; the rest expand in order.
+ */
+export function orderCollectPrepareGroups(
+  occupations: CollectOccupation[],
+): CollectPrepareGroup[] {
+  const popularRank = new Map(
+    ADMIN_CENTRE_STORE_POPULAR.map((o, i) => [o.id, i]),
+  );
+  const byCategory = new Map<number, CollectOccupation[]>();
+  for (const occ of occupations) {
+    if (occ.categoryId === null) continue;
+    const list = byCategory.get(occ.categoryId) ?? [];
+    list.push(occ);
+    byCategory.set(occ.categoryId, list);
+  }
+  const groups = [...byCategory.entries()].map(([categoryId, occs]) => {
+    const rank = Math.min(
+      ...occs.map((o) => popularRank.get(o.id) ?? 999),
+    );
+    return {
+      categoryId,
+      occupations: [...occs].sort(
+        (a, b) =>
+          (popularRank.get(a.id) ?? 999) - (popularRank.get(b.id) ?? 999) ||
+          a.name.localeCompare(b.name),
+      ),
+      popular: rank < 999,
+      rank,
+    };
+  });
+  groups.sort(
+    (a, b) =>
+      a.rank - b.rank ||
+      a.occupations[0]!.name.localeCompare(b.occupations[0]!.name) ||
+      a.categoryId - b.categoryId,
+  );
+  return groups.map(({ categoryId, occupations: occs, popular }) => ({
+    categoryId,
+    occupations: occs,
+    popular,
+  }));
 }
