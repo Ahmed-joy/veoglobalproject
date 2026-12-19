@@ -1,4 +1,4 @@
-// Balance gate for Exam Booking / Reschedule Booking
+// Balance gate for Exam Booking (incl. reschedule/credit)
 // (2026-12-17): the SVP Reservation price-list service is the fee.
 // Admin edits that price in Manage Price List; the catalogue value
 // is only the fallback when no DB row exists yet. Balance is checked

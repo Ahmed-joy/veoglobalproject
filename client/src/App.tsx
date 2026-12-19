@@ -7548,7 +7548,7 @@ function SubManagementView({ token, tab }: { token: string; tab: SubTab }) {
 
   return (
     <div>
-      <PageTitle sub="Sub agents only get Exam Booking, Reschedule Booking and SVP Registration. Share your balance to them from here.">
+      <PageTitle sub="Sub agents only get Exam Booking (reschedule/credit included) and SVP Registration. Share your balance to them from here.">
         {SUB_TAB_TITLES[tab]}
       </PageTitle>
       <div className="mb-3 space-y-2">
@@ -7869,8 +7869,8 @@ function SubManagementView({ token, tab }: { token: string; tab: SubTab }) {
             </Field>
           </div>
           <p className="mt-4 text-sm font-semibold text-[var(--dim)]">
-            Sub agents can only use Exam Booking, Reschedule Booking and SVP
-            Registration. Disable or remove a sub agent from Sub Agents.
+            Sub agents can only use Exam Booking (reschedule/credit
+            included) and SVP Registration. Disable or remove a sub agent from Sub Agents.
           </p>
           <div className="mt-4">
             <PrimaryButton disabled={saveSettings.isPending}>Save Settings</PrimaryButton>
@@ -7988,7 +7988,6 @@ const MENU_DEFS: { key: string; label: string; section: string }[] = [
   { key: "tutorial", label: "Tutorial", section: "Main" },
   { key: "registration", label: "SVP Registration", section: "SVP Work" },
   { key: "examBooking", label: "Exam Booking", section: "SVP Work" },
-  { key: "rescheduleBooking", label: "Reschedule Booking", section: "SVP Work" },
   { key: "logs", label: "My Logs", section: "SVP Work" },
   { key: "works", label: "Choice Works", section: "Works" },
   { key: "bills", label: "Bill Report", section: "Works" },
@@ -8309,7 +8308,6 @@ type ViewKey =
   | "tutorial"
   | "registration"
   | "examBooking"
-  | "rescheduleBooking"
   | "logs"
   | "works"
   | "bills"
@@ -8329,7 +8327,6 @@ type ViewKey =
   // Admin Panel → My Agent Work (the admin's own agent-side work, kept
   // inside the Admin Panel — there is no switch into the Agent Panel)
   | "myExamBooking"
-  | "myRescheduleBooking"
   | "myRegistration"
   | "myPayments"
   | "myTransactions"
@@ -8398,12 +8395,6 @@ const AGENT_NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
         label: "Exam Booking",
         icon: <CalendarCheck size={19} />,
         menuKey: "examBooking",
-      },
-      {
-        key: "rescheduleBooking",
-        label: "Reschedule Booking",
-        icon: <Repeat size={19} />,
-        menuKey: "rescheduleBooking",
       },
       {
         key: "logs",
@@ -8582,12 +8573,6 @@ const ADMIN_NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
         key: "myExamBooking",
         label: "My Exam Booking",
         icon: <CalendarCheck size={19} />,
-        adminOnly: true,
-      },
-      {
-        key: "myRescheduleBooking",
-        label: "My Reschedule Booking",
-        icon: <Repeat size={19} />,
         adminOnly: true,
       },
       {
@@ -9423,7 +9408,7 @@ function CandidateBookingInfo({ token, credentialId, data, pending, error, expec
   );
 }
 
-function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confirmedTarget, onConfirmedTargetConsumed }: { token: string; onGoToReschedule?: () => void; onGoToPaymentRequest?: () => void; confirmedTarget?: ConfirmedBookingTarget | null; onConfirmedTargetConsumed?: () => void }) {
+function ExamBookingView({ token, onGoToPaymentRequest, confirmedTarget, onConfirmedTargetConsumed }: { token: string; onGoToPaymentRequest?: () => void; confirmedTarget?: ConfirmedBookingTarget | null; onConfirmedTargetConsumed?: () => void }) {
   const queryClient = useQueryClient();
   const balanceGate = useBookingBalanceGate(token);
   const [credentialId, setCredentialId] = useState<number | null>(confirmedTarget?.credentialId ?? null);
@@ -10460,13 +10445,6 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
     <div>
       <InsufficientFundModal fund={balanceGate.fund} onClose={() => balanceGate.setFund(null)} onPaymentRequest={onGoToPaymentRequest} />
       <PageTitle>Exam Booking</PageTitle>
-      {onGoToReschedule ? (
-        <div className="mb-5">
-          <GhostButton onClick={onGoToReschedule}>
-            Cancelled booking with credit? Open Reschedule Booking →
-          </GhostButton>
-        </div>
-      ) : null}
       {paymentWatch && !bookingInfoOpen ? (
         <div className="mb-5 rounded-xl border border-[#0ea5e9] bg-[var(--accent-soft)] p-3">
           <p className="text-sm font-extrabold text-[#0b2a5b]">
@@ -11099,493 +11077,6 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
             })();
           }}
         />
-      ) : null}
-    </div>
-  );
-}
-
-// ---------- reschedule booking (separate page, zip reschedule/create) ----------
-//
-// User direction 2026-12-13 23:18 +06: the credit reschedule process
-// gets its OWN option/page exactly like the zip (reschedule/create
-// is a separate page from booking create there), because sharing one
-// place kept breaking centre display. This view owns all its state
-// (credential, occupation, city, date, language, sessions,
-// preview) — nothing here reads or writes Exam Booking stepper
-// state. Centre shows directly in Sessions rows (user 2026-12-14
-// 01:05 +06 removed the separate Verified Test Centers section);
-// learned verified centres merge server-side into session rows and
-// auto reveal stays internal. Credit is spent only on the preview
-// Confirm, never on viewing/loading sessions.
-
-function RescheduleBookingView({ token, onConfirmedBooking, onGoToPaymentRequest }: { token: string; onConfirmedBooking?: (target: ConfirmedBookingTarget) => void; onGoToPaymentRequest?: () => void }) {
-  const queryClient = useQueryClient();
-  const balanceGate = useBookingBalanceGate(token);
-  useEffect(() => {
-    void balanceGate.check("reschedule");
-    // Popup on Reschedule start when balance is below the fee.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-  const [credentialId, setCredentialId] = useState<number | null>(null);
-  const [occupation, setOccupation] = useState<BookingOccupation | null>(null);
-  const [city, setCity] = useState("");
-  const [cityCountryId, setCityCountryId] = useState<number | null>(null);
-  const [date, setDate] = useState("");
-  const [language, setLanguage] = useState("");
-  const [sessions, setSessions] = useState<ApiResponse<typeof api,"paccoRescheduleOwnSessions">["sessions"]>([]);
-  const [centreOptions, setCentreOptions] = useState<ApiResponse<typeof api,"paccoRescheduleOwnSessions">["centreOptions"]>([]);
-  const [preferredCentre, setPreferredCentre] = useState("");
-  const [sessionId, setSessionId] = useState("");
-  const [storedDateFilter, setStoredDateFilter] = useState("");
-  const [, setStoredSessionId] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [ok, setOk] = useState<string | null>(null);
-  const [preview, setPreview] = useState<{
-    bookingId: number;
-    reservationId: string | null;
-    centreName: string;
-    date: string | null;
-    seats: number | null;
-    creditUnknown: boolean;
-  } | null>(null);
-  const [previewChecked, setPreviewChecked] = useState(false);
-  const [creditBusy, setCreditBusy] = useState(false);
-  const [creditWatch, setCreditWatch] = useState<(ConfirmedBookingTarget & { bookingId: number; startedAt: number; state: "pending" | "unknown"; kind?: "credit" | "payment" }) | null>(null);
-  const creditWatchBusyRef = useRef(false);
-
-  const creds = useQuery({
-    queryKey: ["pacco-credentials", token],
-    queryFn: () => api.paccoQiwaList({ token }),
-  });
-  const savedCreds = creds.data?.credentials ?? [];
-  useEffect(() => {
-    if (credentialId !== null) return;
-    const active = savedCreds.find((c) => c.status === "Active") ?? savedCreds[0];
-    if (active) setCredentialId(active.id);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [creds.data, credentialId]);
-
-  const categoryId = occupation?.categoryId ?? null;
-  const occupations = useQuery({
-    queryKey: ["pacco-booking-occupations", token, credentialId],
-    queryFn: () =>
-      api.paccoBookingOccupations({ token, credentialId: credentialId as number }),
-    enabled: credentialId !== null,
-    staleTime: 5 * 60 * 1000,
-  });
-  // Zip check-credit: read as soon as credential + occupation chosen.
-  const creditsQuery = useQuery({
-    queryKey: ["pacco-reschedule-credits", token, credentialId, occupation?.id],
-    queryFn: () =>
-      api.paccoRescheduleCredits({
-        token,
-        credentialId: credentialId as number,
-        occupationId: occupation?.id,
-      }),
-    enabled: credentialId !== null && occupation !== null,
-  });
-  const credits = creditsQuery.data?.credits ?? null;
-  const hasCredit = (credits ?? 0) > 0;
-  const cities = useQuery({
-    queryKey: ["pacco-booking-cities", token, credentialId, categoryId],
-    queryFn: () =>
-      api.paccoBookingCities({
-        token,
-        credentialId: credentialId as number,
-        categoryId: categoryId as number,
-      }),
-    enabled: credentialId !== null && categoryId !== null,
-  });
-  const dates = useQuery({
-    queryKey: ["pacco-booking-dates", token, credentialId, categoryId, city, cityCountryId],
-    queryFn: () =>
-      api.paccoBookingDates({
-        token,
-        credentialId: credentialId as number,
-        categoryId: categoryId as number,
-        city,
-        countryId: cityCountryId,
-      }),
-    enabled: credentialId !== null && categoryId !== null && city !== "",
-  });
-  const languages = useQuery({
-    queryKey: ["pacco-booking-languages", token, categoryId, occupation?.id, cityCountryId],
-    queryFn: () =>
-      api.paccoBookingLanguages({
-        token,
-        categoryId: categoryId as number,
-        credentialId: credentialId as number,
-        occupationId: occupation?.id,
-        countryId: cityCountryId,
-      }),
-    enabled: categoryId !== null,
-  });
-  useEffect(() => {
-    const langs = languages.data?.languages ?? [];
-    if (langs.length && !langs.some((l) => l.code === language))
-      setLanguage(langs[0]?.code ?? "");
-  }, [languages.data, language]);
-
-  // Occupation + city: stored/live centre sessions all dates,
-  // then date filter -> session select -> Reserve preview.
-  const storedCentres = useQuery({
-    queryKey: ["occupation-city-centres", token, occupation?.id, categoryId, city],
-    queryFn: () => api.occupationCityCentreSessions({ token, occupationId: occupation?.id as string, categoryId: categoryId as number, city, credentialId: credentialId ?? undefined, languageCode: language || undefined }),
-    enabled: occupation !== null && categoryId !== null && city !== "",
-  });
-  const storedAll = storedCentres.data?.allSessions ?? [];
-  const resetDownstream = () => {
-    setCity(""); setCityCountryId(null); setDate(""); setLanguage("");
-    setSessions([]); setCentreOptions([]); setPreferredCentre(""); setSessionId("");
-    setStoredDateFilter(""); setStoredSessionId("");
-  };
-  const availableDates = dates.data?.dates ?? [];
-  const loadSessions = useMutation({
-    mutationFn: async () => {
-      if (!(await balanceGate.check("reschedule"))) throw new Error("Insufficient fund");
-      return await api.paccoRescheduleOwnSessions({ token, credentialId: credentialId as number, categoryId: categoryId as number, occupationId: occupation?.id as string, city, date, languageCode: language, countryId: cityCountryId });
-    },
-    onSuccess: (r) => { setSessions(r.sessions); setCentreOptions(r.centreOptions); setPreferredCentre(r.centreOptions[0]?.name ?? ""); setSessionId(r.sessions[0]?.selectionRef ?? ""); setError(null); },
-    onError: (e) => { if (balanceGate.showError(e)) return; if (e instanceof Error && e.message === "Insufficient fund") return; setError(e instanceof Error ? e.message : "Could not load sessions."); },
-  });
-  const mergedCentre = mergeCentreSessions({
-    stored: storedAll,
-    live: sessions.map((x) => ({
-      id: x.selectionRef,
-      date: x.date,
-      time: x.time,
-      testCenterName: x.centreName,
-      testCenterAddress: x.centreAddress,
-      testCenterCity: x.city,
-      availableSeats: x.availableSeats,
-      resolved: Boolean(x.centreName),
-      creditCentreUnknown: false,
-    })),
-    liveDate: date,
-    city,
-  });
-  const mergedFiltered = storedDateFilter
-    ? mergedCentre.sessions.filter((x) => x.date === storedDateFilter)
-    : mergedCentre.sessions;
-  const selectedMerged =
-    mergedCentre.sessions.find((x) => x.id === sessionId) ?? null;
-
-  // Reserve exact session -> preview (centre verified) -> Confirm
-  // applies credit once (zip stepPreview + keep-one).
-  const reserveForPreview = useMutation({
-    mutationFn: async (args: {
-      selectionRef: string; date: string; city: string;
-      centreName: string | null; centreAddress: string | null;
-      seats: number | null; creditUnknown: boolean;
-    }) => {
-      if (!(await balanceGate.check("reschedule"))) throw new Error("Insufficient fund");
-      const r = await api.paccoBookingReserve({
-        token,
-        selectionRef: args.selectionRef,
-        credentialId: credentialId as number,
-        languageCode: language,
-        balanceFlow: "reschedule",
-      });
-      return { r, args };
-    },
-    onSuccess: ({ r, args }) => {
-      void queryClient.invalidateQueries({ queryKey: ["pacco-bookings"] });
-      if (r.booking.paymentStatus === "paid") {
-        const paidCheck = reserveCentreCheck(
-          { centreName: args.centreName, date: args.date }, r.booking);
-        if (paidCheck !== "match" && !args.creditUnknown) {
-          setError(`Centre mismatch — selected ${args.centreName ?? "centre"} on ${args.date}, but Qiwa assigned ${centreDisplayName(r.booking.testCenterName)} on ${r.booking.availableDate ?? "—"} (reservation ${r.booking.bookingId ?? "—"}). Credit/confirm step theme geche.`);
-          setOk(null);
-          return;
-        }
-        setOk(`Already booked and paid at ${centreDisplayName(r.booking.testCenterName)} (Qiwa reservation ${r.booking.bookingId ?? "—"}) — no credit was used.`);
-        setError(null);
-        onConfirmedBooking?.({ bookingId: r.booking.id, reservationId: r.booking.bookingId ?? null, credentialId });
-        return;
-      }
-      const check = reserveCentreCheck(
-        { centreName: args.centreName, date: args.date }, r.booking);
-      if (check !== "match" && !args.creditUnknown) {
-        // Same gate as Exam Booking: mismatch OR Qiwa not naming
-        // the centre stops before credit — the preview must never
-        // claim "centre verified" for an unnamed centre.
-        setError(check === "mismatch"
-          ? `Reserved on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa assigned ${centreDisplayName(r.booking.testCenterName)} on ${r.booking.availableDate ?? "—"} — not the chosen ${args.centreName ?? "centre"} on ${args.date}. No credit was used. Pick another centre.`
-          : `Reserved on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa did not name the centre, so VEO cannot confirm it is the chosen ${args.centreName ?? "centre"}. No credit was used.`);
-        setOk(null);
-        return;
-      }
-      setPreviewChecked(false);
-      setPreview({
-        bookingId: r.booking.id,
-        reservationId: r.booking.bookingId ?? null,
-        centreName: centreDisplayName(r.booking.testCenterName),
-        date: r.booking.availableDate ?? args.date,
-        seats: r.booking.availableSeats ?? null,
-        creditUnknown: args.creditUnknown,
-      });
-      setError(null); setOk(null);
-    },
-    onError: (e) => {
-      if (balanceGate.showError(e)) return;
-      if (e instanceof Error && e.message === "Insufficient fund") return;
-      setError(`${e instanceof Error ? e.message : "Reserve failed."} This session may be full or gone — seats can change after verification. No credit was used.`);
-    },
-  });
-  async function confirmCredit() {
-    if (!preview || !occupation) return;
-    if (!(await balanceGate.check("reschedule"))) return;
-    setCreditBusy(true);
-    try {
-      const r = await api.paccoRescheduleApplyCredit({
-        token, bookingId: preview.bookingId, occupationId: occupation.id, expectedCentre: preview.centreName, balanceFlow: "reschedule",
-      });
-      setOk(r.note); setError(null);
-      setPreview(null);
-      void creditsQuery.refetch();
-      void queryClient.invalidateQueries({ queryKey: ["pacco-bookings"] });
-      void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
-      if (r.paidVerified) {
-        setCreditWatch(null);
-        onConfirmedBooking?.({ bookingId: preview.bookingId, reservationId: r.booking.bookingId ?? preview.reservationId, credentialId: r.booking.credentialId ?? credentialId });
-      } else {
-        // Credit accepted, paid proof lagging: poll status; paid
-        // proof charges balance once + opens Exam Booking Info.
-        const watch = {
-          bookingId: preview.bookingId,
-          reservationId: r.booking.bookingId ?? preview.reservationId,
-          credentialId: r.booking.credentialId ?? credentialId,
-          startedAt: Date.now(),
-          state: "pending" as const,
-          kind: "credit" as const,
-        };
-        savePendingConfirmedWatch(watch);
-        setCreditWatch(watch);
-      }
-    } catch (e) {
-      if (!balanceGate.showError(e)) setError(e instanceof Error ? e.message : "Credit could not be applied.");
-      // Credit may have been accepted before the error/timeout:
-      // poll status so proven confirm deducts + opens Booking Info.
-      const watch = {
-        bookingId: preview.bookingId,
-        reservationId: preview.reservationId,
-        credentialId,
-        startedAt: Date.now(),
-        state: "pending" as const,
-        kind: "credit" as const,
-      };
-      savePendingConfirmedWatch(watch);
-      setCreditWatch(watch);
-    } finally { setCreditBusy(false); }
-  }
-  const checkCreditWatch = async (watch: NonNullable<typeof creditWatch>) => {
-    try {
-      const r = await api.paccoBookingPaymentStatus({ token, bookingId: watch.bookingId, creditAccepted: true });
-      if (r.state === "paid") {
-        clearPendingConfirmedWatch(watch.bookingId);
-        setCreditWatch(null);
-        void queryClient.invalidateQueries({ queryKey: ["pacco-bookings"] });
-        void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
-        onConfirmedBooking?.({
-          bookingId: watch.bookingId,
-          reservationId: r.booking.bookingId ?? watch.reservationId,
-          credentialId: r.booking.credentialId ?? watch.credentialId,
-        });
-      } else if (r.state === "failed") {
-        clearPendingConfirmedWatch(watch.bookingId);
-        setCreditWatch(null);
-        setError("Payment did not complete.");
-      } else {
-        setCreditWatch((prev) => prev?.bookingId === watch.bookingId ? { ...prev, state: r.state === "unknown" ? "unknown" as const : "pending" as const, reservationId: r.booking.bookingId ?? prev.reservationId, credentialId: r.booking.credentialId ?? prev.credentialId } : prev);
-      }
-      return r.state;
-    } catch {
-      setCreditWatch((prev) => prev?.bookingId === watch.bookingId ? { ...prev, state: "unknown" } : prev);
-      return "unknown" as const;
-    }
-  };
-  useEffect(() => {
-    if (!creditWatch) return;
-    if (paymentConfirmationDelayed({ state: creditWatch.state, startedAt: creditWatch.startedAt, now: Date.now() })) return;
-    const t = window.setInterval(() => {
-      if (creditWatchBusyRef.current) return;
-      if (!paymentConfirmationShouldPoll({ state: creditWatch.state, startedAt: creditWatch.startedAt, now: Date.now() })) {
-        window.clearInterval(t);
-        return;
-      }
-      creditWatchBusyRef.current = true;
-      void checkCreditWatch(creditWatch).finally(() => { creditWatchBusyRef.current = false; });
-    }, PAYMENT_CONFIRM_POLL_INTERVAL_MS);
-    return () => window.clearInterval(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [creditWatch?.bookingId, creditWatch?.startedAt]);
-  const cancelPreview = useMutation({
-    mutationFn: async (bookingId: number) =>
-      await api.paccoBookingCancel({ token, bookingId, reason: "Reschedule preview cancelled by operator" }),
-    onSuccess: () => {
-      setPreview(null);
-      setOk("Preview cancelled — draft released, no credit was used.");
-      void queryClient.invalidateQueries({ queryKey: ["pacco-bookings"] });
-    },
-    onError: (e) => setError(e instanceof Error ? e.message : "Could not release the preview draft."),
-  });
-
-  return (
-    <div>
-      <InsufficientFundModal fund={balanceGate.fund} onClose={() => balanceGate.setFund(null)} onPaymentRequest={onGoToPaymentRequest} />
-      <PageTitle>Reschedule Booking</PageTitle>
-      {creditWatch ? (
-        <div className="mb-5 rounded-xl border border-[#0ea5e9] bg-[var(--accent-soft)] p-3">
-          <p className="text-sm font-extrabold text-[#0b2a5b]">
-            {paymentConfirmationDelayed({ state: creditWatch.state, startedAt: creditWatch.startedAt, now: Date.now() })
-              ? "Credit booking confirm hote deri hocche — Qiwa theke ekhono paid proof ashe nai. Abar try koro; fake confirm dekhano hocche na."
-              : `Credit booking confirmation check hocche${creditWatch.reservationId ? ` (reservation ${creditWatch.reservationId})` : ""} — confirm holei Exam Booking Booking Info automatic khulbe, balance tokhoni katbe.`}
-          </p>
-          {paymentConfirmationDelayed({ state: creditWatch.state, startedAt: creditWatch.startedAt, now: Date.now() }) ? (
-            <div className="mt-2">
-              <GhostButton onClick={() => { const next = { ...creditWatch, startedAt: Date.now() }; setCreditWatch(next); void checkCreditWatch(next); }}>
-                Abar try koro
-              </GhostButton>
-            </div>
-          ) : null}
-        </div>
-      ) : null}
-      <div className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08),0_8px_24px_rgba(11,42,91,0.05)]">
-        {savedCreds.length === 0 ? (
-          <EmptyState text="No Qiwa account saved yet — log in a Qiwa account in Exam Booking first, then come back here for reschedule." />
-        ) : (
-          <>
-            <div className="grid gap-4 md:grid-cols-2">
-              <Field label="Candidate*">
-                <select className={inputCls} value={credentialId ?? ""}
-                  onChange={(e) => { setCredentialId(Number(e.target.value)); setOccupation(null); resetDownstream(); }}>
-                  {savedCreds.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name ? `${c.name} — ` : ""}{c.email} ({c.status})
-                    </option>
-                  ))}
-                </select>
-              </Field>
-              <OccupationSearchSelect
-                label="Occupation*"
-                value={occupation?.id ?? ""}
-                options={occupations.data?.occupations ?? []}
-                loading={occupations.isPending}
-                selectClassName={inputCls}
-                onChange={(id) => {
-                  setOccupation(occupations.data?.occupations.find((o) => o.id === id) ?? null);
-                  resetDownstream();
-                }}
-              />
-            </div>
-            {occupation ? (
-              creditsQuery.isPending ? (
-                <p className="mt-4 text-sm font-semibold text-[var(--dim)]">Checking reservation credit…</p>
-              ) : hasCredit ? (
-                <div className="mt-4 rounded-xl border border-green-300 bg-green-50 px-4 py-3">
-                  <p className="flex items-center gap-2 text-[15px] font-black text-green-800">
-                    <CheckCircle2 size={18} /> Credits Available
-                  </p>
-                  <p className="text-sm font-semibold text-green-700">
-                    You have {credits} reservation credit(s) for this occupation.
-                  </p>
-                </div>
-              ) : (
-                <div className="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3">
-                  <p className="text-[15px] font-black text-red-700">No reservation credit</p>
-                  <p className="text-sm font-semibold text-red-600">
-                    This candidate has no credit for {occupation.name} — reschedule booking needs a cancelled paid booking's credit. Use Exam Booking for a new booking. You can still load sessions to see centres in the session rows; no credit will be used.
-                  </p>
-                </div>
-              )
-            ) : null}
-            <div className="mt-4 grid gap-4 md:grid-cols-3">
-              <Field label="City*">
-                <select className={inputCls} value={city}
-                  onChange={(e) => {
-                    const picked = cities.data?.cities.find((x) => x.city === e.target.value);
-                    setCity(e.target.value);
-                    setCityCountryId(picked?.countryId ?? null);
-                    setDate(""); setSessions([]); setSessionId(""); setStoredDateFilter(""); setStoredSessionId("");
-                  }}>
-                  <option value="">{!occupation ? "Select occupation first" : cities.isPending ? "Loading cities…" : "Select city"}</option>
-                  {cities.data?.cities.map((c) => (
-                    <option key={c.city} value={c.city}>{c.city}</option>
-                  ))}
-                </select>
-              </Field>
-              <Field label="Available Date*">
-                <select className={inputCls} value={date}
-                  onChange={(e) => { setDate(e.target.value); setStoredDateFilter(e.target.value); setStoredSessionId(""); setSessions([]); setCentreOptions([]); setPreferredCentre(""); setSessionId(""); }}>
-                  <option value="">{!city ? "Select city first" : dates.isPending ? "Loading dates…" : "Select date"}</option>
-                  {availableDates.map((d) => (
-                    <option key={d} value={d}>{d}</option>
-                  ))}
-                </select>
-              </Field>
-              <Field label="Exam Language*">
-                <select className={inputCls} value={language} onChange={(e) => { setLanguage(e.target.value); setSessions([]); setCentreOptions([]); setPreferredCentre(""); setSessionId(""); }}>
-                  <option value="">Select language</option>
-                  {languages.data?.languages.map((l) => (
-                    <option key={l.code} value={l.code}>{l.name}</option>
-                  ))}
-                </select>
-              </Field>
-            </div>
-            {occupation && city ? (
-              <div className="mt-4">
-                <h3 className="text-[15px] font-black text-[#0b2a5b]">Centre sessions — {occupation.name} · {city} (sob date)</h3>
-                {storedCentres.isPending ? <p className="mt-1 text-sm font-semibold text-[var(--dim)]">Loading…</p> : null}
-                {mergedCentre.sessions.length > 0 ? (<>
-                  <div className="mt-3 max-w-xs"><Field label="Date filter"><select className={inputCls} value={storedDateFilter} onChange={(e)=>{const next=e.target.value; setStoredDateFilter(next); setStoredSessionId(""); setSessionId(""); if(next && next!==date){setDate(next); setSessions([]); setCentreOptions([]); setPreferredCentre("");}}}><option value="">All dates ({mergedCentre.sessions.length})</option>{mergedCentre.dates.map(d=>(<option key={d.date} value={d.date}>{d.date} ({d.count})</option>))}</select></Field></div>
-                  <div className="mt-3 grid gap-3 md:grid-cols-2">{mergedFiltered.map((x)=>(<button key={x.id} type="button" onClick={()=>{const collectedOnly=x.collectedOnly&&!x.liveSelectionRef; setStoredSessionId(collectedOnly?"":(x.storedSelectionRef ?? "")); setSessionId(collectedOnly?"":x.id); setStoredDateFilter(x.date); if(x.testCenterName) setPreferredCentre(x.testCenterName); if(x.date!==date){setDate(x.date); setSessions([]); setCentreOptions([]);}}} className={`veo-choice-card rounded-2xl border p-4 text-left ${sessionId===x.id?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{x.testCenterName ?? "Centre after Reserve"}</b><p className="text-sm font-semibold">{x.date} · {x.time ?? "time verify hobe"}{x.testCenterCity ? ` · ${x.testCenterCity}` : ""}{x.availableSeats!==null?` · ${x.availableSeats} seats`:" · seats stale/unknown"}</p></button>))}</div>
-                  {selectedMerged ? (<div className="mt-3"><PrimaryButton type="button" disabled={!hasCredit || !language || reserveForPreview.isPending} onClick={()=>reserveForPreview.mutate({selectionRef:selectedMerged.selectionRef,date:selectedMerged.date,city,centreName:selectedMerged.testCenterName ?? (preferredCentre || null),centreAddress:selectedMerged.testCenterAddress ?? centreOptions.find(c=>c.name===preferredCentre)?.address ?? null,seats:selectedMerged.availableSeats,creditUnknown:!selectedMerged.testCenterName})}>{reserveForPreview.isPending?"Reserving…":"Reserve — preview (live centre verify)"}</PrimaryButton></div>) : null}
-                </>) : null}
-              </div>
-            ) : null}
-            <div className="mt-4 flex flex-wrap gap-2">
-              <PrimaryButton type="button"
-                disabled={!occupation || !city || !date || !language || loadSessions.isPending}
-                onClick={() => loadSessions.mutate()}>
-                {loadSessions.isPending ? "Loading sessions…" : "Load Sessions"}
-              </PrimaryButton>
-                            <GhostButton onClick={resetDownstream}>Cancel</GhostButton>
-            </div>
-            {centreOptions.length>0?(<div className="mt-4"><Field label="Preferred Centre"><select className={inputCls} value={preferredCentre} onChange={(e)=>setPreferredCentre(e.target.value)}>{centreOptions.map(c=>(<option key={c.name} value={c.name}>{c.name}{c.address?` — ${c.address}`:""}</option>))}</select></Field></div>):null}
-          </>
-        )}
-        <div className="mt-3 space-y-2">
-          <FormError message={cleanBookingUiMessage(error)} />
-          <FormOk message={cleanBookingUiMessage(ok)} />
-        </div>
-      </div>
-
-      {preview ? (
-        <ListModal title="Preview — confirm credit" onClose={() => {}}>
-          <p className="text-sm font-semibold">
-            Reserved: <b>{preview.centreName}</b> · {preview.date ?? "—"}
-            {preview.seats !== null ? ` · ${preview.seats} seats` : ""}
-            {preview.reservationId ? ` · Qiwa reservation ${preview.reservationId}` : ""}.
-            {preview.creditUnknown
-              ? " Booking complete korlei credit katbe ar Qiwa centre verify hobe. Preferred centre mismatch hole slip cancel kore credit ferot niye abar booking korte hobe — Qiwa centre random assign kore."
-              : " Centre verified against your choice."}
-            {" "}Confirm applies <b>1 reservation credit</b> and opens Booking Info for ticket download. Cancel releases the draft, no credit used.
-          </p>
-          <label className="mt-2 flex items-center gap-2 text-sm font-bold">
-            <input type="checkbox" className="h-5 w-5 accent-[#0B2A5B]"
-              checked={previewChecked} onChange={(e) => setPreviewChecked(e.target.checked)} />
-            Apply 1 credit for this booking
-          </label>
-          <div className="mt-3 flex gap-2">
-            <PrimaryButton type="button" disabled={!previewChecked || creditBusy}
-              onClick={() => void confirmCredit()}>
-              {creditBusy ? "Applying credit…" : "Confirm — apply credit + ticket"}
-            </PrimaryButton>
-            <GhostButton onClick={() => cancelPreview.mutate(preview.bookingId)}>
-              Cancel preview
-            </GhostButton>
-          </div>
-        </ListModal>
       ) : null}
     </div>
   );
@@ -12271,8 +11762,8 @@ function AgentPanel({
   );
   const [confirmedTarget, setConfirmedTarget] = useState<ConfirmedBookingTarget | null>(null);
 
-  // Sub agents only ever see Exam Booking, Reschedule Booking and
-  // SVP Registration (the server refuses every other action too).
+  // Sub agents only ever see Exam Booking (reschedule/credit
+  // included) and SVP Registration (server refuses the rest too).
   const sections = (
     isSubAgent
       ? [
@@ -12280,7 +11771,7 @@ function AgentPanel({
             title: "SVP Work",
             items: AGENT_NAV_SECTIONS.flatMap((section) =>
               section.items.filter((item) =>
-                ["registration", "examBooking", "rescheduleBooking"].includes(
+                ["registration", "examBooking"].includes(
                   item.key,
                 ),
               ),
@@ -12319,9 +11810,7 @@ function AgentPanel({
       ) : view === "tutorial" ? (
         <TutorialView token={token} />
       ) : view === "examBooking" ? (
-        <ExamBookingView token={token} onGoToReschedule={() => setView("rescheduleBooking")} onGoToPaymentRequest={isSubAgent ? undefined : () => setView("payments")} confirmedTarget={confirmedTarget} onConfirmedTargetConsumed={() => setConfirmedTarget(null)} />
-      ) : view === "rescheduleBooking" ? (
-        <RescheduleBookingView token={token} onGoToPaymentRequest={isSubAgent ? undefined : () => setView("payments")} onConfirmedBooking={(target) => { setConfirmedTarget(target); setView("examBooking"); }} />
+        <ExamBookingView token={token} onGoToPaymentRequest={isSubAgent ? undefined : () => setView("payments")} confirmedTarget={confirmedTarget} onConfirmedTargetConsumed={() => setConfirmedTarget(null)} />
       ) : view === "registration" ? (
         <RegistrationView token={token} user={user} onGoToPaymentRequest={isSubAgent ? undefined : () => setView("payments")} />
       ) : view === "logs" ? (
@@ -12469,9 +11958,7 @@ function AdminPanel({
       ) : view === "noticesAdmin" ? (
         <NoticesPage token={token} />
       ) : view === "myExamBooking" ? (
-        <ExamBookingView token={token} onGoToReschedule={() => setView("myRescheduleBooking")} onGoToPaymentRequest={() => setView("myPayments")} confirmedTarget={confirmedTarget} onConfirmedTargetConsumed={() => setConfirmedTarget(null)} />
-      ) : view === "myRescheduleBooking" ? (
-        <RescheduleBookingView token={token} onGoToPaymentRequest={() => setView("myPayments")} onConfirmedBooking={(target) => { setConfirmedTarget(target); setView("myExamBooking"); }} />
+        <ExamBookingView token={token} onGoToPaymentRequest={() => setView("myPayments")} confirmedTarget={confirmedTarget} onConfirmedTargetConsumed={() => setConfirmedTarget(null)} />
       ) : view === "myRegistration" ? (
         <RegistrationView token={token} user={user} onGoToPaymentRequest={() => setView("myPayments")} />
       ) : view === "myPayments" ? (

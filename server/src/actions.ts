@@ -1028,7 +1028,6 @@ export const AGENT_MENU_KEYS = [
   "tutorial",
   "registration",
   "examBooking",
-  "rescheduleBooking",
   "logs",
   "works",
   "bills",
@@ -1056,10 +1055,9 @@ async function getAgentMenus(db: Db): Promise<string[]> {
         (k): k is string =>
           typeof k === "string" && AGENT_MENU_KEYS.includes(k),
       );
-      // Reschedule Booking (separate page, 2026-12-13) follows Exam
-      // Booking visibility for menus saved before it existed.
-      if (keys.includes("examBooking") && !keys.includes("rescheduleBooking"))
-        keys.push("rescheduleBooking");
+      // Reschedule/credit lives inside Exam Booking (separate
+      // Reschedule Booking page removed 2026-12-19); a saved
+      // "rescheduleBooking" menu key is dropped by the filter above.
       // Sub Management (2026-12-15) follows the same rule: menus saved
       // before it existed have no "sub" key, which hid the whole Sub
       // Management section (sub agent add hoi ni). Show it unless the
@@ -10985,7 +10983,7 @@ export const Actions = {
 
   bookingBalanceGate: defineAction({
     description:
-      "SVP Reservation balance gate for Exam Booking / Reschedule Booking: configured Price List price vs the caller's current balance (admin included). Read-only; deduction happens once on booking confirm/payment success.",
+      "SVP Reservation balance gate for Exam Booking (incl. reschedule/credit): configured Price List price vs the caller's current balance (admin included). Read-only; deduction happens once on booking confirm/payment success.",
     request: z.object({
       token: tokenArg,
       flow: z.enum(["booking", "reschedule"]).default("booking"),
@@ -14078,8 +14076,8 @@ export const Actions = {
     },
   }),
   // ---------- Sub Management (parent agent) ----------
-  // A parent agent creates sub-agent accounts (Exam Booking,
-  // Reschedule Booking, SVP Registration only — enforced at dispatch
+  // A parent agent creates sub-agent accounts (Exam Booking (reschedule/credit
+  // included), SVP Registration only — enforced at dispatch
   // in server/index.ts via SUB_AGENT_ALLOWED_ACTIONS) and shares
   // balance to them. Every read/write below is scoped to
   // parent_agent_id = the caller, so one agent never sees or funds
@@ -14281,7 +14279,7 @@ export const Actions = {
 
   createSubAgent: defineAction({
     description:
-      "Parent agent: creates a sub-agent account under the caller. The sub-agent can only use Exam Booking, Reschedule Booking and SVP Registration.",
+      "Parent agent: creates a sub-agent account under the caller. The sub-agent can only use Exam Booking (reschedule/credit included) and SVP Registration.",
     request: z.object({
       token: tokenArg,
       name: z.string().trim().min(2).max(60),

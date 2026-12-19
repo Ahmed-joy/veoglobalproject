@@ -384,7 +384,7 @@ describe("post-confirm Booking Info sync", () => {
     expect(app).toContain("BOOKING_INFO_SYNC_INTERVAL_MS");
     expect(app).toContain("Qiwa dashboard theke ticket data load hocche");
     expect(app).toContain("Fake booking dekhano hocche na");
-    expect(app).toContain("onConfirmedBooking");
+    expect(app).toContain("confirmedTarget"); // confirm lands on Exam Booking Booking Info
   });
 });
 
@@ -430,7 +430,7 @@ describe("payment confirmation lag (confirmed booking must return)", () => {
     expect(app).toContain("startPaymentWatch");
     expect(app).toContain("paymentConfirmationShouldPoll");
     expect(app).toContain("credentialId === confirmedBooking.credentialId ? confirmedBooking.reservationId : null");
-    expect(app).toContain("creditWatch");
+    expect(app).toContain('kind: "credit"'); // credit watch inside Exam Booking
     expect(app).toContain("Abar try koro");
     expect(act).toContain("expectedReservationId: z.string()");
     expect(act).toContain("bookingPaymentStateFromPayments(r.data, reservationId)");
@@ -641,7 +641,6 @@ describe("local-row reconciliation (confirmed but no deduction/card, 2026-12-19)
     const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
     expect(app).toContain('kind: "credit"');
     expect(app).toContain("creditAccepted: kind === \"credit\"");
-    expect(app).toContain("creditAccepted: true");
     expect(parsePendingConfirmedWatch(JSON.stringify({
       bookingId: 9, credentialId: 3, reservationId: "6618696", startedAt: 123, kind: "credit",
     }))?.kind).toBe("credit");
@@ -659,6 +658,5 @@ describe("local-row reconciliation (confirmed but no deduction/card, 2026-12-19)
     );
     // Credit-apply errors also keep a status watch.
     expect(app).toContain("Qiwa may have accepted the credit before the error/timeout");
-    expect(app).toContain("Credit may have been accepted before the error/timeout");
   });
 });

@@ -134,10 +134,10 @@ describe("balance gate wiring", () => {
     expect(actions).toContain("never double-charge a");
   });
 
-  test("UI popup on Booking/New Appointment/Reschedule", () => {
+  test("UI popup on Booking/New Appointment/reschedule-in-Exam-Booking", () => {
     expect(app).toContain('title="Insufficient fund"');
     expect(app).toContain('balanceGate.check("booking")');
-    expect(app).toContain('balanceGate.check("reschedule")');
+    expect(app).toContain('balanceGate.check(rebookMode ? "reschedule" : "booking")');
     expect(app).toContain("Your balance");
     expect(app).toContain("Required");
     // Candidate Booking button itself gates before navigating to

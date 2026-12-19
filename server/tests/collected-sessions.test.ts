@@ -106,8 +106,12 @@ describe("collected 27 sessions (2026-12-16 PACC collect)", () => {
     expect(act).toContain("collectedCentreRows()");
     expect(act).toContain("mergeCollectedOccupationOptions(mergeOccupationOptions(");
     expect(act).toContain("selection.collectedOnly");
-    const exam = app.slice(app.indexOf("function ExamBookingView"), app.indexOf("function RescheduleBookingView"));
+    const exam = app.slice(app.indexOf("function ExamBookingView"), app.indexOf("function NoLoginCentreSearch"));
     expect(exam).not.toContain("pacc_collect");
-    expect(app).toContain('x.collectedOnly&&!x.liveSelectionRef');
+    // Separate Reschedule page removed: collected-only rows stay
+    // unbookable via server reserve guard + loaded-list filter.
+    expect(app).not.toContain("function RescheduleBookingView");
+    const bookingList = readFileSync(new URL("../../client/src/bookingList.ts", import.meta.url), "utf8");
+    expect(bookingList).toContain("r.collectedOnly !== true");
   });
 });
