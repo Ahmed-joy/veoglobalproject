@@ -128,7 +128,7 @@ describe("balance gate wiring", () => {
     // credit paid-verified/already-paid, payment status, ticket.
     expect(actions.match(/await chargeBookingBalance\(/g)?.length).toBeGreaterThanOrEqual(10);
     expect(actions).toContain("if (paidVerified) {\n        await chargeBookingBalance");
-    expect(actions).toContain('if (s.state === "paid") {\n        await chargeBookingBalance');
+    expect(actions).toContain('if (provenPaid) {\n        await chargeBookingBalance');
     // Dashboard-delayed / ticket-download discovery also charges once.
     expect(actions).toContain("proof alone must still show");
     expect(actions).toContain("never double-charge a");

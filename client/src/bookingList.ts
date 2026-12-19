@@ -975,6 +975,10 @@ export function paymentConfirmationDelayed(args: {
 export interface PendingConfirmedWatch extends ConfirmedBookingTarget {
   bookingId: number;
   startedAt: number;
+  // Credit watch vs card-payment watch: a credit watch tells the
+  // server the credit call was accepted/started, so consumed/0
+  // credit + centre proves confirmed without a paid payment row.
+  kind?: "credit" | "payment";
 }
 export const PENDING_CONFIRMED_WATCH_KEY = "veo_pending_confirmed_watch";
 export function parsePendingConfirmedWatch(raw: string | null): PendingConfirmedWatch | null {
@@ -987,6 +991,7 @@ export function parsePendingConfirmedWatch(raw: string | null): PendingConfirmed
       credentialId: Number.isInteger(v.credentialId) ? (v.credentialId as number) : null,
       reservationId: v.reservationId ? normalizeReservationId(v.reservationId) : null,
       startedAt: typeof v.startedAt === "number" ? v.startedAt : Date.now(),
+      kind: v.kind === "credit" ? "credit" : v.kind === "payment" ? "payment" : undefined,
     };
   } catch { return null; }
 }

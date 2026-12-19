@@ -102,7 +102,7 @@ describe("Price List service balance gates", () => {
       actions.indexOf("paccoBookingPaymentStatus: defineAction"),
       actions.indexOf("paccoBookingTicket: defineAction"),
     );
-    expect(status).toContain('if (s.state === "paid")');
+    expect(status).toContain("if (provenPaid)");
     expect(status).toContain('chargeServiceBalance(db, user, "only-apppayment", appPaymentChargeKey(booking.bookingId as string), { skipIfDisabled: true })');
     // Ticket download (paid proven) catches up idempotently.
     const ticket = actions.slice(actions.indexOf("paccoBookingTicket: defineAction"));

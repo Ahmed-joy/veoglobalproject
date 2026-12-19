@@ -48,7 +48,10 @@ import {
   dedupeBookingInfoCards,
   filterConfirmedBookingInfoCards,
   candidateIdentityMatches,
+  creditApplyMarker,
+  creditApplyProvenConfirmed,
   localBookingProvenPaid,
+  parseCreditApplyMarker,
   localProvenBookingInfoCard,
   normalizeReservationId,
   mergeBookingInfoCard,
@@ -3592,6 +3595,118 @@ async function paccoReservationCredits(
     credits: credits === null ? null : Math.trunc(credits),
     note: credits === null ? "Qiwa answered without a credit count." : null,
   };
+}
+
+// Credit-consumed proof for a local row whose credit-apply was
+// started/accepted (durable marker), or whose watcher knows the
+// credit call was accepted (hint from the credit watch — covers
+// rows stuck before the marker existed). Proof still requires
+// consumed/0 credit + reservation + centre, never a bare pending
+// row or a card-payment watch. Used by the payment-status
+// watcher, Booking Info reconciliation and ticket download so
+// credit used always lands on candidate Booking Info with the
+// card/ticket and one balance deduction.
+async function paccoCreditProofForRow(
+  token: string,
+  row: {
+    bookingId: string | null;
+    occupation: string | null;
+    testCenterName: string | null;
+    notes: string | null;
+    paymentStatus: string;
+  },
+  opts: { creditAcceptedHint?: boolean; creditsNow?: number | null } = {},
+): Promise<{ proven: boolean; centreName: string | null; creditsAfter: number | null }> {
+  const marker = parseCreditApplyMarker(row.notes);
+  const accepted =
+    marker?.state === "accepted" ||
+    marker?.state === "started" ||
+    Boolean(opts.creditAcceptedHint);
+  if (!accepted || marker?.state === "failed" || row.paymentStatus === "cancelled")
+    return { proven: false, centreName: row.testCenterName, creditsAfter: null };
+  const creditsAfter =
+    opts.creditsNow !== undefined
+      ? opts.creditsNow
+      : (
+          await paccoReservationCredits(
+            token,
+            marker?.occupationId ?? row.occupation ?? undefined,
+          )
+        ).credits;
+  const consumed =
+    creditsAfter !== null &&
+    (creditsAfter === 0 ||
+      (marker?.creditsBefore !== null &&
+        marker?.creditsBefore !== undefined &&
+        creditsAfter < marker.creditsBefore));
+  if (!consumed)
+    return { proven: false, centreName: row.testCenterName, creditsAfter };
+  // Centre + not-cancelled evidence from the live reservation
+  // detail; local/marker centre is the fallback when detail lags.
+  let centreName = marker?.centreName ?? row.testCenterName;
+  let cancelled = false;
+  if (row.bookingId) {
+    const detail = await paccoFetchReservation(token, row.bookingId);
+    if (detail) {
+      const card = parseBookingInfoItem(detail);
+      cancelled = card.cancelled;
+      centreName =
+        card.testCenter ??
+        paccoCentreFromReservationShape(detail)?.name ??
+        centreName;
+    }
+  }
+  return {
+    proven: creditApplyProvenConfirmed({
+      accepted: true,
+      creditsBefore: marker?.creditsBefore ?? null,
+      creditsAfter,
+      reservationId: row.bookingId,
+      centreName,
+      cancelled,
+    }),
+    centreName,
+    creditsAfter,
+  };
+}
+
+// Issued-ticket evidence for one reservation (tickets list): a
+// credit booking can keep reserved/paid=false on detail/list
+// while Qiwa already issued the slip. An issued ticket matching
+// the reservation is booking-done proof for card/redirect.
+async function paccoTicketIssued(
+  token: string,
+  reservationId: string,
+): Promise<boolean> {
+  const list = await paccoCallApi(
+    "GET",
+    `/individual_labor_space/tickets?reservation_id=${encodeURIComponent(reservationId)}`,
+    null,
+    token,
+    { retries: 0, timeoutMs: 15_000 },
+  );
+  if (list.status < 200 || list.status >= 300) return false;
+  const root = paccObj(list.data);
+  const items = [
+    ...paccArr(root?.data),
+    ...paccArr(root?.tickets),
+    ...paccArr(paccObj(root?.data)?.tickets),
+    ...(Array.isArray(list.data) ? list.data : []),
+  ].map(paccObj).filter((x): x is PaccObj => x !== null);
+  const wanted = normalizeReservationId(reservationId);
+  return items.some((item) => {
+    const rid = normalizeReservationId(
+      paccIdStr(item.reservation_id) ??
+        paccIdStr(item.exam_reservation_id) ??
+        paccIdStr(paccObj(item.reservation)?.id) ??
+        paccIdStr(paccObj(item.exam_reservation)?.id),
+    );
+    if (rid && rid !== wanted) return false;
+    const status = (paccStr(item.status) ?? paccStr(item.state) ?? "").toLowerCase();
+    if (/pending|cancel|withdraw|expired|rejected|draft|unpaid/.test(status))
+      return false;
+    return Boolean(paccIdStr(item.id) ?? paccIdStr(item.ticket_id));
+  });
 }
 
 // Load one saved credential the operator owns, with a usable token.
@@ -17635,6 +17750,7 @@ export const Actions = {
         }
       }
       let liveStateChecks = 0;
+      let ticketChecks = 0;
       for (const row of localRows) {
         const reservationId = row.bookingId as string;
         let card = allCards.find((c) => c.bookingNo === reservationId);
@@ -17658,6 +17774,18 @@ export const Actions = {
           row.identityExact &&
           localBookingProvenPaid({ localPaymentStatus: row.paymentStatus, card });
         if (!provenPaid && card && (card.confirmed || card.paid)) provenPaid = true;
+        // Credit used = booking done: durable credit-apply marker
+        // + consumed/0 credit + centre proves the card/ticket and
+        // one deduction on reload, even when Qiwa's dashboard
+        // list/detail still says reserved/pending.
+        let creditCentre: string | null = null;
+        if (!provenPaid && parseCreditApplyMarker(row.notes)) {
+          const proof = await paccoCreditProofForRow(cred.token as string, row);
+          provenPaid = proof.proven;
+          creditCentre = proof.centreName;
+          if (provenPaid && creditCentre && !row.testCenterName)
+            row.testCenterName = creditCentre;
+        }
         if (!provenPaid && (isExpected || liveStateChecks < 5)) {
           liveStateChecks++;
           const state = await paccoPaymentStateForBooking(cred.token as string, reservationId);
@@ -17667,12 +17795,21 @@ export const Actions = {
             livePaymentState: state.state,
           });
         }
+        if (!provenPaid && (isExpected || ticketChecks < 5)) {
+          ticketChecks++;
+          provenPaid = await paccoTicketIssued(cred.token as string, reservationId);
+        }
         if (!provenPaid) continue;
         // Relink + normalize the local row so the next open hits
         // the exact-identity path, and mark paid on live proof.
         await db
           .update(schema.examBookings)
-          .set({ paymentStatus: "paid", credentialId: cred.id, bookingId: reservationId })
+          .set({
+            paymentStatus: "paid",
+            credentialId: cred.id,
+            bookingId: reservationId,
+            ...(creditCentre ? { testCenterName: creditCentre } : {}),
+          })
           .where(eq(schema.examBookings.id, row.id));
         row.paymentStatus = "paid";
         await chargeBookingBalance(db, user, reservationId, bookingFlowOf(row));
@@ -17800,7 +17937,36 @@ export const Actions = {
       // ticket: live payment proof + tickets-list fallback in
       // paccoTicketPdf still returns the slip.
       const card = detail ? parseBookingInfoItem(detail) : null;
+      const db = ctx.db<typeof schema>();
+      const sameUserCreds = await db
+        .select()
+        .from(schema.qiwaCredentials)
+        .where(eq(schema.qiwaCredentials.userId, user.id));
+      const identityCredIds = new Set(
+        sameUserCreds
+          .filter((c) => c.id === cred.id || candidateIdentityMatches(c, cred))
+          .map((c) => c.id),
+      );
+      const localRows = await db
+        .select()
+        .from(schema.examBookings)
+        .where(eq(schema.examBookings.veoUserId, user.id))
+        .orderBy(desc(schema.examBookings.id))
+        .limit(100);
+      const local = localRows.find(
+        (r) =>
+          normalizeReservationId(r.bookingId) === reservationId &&
+          (r.credentialId === null || identityCredIds.has(r.credentialId)),
+      );
       let provenPaid = Boolean(card?.confirmed && !card.cancelled);
+      // Credit used / locally recorded paid proves the ticket even
+      // when Qiwa detail/payments still lag reserved/pending.
+      if (!provenPaid && local && !card?.cancelled) {
+        provenPaid =
+          local.paymentStatus === "paid" ||
+          (await paccoCreditProofForRow(cred.token as string, local)).proven ||
+          (await paccoTicketIssued(cred.token as string, reservationId));
+      }
       if (!provenPaid && !(card?.cancelled && card.ticketAvailable)) {
         const s = await paccoPaymentStateForBooking(cred.token as string, reservationId);
         const status = (card?.status ?? "").toLowerCase();
@@ -17811,36 +17977,13 @@ export const Actions = {
         }
         provenPaid = true;
       }
-      if (provenPaid) {
-        const db = ctx.db<typeof schema>();
-        const sameUserCreds = await db
-          .select()
-          .from(schema.qiwaCredentials)
-          .where(eq(schema.qiwaCredentials.userId, user.id));
-        const identityCredIds = new Set(
-          sameUserCreds
-            .filter((c) => c.id === cred.id || candidateIdentityMatches(c, cred))
-            .map((c) => c.id),
-        );
-        const localRows = await db
-          .select()
-          .from(schema.examBookings)
-          .where(eq(schema.examBookings.veoUserId, user.id))
-          .orderBy(desc(schema.examBookings.id))
-          .limit(100);
-        const local = localRows.find(
-          (r) =>
-            normalizeReservationId(r.bookingId) === reservationId &&
-            (r.credentialId === null || identityCredIds.has(r.credentialId)),
-        );
-        if (local) {
-          await db
-            .update(schema.examBookings)
-            .set({ paymentStatus: "paid", credentialId: cred.id, bookingId: reservationId })
-            .where(eq(schema.examBookings.id, local.id));
-          await chargeBookingBalance(db, user, reservationId, bookingFlowOf(local));
-          await logPaymentSuccess(db, user.id, local);
-        }
+      if (provenPaid && local) {
+        await db
+          .update(schema.examBookings)
+          .set({ paymentStatus: "paid", credentialId: cred.id, bookingId: reservationId })
+          .where(eq(schema.examBookings.id, local.id));
+        await chargeBookingBalance(db, user, reservationId, bookingFlowOf(local));
+        await logPaymentSuccess(db, user.id, local);
       }
       return paccoTicketPdf(cred.token as string, reservationId, cred);
     },
@@ -18739,7 +18882,7 @@ export const Actions = {
 
   paccoRescheduleApplyCredit: defineAction({
     description:
-      "Apply a reservation credit to a pending Exam Booking reservation (Pacco rescheduleKeepOneCancelRest step 8: POST /individual_labor_space/reservation_credits/use {methodology_type:'in_person', reservation_id, occupation_id}). Paid is marked only on a live payment-state read; otherwise the booking stays pending and the operator can pay by card instead.",
+      "Apply a reservation credit to a pending Exam Booking reservation (Pacco rescheduleKeepOneCancelRest step 8: POST /individual_labor_space/reservation_credits/use {methodology_type:'in_person', reservation_id, occupation_id}). Credit accepted + consumed/0 + reservation/centre evidence marks the booking confirmed immediately (redirect/card/ticket/balance once, no card payment), as does a live paid payment-state read.",
     request: z.object({
       token: tokenArg,
       bookingId: z.number().int().positive(),
@@ -18797,6 +18940,31 @@ export const Actions = {
         const gate = adminStoreCreditGate({ storedCentre: args.expectedCentre, liveCentre: booking.testCenterName });
         if (!gate.allowCredit) throw new Error(`${gate.note} Live centre: ${booking.testCenterName ?? "unknown"}. No credit was used.`);
       }
+      // Credit evidence before the call: pre-apply balance +
+      // durable marker, so acceptance/consumption can prove the
+      // booking even when Qiwa's payments list never flips paid
+      // (2026-12-19: credit accepted, credits left 0, centre
+      // verified, watcher stuck, Booking Info empty).
+      const balanceBefore = await paccoReservationCredits(
+        cred.token,
+        args.occupationId,
+      );
+      const creditMarkerBase = {
+        creditsBefore: balanceBefore.credits,
+        occupationId: args.occupationId,
+        centreName: booking.testCenterName,
+      };
+      await db
+        .update(schema.examBookings)
+        .set({
+          notes: creditApplyMarker({
+            ...creditMarkerBase,
+            state: "started",
+            creditsAfter: null,
+            at: Date.now(),
+          }),
+        })
+        .where(eq(schema.examBookings.id, booking.id));
       const useCredit = (remoteId: string) =>
         paccoCallApi(
           "POST",
@@ -18864,6 +19032,23 @@ export const Actions = {
       }
       if (r.status < 200 || r.status >= 300) {
         paccoLogApiFailure("paccoRescheduleApplyCredit", r);
+        // Definitive rejection: clear the started marker so a
+        // later credit drop elsewhere cannot prove this row.
+        // Timeout/5xx stays "started" — Qiwa may have accepted
+        // before the error and the watcher must still prove it.
+        if (r.status >= 400 && r.status < 500) {
+          await db
+            .update(schema.examBookings)
+            .set({
+              notes: creditApplyMarker({
+                ...creditMarkerBase,
+                state: "failed",
+                creditsAfter: null,
+                at: Date.now(),
+              }),
+            })
+            .where(eq(schema.examBookings.id, booking.id));
+        }
         throw new Error(
           `Credit could not be applied. Qiwa answered HTTP ${r.status}: ${paccBookingMessage(r.data)} The booking is still pending — check the credit balance and try again.`,
         );
@@ -18872,7 +19057,6 @@ export const Actions = {
         cred.token,
         booking.bookingId,
       );
-      const paidVerified = state.state === "paid";
       // Pacco rescheduleKeepOneCancelRest reads the reservation
       // detail after credit for the official centre. In credit
       // state this is the first moment Qiwa names the centre (the
@@ -18889,9 +19073,37 @@ export const Actions = {
       const centre = detail
         ? paccoCentreFromReservationShape(detail)
         : null;
+      // PACC balance is the credit truth: re-read after use.
+      // Credit used = booking done — accepted + consumed/0 +
+      // reservation + centre proves confirmed immediately for
+      // redirect/card/ticket/balance, no card payment, even
+      // when the payments list still says pending.
+      const balanceAfter = await paccoReservationCredits(
+        cred.token,
+        args.occupationId,
+      );
+      const detailCard = detail ? parseBookingInfoItem(detail) : null;
+      const centreEvidence =
+        d?.testCenterName ?? centre?.name ?? booking.testCenterName;
+      const creditProof = creditApplyProvenConfirmed({
+        accepted: true,
+        creditsBefore: balanceBefore.credits,
+        creditsAfter: balanceAfter.credits,
+        reservationId: booking.bookingId,
+        centreName: centreEvidence,
+        cancelled: detailCard?.cancelled ?? false,
+      });
+      const paidVerified = state.state === "paid" || creditProof;
       let row = booking;
       const patch: Partial<typeof schema.examBookings.$inferInsert> = {};
       if (paidVerified) patch.paymentStatus = "paid";
+      patch.notes = creditApplyMarker({
+        ...creditMarkerBase,
+        state: "accepted",
+        creditsAfter: balanceAfter.credits,
+        centreName: centreEvidence,
+        at: Date.now(),
+      });
       if (d?.testCenterName) {
         patch.testCenterId = d.testCenterId;
         patch.testCenterName = d.testCenterName;
@@ -18954,12 +19166,6 @@ export const Actions = {
           ? ` Qiwa assigned centre ${d.testCenterName} in ${d.testCenterCity} — that is NOT the chosen city ${chosenCity}. The credit is already used; check the ticket in Exam Booking Booking Info and contact Qiwa support if this centre is not acceptable.`
           : ` Centre verified after credit: ${d.testCenterName}${d.testCenterAddress ? `, ${d.testCenterAddress}` : ""}, ${d.testCenterCity}.`
         : " Qiwa still did not name the centre after credit — check the ticket in Exam Booking Booking Info for the official centre before travelling.";
-      // PACC balance is the credit truth (zip's local decrement /
-      // credits_left is not mirrored): re-read after use.
-      const balanceAfter = await paccoReservationCredits(
-        cred.token,
-        args.occupationId,
-      );
       const creditNote =
         balanceAfter.credits !== null
           ? ` Reservation credits left on Qiwa: ${balanceAfter.credits}.`
@@ -18969,8 +19175,8 @@ export const Actions = {
         paidVerified,
         booking: await paccoBookingPublic(db, row),
         note: paidVerified
-          ? `Credit applied and Qiwa confirms the booking is paid.${centreNote}${creditNote} Exam Booking opens Booking Info for ticket download.`
-          : `Qiwa accepted the credit, but payment is not confirmed paid yet.${centreNote}${creditNote} Do not pay by card until payment is checked, to avoid paying twice.`,
+          ? `Credit used — booking confirmed.${centreNote}${creditNote} Candidate Booking Info opens now for ticket download.`
+          : `Qiwa accepted the credit, but credit consumption/centre proof is not complete yet.${centreNote}${creditNote} Do not pay by card — confirmation check cholche, confirm holei Booking Info khulbe.`,
       };
     },
   }),
@@ -19140,10 +19346,11 @@ export const Actions = {
 
   paccoBookingPaymentStatus: defineAction({
     description:
-      "Payment check for one booking (Pacco PaymentController::status): paginated GET /individual_labor_space/payments matched by reservation, transaction_status successful/success/paid/completed means paid, fallback GET exam_reservations/{id} paid/confirmed. Marks the VEO booking paid only on that live evidence; otherwise reports pending/failed/unknown honestly. Never starts a checkout and never charges.",
+      "Payment/credit confirmation check for one booking: live payments/reservation paid evidence, OR credit used (credit-apply marker or credit-watch hint + consumed/0 credit + reservation/centre) proves confirmed immediately for redirect/card/ticket/balance once, no card payment. Never starts a checkout.",
     request: z.object({
       token: tokenArg,
       bookingId: z.number().int().positive(),
+      creditAccepted: z.boolean().optional(),
     }),
     response: z.object({
       state: z.enum(["paid", "pending", "failed", "unknown"]),
@@ -19180,29 +19387,68 @@ export const Actions = {
         throw new Error(
           "This Qiwa token is expired — reboot the credential first.",
         );
-      if (s.state === "paid" && booking.paymentStatus !== "paid") {
+      // Credit used = booking done: marker/hint + consumed/0 +
+      // centre proves paid even when payments list lags pending.
+      // Local recorded paid also wins over a lagging pending read.
+      const creditMarker = parseCreditApplyMarker(booking.notes);
+      let creditProof = false;
+      if (s.state !== "paid" && booking.paymentStatus !== "paid") {
+        const proof = await paccoCreditProofForRow(cred.token, booking, {
+          creditAcceptedHint: args.creditAccepted,
+        });
+        creditProof = proof.proven;
+        if (creditProof && proof.centreName)
+          booking.testCenterName = proof.centreName;
+      }
+      const ticketProof =
+        s.state !== "paid" &&
+        booking.paymentStatus !== "paid" &&
+        !creditProof &&
+        (await paccoTicketIssued(cred.token, booking.bookingId));
+      const provenPaid =
+        s.state === "paid" || booking.paymentStatus === "paid" || creditProof || ticketProof;
+      if (provenPaid && booking.paymentStatus !== "paid") {
+        const marker = creditMarker;
         const updated = await db
           .update(schema.examBookings)
-          .set({ paymentStatus: "paid" })
+          .set({
+            paymentStatus: "paid",
+            ...(booking.testCenterName
+              ? { testCenterName: booking.testCenterName }
+              : {}),
+            ...(creditProof
+              ? {
+                  notes: creditApplyMarker({
+                    state: "accepted",
+                    creditsBefore: marker?.creditsBefore ?? null,
+                    creditsAfter: null,
+                    occupationId: marker?.occupationId ?? booking.occupation,
+                    centreName: booking.testCenterName,
+                    at: Date.now(),
+                  }),
+                }
+              : {}),
+          })
           .where(eq(schema.examBookings.id, booking.id))
           .returning();
         booking = updated[0] ?? booking;
       }
-      if (s.state === "paid") {
+      if (provenPaid) {
         await chargeBookingBalance(db, user, booking.bookingId, bookingFlowOf(booking));
-        // Only AppPayment fee: proven payment success only, once
-        // per reservation. CheckoutId proves the VEO HyperPay
-        // checkout was used; credit-paid bookings without one are
-        // never charged this fee.
-        if (paccoValidCheckoutId(booking.checkoutId)) {
+        // Only AppPayment fee: proven CARD payment success only,
+        // once per reservation. Credit-used bookings never pay it,
+        // even when a centre-reveal checkout id sits on the row.
+        const creditUsed =
+          creditProof || creditMarker?.state === "accepted" || Boolean(args.creditAccepted);
+        if (!creditUsed && paccoValidCheckoutId(booking.checkoutId)) {
           await chargeServiceBalance(db, user, "only-apppayment", appPaymentChargeKey(booking.bookingId as string), { skipIfDisabled: true });
         }
         await logPaymentSuccess(db, user.id, booking);
       }
       return {
-        state: s.state,
+        state: provenPaid ? ("paid" as const) : s.state,
         amount: s.amount,
-        paid: s.paid,
+        paid: provenPaid ? true : s.paid,
         booking: await paccoBookingPublic(db, booking),
       };
     },
@@ -19244,7 +19490,10 @@ export const Actions = {
         throw new Error("The Qiwa credential for this booking is gone.");
       if (booking.paymentStatus !== "paid") {
         const s = await paccoPaymentStateForBooking(cred.token, remoteId);
-        if (s.state === "paid") {
+        const creditProof =
+          s.state !== "paid" &&
+          (await paccoCreditProofForRow(cred.token, booking)).proven;
+        if (s.state === "paid" || creditProof) {
           const updated = await db
             .update(schema.examBookings)
             .set({ paymentStatus: "paid" })
@@ -19261,7 +19510,10 @@ export const Actions = {
       // Paid is proven above (live state or recorded paid): catch
       // up the Only AppPayment fee if the status watcher never ran.
       // Idempotent once per reservation; no checkout, no fee.
-      if (paccoValidCheckoutId(booking.checkoutId)) {
+      if (
+        parseCreditApplyMarker(booking.notes)?.state !== "accepted" &&
+        paccoValidCheckoutId(booking.checkoutId)
+      ) {
         await chargeServiceBalance(db, user, "only-apppayment", appPaymentChargeKey(remoteId), { skipIfDisabled: true });
       }
       await logPaymentSuccess(db, user.id, booking);

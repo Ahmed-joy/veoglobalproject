@@ -10,7 +10,10 @@ import {
   bookingInfoDetailPaidEvidence,
   bookingPaymentStateFromPayments,
   candidateIdentityMatches,
+  creditApplyMarker,
+  creditApplyProvenConfirmed,
   normalizeReservationId,
+  parseCreditApplyMarker,
   dedupeBookingInfoCards,
   filterConfirmedBookingInfoCards,
   localBookingProvenPaid,
@@ -583,8 +586,65 @@ describe("local-row reconciliation (confirmed but no deduction/card, 2026-12-19)
     const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
     expect(app).toContain("savePendingConfirmedWatch(next)");
     expect(app).toContain("Resume a payment/credit watch after menu navigation/reload");
-    expect(app).toContain("void checkPayment(stored.bookingId)");
+    expect(app).toContain("void checkPayment(stored.bookingId, stored.kind)");
     expect(app).toContain("Cross-page payment/credit confirm always lands here");
+  });
+
+  test("credit used = booking done: accepted + credits 0 + centre proves, pending payment row does not block", () => {
+    // Exact live scenario: Qiwa accepted credit, credits left 0,
+    // centre verified, payments list still pending, Booking Info
+    // empty. Proof must confirm for redirect/card/ticket/balance.
+    expect(creditApplyProvenConfirmed({
+      accepted: true, creditsBefore: 1, creditsAfter: 0,
+      reservationId: "6618696",
+      centreName: "Cumilla Technical Training Centre",
+    })).toBe(true);
+    expect(creditApplyProvenConfirmed({
+      accepted: true, creditsBefore: null, creditsAfter: 0,
+      reservationId: "6618696",
+      centreName: "Cumilla Technical Training Centre",
+    })).toBe(true);
+    // Not consumed / no centre / not accepted / cancelled: no proof.
+    expect(creditApplyProvenConfirmed({
+      accepted: true, creditsBefore: 1, creditsAfter: 1,
+      reservationId: "6618696", centreName: "Cumilla Technical Training Centre",
+    })).toBe(false);
+    expect(creditApplyProvenConfirmed({
+      accepted: true, creditsBefore: 1, creditsAfter: 0,
+      reservationId: "6618696", centreName: null,
+    })).toBe(false);
+    expect(creditApplyProvenConfirmed({
+      accepted: false, creditsBefore: 1, creditsAfter: 0,
+      reservationId: "6618696", centreName: "Cumilla Technical Training Centre",
+    })).toBe(false);
+    expect(creditApplyProvenConfirmed({
+      accepted: true, creditsBefore: 1, creditsAfter: 0,
+      reservationId: "6618696", centreName: "Cumilla Technical Training Centre",
+      cancelled: true,
+    })).toBe(false);
+    // Durable marker round-trips for reload reconciliation.
+    const marker = parseCreditApplyMarker(creditApplyMarker({
+      state: "accepted", creditsBefore: 1, creditsAfter: 0,
+      occupationId: "2063", centreName: "Cumilla Technical Training Centre", at: 123,
+    }));
+    expect(marker).toMatchObject({ state: "accepted", creditsBefore: 1, creditsAfter: 0 });
+    expect(parseCreditApplyMarker("ordinary notes")).toBeNull();
+    expect(localBookingProvenPaid({
+      localPaymentStatus: "pending", livePaymentState: "pending", creditProof: true,
+    })).toBe(true);
+    // Wiring: credit apply, watcher, Booking Info and ticket all
+    // use the same proof; client credit watch identifies itself.
+    const act = readFileSync(new URL("../src/actions.ts", import.meta.url), "utf8");
+    expect(act).toContain("Credit used — booking confirmed");
+    expect(act).toContain("paccoCreditProofForRow");
+    expect(act).toContain("creditAccepted: z.boolean().optional()");
+    const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
+    expect(app).toContain('kind: "credit"');
+    expect(app).toContain("creditAccepted: kind === \"credit\"");
+    expect(app).toContain("creditAccepted: true");
+    expect(parsePendingConfirmedWatch(JSON.stringify({
+      bookingId: 9, credentialId: 3, reservationId: "6618696", startedAt: 123, kind: "credit",
+    }))?.kind).toBe("credit");
   });
 
   test("wiring: payment watcher starts before Only AppPayment gate", () => {

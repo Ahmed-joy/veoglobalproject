@@ -1118,6 +1118,80 @@ export function localProvenBookingInfoCard(
   return card;
 }
 
+// Credit-apply proof (2026-12-19 live bug): Qiwa accepted the
+// reservation credit, the credit balance dropped to 0 and the
+// reservation detail named the centre, yet the payments list
+// never flipped to paid — the watcher polled forever, no redirect
+// to candidate Booking Info, and the card/ticket never showed.
+// Credit used IS booking done: an accepted credit-use call whose
+// credit is consumed (balance fell, or is now 0) for a named
+// reservation at a named centre is proven confirmed, without any
+// card payment. A bare pending row, an unconsumed credit, or a
+// centre-less reservation still proves nothing.
+export function creditApplyProvenConfirmed(args: {
+  accepted: boolean;
+  creditsBefore: number | null;
+  creditsAfter: number | null;
+  reservationId: string | null;
+  centreName: string | null;
+  cancelled?: boolean;
+}): boolean {
+  if (!args.accepted || args.cancelled) return false;
+  if (!normalizeReservationId(args.reservationId)) return false;
+  if (!validCentreName(args.centreName)) return false;
+  if (args.creditsAfter === null) return false;
+  return Boolean(
+    args.creditsAfter === 0 ||
+      (args.creditsBefore !== null &&
+        args.creditsAfter < args.creditsBefore),
+  );
+}
+
+// Durable credit-apply evidence on the local exam_bookings row
+// (notes column): written before the credit-use call ("started",
+// with the pre-apply credit balance) and updated on acceptance,
+// so a watcher/Booking Info reload can still prove the booking
+// after the page closed or Qiwa's dashboard lagged. The marker
+// alone never proves — proof still needs consumed credit +
+// reservation + centre via creditApplyProvenConfirmed.
+export interface CreditApplyMarker {
+  state: "started" | "accepted" | "failed";
+  creditsBefore: number | null;
+  creditsAfter: number | null;
+  occupationId: string | null;
+  centreName: string | null;
+  at: number;
+}
+
+const CREDIT_APPLY_MARKER_PREFIX = "veo-credit-apply:";
+
+export function creditApplyMarker(marker: CreditApplyMarker): string {
+  return CREDIT_APPLY_MARKER_PREFIX + JSON.stringify(marker);
+}
+
+export function parseCreditApplyMarker(
+  notes: string | null | undefined,
+): CreditApplyMarker | null {
+  if (!notes || !notes.startsWith(CREDIT_APPLY_MARKER_PREFIX)) return null;
+  try {
+    const v = JSON.parse(
+      notes.slice(CREDIT_APPLY_MARKER_PREFIX.length),
+    ) as Partial<CreditApplyMarker>;
+    if (v.state !== "started" && v.state !== "accepted" && v.state !== "failed")
+      return null;
+    return {
+      state: v.state,
+      creditsBefore: typeof v.creditsBefore === "number" ? v.creditsBefore : null,
+      creditsAfter: typeof v.creditsAfter === "number" ? v.creditsAfter : null,
+      occupationId: typeof v.occupationId === "string" ? v.occupationId : null,
+      centreName: typeof v.centreName === "string" ? v.centreName : null,
+      at: typeof v.at === "number" ? v.at : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
 // Whether a local row + dashboard card + live payment state prove
 // the booking confirmed. Cancelled dashboard truth always wins;
 // a bare pending row with no paid proof never proves.
@@ -1125,6 +1199,7 @@ export function localBookingProvenPaid(args: {
   localPaymentStatus: string;
   card?: Pick<BookingInfoCard, "confirmed" | "paid" | "cancelled"> | null;
   livePaymentState?: "paid" | "pending" | "failed" | "unknown" | null;
+  creditProof?: boolean;
 }): boolean {
   if (args.card?.cancelled) return false;
   if (args.localPaymentStatus === "cancelled") return false;
@@ -1136,7 +1211,8 @@ export function localBookingProvenPaid(args: {
     args.localPaymentStatus === "paid" ||
       args.card?.confirmed ||
       args.card?.paid ||
-      args.livePaymentState === "paid",
+      args.livePaymentState === "paid" ||
+      args.creditProof,
   );
 }
 
