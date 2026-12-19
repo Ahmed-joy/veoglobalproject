@@ -9706,6 +9706,10 @@ function ExamBookingView({ token, onGoToPaymentRequest, confirmedTarget, onConfi
       city, date, languageCode: language,
     }),
     enabled: credentialId !== null && occupation !== null && categoryId !== null && city !== "" && date !== "" && language !== "",
+    // Loaded seats are refreshed server-side by collect; poll so
+    // a lower live count replaces the load-time count on screen.
+    staleTime: 0,
+    refetchInterval: 30_000,
   });
   const bookingInfo = useQuery({
     queryKey: ["pacco-candidate-booking-info", token, credentialId, confirmedBooking?.reservationId ?? null],
@@ -9920,6 +9924,39 @@ function ExamBookingView({ token, onGoToPaymentRequest, confirmedTarget, onConfi
     // Runs once per resolveKey by design (the guard ref above).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resolveKey]);
+
+  // Periodic live seat refresh while the session list is open:
+  // every 60s re-resolve (force = server re-reads resolved rows'
+  // seats live) so a seat drop shows without re-selecting the
+  // date. Only when every row is resolved — unresolved rows keep
+  // the manual Abar try koro path, never a probe loop. Selected
+  // session is preserved by exact centre + start time.
+  useEffect(() => {
+    if (!resolveKey || resolvedSessions.length === 0) return;
+    if (!resolvedSessions.every((x) => x.resolved)) return;
+    const timer = setInterval(() => {
+      if (document.visibilityState !== "visible" || resolvePending || loadedVerifyKey) return;
+      const selected = resolvedSessions.find((x) => x.id === sessionId) ?? null;
+      void api.paccoBookingResolveSessions({
+        token, credentialId: credentialId as number,
+        categoryId: categoryId as number, occupationId: occupation?.id as string,
+        city, date, languageCode: language, countryId: cityCountryId,
+        forceScanAll: true,
+      }).then((r) => {
+        const liveRows = r.sessions.map((x) => ({ ...x, id: x.selectionRef }));
+        setResolvedSessions(liveRows);
+        void queryClient.invalidateQueries({ queryKey: ["loaded-exam-sessions"] });
+        if (selected) {
+          const matched = matchLiveSessionAfterSeatCheck(selected, liveRows);
+          if (matched) setSessionId(matched.id);
+        }
+      }).catch(() => {
+        // Keep showing the last live rows; next tick retries.
+      });
+    }, 60_000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resolveKey, resolvedSessions, sessionId, resolvePending, loadedVerifyKey]);
 
   // Credit balance is read for the selected credential (zip
   // checkCredit) — it, not the in-memory rebook flags, is the

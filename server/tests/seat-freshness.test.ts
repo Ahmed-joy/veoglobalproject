@@ -8,6 +8,7 @@ import {
   liveSeatCheckApplies,
 } from "../src/centre-search";
 import { buildLoadedExamSessions } from "../src/session-load";
+import { classifyCollectOutcome, collectRowDue, COLLECT_SEAT_REFRESH_MS } from "../src/session-collect";
 import { mergeCentreSessions, liveSessionNeedsSeatCheck, matchLiveSessionAfterSeatCheck } from "../../client/src/bookingList";
 
 const now = Date.parse("2026-12-19T06:00:00Z");
@@ -126,6 +127,8 @@ describe("loaded seat count follows live main server", () => {
   test("live seat check targets + centre mismatch guard", () => {
     expect(sessionNeedsLiveSeatCheck({ resolved: true, availableSeats: null })).toBe(true);
     expect(sessionNeedsLiveSeatCheck({ resolved: true, availableSeats: 4 })).toBe(false);
+    // Select/view/collect force refresh re-reads even a known count.
+    expect(sessionNeedsLiveSeatCheck({ resolved: true, availableSeats: 13 }, true)).toBe(true);
     expect(sessionNeedsLiveSeatCheck({ resolved: false, availableSeats: 4 })).toBe(true);
     expect(liveSeatCheckApplies("Bangladesh German TTC", "Bangladesh German TTC")).toBe(true);
     expect(liveSeatCheckApplies("Bangladesh German TTC", "Arkan Al-Taameer")).toBe(false);
@@ -133,10 +136,11 @@ describe("loaded seat count follows live main server", () => {
     expect(liveSeatCheckApplies(null, "Arkan Al-Taameer")).toBe(true);
   });
 
-  test("client select: unknown seats live-check, exact match seats win", () => {
+  test("client select: known seats still live-check, exact match seats win", () => {
     const live = { id: "a", resolved: true, date: "2026-12-28", time: "09:30 AM - 05:30 PM", testCenterName: "Bangladesh German TTC", availableSeats: null } as any;
     expect(liveSessionNeedsSeatCheck(live)).toBe(true);
-    expect(liveSessionNeedsSeatCheck({ ...live, availableSeats: 4 })).toBe(false);
+    // Load-time count shown: select must still re-read live seats.
+    expect(liveSessionNeedsSeatCheck({ ...live, availableSeats: 13 })).toBe(true);
     const rows = [
       { ...live, id: "b", testCenterName: "Arkan Al-Taameer", availableSeats: 37 },
       { ...live, id: "c", availableSeats: 4 },
@@ -147,7 +151,9 @@ describe("loaded seat count follows live main server", () => {
 
   test("wiring: detail seat check, cache refresh, client select", () => {
     const act = readFileSync(new URL("../src/actions.ts", import.meta.url), "utf8");
-    expect(act).toContain("rows.some(sessionNeedsLiveSeatCheck)");
+    expect(act).toContain("sessionNeedsLiveSeatCheck(r, args.refreshSeats === true)");
+    expect(act).toContain("refreshSeats: true");
+    expect(act).toContain("refreshSeats: args.forceScanAll === true");
     expect(act).toContain("liveSeatCheckApplies(");
     expect(act).toContain("cachedSessionsNeedSeatRefresh(rows, Date.now())");
     expect(act).toContain("cachedSessionsNeedSeatRefresh(rows, now)");
@@ -155,5 +161,33 @@ describe("loaded seat count follows live main server", () => {
     expect(app).toContain("selectLiveSession");
     expect(app).toContain("Live seat check hocche");
     expect(app).toContain("seats unknown (Qiwa live count dey nai)");
+  });
+});
+
+describe("loaded seats refresh instead of persisting load-time count", () => {
+  test("collect combo due again after 15m, not 24h", () => {
+    const row = { status: "done", phase: 1, priority: 0, nextRunAt: now + 24 * 3600_000, savedCount: 5, missingCount: 0, collectedAt: now - 16 * 60_000, date: "2026-12-28" };
+    expect(collectRowDue(row, now)).toBe(true);
+    expect(collectRowDue({ ...row, collectedAt: now - 5 * 60_000 }, now)).toBe(false);
+    expect(classifyCollectOutcome({ saved: 5, expected: 5, note: "" }).retryMs).toBe(COLLECT_SEAT_REFRESH_MS);
+  });
+
+  test("duplicate loaded rows: newest seat observation wins over row touch", () => {
+    const q = { occupationId: "2061", city: "Dhaka", date: "2026-12-28", languageCode: "LOABB" };
+    const rows = buildLoadedExamSessions([
+      storedRow({ id: 1, availableSeats: 13, seatsUpdatedAt: now - 20 * 60_000, updatedAt: now - 60_000 }),
+      storedRow({ id: 2, availableSeats: 4, seatsUpdatedAt: now - 2 * 60_000, updatedAt: now - 10 * 60_000 }),
+    ], q, now, today);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.availableSeats).toBe(4);
+  });
+
+  test("wiring: periodic view refresh + loaded poll", () => {
+    const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
+    expect(app).toContain("Periodic live seat refresh");
+    expect(app).toContain("refetchInterval: 30_000");
+    const act = readFileSync(new URL("../src/actions.ts", import.meta.url), "utf8");
+    expect(act).toContain("COLLECT_SEAT_REFRESH_MS");
+    expect(act).not.toContain("loaded.newest + COLLECT_FRESH_MS");
   });
 });

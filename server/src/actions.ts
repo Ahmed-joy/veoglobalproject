@@ -145,7 +145,7 @@ import {
   collectCitiesForScope, collectOccupationsForScope, collectQueueCounters,
   collectRowDue, collectWaitMinutes, orderCollectPrepareGroups,
   pickNextCollectRows,
-  COLLECT_FRESH_MS, COLLECT_PACE_MS,
+  COLLECT_SEAT_REFRESH_MS, COLLECT_PACE_MS,
   COLLECT_PREPARE_BATCH_CATEGORIES, COLLECT_PREPARE_DEADLINE_MS,
   COLLECT_PREPARE_FETCH_CONCURRENCY, COLLECT_PREPARE_FETCH_TIMEOUT_MS,
   type CollectScope,
@@ -7761,6 +7761,10 @@ type CenterFinderArgs = {
   // Exam Booking keeps probe reservations as adoptable drafts
   // (Pacco reveal semantics); Find Exam Center releases them.
   keepProbeDrafts?: boolean;
+  // Select/view/collect seat refresh: re-read resolved rows'
+  // seats live even when a count is already known, so a drop
+  // since load replaces the load-time count.
+  refreshSeats?: boolean;
   // Multi-date Verified scan shares ONE probe budget across every
   // date in the run, so scanning many dates can never multiply the
   // per-run probe cap (5 total, sequential).
@@ -8147,15 +8151,18 @@ async function centerFinderRunFixSearchOnce(
     // different centre than the row proves nothing about this
     // row's seats and is never applied to it.
     let detailDiagnostic: string | null = null;
-    if (loadBalancer && rows.some(sessionNeedsLiveSeatCheck)) {
+    if (loadBalancer && rows.some((r) => sessionNeedsLiveSeatCheck(r, args.refreshSeats === true))) {
       const detailDiags: string[] = [];
       let checked = 0;
       const detailTargets = [
         ...rows.filter((r) => !r.resolved),
-        ...rows.filter((r) => r.resolved && sessionNeedsLiveSeatCheck(r)),
+        ...rows.filter((r) => r.resolved && sessionNeedsLiveSeatCheck(r, args.refreshSeats === true)),
       ];
+      // Detail reads are read-only (no probe/hold/credit), so a
+      // seat refresh may check more rows than the probe cap.
+      const detailCap = args.refreshSeats ? 20 : PROBE_RESERVATION_MAX_PER_RUN;
       for (const row of detailTargets) {
-        if (checked >= PROBE_RESERVATION_MAX_PER_RUN) break;
+        if (checked >= detailCap) break;
         checked++;
         const detail = await paccoFetchSessionDetailCentre(
           token,
@@ -9113,8 +9120,12 @@ async function adminStorePrepareQueueJob(
     for (const r of loadedRows) {
       if (!r.occupationId || !r.date) continue;
       if (!r.testCenterName?.trim() || !r.time) continue;
-      const at = r.updatedAt?.getTime() ?? 0;
-      if (Date.now() - at > COLLECT_FRESH_MS) continue;
+      // Fresh-skip only while the SEAT count itself was read
+      // live recently; centre/time age or a row touch must not
+      // skip the seat refresh for a day.
+      const at = r.seatsUpdatedAt ?? r.updatedAt?.getTime() ?? 0;
+      if (normalizeAvailableSeats(r.availableSeats) === null) continue;
+      if (Date.now() - at > COLLECT_SEAT_REFRESH_MS) continue;
       const key = `${r.occupationId}|${(r.searchCity ?? r.city ?? "").toLowerCase()}|${r.date}`;
       const cur = freshLoaded.get(key) ?? { count: 0, newest: 0 };
       cur.count++; cur.newest = Math.max(cur.newest, at);
@@ -9194,7 +9205,7 @@ async function adminStorePrepareQueueJob(
             categoryId: combo.categoryId, city: combo.city, examDate: combo.date,
             phase, priority,
             ...(loaded
-              ? { status: "skipped_fresh", savedCount: loaded.count, expectedCount: loaded.count, missingCount: 0, collectedAt: loaded.newest, nextRunAt: loaded.newest + COLLECT_FRESH_MS }
+              ? { status: "skipped_fresh", savedCount: loaded.count, expectedCount: loaded.count, missingCount: 0, collectedAt: loaded.newest, nextRunAt: loaded.newest + COLLECT_SEAT_REFRESH_MS }
               : { status: "pending" }),
           });
           if (!loaded) prep.queued++;
@@ -9205,9 +9216,9 @@ async function adminStorePrepareQueueJob(
           // prepare updated every existing row on every run.
           if (loaded && row.missingCount === 0 && (row.status === "pending" || row.status === "done" || row.status === "skipped_fresh")) {
             if (row.status !== "skipped_fresh" || row.phase > phase) {
-              updates.push({ id: row.id, set: { status: "skipped_fresh", savedCount: Math.max(row.savedCount, loaded.count), collectedAt: Math.max(row.collectedAt ?? 0, loaded.newest), nextRunAt: loaded.newest + COLLECT_FRESH_MS, phase: Math.min(row.phase, phase), priority, updatedAt: new Date() } });
+              updates.push({ id: row.id, set: { status: "skipped_fresh", savedCount: Math.max(row.savedCount, loaded.count), collectedAt: Math.max(row.collectedAt ?? 0, loaded.newest), nextRunAt: loaded.newest + COLLECT_SEAT_REFRESH_MS, phase: Math.min(row.phase, phase), priority, updatedAt: new Date() } });
             }
-          } else if (row.status === "done" && row.collectedAt && now - row.collectedAt < COLLECT_FRESH_MS && row.missingCount === 0) {
+          } else if (row.status === "done" && row.collectedAt && now - row.collectedAt < COLLECT_SEAT_REFRESH_MS && row.missingCount === 0) {
             updates.push({ id: row.id, set: { status: "skipped_fresh", phase: Math.min(row.phase, phase), priority, updatedAt: new Date() } });
           } else if (row.status === "failed") {
             // Re-Prepare is the operator retry: failed combos
@@ -9336,7 +9347,19 @@ async function adminStoreClaimForCandidate(
       .where(and(
         gt(schema.sessionCollectQueue.examDate, today),
         ne(schema.sessionCollectQueue.status, "running"),
-        or(isNull(schema.sessionCollectQueue.nextRunAt), lte(schema.sessionCollectQueue.nextRunAt, Date.now())),
+        or(
+          isNull(schema.sessionCollectQueue.nextRunAt),
+          lte(schema.sessionCollectQueue.nextRunAt, Date.now()),
+          // Seat-refresh due rows from before this fix carry a
+          // 24h nextRunAt; collectedAt age decides, not that.
+          and(
+            or(
+              eq(schema.sessionCollectQueue.status, "done"),
+              eq(schema.sessionCollectQueue.status, "skipped_fresh"),
+            ),
+            lte(schema.sessionCollectQueue.collectedAt, Date.now() - COLLECT_SEAT_REFRESH_MS),
+          ),
+        ),
       ))
       .orderBy(asc(schema.sessionCollectQueue.phase), asc(schema.sessionCollectQueue.priority))
       .limit(1000);
@@ -9469,6 +9492,7 @@ async function adminStoreRunClaimedCombo(
   const result = await centerFinderRunFixSearch(db, adminId, cred, {
     credentialId: cred.id, categoryId: combo.categoryId, occupationId: combo.occupationId,
     city: combo.city, date: combo.examDate, countryId: 78, keepProbeDrafts: false,
+    refreshSeats: true,
     languageCode: probeLanguage.code,
   });
   const expected = result.sessions.length;
@@ -16223,6 +16247,7 @@ export const Actions = {
         countryId: args.countryId ?? null,
         languageCode: args.languageCode ?? null,
         keepProbeDrafts: true,
+        refreshSeats: args.forceScanAll === true,
       };
       const rows = await centerFinderReadCache(db, user.id, finderArgs);
       const newest = rows.reduce((m, r) => Math.max(m, r.resolvedAt ?? 0), 0);

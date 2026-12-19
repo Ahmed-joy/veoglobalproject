@@ -163,11 +163,18 @@ export function cachedSessionsNeedSeatRefresh(
 // learned from DB/cache/probe often carries no live count; the
 // read-only session-detail read is how its current seats are
 // checked without a booking/payment/credit step.
-export function sessionNeedsLiveSeatCheck(row: {
-  resolved: boolean;
-  availableSeats: number | null;
-}): boolean {
-  return !row.resolved || normalizeAvailableSeats(row.availableSeats) === null;
+export function sessionNeedsLiveSeatCheck(
+  row: { resolved: boolean; availableSeats: number | null },
+  // Select/view/collect refresh: even a count inside the
+  // 30-minute window is re-read live, so a seat drop shows
+  // instead of the load-time count persisting.
+  forceRefresh = false,
+): boolean {
+  return (
+    !row.resolved ||
+    forceRefresh ||
+    normalizeAvailableSeats(row.availableSeats) === null
+  );
 }
 
 // Apply one live session-detail read to a resolver row. Seats are

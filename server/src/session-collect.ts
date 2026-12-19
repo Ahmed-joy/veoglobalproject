@@ -43,7 +43,13 @@ export type CollectCombo = {
 };
 
 export const COLLECT_SMALL_MAX_COMBOS = 24;
-export const COLLECT_FRESH_MS = 24 * 60 * 60 * 1000;
+// Loaded centre/time may stay useful for a day, but seat counts
+// move as bookings fill: a done combo is due again after 15
+// minutes so collect live-refreshes seats well inside the
+// 30-minute display freshness window. The old 24h fresh-skip
+// was why a loaded count never decreased.
+export const COLLECT_SEAT_REFRESH_MS = 15 * 60 * 1000;
+export const COLLECT_FRESH_MS = COLLECT_SEAT_REFRESH_MS;
 export const COLLECT_LOCK_RETRY_MS = 10 * 60 * 1000;
 export const COLLECT_RATE_RETRY_MS = 30 * 60 * 1000;
 export const COLLECT_NO_SESSION_RETRY_MS = 6 * 60 * 60 * 1000;

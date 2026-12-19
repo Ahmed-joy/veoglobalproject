@@ -159,11 +159,23 @@ function dedupeLoaded(rows: LoadedExamSession[]): LoadedExamSession[] {
   );
 }
 
+function seatMs(row: LoadedSessionRowLike): number {
+  const t =
+    row.seatsUpdatedAt instanceof Date
+      ? row.seatsUpdatedAt.getTime()
+      : row.seatsUpdatedAt;
+  return typeof t === "number" && Number.isFinite(t) ? t : 0;
+}
+
 function freshestFirst(
   rows: LoadedSessionRowLike[],
 ): LoadedSessionRowLike[] {
+  // Duplicate centre/time rows: the newest SEAT observation wins,
+  // not the newest row touch — a partial learn/collect re-save
+  // touching an old-count row must not resurrect its seats.
   return [...rows].sort(
-    (a, b) => (collectedMs(b) ?? 0) - (collectedMs(a) ?? 0),
+    (a, b) =>
+      seatMs(b) - seatMs(a) || (collectedMs(b) ?? 0) - (collectedMs(a) ?? 0),
   );
 }
 

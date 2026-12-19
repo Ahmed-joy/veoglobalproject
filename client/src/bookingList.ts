@@ -754,10 +754,11 @@ export function matchLoadedSessionToLive<T extends LiveExamSessionLike>(
 }
 
 /**
- * Selecting a resolved live session whose seat count is unknown
- * (stale loaded/DB count hidden, or Qiwa gave none) must live-check
- * current seats before Reserve Preview. Credit-centre-unknown and
- * unresolved rows keep their existing flows.
+ * Selecting a resolved live session must live-check current seats
+ * before Reserve Preview — even when a count is already shown,
+ * because that count may be the load-time count and seats may
+ * have dropped since. Credit-centre-unknown and unresolved rows
+ * keep their existing flows.
  */
 export function liveSessionNeedsSeatCheck<T extends LiveExamSessionLike>(
   s: T,
@@ -766,8 +767,7 @@ export function liveSessionNeedsSeatCheck<T extends LiveExamSessionLike>(
     s.resolved &&
       s.testCenterName &&
       !isCreditCentreUnknown(s) &&
-      !isStoredCollectedSession(s) &&
-      normalizeSeatCount(s.availableSeats) === null,
+      !isStoredCollectedSession(s),
   );
 }
 
