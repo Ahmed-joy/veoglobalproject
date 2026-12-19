@@ -94,8 +94,10 @@ import {
   bookingInfoHasConfirmedBooking,
   bookingInfoSyncDelayed,
   bookingInfoSyncShouldPoll,
+  parsePendingConfirmedWatch,
   paymentConfirmationDelayed,
   paymentConfirmationShouldPoll,
+  PENDING_CONFIRMED_WATCH_KEY,
   BOOKING_INFO_SYNC_INTERVAL_MS,
   PAYMENT_CONFIRM_POLL_INTERVAL_MS,
   centreDisplayName,
@@ -133,6 +135,15 @@ import {
   svpLaunchUrl,
 } from "../../server/src/svp-registration-method";
 const TOKEN_KEY = "takamol_svp_token";
+function savePendingConfirmedWatch(w: { bookingId: number; credentialId: number | null; reservationId: string | null; startedAt: number }) {
+  try { sessionStorage.setItem(PENDING_CONFIRMED_WATCH_KEY, JSON.stringify(w)); } catch {}
+}
+function clearPendingConfirmedWatch(bookingId?: number) {
+  try {
+    const cur = parsePendingConfirmedWatch(sessionStorage.getItem(PENDING_CONFIRMED_WATCH_KEY));
+    if (!bookingId || cur?.bookingId === bookingId) sessionStorage.removeItem(PENDING_CONFIRMED_WATCH_KEY);
+  } catch {}
+}
 
 type Bootstrap = ApiResponse<typeof api, "getBootstrap">;
 type SessionUser = Bootstrap["user"];
@@ -1026,7 +1037,7 @@ function AdminSessionLoadPanel({ token }: { token: string }) {
   return (
     <div className="mb-5 rounded-2xl border border-[var(--border)] bg-white p-5 shadow-[0_1px_3px_rgba(11,42,91,0.08)]">
       <h3 className="text-[17px] font-black text-[var(--text)]">Session Load (Admin backend)</h3>
-      <p className="mt-1 text-sm font-bold text-[var(--dim)]">Admin Panel theke backend Active credit-charai candidate diye sob session load hobe — prottek candidate alada parallel worker (max 5), available date first, age Small prove, tarpor All. Agent Panel e loaded session select korle live verify kore exact centre+time match holei slip/Reserve hobe. Load e credit/card katbe na.</p>
+      <p className="mt-1 text-sm font-bold text-[var(--dim)]">Admin Panel theke backend Active credit-charai candidate diye sob session load hobe — prottek candidate alada parallel worker (max 30), popular occupation/city age, fresh loaded combo skip, available date first. Agent Panel e loaded session select korle live verify kore exact centre+time match holei slip/Reserve hobe. Load e credit/card katbe na.</p>
       {d ? <>
         <p className="mt-2 text-sm font-bold text-[var(--dim)]">Queue {d.queueTotal} · pending {d.queuePending} · done {d.queueDone} · no session {d.queueNoSession} · lock {d.queueLock} · rate {d.queueRateLimit} · failed {d.queueFailed} · expected {d.queueExpected} · saved {d.queueSaved} · missing {d.queueMissing} ({d.queueMissingCombos} combo) · stored fresh {d.storedFresh}/stale {d.storedStale} · {d.running ? `cholche (${d.scope}, ${d.workers} worker parallel)` : "bondho"}{d.lastRunAt ? ` · last run: ${new Date(d.lastRunAt).toLocaleString()}` : ""}</p>
         <p className="mt-2 rounded-xl bg-sky-50 p-3 text-sm font-bold text-[#0b2a5b]">Queue, loaded rows ar backend candidate VPS database e save thake; collect loop server restart hole theme jabe, Start dile stale running combo abar resume hobe. All session / ajkei sesh / offline complete guarantee nai — lock/rate-limit e oi candidate wait kore retry hobe, baki worker cholte thakbe.</p>
@@ -9515,10 +9526,19 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
   const [paymentWatch, setPaymentWatch] = useState<(ConfirmedBookingTarget & { bookingId: number; startedAt: number; state: "pending" | "unknown" }) | null>(null);
   const paymentWatchBusyRef = useRef(false);
   useEffect(() => {
-    if (confirmedTarget) onConfirmedTargetConsumed?.();
-    // Consume the cross-page target once; local state keeps it.
+    if (!confirmedTarget) return;
+    if (confirmedTarget.credentialId) setCredentialId(confirmedTarget.credentialId);
+    setConfirmedBooking({ ...confirmedTarget, startedAt: Date.now() });
+    setBookingInfoNow(Date.now());
+    setPaymentPanel(null);
+    setPaymentWatch(null);
+    setBookingOpen(false);
+    setBookingInfoOpen(true);
+    clearPendingConfirmedWatch(confirmedTarget.bookingId ?? undefined);
+    onConfirmedTargetConsumed?.();
+    // Cross-page payment/credit confirm always lands here.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [confirmedTarget]);
   const creds = useQuery({
     queryKey: ["pacco-credentials", token],
     queryFn: () => api.paccoQiwaList({ token }),
@@ -9700,7 +9720,7 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
   });
   const bookingInfo = useQuery({
     queryKey: ["pacco-candidate-booking-info", token, credentialId, confirmedBooking?.reservationId ?? null],
-    queryFn: () => api.paccoCandidateBookingInfo({ token, credentialId: credentialId as number, expectedReservationId: confirmedBooking?.reservationId ?? null }),
+    queryFn: () => api.paccoCandidateBookingInfo({ token, credentialId: credentialId as number, expectedReservationId: confirmedBooking && credentialId === confirmedBooking.credentialId ? confirmedBooking.reservationId : null }),
     enabled: bookingInfoOpen && credentialId !== null,
     staleTime: 0,
     refetchInterval: (query) =>
@@ -9762,6 +9782,7 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
     const cred = targetCredentialId ?? credentialId;
     if (cred === null) return false;
     setCredentialId(cred);
+    clearPendingConfirmedWatch(target.bookingId ?? undefined);
     setPaymentWatch(null);
     setConfirmedBooking({ credentialId: cred, reservationId, bookingId: target.bookingId, startedAt: Date.now() });
     setBookingInfoNow(Date.now());
@@ -9775,11 +9796,13 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
     return true;
   };
   const startPaymentWatch = (target: ConfirmedBookingTarget & { bookingId: number }) => {
-    setPaymentWatch((prev) =>
-      prev && prev.bookingId === target.bookingId
+    setPaymentWatch((prev) => {
+      const next = prev && prev.bookingId === target.bookingId
         ? { ...prev, reservationId: target.reservationId ?? prev.reservationId, credentialId: target.credentialId ?? prev.credentialId }
-        : { ...target, startedAt: Date.now(), state: "pending" },
-    );
+        : { ...target, startedAt: Date.now(), state: "pending" as const };
+      savePendingConfirmedWatch(next);
+      return next;
+    });
   };
   const resetDownstream = () => {
     setCity("");
@@ -10211,6 +10234,7 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
           credentialId: r.booking.credentialId ?? credentialId,
         });
       } else if (r.state === "failed") {
+        clearPendingConfirmedWatch(id);
         setPaymentWatch((prev) => (prev?.bookingId === id ? null : prev));
       } else {
         startPaymentWatch({
@@ -10269,6 +10293,20 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
     // the dependency that matters.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [paymentWatch?.bookingId, paymentWatch?.startedAt]);
+
+  // Resume a payment/credit watch after menu navigation/reload:
+  // payment may have completed while operator was elsewhere.
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get("paymentReturn") === "1") return;
+    let stored = null;
+    try { stored = parsePendingConfirmedWatch(sessionStorage.getItem(PENDING_CONFIRMED_WATCH_KEY)); } catch {}
+    if (!stored) return;
+    if (stored.credentialId) setCredentialId(stored.credentialId);
+    setPaymentWatch({ ...stored, startedAt: Date.now(), state: "pending" });
+    void checkPayment(stored.bookingId);
+    // Mount-only resume; watcher interval continues polling.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Return from the HyperPay payment page: check the live payment
   // state; when paid, Exam Booking opens candidate SVP Booking Info
@@ -10346,6 +10384,7 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
     setCandidateNotice(null);
     setBookingOpen(false);
     setBookingInfoOpen(true);
+    void queryClient.invalidateQueries({ queryKey: ["pacco-candidate-booking-info"] });
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
   // Successful Qiwa login: open the stepper directly for
@@ -11252,31 +11291,36 @@ function RescheduleBookingView({ token, onConfirmedBooking, onGoToPaymentRequest
       } else {
         // Credit accepted, paid proof lagging: poll status; paid
         // proof charges balance once + opens Exam Booking Info.
-        setCreditWatch({
+        const watch = {
           bookingId: preview.bookingId,
           reservationId: r.booking.bookingId ?? preview.reservationId,
           credentialId: r.booking.credentialId ?? credentialId,
           startedAt: Date.now(),
-          state: "pending",
-        });
+          state: "pending" as const,
+        };
+        savePendingConfirmedWatch(watch);
+        setCreditWatch(watch);
       }
     } catch (e) {
       if (!balanceGate.showError(e)) setError(e instanceof Error ? e.message : "Credit could not be applied.");
       // Credit may have been accepted before the error/timeout:
       // poll status so proven confirm deducts + opens Booking Info.
-      setCreditWatch({
+      const watch = {
         bookingId: preview.bookingId,
         reservationId: preview.reservationId,
         credentialId,
         startedAt: Date.now(),
-        state: "pending",
-      });
+        state: "pending" as const,
+      };
+      savePendingConfirmedWatch(watch);
+      setCreditWatch(watch);
     } finally { setCreditBusy(false); }
   }
   const checkCreditWatch = async (watch: NonNullable<typeof creditWatch>) => {
     try {
       const r = await api.paccoBookingPaymentStatus({ token, bookingId: watch.bookingId });
       if (r.state === "paid") {
+        clearPendingConfirmedWatch(watch.bookingId);
         setCreditWatch(null);
         void queryClient.invalidateQueries({ queryKey: ["pacco-bookings"] });
         void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
@@ -11286,6 +11330,7 @@ function RescheduleBookingView({ token, onConfirmedBooking, onGoToPaymentRequest
           credentialId: r.booking.credentialId ?? watch.credentialId,
         });
       } else if (r.state === "failed") {
+        clearPendingConfirmedWatch(watch.bookingId);
         setCreditWatch(null);
         setError("Payment did not complete.");
       } else {

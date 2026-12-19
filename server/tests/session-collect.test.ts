@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
   buildCollectPlan, classifyCollectOutcome, collectAvailableKey, collectOccupationsForScope,
-  collectCitiesForScope, collectQueueCounters, pickNextCollectRow,
+  collectCitiesForScope, collectQueueCounters, pickNextCollectRow, COLLECT_PACE_MS,
 } from "../src/session-collect";
 const today = "2026-12-16", now = Date.parse("2026-12-16T10:00:00Z");
 const occupations = [
@@ -22,6 +22,13 @@ describe("all session collect", () => {
     expect(all.length).toBe(27);
     expect(new Set(all.map(c => c.city)).size).toBe(9);
     expect(all.some(c => c.occupationId === "9999")).toBe(true);
+    // Popular occupation + popular city first: Load/Dhaka leads,
+    // non-popular occupation is last; pace reduced for 30 workers.
+    expect(all[0]).toMatchObject({ occupationId: "2061", city: "Dhaka" });
+    expect(all[1]).toMatchObject({ occupationId: "2061", city: "Dhaka" });
+    expect(all[2]).toMatchObject({ occupationId: "2061", city: "Chattogram" });
+    expect(all[all.length - 1]!.occupationId).toBe("9999");
+    expect(COLLECT_PACE_MS).toBe(5_000);
   });
   test("missing partial retries, counters expected saved missing", () => {
     expect(classifyCollectOutcome({ saved: 3, expected: 5, note: "pending checkout lock" }))

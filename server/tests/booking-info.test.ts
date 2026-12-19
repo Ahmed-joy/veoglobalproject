@@ -9,6 +9,8 @@ import {
   bookingInfoPaidReservationIds,
   bookingInfoDetailPaidEvidence,
   bookingPaymentStateFromPayments,
+  candidateIdentityMatches,
+  normalizeReservationId,
   dedupeBookingInfoCards,
   filterConfirmedBookingInfoCards,
   localBookingProvenPaid,
@@ -19,6 +21,8 @@ import {
 } from "../src/booking-info";
 import {
   bookingInfoHasConfirmedBooking,
+  normalizeReservationId as normalizeClientReservationId,
+  parsePendingConfirmedWatch,
   bookingInfoSyncDelayed,
   bookingInfoSyncShouldPoll,
   paymentConfirmationDelayed,
@@ -422,12 +426,12 @@ describe("payment confirmation lag (confirmed booking must return)", () => {
     const act = readFileSync(new URL("../src/actions.ts", import.meta.url), "utf8");
     expect(app).toContain("startPaymentWatch");
     expect(app).toContain("paymentConfirmationShouldPoll");
-    expect(app).toContain("expectedReservationId: confirmedBooking?.reservationId ?? null");
+    expect(app).toContain("credentialId === confirmedBooking.credentialId ? confirmedBooking.reservationId : null");
     expect(app).toContain("creditWatch");
     expect(app).toContain("Abar try koro");
     expect(act).toContain("expectedReservationId: z.string()");
     expect(act).toContain("bookingPaymentStateFromPayments(r.data, reservationId)");
-    expect(act).toContain("expectedReservationId,\n          );");
+    expect(act).toContain("normalizeReservationId(args.expectedReservationId)");
     expect(act).not.toContain("localCard.ticketAvailable = false");
   });
 });
@@ -488,8 +492,12 @@ describe("local-row reconciliation (confirmed but no deduction/card, 2026-12-19)
       localPaymentStatus: "paid",
       card: { confirmed: false, paid: true, cancelled: true },
     })).toBe(false);
+    // Reveal-checkout draft paid before Reserve adoption.
     expect(localBookingProvenPaid({
       localPaymentStatus: "draft", card: null, livePaymentState: "paid",
+    })).toBe(true);
+    expect(localBookingProvenPaid({
+      localPaymentStatus: "draft", card: null, livePaymentState: "pending",
     })).toBe(false);
     expect(localBookingProvenPaid({
       localPaymentStatus: "cancelled", card: null, livePaymentState: "paid",
@@ -503,7 +511,11 @@ describe("local-row reconciliation (confirmed but no deduction/card, 2026-12-19)
       act.indexOf("paccoCandidateBookingTicket: defineAction"),
     );
     expect(info).toContain("Local-row reconciliation");
-    expect(info).toContain('inArray(schema.examBookings.paymentStatus, ["paid", "pending"])');
+    expect(info).toContain('inArray(schema.examBookings.paymentStatus, ["paid", "pending", "draft"])');
+    expect(info).toContain("candidateIdentityMatches(c, cred)");
+    expect(info).toContain("r.credentialId === null");
+    expect(info).toContain("identityExact");
+    expect(info).toContain("ownerRow?.occupation");
     expect(info).toContain("localBookingProvenPaid({");
     expect(info).toContain("localProvenBookingInfoCard({");
     expect(info).toContain("await chargeBookingBalance(");
@@ -517,6 +529,62 @@ describe("local-row reconciliation (confirmed but no deduction/card, 2026-12-19)
     expect(info).not.toContain("cards = [];");
     // Detail wrapper omitting id keeps the exact card.
     expect(info).toContain("if (!detailCard.bookingNo) detailCard.bookingNo = reservationId;");
+  });
+
+  test("id variants + candidate identity mismatch reconcile", () => {
+    expect(normalizeReservationId("06612051")).toBe("6612051");
+    expect(normalizeReservationId("6612051.0")).toBe("6612051");
+    expect(normalizeClientReservationId(" 0661-2051 ")).toBe("6612051");
+    expect(parseBookingInfoItem({ id: "06612051", reservation_status: "reserved", paid: true }).bookingNo)
+      .toBe("6612051");
+    expect(bookingPaymentStateFromPayments(
+      { payments: [{ payable_id: "06612051", transaction_status: "successful" }] },
+      "6612051",
+    ).state).toBe("paid");
+    expect([...bookingInfoPaidReservationIds(
+      { payments: [{ reservation_id: "6612051.0", status: "paid" }] },
+    )]).toEqual(["6612051"]);
+    expect(bookingInfoHasConfirmedBooking(
+      [{ bookingNo: "06612051", confirmed: true, ticketAvailable: true }],
+      "6612051",
+    )).toBe(true);
+    // Deleted/recreated candidate: new credential id, same identity.
+    expect(candidateIdentityMatches(
+      { email: "Candidate@Yopmail.com", passportNo: "" },
+      { email: "candidate@yopmail.com", passportNo: "A123" },
+    )).toBe(true);
+    expect(candidateIdentityMatches(
+      { email: "old@yopmail.com", passportNo: "a-123 456" },
+      { email: "new@yopmail.com", passportNo: "A123456" },
+    )).toBe(true);
+    expect(candidateIdentityMatches(
+      { email: "a@yopmail.com", passportNo: "A1" },
+      { email: "b@yopmail.com", passportNo: "B2" },
+    )).toBe(false);
+  });
+
+  test("wiring: ticket detail lag falls back to payment proof + tickets list", () => {
+    const act = readFileSync(new URL("../src/actions.ts", import.meta.url), "utf8");
+    const ticket = act.slice(
+      act.indexOf("paccoCandidateBookingTicket: defineAction"),
+      act.indexOf("paccoCandidateBookingCertificate: defineAction"),
+    );
+    expect(ticket).toContain("Detail lag/failure after payment");
+    expect(ticket).toContain("candidateIdentityMatches(c, cred)");
+    expect(ticket).not.toContain('throw new Error("Booking not found on Qiwa');
+    expect(act).toContain("Detail can lag/fail right after payment");
+  });
+
+  test("pending watch survives navigation/reload and redirects on paid", () => {
+    expect(parsePendingConfirmedWatch(JSON.stringify({
+      bookingId: 9, credentialId: 3, reservationId: "06612051", startedAt: 123,
+    }))).toEqual({ bookingId: 9, credentialId: 3, reservationId: "6612051", startedAt: 123 });
+    expect(parsePendingConfirmedWatch("bad")).toBeNull();
+    const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
+    expect(app).toContain("savePendingConfirmedWatch(next)");
+    expect(app).toContain("Resume a payment/credit watch after menu navigation/reload");
+    expect(app).toContain("void checkPayment(stored.bookingId)");
+    expect(app).toContain("Cross-page payment/credit confirm always lands here");
   });
 
   test("wiring: payment watcher starts before Only AppPayment gate", () => {

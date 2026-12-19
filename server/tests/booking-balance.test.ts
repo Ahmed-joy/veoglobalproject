@@ -130,8 +130,8 @@ describe("balance gate wiring", () => {
     expect(actions).toContain("if (paidVerified) {\n        await chargeBookingBalance");
     expect(actions).toContain('if (s.state === "paid") {\n        await chargeBookingBalance');
     // Dashboard-delayed / ticket-download discovery also charges once.
-    expect(actions).toContain("Deduction is tied to proven payment success");
-    expect(actions).toContain("dashboard-only bookings made outside VEO");
+    expect(actions).toContain("proof alone must still show");
+    expect(actions).toContain("never double-charge a");
   });
 
   test("UI popup on Booking/New Appointment/Reschedule", () => {

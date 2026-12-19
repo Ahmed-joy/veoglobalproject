@@ -70,6 +70,43 @@ const normStatus = (s: string | null): string =>
   (s ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_");
 const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
 
+// Qiwa reservation ids arrive as numbers, numeric strings, and
+// occasionally zero-padded / float-formatted strings depending on
+// which endpoint produced them. Every local-row, dashboard-card,
+// payment-row and expected-reservation comparison must use this
+// one normalized form or a paid booking can exist under
+// "06612051" locally while the dashboard card is "6612051".
+export function normalizeReservationId(v: unknown): string | null {
+  const raw = str(v);
+  if (!raw) return null;
+  const compact = raw.replace(/[\s_-]+/g, "");
+  if (/^\d+$/.test(compact)) return compact.replace(/^0+(?=\d)/, "");
+  const float = compact.match(/^(\d+)\.0+$/);
+  if (float) return float[1]!.replace(/^0+(?=\d)/, "");
+  return raw;
+}
+
+export const normalizeCandidateEmail = (v: unknown): string =>
+  (str(v) ?? "").trim().toLowerCase();
+export const normalizeCandidatePassport = (v: unknown): string =>
+  (str(v) ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+
+// A candidate can be deleted and re-logged-in (new credential id,
+// local booking credential_id set null by FK) or saved twice with
+// email-case variants. Identity is therefore email/passport, not
+// only the credential row id.
+export function candidateIdentityMatches(
+  a: { email?: unknown; passportNo?: unknown },
+  b: { email?: unknown; passportNo?: unknown },
+): boolean {
+  const emailA = normalizeCandidateEmail(a.email);
+  const emailB = normalizeCandidateEmail(b.email);
+  if (emailA && emailB && emailA === emailB) return true;
+  const passA = normalizeCandidatePassport(a.passportNo);
+  const passB = normalizeCandidatePassport(b.passportNo);
+  return Boolean(passA && passB && passA === passB);
+}
+
 // Reservation rows out of a dashboard list response, every wrapper
 // shape Qiwa/PACC uses. The old reader only accepted
 // {exam_reservations:[...]}; a {data:[...]} or nested-data answer
@@ -571,7 +608,7 @@ export function parseBookingInfoItem(item: unknown): BookingInfoCard {
       // evidence (a paid booking whose status has not flipped
       // yet); bare reserved drafts and pending-unpaid rows hide.
       ((paid || hasTicket) && !/unpaid/.test(statusRaw)));
-  const bookingNo = first(
+  const bookingNo = normalizeReservationId(first(
     reservation.id,
     reservation.reservation_id,
     reservation.exam_reservation_id,
@@ -581,7 +618,7 @@ export function parseBookingInfoItem(item: unknown): BookingInfoCard {
     dataObj.id,
     dataObj.reservation_id,
     dataObj.exam_reservation_id,
-  );
+  ));
 
   return {
     bookingNo,
@@ -817,14 +854,14 @@ export function bookingInfoPaidReservationIds(data: unknown): Set<string> {
       obj(payment.exam_reservation) ??
       obj(obj(payment.data)?.reservation) ??
       {};
-    const reservationId = first(
+    const reservationId = normalizeReservationId(first(
       reservation.id,
       reservation.reservation_id,
       reservation.exam_reservation_id,
       payment.reservation_id,
       payment.exam_reservation_id,
       payment.payable_id,
-    );
+    ));
     if (!reservationId) continue;
     const statuses = [
       payment.transaction_status,
@@ -937,15 +974,15 @@ export function bookingPaymentStateFromPayments(
       obj(payment.exam_reservation) ??
       obj(obj(payment.data)?.reservation) ??
       {};
-    const resId = first(
+    const resId = normalizeReservationId(first(
       reservation.id,
       reservation.reservation_id,
       reservation.exam_reservation_id,
       payment.reservation_id,
       payment.exam_reservation_id,
       payment.payable_id,
-    );
-    if (resId !== reservationId) continue;
+    ));
+    if (resId !== normalizeReservationId(reservationId)) continue;
     const transactionStatus = first(
       payment.transaction_status,
       payment.payment_status,
@@ -1090,8 +1127,11 @@ export function localBookingProvenPaid(args: {
   livePaymentState?: "paid" | "pending" | "failed" | "unknown" | null;
 }): boolean {
   if (args.card?.cancelled) return false;
-  if (args.localPaymentStatus === "cancelled" || args.localPaymentStatus === "draft")
-    return false;
+  if (args.localPaymentStatus === "cancelled") return false;
+  // A centre-reveal draft can be paid through its checkout before
+  // Reserve adoption flips it to pending; live/card paid proof
+  // therefore reconciles a draft too. Bare draft still proves
+  // nothing because none of the evidence below is present.
   return Boolean(
     args.localPaymentStatus === "paid" ||
       args.card?.confirmed ||

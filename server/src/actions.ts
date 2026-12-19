@@ -13,7 +13,7 @@
 // powers the Transaction Report and Bill Report.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "./sdk";
-import { and, desc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import * as schema from "./schema";
 import { runOcrImage } from "./passport-ocr";
@@ -47,8 +47,10 @@ import {
   bookingPaymentStateFromPayments,
   dedupeBookingInfoCards,
   filterConfirmedBookingInfoCards,
+  candidateIdentityMatches,
   localBookingProvenPaid,
   localProvenBookingInfoCard,
+  normalizeReservationId,
   mergeBookingInfoCard,
   parseBookingInfoItem,
   sortBookingInfoCards,
@@ -142,6 +144,7 @@ import {
 } from "./session-collect";
 import {
   createAsyncMutex, planCollectWorkers, runParallelCollectWorkers,
+  COLLECT_WORKER_STAGGER_MS,
 } from "./session-collect-parallel";
 import {
   buildAdminLoadedSessionList, buildLoadedExamSessions,
@@ -2012,16 +2015,16 @@ async function paccoSaveCredential(
   } | null,
 ): Promise<QiwaCredentialRow> {
   const db = ctx.db<typeof schema>();
-  const existing = await db
+  const normalizedEmail = email.trim().toLowerCase();
+  const userCreds = await db
     .select()
     .from(schema.qiwaCredentials)
-    .where(
-      and(
-        eq(schema.qiwaCredentials.userId, userId),
-        eq(schema.qiwaCredentials.email, email),
-      ),
-    )
-    .limit(1);
+    .where(eq(schema.qiwaCredentials.userId, userId));
+  const existing = userCreds.filter(
+    (r) =>
+      r.email.trim().toLowerCase() === normalizedEmail ||
+      candidateIdentityMatches(r, { email: normalizedEmail, passportNo: profile?.passportNo }),
+  );
   const values = {
     passwordEnc,
     token,
@@ -2046,7 +2049,7 @@ async function paccoSaveCredential(
   }
   const inserted = await db
     .insert(schema.qiwaCredentials)
-    .values({ userId, email, ...values })
+    .values({ userId, email: normalizedEmail, ...values })
     .returning();
   const row = inserted[0];
   if (!row) throw new Error("Could not save the credential. Try again.");
@@ -3623,21 +3626,19 @@ async function paccoTicketPdf(
   reservationId: string,
   fallbackCandidate?: { name?: string | null; passportNo?: string | null },
 ): Promise<{ filename: string; contentType: string; pdfBase64: string }> {
+  // Detail can lag/fail right after payment while tickets list
+  // already carries the issued ticket; do not strand Download
+  // Ticket on the detail read alone.
   const detail = await paccoFetchReservation(token, reservationId);
-  if (!detail) {
-    throw new Error(
-      "Could not fetch the reservation from Qiwa to find its ticket — try again.",
-    );
-  }
-  const root = paccoReservationRoot(detail);
+  const root = detail ? paccoReservationRoot(detail) : {};
   // Original Qiwa/Pacco filename identity: live reservation
   // labor.full_name + labor.passport_number, saved candidate as
   // fallback when Qiwa omits either field.
   const labor =
     paccObj(root.labor) ??
-    paccObj(detail.labor) ??
+    paccObj(detail?.labor) ??
     paccObj(root.individual_labor) ??
-    paccObj(detail.individual_labor) ??
+    paccObj(detail?.individual_labor) ??
     {};
   const liveName =
     paccStr(labor.full_name) ??
@@ -3651,12 +3652,12 @@ async function paccoTicketPdf(
     paccStr(labor.passport);
   // Qiwa ticket title/filename candidates (2026-12-17): a real
   // upstream title wins; generic ticket.pdf does not.
-  const ticketObjects: unknown[] = [root.ticket, detail.ticket];
+  const ticketObjects: unknown[] = [root.ticket, detail?.ticket];
   let ticketId =
     paccIdStr(paccObj(root.ticket)?.id) ??
     paccIdStr(root.ticket_id) ??
-    paccIdStr(paccObj(detail.ticket)?.id) ??
-    paccIdStr(detail.ticket_id);
+    paccIdStr(paccObj(detail?.ticket)?.id) ??
+    paccIdStr(detail?.ticket_id);
   if (!ticketId) {
     const list = await paccoCallApi(
       "GET",
@@ -3666,9 +3667,26 @@ async function paccoTicketPdf(
       { retries: 0, timeoutMs: 20_000 },
     );
     if (list.status >= 200 && list.status < 300) {
-      const first = paccObj(paccArr(paccObj(list.data)?.data)[0]);
+      const listRoot = paccObj(list.data);
+      const items = [
+        ...paccArr(listRoot?.data),
+        ...paccArr(listRoot?.tickets),
+        ...paccArr(paccObj(listRoot?.data)?.tickets),
+        ...(Array.isArray(list.data) ? list.data : []),
+      ].map(paccObj).filter((x): x is PaccObj => x !== null);
+      const wanted = normalizeReservationId(reservationId);
+      const first =
+        items.find((item) => {
+          const rid = normalizeReservationId(
+            paccIdStr(item.reservation_id) ??
+              paccIdStr(item.exam_reservation_id) ??
+              paccIdStr(paccObj(item.reservation)?.id) ??
+              paccIdStr(paccObj(item.exam_reservation)?.id),
+          );
+          return !rid || rid === wanted;
+        }) ?? null;
       if (first) ticketObjects.push(first);
-      ticketId = paccIdStr(first?.id);
+      ticketId = paccIdStr(first?.id) ?? paccIdStr(first?.ticket_id);
     }
     ticketId = ticketId ?? paccIdStr(root.id);
   }
@@ -8736,7 +8754,7 @@ async function centerFinderRunFixSearch(
 // Available dates first, small popular/Dhaka phase proves rows,
 // then every occupation/city/available-date combo queues in
 // session_collect_queue. Parallel workers (one per selected
-// credit-less candidate, cap 5) claim combos atomically, rest
+// credit-less candidate, cap 30) claim combos atomically, rest
 // checkout locks per candidate, wait out rate limits per
 // worker, and record expected/saved/missing per combo so a
 // partial combo retries instead of silently missing sessions.
@@ -8859,19 +8877,40 @@ async function adminStorePrepareQueueInner(db: Db, adminId: number, scope: Colle
   }
   const plan = buildCollectPlan({ occupations, cities, availableDates, today, scope });
   const existing = await db.select().from(schema.sessionCollectQueue);
+  // Skip combos already fresh/loaded (e.g. learned by an earlier
+  // collect or a live booking read): re-probing them wastes a
+  // candidate lock window. Fresh = admin-loaded row with centre
+  // + time updated inside the collect freshness window.
+  const freshLoaded = new Map<string, { count: number; newest: number }>();
+  for (const r of await db.select().from(schema.examSessions)) {
+    if (r.source !== ADMIN_CENTRE_STORE_SOURCE || !r.occupationId || !r.date) continue;
+    if (!r.testCenterName?.trim() || !r.time) continue;
+    const at = r.updatedAt?.getTime() ?? 0;
+    if (Date.now() - at > COLLECT_FRESH_MS) continue;
+    const key = `${r.occupationId}|${(r.searchCity ?? r.city ?? "").toLowerCase()}|${r.date}`;
+    const cur = freshLoaded.get(key) ?? { count: 0, newest: 0 };
+    cur.count++; cur.newest = Math.max(cur.newest, at);
+    freshLoaded.set(key, cur);
+  }
   const byCombo = new Map(existing.map(r => [`${r.occupationId}|${r.city.toLowerCase()}|${r.examDate}`, r]));
   const now = Date.now();
   let queued = 0;
   for (const combo of plan) {
     const key = `${combo.occupationId}|${combo.city.toLowerCase()}|${combo.date}`;
     const row = byCombo.get(key);
+    const loaded = freshLoaded.get(key);
     if (!row) {
       await db.insert(schema.sessionCollectQueue).values({
         occupationId: combo.occupationId, occupationName: combo.occupationName,
         categoryId: combo.categoryId, city: combo.city, examDate: combo.date,
-        phase: combo.phase, priority: combo.priority, status: "pending",
+        phase: combo.phase, priority: combo.priority,
+        ...(loaded
+          ? { status: "skipped_fresh" as const, savedCount: loaded.count, expectedCount: loaded.count, missingCount: 0, collectedAt: loaded.newest, nextRunAt: loaded.newest + COLLECT_FRESH_MS }
+          : { status: "pending" as const }),
       });
-      queued++;
+      if (!loaded) queued++;
+    } else if (loaded && row.status !== "running" && row.missingCount === 0 && (row.status === "pending" || row.status === "done" || row.status === "skipped_fresh")) {
+      await db.update(schema.sessionCollectQueue).set({ status: "skipped_fresh", savedCount: Math.max(row.savedCount, loaded.count), collectedAt: Math.max(row.collectedAt ?? 0, loaded.newest), nextRunAt: loaded.newest + COLLECT_FRESH_MS, phase: Math.min(row.phase, combo.phase), priority: combo.priority, updatedAt: new Date() }).where(eq(schema.sessionCollectQueue.id, row.id));
     } else if (row.status === "done" && row.collectedAt && now - row.collectedAt < COLLECT_FRESH_MS && row.missingCount === 0) {
       await db.update(schema.sessionCollectQueue).set({ status: "skipped_fresh", phase: Math.min(row.phase, combo.phase), priority: combo.priority, updatedAt: new Date() }).where(eq(schema.sessionCollectQueue.id, row.id));
     } else if (row.status !== "running") {
@@ -8902,7 +8941,7 @@ function adminStorePrepareQueue(db: Db, adminId: number, scope: CollectScope) {
 }
 
 // Parallel collect (2026-12-18): one worker per selected Active
-// credit-less candidate (cap 5), each claiming its own combo.
+// credit-less candidate (cap 30), each claiming its own combo.
 // Claim = mutex + conditional update (status must still be the
 // due status read), so no combo is ever run twice. Lock/rate on
 // one candidate waits only that worker; combos that candidate
@@ -8925,7 +8964,14 @@ async function adminStoreClaimForCandidate(
   let reason: "none" | "locked" | "credit" = "none";
   let waitMinutes = 0;
   for (let attempt = 0; attempt < 12; attempt++) {
-    const queue = await db.select().from(schema.sessionCollectQueue);
+    const queue = await db.select().from(schema.sessionCollectQueue)
+      .where(and(
+        gt(schema.sessionCollectQueue.examDate, today),
+        ne(schema.sessionCollectQueue.status, "running"),
+        or(isNull(schema.sessionCollectQueue.nextRunAt), lte(schema.sessionCollectQueue.nextRunAt, Date.now())),
+      ))
+      .orderBy(asc(schema.sessionCollectQueue.phase), asc(schema.sessionCollectQueue.priority))
+      .limit(300);
     const due = pickNextCollectRows(
       queue.map((r) => ({ ...r, date: r.examDate })),
       Date.now(),
@@ -9151,14 +9197,23 @@ function adminStoreStartWorkers(db: Db, adminId: number) {
         return;
       }
       adminStoreState.workers = candidateIds.length;
+      let ownCache: { at: number; own: QiwaCredentialRow[] } | null = null;
+      let ownCachePromise: Promise<QiwaCredentialRow[]> | null = null;
+      const freshOwnCandidates = async (): Promise<QiwaCredentialRow[]> => {
+        if (ownCache && Date.now() - ownCache.at < 15_000) return ownCache.own;
+        ownCachePromise ??= adminStoreOwnCandidates(db, adminId)
+          .then(({ own: list }) => { ownCache = { at: Date.now(), own: list }; return list; })
+          .finally(() => { ownCachePromise = null; });
+        return ownCachePromise;
+      };
       adminStoreState.lastNote = `Collect start (${adminStoreState.scope}) — ${candidateIds.length} candidate parallel worker, available date queue, small age, missing retry.`;
       await runParallelCollectWorkers({
         candidateIds,
         paceMs: COLLECT_PACE_MS,
-        staggerMs: 2000,
+        staggerMs: COLLECT_WORKER_STAGGER_MS,
         shouldContinue: () => adminStoreState.running && generation === adminStoreState.generation,
         runOnce: async (candidateId) => {
-          const { own: freshOwn } = await adminStoreOwnCandidates(db, adminId);
+          const freshOwn = await freshOwnCandidates();
           const cred = freshOwn.find((c) => c.id === candidateId);
           if (!cred) return { claimed: false, stopWorker: true };
           const cache = creditCaches.get(candidateId) ?? new Map();
@@ -15576,7 +15631,7 @@ export const Actions = {
     },
   }),
   adminCentreStoreStart: defineAction({
-    description: "Admin only: start/pause all-session collect (parallel worker per selected credit-less candidate, cap 5, atomic combo claim, per-worker lock/rate wait + pacing, missing retry). Pause stops new claims, in-flight combo finishes. Redeploy stops it; stale running rows resume on next start.",
+    description: "Admin only: start/pause all-session collect (parallel worker per selected credit-less candidate, cap 30, atomic combo claim, per-worker lock/rate wait + pacing, missing retry). Pause stops new claims, in-flight combo finishes. Redeploy stops it; stale running rows resume on next start.",
     request: z.object({ token: z.string().min(1), running: z.boolean(), scope: z.enum(["small", "all"]).optional() }),
     response: adminStoreStatusShape,
     async handler(ctx, args) {
@@ -17239,82 +17294,113 @@ export const Actions = {
       // Bounded: newest local paid/pending rows for this candidate,
       // expected reservation first; live payment-state checks only
       // for the expected row + newest pending rows.
-      const expectedReservationId = args.expectedReservationId ?? null;
+      const expectedReservationId = normalizeReservationId(args.expectedReservationId);
+      // Candidate identity, not only credential row id: deleting
+      // and re-logging-in a candidate creates a new credential and
+      // FK-nulls exam_bookings.credential_id; email-case variants
+      // could also duplicate the credential. Same-user rows whose
+      // credential matches this candidate by email/passport, plus
+      // null-credential rows, are reconciliation candidates. A
+      // null/mismatched row is only trusted after the CURRENT
+      // candidate token proves that reservation (list/detail/live
+      // payment), so another candidate's booking never leaks in.
+      const sameUserCreds = await db
+        .select()
+        .from(schema.qiwaCredentials)
+        .where(eq(schema.qiwaCredentials.userId, user.id));
+      const identityCredIds = new Set(
+        sameUserCreds
+          .filter((c) => c.id === cred.id || candidateIdentityMatches(c, cred))
+          .map((c) => c.id),
+      );
       const localRowsRaw = await db
         .select()
         .from(schema.examBookings)
         .where(
           and(
             eq(schema.examBookings.veoUserId, user.id),
-            eq(schema.examBookings.credentialId, cred.id),
-            inArray(schema.examBookings.paymentStatus, ["paid", "pending"]),
+            inArray(schema.examBookings.paymentStatus, ["paid", "pending", "draft"]),
           ),
         )
         .orderBy(desc(schema.examBookings.id))
-        .limit(20);
-      const localRows = localRowsRaw
-        .filter((r) => r.bookingId)
+        .limit(100);
+      type LocalRow = (typeof localRowsRaw)[number] & { identityExact: boolean };
+      const localRows: LocalRow[] = localRowsRaw
+        .filter((r) => normalizeReservationId(r.bookingId))
+        .filter(
+          (r) =>
+            r.credentialId === null ||
+            identityCredIds.has(r.credentialId) ||
+            normalizeReservationId(r.bookingId) === expectedReservationId,
+        )
+        .map((r) => ({
+          ...r,
+          bookingId: normalizeReservationId(r.bookingId),
+          identityExact: r.credentialId !== null && identityCredIds.has(r.credentialId),
+        }))
         .sort((a, b) => {
-          const rank = (r: typeof a) =>
+          const rank = (r: LocalRow) =>
             expectedReservationId && r.bookingId === expectedReservationId ? 0 : 1;
           return rank(a) - rank(b) || b.id - a.id;
-        });
-      // Expected reservation with no local row (e.g. confirmed in
-      // another panel): detail + live payment proof still charges
-      // once and shows the exact card.
+        })
+        .slice(0, 20);
+      // Expected reservation with no same-user local row (confirmed
+      // in another panel, local row under another VEO user, or no
+      // local row at all): detail/list may lag, but live payment
+      // proof alone must still show the exact ticket card. Charge
+      // only when no other-user local row owns it (that panel's
+      // confirm path charges its operator; never double-charge a
+      // second operator for viewing the same candidate).
       if (
         expectedReservationId &&
         !localRows.some((r) => r.bookingId === expectedReservationId)
       ) {
-        let expected = allCards.find(
-          (c) => c.bookingNo === expectedReservationId,
-        );
+        let expected = allCards.find((c) => c.bookingNo === expectedReservationId);
         if (!expected || bookingInfoNeedsEvidenceCheck(expected)) {
-          const detail = await paccoFetchReservation(
-            cred.token as string,
-            expectedReservationId,
-          );
+          const detail = await paccoFetchReservation(cred.token as string, expectedReservationId);
           if (detail) {
             const detailCard = parseBookingInfoItem(detail);
-            // Detail fetched by id: a wrapper omitting the id must
-            // not lose the exact card.
             if (!detailCard.bookingNo) detailCard.bookingNo = expectedReservationId;
             if (detailCard.bookingNo === expectedReservationId) {
-              expected = expected
-                ? mergeBookingInfoCard(expected, detailCard)
-                : detailCard;
-              allCards = [
-                ...allCards.filter(
-                  (c) => c.bookingNo !== expectedReservationId,
-                ),
-                expected,
-              ];
+              expected = expected ? mergeBookingInfoCard(expected, detailCard) : detailCard;
+              allCards = [...allCards.filter((c) => c.bookingNo !== expectedReservationId), expected];
             }
           }
         }
-        if (expected && !expected.cancelled) {
-          let provenPaid = Boolean(expected.confirmed || expected.paid);
+        if (!expected?.cancelled) {
+          let provenPaid = Boolean(expected?.confirmed || expected?.paid);
           if (!provenPaid) {
-            const state = await paccoPaymentStateForBooking(
-              cred.token as string,
-              expectedReservationId,
-            );
+            const state = await paccoPaymentStateForBooking(cred.token as string, expectedReservationId);
             provenPaid = state.state === "paid";
           }
           if (provenPaid) {
-            // Deduction is tied to proven payment success, not to
-            // dashboard visibility: charge once even while the
-            // Qiwa dashboard card is still delayed.
-            await chargeBookingBalance(
-              db,
-              user,
-              expectedReservationId,
-              "booking",
+            const anyLocal = await db
+              .select()
+              .from(schema.examBookings)
+              .where(eq(schema.examBookings.bookingId, expectedReservationId))
+              .orderBy(desc(schema.examBookings.id))
+              .limit(5);
+            const ownerRow = anyLocal.find(
+              (r) => normalizeReservationId(r.bookingId) === expectedReservationId,
             );
-            expected = applyBookingInfoPaidEvidence(expected);
-            allCards = allCards.map((c) =>
-              c.bookingNo === expectedReservationId ? expected! : c,
-            );
+            if (!ownerRow || ownerRow.veoUserId === user.id) {
+              await chargeBookingBalance(db, user, expectedReservationId, "booking");
+            }
+            expected = expected
+              ? applyBookingInfoPaidEvidence(expected)
+              : localProvenBookingInfoCard({
+                  bookingId: expectedReservationId,
+                  occupation: ownerRow?.occupation ?? null,
+                  city: ownerRow?.city ?? null,
+                  availableDate: ownerRow?.availableDate ?? null,
+                  examTime: ownerRow?.examTime ?? null,
+                  availableSeats: ownerRow?.availableSeats ?? null,
+                  testCenterName: ownerRow?.testCenterName ?? null,
+                  testCenterAddress: ownerRow?.testCenterAddress ?? null,
+                  testCenterCity: ownerRow?.testCenterCity ?? null,
+                  updatedAt: ownerRow?.updatedAt ?? null,
+                });
+            allCards = [...allCards.filter((c) => c.bookingNo !== expectedReservationId), expected];
           }
         }
       }
@@ -17324,72 +17410,47 @@ export const Actions = {
         let card = allCards.find((c) => c.bookingNo === reservationId);
         if (card?.cancelled) continue;
         const isExpected = reservationId === expectedReservationId;
-        // Detail read for the exact expected row, or a paid local
-        // row missing from the lagging list (cancelled truth check
-        // + centre/ticket fields), bounded by the row limit above.
         if (!card || (isExpected && bookingInfoNeedsEvidenceCheck(card))) {
-          const detail = await paccoFetchReservation(
-            cred.token as string,
-            reservationId,
-          );
+          const detail = await paccoFetchReservation(cred.token as string, reservationId);
           if (detail) {
             const detailCard = parseBookingInfoItem(detail);
             if (!detailCard.bookingNo) detailCard.bookingNo = reservationId;
             if (detailCard.bookingNo === reservationId) {
               card = card ? mergeBookingInfoCard(card, detailCard) : detailCard;
-              allCards = [
-                ...allCards.filter((c) => c.bookingNo !== reservationId),
-                card,
-              ];
+              allCards = [...allCards.filter((c) => c.bookingNo !== reservationId), card];
               if (card.cancelled) continue;
             }
           }
         }
-        let provenPaid = localBookingProvenPaid({
-          localPaymentStatus: row.paymentStatus,
-          card,
-        });
-        if (!provenPaid && (isExpected || liveStateChecks < 3)) {
+        // Exact-identity paid rows are trusted; null/mismatched
+        // credential rows need current-candidate live proof.
+        let provenPaid =
+          row.identityExact &&
+          localBookingProvenPaid({ localPaymentStatus: row.paymentStatus, card });
+        if (!provenPaid && card && (card.confirmed || card.paid)) provenPaid = true;
+        if (!provenPaid && (isExpected || liveStateChecks < 5)) {
           liveStateChecks++;
-          const state = await paccoPaymentStateForBooking(
-            cred.token as string,
-            reservationId,
-          );
+          const state = await paccoPaymentStateForBooking(cred.token as string, reservationId);
           provenPaid = localBookingProvenPaid({
             localPaymentStatus: row.paymentStatus,
             card,
             livePaymentState: state.state,
           });
-          if (provenPaid && row.paymentStatus !== "paid") {
-            await db
-              .update(schema.examBookings)
-              .set({ paymentStatus: "paid" })
-              .where(eq(schema.examBookings.id, row.id));
-            row.paymentStatus = "paid";
-          }
         }
         if (!provenPaid) continue;
-        // Proven confirm: deduct SVP Reservation price exactly
-        // once (ledger-idempotent) regardless of which path proved
-        // it — card payment, credit, native reschedule, disabled
-        // AppPayment, or this reconciliation read. Admin/agent/
-        // sub-agent alike; no exemption.
-        await chargeBookingBalance(
-          db,
-          user,
-          reservationId,
-          bookingFlowOf(row),
-        );
+        // Relink + normalize the local row so the next open hits
+        // the exact-identity path, and mark paid on live proof.
+        await db
+          .update(schema.examBookings)
+          .set({ paymentStatus: "paid", credentialId: cred.id, bookingId: reservationId })
+          .where(eq(schema.examBookings.id, row.id));
+        row.paymentStatus = "paid";
+        await chargeBookingBalance(db, user, reservationId, bookingFlowOf(row));
         await logPaymentSuccess(db, user.id, row);
         if (card) {
           const provenCard = applyBookingInfoPaidEvidence(card);
-          allCards = allCards.map((c) =>
-            c.bookingNo === reservationId ? provenCard : c,
-          );
+          allCards = allCards.map((c) => (c.bookingNo === reservationId ? provenCard : c));
         } else {
-          // Qiwa list+detail both lagging: show the proven-paid
-          // booking from the live Reserve response fields with
-          // Download Ticket; the ticket action re-verifies live.
           allCards = [
             ...allCards,
             localProvenBookingInfoCard({
@@ -17503,58 +17564,55 @@ export const Actions = {
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
       const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
-      const detail = await paccoFetchReservation(
-        cred.token as string,
-        args.reservationId,
-      );
-      if (!detail) throw new Error("Booking not found on Qiwa — try again.");
-      const card = parseBookingInfoItem(detail);
-      // Cancelled card: ticket only when Qiwa itself issued one
-      // (ticket evidence on the live detail); otherwise refused.
-      if (!card.confirmed && !(card.cancelled && card.ticketAvailable)) {
-        const s = await paccoPaymentStateForBooking(
-          cred.token as string,
-          args.reservationId,
-        );
-        const status = (card.status ?? "").toLowerCase();
-        if (
-          s.state !== "paid" ||
-          /cancel|withdraw|expired|rejected|draft/.test(status)
-        ) {
+      const reservationId = normalizeReservationId(args.reservationId) as string;
+      const detail = await paccoFetchReservation(cred.token as string, reservationId);
+      // Detail lag/failure after payment must not strand the
+      // ticket: live payment proof + tickets-list fallback in
+      // paccoTicketPdf still returns the slip.
+      const card = detail ? parseBookingInfoItem(detail) : null;
+      let provenPaid = Boolean(card?.confirmed && !card.cancelled);
+      if (!provenPaid && !(card?.cancelled && card.ticketAvailable)) {
+        const s = await paccoPaymentStateForBooking(cred.token as string, reservationId);
+        const status = (card?.status ?? "").toLowerCase();
+        if (s.state !== "paid" || /cancel|withdraw|expired|rejected/.test(status)) {
           throw new Error(
             "Ticket sudhu confirmed booking er jonno — ei booking ekhono confirmed na.",
           );
         }
+        provenPaid = true;
       }
-      // A VEO-made booking whose charge was missed (dashboard
-      // delay / old admin-exempt path) deducts once on ticket
-      // download; dashboard-only bookings made outside VEO have
-      // no local row and are never charged here.
-      if (card.confirmed && !card.cancelled) {
+      if (provenPaid) {
         const db = ctx.db<typeof schema>();
-        const local = await db
+        const sameUserCreds = await db
+          .select()
+          .from(schema.qiwaCredentials)
+          .where(eq(schema.qiwaCredentials.userId, user.id));
+        const identityCredIds = new Set(
+          sameUserCreds
+            .filter((c) => c.id === cred.id || candidateIdentityMatches(c, cred))
+            .map((c) => c.id),
+        );
+        const localRows = await db
           .select()
           .from(schema.examBookings)
-          .where(
-            and(
-              eq(schema.examBookings.veoUserId, user.id),
-              eq(schema.examBookings.credentialId, cred.id),
-              eq(schema.examBookings.bookingId, args.reservationId),
-            ),
-          )
+          .where(eq(schema.examBookings.veoUserId, user.id))
           .orderBy(desc(schema.examBookings.id))
-          .limit(1);
-        if (local[0]) {
-          await chargeBookingBalance(
-            db,
-            user,
-            args.reservationId,
-            bookingFlowOf(local[0]),
-          );
-          await logPaymentSuccess(db, user.id, local[0]);
+          .limit(100);
+        const local = localRows.find(
+          (r) =>
+            normalizeReservationId(r.bookingId) === reservationId &&
+            (r.credentialId === null || identityCredIds.has(r.credentialId)),
+        );
+        if (local) {
+          await db
+            .update(schema.examBookings)
+            .set({ paymentStatus: "paid", credentialId: cred.id, bookingId: reservationId })
+            .where(eq(schema.examBookings.id, local.id));
+          await chargeBookingBalance(db, user, reservationId, bookingFlowOf(local));
+          await logPaymentSuccess(db, user.id, local);
         }
       }
-      return paccoTicketPdf(cred.token as string, args.reservationId, cred);
+      return paccoTicketPdf(cred.token as string, reservationId, cred);
     },
   }),
 

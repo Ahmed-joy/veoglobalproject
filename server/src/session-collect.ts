@@ -48,7 +48,20 @@ export const COLLECT_LOCK_RETRY_MS = 10 * 60 * 1000;
 export const COLLECT_RATE_RETRY_MS = 30 * 60 * 1000;
 export const COLLECT_NO_SESSION_RETRY_MS = 6 * 60 * 60 * 1000;
 export const COLLECT_FAILED_RETRY_MS = 60 * 60 * 1000;
-export const COLLECT_PACE_MS = 20_000;
+// Per-candidate pace after a claimed combo. 5s (was 20s): each
+// candidate is a separate Qiwa account and lock/rate waits still
+// pause that worker for the full retry window, so throughput
+// scales with the 30 logged-in candidates without hammering one
+// account.
+export const COLLECT_PACE_MS = 5_000;
+
+// Popular search cities first (Dhaka hub carries most demand),
+// then the rest. Claim order = popular occupation, popular
+// city, nearest date.
+export const COLLECT_CITY_PRIORITY = [
+  "Dhaka", "Chattogram", "Cumilla", "Sylhet", "Rajshahi",
+  "Khulna", "Barishal", "Feni", "Nilphamari",
+];
 
 export function collectOccupationsForScope(
   occupations: CollectOccupation[],
@@ -127,14 +140,20 @@ export function buildCollectPlan(args: {
       }
     }
   }
+  const cityRank = new Map(
+    COLLECT_CITY_PRIORITY.map((c, i) => [c.toLowerCase(), i]),
+  );
   combos.sort((a, b) => {
     const pa = popularRank.get(a.occupationId) ?? 999;
     const pb = popularRank.get(b.occupationId) ?? 999;
+    const ca = cityRank.get(a.city.toLowerCase()) ?? 999;
+    const cb = cityRank.get(b.city.toLowerCase()) ?? 999;
     return (
       pa - pb ||
+      ca - cb ||
       a.date.localeCompare(b.date) ||
-      a.city.localeCompare(b.city) ||
-      a.occupationName.localeCompare(b.occupationName)
+      a.occupationName.localeCompare(b.occupationName) ||
+      a.city.localeCompare(b.city)
     );
   });
   const capped =

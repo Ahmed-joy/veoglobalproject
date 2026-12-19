@@ -10,7 +10,9 @@
 // combo finishes and records its outcome. No credit/card here —
 // runOnce is the existing credit-less collect path.
 
-export const COLLECT_MAX_PARALLEL_WORKERS = 5;
+export const COLLECT_MAX_PARALLEL_WORKERS = 30;
+/** 30 workers start over ~7.5s, not all in the same instant. */
+export const COLLECT_WORKER_STAGGER_MS = 250;
 
 /** Dedupe selected candidate ids and cap parallel workers. */
 export function planCollectWorkers(

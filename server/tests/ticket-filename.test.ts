@@ -108,7 +108,7 @@ describe("Qiwa ticket filename/title", () => {
     expect(act).toContain("labor.full_name");
     expect(act).toContain("labor.passport_number");
     expect(act).toContain("fallbackCandidate?.passportNo");
-    expect(act).toContain("paccoTicketPdf(cred.token as string, args.reservationId, cred)");
+    expect(act).toContain("paccoTicketPdf(cred.token as string, reservationId, cred)");
     expect(act).toContain("paccoTicketPdf(cred.token, remoteId, cred)");
     expect(act).not.toContain("filename: `ticket_${reservationId}.pdf`");
   });

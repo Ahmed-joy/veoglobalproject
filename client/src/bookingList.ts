@@ -891,6 +891,13 @@ export const PAYMENT_CONFIRM_TIMEOUT_MS = 180_000;
  * An older booking on the same candidate never satisfies the sync
  * for a new reservation id.
  */
+export function normalizeReservationId(v: unknown): string {
+  const raw = String(v ?? "").trim().replace(/[\s_-]+/g, "");
+  if (/^\d+$/.test(raw)) return raw.replace(/^0+(?=\d)/, "");
+  const float = raw.match(/^(\d+)\.0+$/);
+  return float ? float[1]!.replace(/^0+(?=\d)/, "") : raw;
+}
+
 export function bookingInfoHasConfirmedBooking(
   bookings: BookingInfoCardLike[] | undefined,
   reservationId: string | null,
@@ -901,7 +908,7 @@ export function bookingInfoHasConfirmedBooking(
   );
   if (reservationId) {
     return usable.some(
-      (b) => String(b.bookingNo ?? "").trim() === String(reservationId).trim(),
+      (b) => normalizeReservationId(b.bookingNo) === normalizeReservationId(reservationId),
     );
   }
   return usable.length > 0;
@@ -959,4 +966,27 @@ export function paymentConfirmationDelayed(args: {
     args.state !== "failed" &&
     args.now - args.startedAt >= PAYMENT_CONFIRM_TIMEOUT_MS
   );
+}
+
+// Pending payment/credit watch survives menu navigation/reload:
+// payment can complete while operator is on another page, and
+// returning to Exam Booking must resume the status poll and
+// redirect to candidate Booking Info on proven paid.
+export interface PendingConfirmedWatch extends ConfirmedBookingTarget {
+  bookingId: number;
+  startedAt: number;
+}
+export const PENDING_CONFIRMED_WATCH_KEY = "veo_pending_confirmed_watch";
+export function parsePendingConfirmedWatch(raw: string | null): PendingConfirmedWatch | null {
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as Partial<PendingConfirmedWatch>;
+    if (!Number.isInteger(v.bookingId) || (v.bookingId as number) <= 0) return null;
+    return {
+      bookingId: v.bookingId as number,
+      credentialId: Number.isInteger(v.credentialId) ? (v.credentialId as number) : null,
+      reservationId: v.reservationId ? normalizeReservationId(v.reservationId) : null,
+      startedAt: typeof v.startedAt === "number" ? v.startedAt : Date.now(),
+    };
+  } catch { return null; }
 }

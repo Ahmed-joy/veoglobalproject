@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { pickNextCollectRows } from "../src/session-collect";
 import {
   COLLECT_MAX_PARALLEL_WORKERS,
+  COLLECT_WORKER_STAGGER_MS,
   createAsyncMutex,
   planCollectWorkers,
   runParallelCollectWorkers,
@@ -11,10 +12,42 @@ import {
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 describe("parallel session load collect", () => {
-  test("worker plan dedupes and caps at 5", () => {
-    expect(planCollectWorkers([1, 2, 2, 3, 4, 5, 6, 7])).toEqual([1, 2, 3, 4, 5]);
+  test("worker plan dedupes and caps at 30", () => {
+    const ids = Array.from({ length: 35 }, (_, i) => i + 1);
+    expect(planCollectWorkers(ids)).toEqual(ids.slice(0, 30));
     expect(planCollectWorkers([9, 9])).toEqual([9]);
-    expect(COLLECT_MAX_PARALLEL_WORKERS).toBe(5);
+    expect(COLLECT_MAX_PARALLEL_WORKERS).toBe(30);
+    expect(COLLECT_WORKER_STAGGER_MS).toBe(250);
+  });
+
+  test("30 workers claim 90 combos once, truly concurrent", async () => {
+    const queue = Array.from({ length: 90 }, (_, i) => ({ id: i + 1, status: "pending" }));
+    const mutex = createAsyncMutex();
+    const claimedBy = new Map<number, number>();
+    let active = 0, maxActive = 0, running = true;
+    const result = await runParallelCollectWorkers({
+      candidateIds: Array.from({ length: 30 }, (_, i) => i + 1),
+      paceMs: 1,
+      shouldContinue: () => running,
+      runOnce: async (candidateId) => {
+        const combo = await mutex(async () => {
+          const next = queue.find((r) => r.status === "pending");
+          if (!next) return null;
+          next.status = "running";
+          return next;
+        });
+        if (!combo) { running = false; return { claimed: false, waitMs: 1 }; }
+        claimedBy.set(combo.id, candidateId);
+        active++; maxActive = Math.max(maxActive, active);
+        await sleep(10);
+        active--; combo.status = "done";
+        return { claimed: true };
+      },
+    });
+    expect(result.workers).toBe(30);
+    expect(claimedBy.size).toBe(90);
+    expect(maxActive).toBeGreaterThanOrEqual(25);
+    expect(new Set(claimedBy.values()).size).toBe(30);
   });
 
   test("due rows in claim order, running/excluded never handed out", () => {
@@ -131,6 +164,13 @@ describe("parallel session load collect", () => {
     expect(act).toContain("keepProbeDrafts: false");
     const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
     expect(app).toContain("worker parallel");
+    expect(app).toContain("(max 30)");
+    // Bounded claim query + fresh-loaded skip + candidate cache:
+    // 30 workers never scan the whole queue per claim.
+    expect(act).toContain(".limit(300)");
+    expect(act).toContain("freshLoaded.get(key)");
+    expect(act).toContain("freshOwnCandidates");
+    expect(act).toContain("staggerMs: COLLECT_WORKER_STAGGER_MS");
     expect(app).toContain("Start All Collect");
     expect(app).toContain("Pause Collect");
   });
