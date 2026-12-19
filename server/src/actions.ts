@@ -5985,7 +5985,13 @@ async function paccoVerifiedMergeRows(
       if (!/^\d+$/.test(row.session)) return false;
       if (row.source === "imported_database" || row.source === "verified_import")
         return false;
-      if (row.source === ADMIN_CENTRE_STORE_SOURCE && !adminStoredRowFresh(row, Date.now(), paccoDhakaToday())) return false;
+      // Admin-loaded exact session/token centre+time evidence is
+      // still exact live-read evidence after 24h (loaded display
+      // already shows it, seats stale-labelled). Excluding it here
+      // left credit rows Centre-after-Reserve while the loaded
+      // centre existed. Seat freshness is filtered separately
+      // below; date is exact/future via the caller + row.date.
+      if (row.source === ADMIN_CENTRE_STORE_SOURCE && (!row.date || row.date < paccoDhakaToday())) return false;
       if (!paccoValidCentreName(row.testCenterName)) return false;
       if (row.date !== args.date) return false;
       if (
@@ -16059,7 +16065,7 @@ export const Actions = {
       const user = await requireUser(ctx, args.token);
       const db = ctx.db<typeof schema>();
       const sessions = buildLoadedExamSessions(await loadedSessionRows(db), {
-        occupationId: args.occupationId, city: args.city, date: args.date, languageCode: args.languageCode,
+        occupationId: args.occupationId, categoryId: args.categoryId, city: args.city, date: args.date, languageCode: args.languageCode,
       }, Date.now(), paccoDhakaToday());
       return {
         sessions: sessions.slice(0, 100).map((r) => browserLoadedSession(user.id, r, args.credentialId)),
@@ -16389,6 +16395,8 @@ export const Actions = {
             user.id,
             cred.id,
             args.categoryId,
+            args.occupationId,
+            (args.languageCode ?? "").trim().toLowerCase(),
             args.city.trim().toLowerCase(),
             args.date,
           ].join("|");
@@ -18876,13 +18884,38 @@ export const Actions = {
           if (current.sessionId) currentRefBySession.set(current.sessionId, ref);
         } catch { /* expired current ref: row simply will not merge */ }
       }
-      const browserRevealSessions = (rows: Parameters<typeof browserCentreRow>[2][]) =>
-        rows.slice(0, 100).flatMap((row) => {
+      // Exact bridge only: reveal rows may carry the numeric Qiwa
+      // session id (DB-served) while the credit account's current
+      // rows carry the placeholder token for the same session.
+      // exam_sessions.token is that learned exact mapping; without
+      // it the reveal resolved centres were silently filtered out
+      // and the credit row stayed Centre-after-Reserve. No
+      // date/time/centre borrowing is introduced.
+      const browserRevealSessions = async (rows: Parameters<typeof browserCentreRow>[2][]) => {
+        const ids = [...new Set(rows.map((r) => r.sessionId).filter(Boolean))];
+        const learned = ids.length
+          ? await db.select().from(schema.examSessions).where(or(
+              inArray(schema.examSessions.session, ids),
+              inArray(schema.examSessions.token, ids),
+            ))
+          : [];
+        const bridge = new Map<string, string>();
+        for (const row of learned) {
+          if (row.token) {
+            bridge.set(row.session, row.token);
+            bridge.set(row.token, row.session);
+          }
+        }
+        return rows.slice(0, 100).flatMap((row) => {
           const mapped = browserCentreRow(user.id, args, row);
-          const currentRef = currentRefBySession.get(row.sessionId);
+          const bridged = bridge.get(row.sessionId);
+          const currentRef =
+            currentRefBySession.get(row.sessionId) ??
+            (bridged ? currentRefBySession.get(bridged) : undefined);
           if ((args.currentRefs?.length ?? 0) > 0 && !currentRef) return [];
           return [{ ...mapped, selectionRef: currentRef ?? mapped.selectionRef }];
         });
+      };
       const block = await probeBlockCheck(db, user.id, revealCred);
       if (block) {
         throw new Error(
@@ -18919,7 +18952,7 @@ export const Actions = {
             },
           );
           return {
-            sessions: browserRevealSessions(cached.sessions),
+            sessions: await browserRevealSessions(cached.sessions),
             resolvedCount: cached.resolvedCount,
             note: `Reveal for ${args.date} ran less than 5 minutes ago on that candidate — showing its learned result (${cached.resolvedCount} resolved). No new probe, no credit or card used.`,
           };
@@ -18941,7 +18974,7 @@ export const Actions = {
         );
       }
       return {
-        sessions: browserRevealSessions(result.sessions),
+        sessions: await browserRevealSessions(result.sessions),
         resolvedCount: result.resolvedCount,
         note:
           `Other-candidate reveal for ${args.date}: ${result.resolvedCount} of ${result.sessions.length} session(s) resolved with real Qiwa centres, learned into the shared database. Probe reservations on the reveal candidate were released; no credit or card was used on either account. A payment checkout from the reveal may lock that category on the reveal candidate for about 8-10 minutes.` +

@@ -572,7 +572,10 @@ export type AutoRevealCandidate = {
   hasToken: boolean;
 };
 
-export const AUTO_REVEAL_MAX_BALANCE_CHECKS = 5;
+// 14-30 backend candidates are now normal; checking only the
+// first 5 could miss the first zero-credit candidate and leave
+// credit centre unknown even though a reveal candidate exists.
+export const AUTO_REVEAL_MAX_BALANCE_CHECKS = 30;
 
 export function orderAutoRevealCandidates(
   candidates: AutoRevealCandidate[],

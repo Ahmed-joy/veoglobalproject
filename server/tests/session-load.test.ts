@@ -12,6 +12,7 @@ import {
   mergeLoadedLiveSessions,
 } from "../../client/src/bookingList";
 import { isSubAgentAllowedAction } from "../src/sub-agent";
+import { AUTO_REVEAL_MAX_BALANCE_CHECKS, mergeVerifiedCentresOntoSessions } from "../src/centre-search";
 
 const now = Date.parse("2026-12-17T10:00:00Z");
 const today = "2026-12-17";
@@ -139,6 +140,40 @@ describe("admin session load -> agent live verify", () => {
     // One list, loaded + differing live both visible once.
     expect(display.map((x) => x.kind).sort()).toEqual(["live", "loaded"]);
     expect(display.find((x) => x.kind === "loaded")?.badge).toContain("live verify");
+  });
+
+
+  test("credit reschedule: same-category loaded row shows centre before credit", () => {
+    // Screenshot 2026-12-19: Worker to clean kitchen appliances
+    // (2096, category 29) Dhaka 2026-12-22 Bengali showed only
+    // Centre-after-Reserve. A loaded row learned under Kitchen
+    // Worker (2062, same category 29) is the same session pool.
+    const loaded = buildLoadedExamSessions([
+      row({ id: 61, session: "9101", occupationId: "2062", categoryId: 29, city: "Dhaka", searchCity: "Dhaka", centreCity: "Dhaka", testCenterName: "Arkan Al-Taameer for professional classification - Dhaka", language: "KCHBB", availableSeats: 7 }),
+      row({ id: 62, session: "9102", occupationId: "2061", categoryId: 159, city: "Dhaka", searchCity: "Dhaka", language: "KCHBB" }),
+      row({ id: 63, session: "9103", occupationId: "2062", categoryId: 29, city: "Dhaka", searchCity: "Dhaka", language: null, time: "11:00 AM" }),
+    ] as never, { occupationId: "2096", categoryId: 29, city: "Dhaka", date: "2026-12-22", languageCode: "KCHBB" }, now, today);
+    expect(loaded.map((x) => x.centreName)).toContain("Arkan Al-Taameer for professional classification - Dhaka");
+    expect(loaded).toHaveLength(2);
+    const display = mergeLoadedLiveSessions(
+      loaded.map(browserLoaded),
+      [live({ resolved: false, creditCentreUnknown: true, testCenterName: null, time: null, availableSeats: null })],
+      "2026-12-22", true,
+    );
+    expect(display.some((x) => x.kind === "loaded" && x.testCenterName?.includes("Arkan"))).toBe(true);
+    expect(display.some((x) => x.creditCentreUnknown)).toBe(true);
+  });
+
+  test("exact verified merge still never borrows centre; reveal pool covers 30", () => {
+    const sessions = [{ sessionId: "placeholder-a", centerId: null, centerName: null, centerAddress: null, centerCity: null, examTime: null, startAt: null, availableSeats: null, resolved: false, source: "credit_centre_unknown" }];
+    const verified = [{ sessionId: "9101", token: "placeholder-b", centerId: null, centerName: "Arkan", centerAddress: null, centerCity: "Dhaka", date: "2026-12-22", time: "09:30 AM", availableSeats: 7, language: "KCHBB", source: "admin_centre_store", categoryId: 29, occupationId: "2062", city: "Dhaka", searchCity: "Dhaka" }];
+    const noBorrow = mergeVerifiedCentresOntoSessions(sessions as never, verified as never, "2026-12-22", { city: "Dhaka", categoryId: 29, occupationId: "2096" });
+    expect(noBorrow.sessions[0]?.centerName).toBeNull();
+    const exact = mergeVerifiedCentresOntoSessions(
+      [{ ...sessions[0], sessionId: "placeholder-b" }] as never, verified as never, "2026-12-22", { city: "Dhaka", categoryId: 29, occupationId: "2096" },
+    );
+    expect(exact.sessions[0]).toMatchObject({ centerName: "Arkan", resolved: true, availableSeats: 7 });
+    expect(AUTO_REVEAL_MAX_BALANCE_CHECKS).toBeGreaterThanOrEqual(30);
   });
 
   test("static pacc_collect never bookable in loaded list", () => {

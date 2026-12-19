@@ -154,6 +154,9 @@ describe("merged stored + live sessions, diagnostics removed",()=>{
    expect(view).toContain("cleanBookingUiMessage(error)");
    expect(view).not.toContain("diagnostics:");
    expect(view).not.toContain("{resolveNote}");
+   // Credit-centre blocker is operator-actionable, cleaned, and
+   // only for credit-unknown rows — not diagnostics/all-data.
+   expect(view).toContain("{creditCentreNote}");
    expect(view).not.toContain("{loadNote}");
   }
   expect(exam).toContain("const visibleBookingSessions = bookingSessions; // live rows only");

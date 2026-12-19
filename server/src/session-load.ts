@@ -17,6 +17,7 @@
 import {
   ADMIN_CENTRE_STORE_SOURCE,
   freshLearnedSeats,
+  occupationAliases,
 } from "./centre-search";
 
 export const ADMIN_LOADED_SOURCE = ADMIN_CENTRE_STORE_SOURCE;
@@ -167,14 +168,22 @@ function freshestFirst(
 }
 
 /**
- * Agent-facing loaded rows for one exact booking combo. Exact
- * occupation id, exact search city (centre city never filters),
- * exact date, exact exam-engine language code. Past dates expire.
+ * Agent-facing loaded rows for one exact booking combo. Qiwa
+ * sessions are category sessions: a row learned under another
+ * occupation in the SAME category (e.g. Kitchen Worker 2062 and
+ * Worker to clean kitchen appliances 2096, both category 29) is
+ * the same dated session pool, so occupation alias OR exact
+ * category matches. Exact search city (centre city never
+ * filters), exact date, exact exam-engine language code (a row
+ * learned without a language still shows; selecting it must
+ * live-verify exact centre+time before Reserve/credit). Past
+ * dates expire.
  */
 export function buildLoadedExamSessions(
   rows: LoadedSessionRowLike[],
   q: {
     occupationId: string;
+    categoryId?: number | null;
     city: string;
     date: string;
     languageCode: string;
@@ -185,10 +194,16 @@ export function buildLoadedExamSessions(
   if (q.date < today) return [];
   const loaded: LoadedExamSession[] = [];
   for (const row of freshestFirst(rows)) {
-    if (row.occupationId !== q.occupationId) continue;
+    const occupationMatch =
+      row.occupationId !== null &&
+      occupationAliases(q.occupationId).includes(row.occupationId.trim());
+    const categoryMatch =
+      q.categoryId !== null && q.categoryId !== undefined &&
+      row.categoryId !== null && Number(row.categoryId) === q.categoryId;
+    if (!occupationMatch && !categoryMatch) continue;
     if (norm(row.searchCity ?? row.city) !== norm(q.city)) continue;
     if (row.date !== q.date) continue;
-    if (norm(row.language) !== norm(q.languageCode)) continue;
+    if (row.language?.trim() && norm(row.language) !== norm(q.languageCode)) continue;
     const item = toLoaded(row, now);
     if (item) loaded.push(item);
   }

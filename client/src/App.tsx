@@ -9438,6 +9438,7 @@ function ExamBookingView({ token, onGoToPaymentRequest, confirmedTarget, onConfi
     ResolvedBookingSession[]
   >([]);
   const [resolveError, setResolveError] = useState<string | null>(null);
+  const [creditCentreNote, setCreditCentreNote] = useState<string | null>(null);
   const [resolvePending, setResolvePending] = useState(false);
   const [probeBlock, setProbeBlock] = useState<ProbeBlock>(null);
   // Guards resolution so a re-render never probes twice for the same
@@ -9897,6 +9898,10 @@ function ExamBookingView({ token, onGoToPaymentRequest, confirmedTarget, onConfi
         setResolvedSessions(r.sessions.map((x) => ({ ...x, id: x.selectionRef })));
         setProbeBlock(r.probeBlocked ? { blocked: true, unknown: r.probeUnknown } : null);
         setResolveError(null);
+        // Honest blocker (credit reveal candidate/lock/language):
+        // previously the server note was dropped and the operator
+        // only saw Centre-after-Reserve with no reason.
+        setCreditCentreNote(r.sessions.some((x) => x.creditCentreUnknown) ? cleanBookingUiMessage(r.note) : null);
         // Resolution keeps probe reservations as draft bookings;
         // refresh the booking list after it creates/changes drafts.
         refreshBookings();
@@ -10063,9 +10068,23 @@ function ExamBookingView({ token, onGoToPaymentRequest, confirmedTarget, onConfi
       setRevealOpen(false);
       setRevealChecked(false);
       const merged = mergeRevealedSessions(resolvedSessions, r.sessions);
-      if (merged.matched > 0) setResolvedSessions(merged.sessions);
+      if (merged.matched > 0) {
+        setResolvedSessions(merged.sessions);
+        setCreditCentreNote(null);
+        setOk("Centre reveal hoiche — session row e centre/time/seats show hocche, Reserve Preview er age check koro.");
+      } else {
+        // Reveal may have learned centres into the shared DB /
+        // loaded rows even when no current row exact-matched.
+        // Refresh loaded rows and force one resolver re-run so
+        // exact verified merge can show them; never borrow a
+        // centre onto a different session, and say so plainly.
+        setCreditCentreNote(cleanBookingUiMessage(r.note) ?? "Centre reveal e current session exact match hoi nai — loaded/verified centre refresh kore abar check hocche. Credit kata hoi nai.");
+        resolveKeyRef.current = "";
+        setResolveRetry((n) => n + 1);
+      }
       setError(null);
       refreshBookings();
+      void queryClient.invalidateQueries({ queryKey: ["loaded-exam-sessions"] });
       void queryClient.invalidateQueries({
         queryKey: ["occupation-city-centres"],
       });
@@ -10808,6 +10827,9 @@ function ExamBookingView({ token, onGoToPaymentRequest, confirmedTarget, onConfi
               Abar try koro
             </GhostButton>
           </div>
+        ) : null}
+        {creditCentreNote && !resolvePending && displaySessions.some((s) => !s.resolved && !s.testCenterName) ? (
+          <p className="mt-3 text-sm font-semibold text-[var(--dim)]">{creditCentreNote}</p>
         ) : null}
         {creditContext &&
         visibleBookingSessions.some((s) => !s.resolved) &&
