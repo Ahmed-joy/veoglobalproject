@@ -814,21 +814,39 @@ export type MergeableSession = {
 // payment detail on a zero-credit candidate, probes released).
 // Only rows learned from live reveals in the current DB merge:
 // 1. Exact numeric session id / learned placeholder token.
-// 2. Same occupation/category + city + date live-learned rows
-//    mapped onto remaining unresolved rows in order (time,
-//    centre name, session id), source verified_database_date_city.
-// Extra rows stay honest unknown; no row used twice. Reserve
-// preview verifies Qiwa's booked centre; mismatch stops before
-// credit. Resolved = centre + time.
-// Date-city mapped rows (centre borrowed in order from a
-// same-date+city learned row, not an exact session match). A
-// later exact match may still correct them, and a repeat merge
-// keeps the centre already shown instead of shuffling rows.
+// 2. NOTHING else. Same occupation/category + city + date rows
+//    were previously mapped onto remaining unresolved placeholder
+//    rows in order (verified_database_date_city) — that borrowed
+//    centre was not bound to the placeholder session, so Reserve
+//    assigned a different centre than the one selected (live
+//    2026-12-19). Borrowed-centre rows from an older cache are
+//    stripped back to Not resolved unless an exact match proves
+//    the centre for that exact session. Extra rows stay honest
+//    unknown; no row used twice. Resolved = centre + time.
 const MERGE_FALLBACK_SOURCES = new Set([
   "verified_database_date_city",
   "available_dates_date_city",
   "temporary_hold_assigned_date_city",
 ]);
+
+export function normalizeCentreName(v: string | null | undefined): string {
+  return (v ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+// Selected-centre gate (2026-12-19 live bug: operator selected one
+// centre, another centre came). A named selection must match the
+// actual centre exactly (normalized); an unnamed actual centre is
+// a mismatch, never a pass. No selection (credit-centre-unknown)
+// cannot mismatch here — that flow is explicitly operator-confirmed.
+export function centreSelectionMismatch(
+  selected: string | null | undefined,
+  actual: string | null | undefined,
+): boolean {
+  const sel = normalizeCentreName(selected);
+  if (!sel || sel === "no name found") return false;
+  const act = normalizeCentreName(actual);
+  return !act || act === "no name found" || act !== sel;
+}
 
 function mergeDayNumber(date: string): number | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date.trim());
@@ -870,23 +888,20 @@ export function mergeVerifiedCentresOntoSessions<T extends MergeableSession>(
   verified: VerifiedMergeRow[],
   date: string,
   search?: VerifiedMergeSearch,
-  // Row source labels for non-DB learned rows (available_dates,
-  // temporary_hold_assigned). Exact matches take exactSource,
-  // date-city mapped rows take dateCitySource (a fallback source
-  // above, so exact data can still correct them later).
+  // Row source label for non-DB learned rows (available_dates,
+  // temporary_hold_assigned). Exact matches only — dateCitySource
+  // is accepted for call-site compatibility and never used to
+  // borrow a centre onto a different session.
   opts?: { exactSource?: string; dateCitySource?: string },
 ): {
   sessions: T[];
   mergedCount: number;
   exactDateVerifiedCount: number;
 } {
-  const seenVerified = new Set<string>();
   const usable = verified.filter((v) => {
     if (v.centerName.trim() === "") return false;
     if (mergeDayNumber(v.date) === null) return false;
     if (!mergeRowMatchesSearch(v, search)) return false;
-    if (seenVerified.has(v.sessionId)) return false;
-    seenVerified.add(v.sessionId);
     return true;
   });
   const byTimeCentre = (a: VerifiedMergeRow, b: VerifiedMergeRow) =>
@@ -898,12 +913,22 @@ export function mergeVerifiedCentresOntoSessions<T extends MergeableSession>(
   const exactDate = usable
     .filter((v) => v.date === date)
     .sort(byTimeCentre);
+  // Exact key -> centre, only when unambiguous. The same session
+  // id/token learned with two different centres (token reuse,
+  // stale mapping) must not guess: that key proves nothing.
   const byKey = new Map<string, VerifiedMergeRow>();
+  const ambiguousKeys = new Set<string>();
   for (const v of exactDate) {
-    if (!byKey.has(v.sessionId)) byKey.set(v.sessionId, v);
-    if (v.token && !byKey.has(v.token)) byKey.set(v.token, v);
+    for (const key of [v.sessionId, v.token]) {
+      if (!key) continue;
+      const prev = byKey.get(key);
+      if (!prev) byKey.set(key, v);
+      else if (normalizeCentreName(prev.centerName) !== normalizeCentreName(v.centerName)) {
+        ambiguousKeys.add(key);
+      }
+    }
   }
-  const used = new Set<string>();
+  for (const key of ambiguousKeys) byKey.delete(key);
   let mergedCount = 0;
   const applyVerified = (s: T, v: VerifiedMergeRow, source: string): T => {
     const verifiedTime =
@@ -933,65 +958,44 @@ export function mergeVerifiedCentresOntoSessions<T extends MergeableSession>(
     };
   };
 
-  // Pass 1: exact session/token matches. A row already resolved
-  // from a real reveal keeps its centre and consumes its exact
-  // verified row so it is not borrowed onto another session. A
-  // previous fallback row can still be corrected by a later
-  // exact match.
-  const exactPass = sessions.map((s) => {
+  // Exact session/token matches only. A row already resolved
+  // from a real reveal keeps its centre. A previous borrowed-
+  // centre (fallback-source) row is corrected by an exact match
+  // or stripped back to Not resolved — its centre was never
+  // bound to this session, so selecting it booked another centre.
+  // Live-read sources keep their centre; DB/cache-derived rows
+  // are corrected by an exact learned row. Exact example
+  // 2026-12-19: cached row showed Bangladesh German TTC while
+  // the exact session/draft had been assigned Arkan Al-Taameer —
+  // keeping the cached centre made selection != booking.
+  const LIVE_CENTRE_SOURCES = new Set([
+    "probe_create", "probe_payment", "probe_reservation",
+    "probe_reservation_list", "probe_ticket", "session_detail",
+    "live_list", "temporary_hold_assigned",
+  ]);
+  const out = sessions.map((s) => {
     const v = byKey.get(s.sessionId);
-    if (s.resolved && s.centerName && !MERGE_FALLBACK_SOURCES.has(s.source)) {
-      if (v) used.add(v.sessionId);
+    if (
+      s.resolved && s.centerName &&
+      LIVE_CENTRE_SOURCES.has(s.source) &&
+      !MERGE_FALLBACK_SOURCES.has(s.source)
+    ) {
       return s;
     }
-    if (!v) return s;
-    used.add(v.sessionId);
-    return applyVerified(s, v, opts?.exactSource ?? "verified_database");
+    if (v) return applyVerified(s, v, opts?.exactSource ?? "verified_database");
+    if (MERGE_FALLBACK_SOURCES.has(s.source)) {
+      return {
+        ...s,
+        centerId: null,
+        centerName: null,
+        centerAddress: null,
+        centerCity: null,
+        resolved: false,
+        source: "unresolved",
+      };
+    }
+    return s;
   });
-
-  // Pass 2 eligibility: unresolved rows, or stale fallback rows
-  // a better row can correct.
-  const mapInOrder = (
-    rows: T[],
-    candidates: VerifiedMergeRow[],
-    source: string,
-  ): T[] => {
-    const remaining = candidates.filter((v) => !used.has(v.sessionId));
-    // A fallback row already showing a centre keeps that centre
-    // when it is still in the candidate set (consume it without
-    // recounting) — re-mapping in order could shuffle centres
-    // between rows on a second merge, after the operator may
-    // already have picked a row for the centre it showed.
-    const keptIds = new Set<string>();
-    const kept = rows.map((s) => {
-      if (!MERGE_FALLBACK_SOURCES.has(s.source) || !s.centerName) return s;
-      const idx = remaining.findIndex(
-        (v) =>
-          v.centerName.trim().toLowerCase() ===
-          (s.centerName as string).trim().toLowerCase(),
-      );
-      if (idx < 0) return s;
-      used.add(remaining.splice(idx, 1)[0]!.sessionId);
-      keptIds.add(s.sessionId);
-      return s;
-    });
-    let next = 0;
-    return kept.map((s) => {
-      const eligible = !s.resolved || MERGE_FALLBACK_SOURCES.has(s.source);
-      if (!eligible || next >= remaining.length) return s;
-      if (keptIds.has(s.sessionId)) return s;
-      if (s.centerName && !MERGE_FALLBACK_SOURCES.has(s.source)) return s;
-      const v = remaining[next++]!;
-      used.add(v.sessionId);
-      return applyVerified(s, v, source);
-    });
-  };
-
-  const out = mapInOrder(
-    exactPass,
-    exactDate,
-    opts?.dateCitySource ?? "verified_database_date_city",
-  );
   return {
     sessions: out,
     mergedCount,
@@ -2415,11 +2419,9 @@ export function learnedRowFromTemporaryHold(args: {
 }
 
 // Merge learned rows from one new path onto session rows with
-// the shared exact-then-date-city order. Exact session/token
-// matches are labelled `source`, date-city mapped rows
-// `${source}_date_city` (fallback: a later exact match can
-// still correct them; Reserve preview verifies the booked
-// centre before any credit is spent).
+// exact session/token matches only, labelled `source`.
+// A centre learned for a different session is never borrowed
+// onto this row (selected one centre, another came, 2026-12-19).
 export function mergeLearnedCentresOntoSessions<T extends MergeableSession>(
   sessions: T[],
   learned: LearnedCentreRow[],
@@ -2526,7 +2528,7 @@ export function buildRescheduleOwnSystem(args: {
   const storedBySession = new Map((args.storedRows ?? []).map(r => [r.sessionId, r]));
   const storedList = args.storedRows ?? [];
   const sessions = args.sessions.map(s => {
-    const a = bySession.get(s.id) ?? storedBySession.get(s.id) ?? storedList.find(r => r.time && s.time && r.time === s.time);
+    const a = bySession.get(s.id) ?? storedBySession.get(s.id); // exact session only — same-time stored row is a different session/centre
     return {
       id: s.id, date: args.date, city: args.city, languageCode: args.languageCode,
       time: s.time ?? a?.time ?? null,

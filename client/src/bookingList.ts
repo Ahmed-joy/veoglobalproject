@@ -795,7 +795,9 @@ export function mergeLoadedLiveSessions<T extends LiveExamSessionLike>(
 
   for (const s of liveRows) {
     const hit = usableLoaded.find(
-      (r) => matchLoadedSessionToLive(r, [s]) !== null,
+      (r) =>
+        !matchedLoadedKeys.has(r.selectionRef) &&
+        matchLoadedSessionToLive(r, [s]) !== null,
     );
     if (hit) matchedLoadedKeys.add(hit.selectionRef);
     out.push({

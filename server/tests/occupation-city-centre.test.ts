@@ -199,7 +199,7 @@ describe("Brahmanbaria centre under Cumilla search (22 Dec Offices)",()=>{
  });
  test("verified merge: centre city Brahmanbaria never filters Cumilla search",()=>{
   const sessions=[{sessionId:"ph1",resolved:false,centerName:null,centerAddress:null,centerCity:null,centerId:null,examTime:null,startAt:null,availableSeats:null,source:"unresolved"}] as any[];
-  const verified=[{sessionId:"41",centerName:"Brahmanbaria Technical Training Centre",centerAddress:null,centerCity:"Brahmanbaria",date:"2026-12-22",time:"06:30 AM - 02:30 PM",availableSeats:9,language:"OFFBB",source:null,categoryId:160,occupationId:"2063",city:"Cumilla",searchCity:"Cumilla"}] as any[];
+  const verified=[{sessionId:"41",token:"ph1",centerName:"Brahmanbaria Technical Training Centre",centerAddress:null,centerCity:"Brahmanbaria",date:"2026-12-22",time:"06:30 AM - 02:30 PM",availableSeats:9,language:"OFFBB",source:null,categoryId:160,occupationId:"2063",city:"Cumilla",searchCity:"Cumilla"}] as any[];
   const r=mergeVerifiedCentresOntoSessions(sessions,verified,"2026-12-22",q);
   expect(r.sessions[0]).toMatchObject({resolved:true,centerName:"Brahmanbaria Technical Training Centre",centerCity:"Brahmanbaria"});
  });

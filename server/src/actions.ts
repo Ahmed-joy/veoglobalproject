@@ -84,6 +84,7 @@ import {
   mergeOccupationOptions,
   mergePublicCentres,
   mergeVerifiedCentresOntoSessions,
+  centreSelectionMismatch,
   orderRescheduleRevealCandidates,
   parseTemporarySeatPreview,
   parsePublicTestCenters,
@@ -5223,6 +5224,14 @@ async function paccoCentreFromDatabase(
         eq(schema.examSessions.token, args.sessionId),
       ),
     );
+  // Same session/token learned with two different centres is
+  // ambiguous (token reuse / stale mapping) — never guess one.
+  const distinctSessionCentres = new Set(
+    sessionRows
+      .filter((r) => paccoValidCentreName(r.testCenterName))
+      .map((r) => r.testCenterName!.trim().toLowerCase()),
+  );
+  const sessionCentreAmbiguous = distinctSessionCentres.size > 1;
   for (const row of sessionRows) {
     const numericSessionId = /^\d+$/.test(row.session)
       ? row.session
@@ -5233,7 +5242,7 @@ async function paccoCentreFromDatabase(
         : !/^\d+$/.test(row.session)
           ? row.session
           : null;
-    if (paccoValidCentreName(row.testCenterName)) {
+    if (!sessionCentreAmbiguous && paccoValidCentreName(row.testCenterName)) {
       return {
         centre: await paccoCentreInfoFromDbRow(db, row.testCenterName!, {
           city: row.city ?? args.city ?? null,
@@ -5262,9 +5271,15 @@ async function paccoCentreFromDatabase(
     .from(schema.examBookings)
     .where(eq(schema.examBookings.examSession, args.sessionId))
     .orderBy(desc(schema.examBookings.id));
-  const booking = bookings.find((b) =>
-    paccoValidCentreName(b.testCenterName),
+  const distinctBookingCentres = new Set(
+    bookings
+      .filter((b) => paccoValidCentreName(b.testCenterName))
+      .map((b) => b.testCenterName!.trim().toLowerCase()),
   );
+  const booking =
+    distinctBookingCentres.size === 1
+      ? bookings.find((b) => paccoValidCentreName(b.testCenterName))
+      : undefined;
   if (booking?.testCenterName) {
     return {
       centre: await paccoCentreInfoFromDbRow(db, booking.testCenterName, {
@@ -5635,7 +5650,7 @@ async function paccoVerifiedDbSessions(
 // centre + time for this occupation/category + city. User
 // 2026-12-14 01:05 +06 removed the separate Verified Test Centers
 // UI section: these rows now merge directly onto Sessions rows
-// (exact match first, then same date+city in order) so the centre
+// (exact session/token match only) so the centre
 // shows before Reserve/slip. Server learning/auto reveal stays.
 // Seats are as last learned and may have changed.
 function paccoDhakaToday(): string {
@@ -6009,7 +6024,7 @@ async function paccoVerifiedMergeRows(
 
 // Cache recheck: unresolved / credit_centre_unknown rows
 // re-check live-learned rows before serving (exact session/token,
-// then same occupation/category+city+date in order). Returns
+// exact session/token only, never borrowed by date+city). Returns
 // merge + exact-date counts for the honest note.
 async function paccoMergeVerifiedIntoResult(
   db: Db,
@@ -7132,7 +7147,9 @@ async function paccoProbeCreatePhase(args: ProbeState["args"]): Promise<ProbeSta
   let seatsLive = normalizeAvailableSeats(seats) !== null;
   let coords = paccoCoordsFromReservationShape(post.data);
 
-  // Priority 1: DB by numeric session id overrides create centre.
+  // Priority 1: DB by numeric session id fills an unknown centre
+  // only — a live create-response centre must never be replaced
+  // by a learned DB centre (that showed one centre, booked another).
   let dbDiagnostic = "database numeric lookup not checked (no numeric session parsed)";
   if (numericSessionId) {
     const dbMatch = await paccoCentreFromDatabase(args.db, {
@@ -7142,7 +7159,7 @@ async function paccoProbeCreatePhase(args: ProbeState["args"]): Promise<ProbeSta
     dbDiagnostic =
       `database numeric lookup centre ${paccYesNo(Boolean(dbMatch?.centre))}, ` +
       `time ${paccYesNo(Boolean(dbMatch?.time))}, seats ${paccYesNo(dbMatch?.seats !== null && dbMatch?.seats !== undefined)}`;
-    if (dbMatch?.centre) {
+    if (!centre && dbMatch?.centre) {
       centre = dbMatch.centre;
       centreSource = "probe_database";
     }
@@ -14739,6 +14756,7 @@ export const Actions = {
               languageCode: s.language ?? args.language,
               sessionId: collectedOnly ? undefined : s.session,
               collectedOnly,
+              testCenterName: s.testCenterName,
               centreName: s.testCenterName ?? undefined,
               time: s.time ?? undefined,
             }),
@@ -16294,7 +16312,7 @@ export const Actions = {
       // path produced `result` (fresh cache, 5-minute guard cache,
       // resolver, error cache), unresolved / credit_centre_unknown
       // rows first re-check the verified DB; learned centres merge
-      // onto the session rows (exact match, then date+city order). If still unresolved in credit
+      // onto the session rows (exact session/token only). If still unresolved in credit
       // context, run the exact Exam Booking resolver directly
       // on the selected date on an auto-picked saved zero-credit
       // candidate (configured preferred, this credential excluded;
@@ -16450,7 +16468,7 @@ export const Actions = {
         mergeInfo.exactDateVerifiedCount > 0
       ) {
         extraNotes.push(
-          `${mergeInfo.exactDateVerifiedCount} verified centre(s) for ${args.date} in ${args.city} were merged into the session rows above in order; any remaining session row stays centre-unknown until another centre is learned. Select a session with a centre to preview it before credit is applied.`,
+          `${mergeInfo.exactDateVerifiedCount} verified centre(s) for ${args.date} in ${args.city} are learned for this date; only exact session matches show a centre, any remaining session row stays Not resolved until its own centre is learned. Select a session with a centre to preview it before credit is applied.`,
         );
       }
       if (extraNotes.length > 0) {
@@ -16853,6 +16871,19 @@ export const Actions = {
         .orderBy(desc(schema.examBookings.id))
         .limit(1);
       const live = existing[0];
+      // Selected-centre gate on every Reserve path: an existing /
+      // adopted / fresh booking at another (or unnamed) centre
+      // must never silently proceed to payment/credit/charge.
+      const assertSelectedCentre = (actual: string | null | undefined, reservationId?: string | null) => {
+        if (centreSelectionMismatch(args.testCenterName, actual)) {
+          throw new Error(
+            `Centre mismatch — selected ${args.testCenterName}, but Qiwa assigned ${actual?.trim() ? actual : "no centre name"}${reservationId ? ` (reservation ${reservationId})` : ""}. Payment/credit hoi nai. Search again and select the exact centre.`,
+          );
+        }
+      };
+      if (live && (live.paymentStatus === "paid" || live.paymentStatus === "pending")) {
+        assertSelectedCentre(live.testCenterName, live.bookingId);
+      }
       if (live && live.paymentStatus === "paid") {
         // Already confirmed: deduct once under the row's flow
         // (no gate block — the slip already exists).
@@ -16924,18 +16955,30 @@ export const Actions = {
         // Session id form mismatch: draft keyed by placeholder token
         // while the client sent the verified numeric id (or the
         // reverse). Map through the shared exam_sessions learning.
-        const mapped = await db
+        const mappedAll = await db
           .select()
           .from(schema.examSessions)
           .where(
             /^\d+$/.test(args.sessionId)
               ? eq(schema.examSessions.session, args.sessionId)
               : eq(schema.examSessions.token, args.sessionId),
-          )
-          .limit(1);
-        const altKey = /^\d+$/.test(args.sessionId)
-          ? mapped[0]?.token
-          : mapped[0]?.session;
+          );
+        // Alt-key mapping must be exact combo + unambiguous +
+        // centre-consistent; a token reused across rows must not
+        // adopt another session's draft/centre.
+        const mapped = mappedAll.filter(
+          (r) =>
+            r.date === args.date &&
+            (r.categoryId === null || r.categoryId === args.categoryId) &&
+            (!r.occupationId || r.occupationId === args.occupationId) &&
+            !centreSelectionMismatch(args.testCenterName, r.testCenterName),
+        );
+        const altKeys = new Set(
+          mapped
+            .map((r) => (/^\d+$/.test(args.sessionId) ? r.token : r.session))
+            .filter((k): k is string => Boolean(k)),
+        );
+        const altKey = altKeys.size === 1 ? [...altKeys][0] : null;
         if (altKey && altKey !== args.sessionId) {
           draft = (await draftQuery(altKey))[0];
         }
@@ -17028,6 +17071,11 @@ export const Actions = {
             provenGone = true;
             adoptDiag.verifySource = "complete list absence, no checkout";
           }
+        }
+        if (!provenGone) {
+          // Draft's actual centre must be the selected centre
+          // before adoption cancels other drafts or charges.
+          assertSelectedCentre(draft.testCenterName, draft.bookingId);
         }
         if (provenPaid) {
           const updated = await db
@@ -17229,6 +17277,19 @@ export const Actions = {
             `This verified session is no longer bookable (status: ${freshStatus}).`,
           );
         }
+        // Fresh token read naming a different centre (selected
+        // Bangladesh German TTC, fresh session Arkan Al-Taameer)
+        // stops before the reservation POST. Unnamed is left to
+        // the post-POST exact-centre gate below.
+        const freshCentre = paccoCentreFromReservationShape(fresh.data);
+        if (
+          freshCentre &&
+          centreSelectionMismatch(args.testCenterName, freshCentre.name)
+        ) {
+          throw new Error(
+            `Centre mismatch — selected ${args.testCenterName}, but Qiwa's fresh session is ${freshCentre.name}. Booking/payment/credit hoi nai. Search again and select the exact centre.`,
+          );
+        }
         bookableSessionId = freshId;
       }
 
@@ -17386,7 +17447,7 @@ export const Actions = {
           sessionId: numericSessionId,
           city: args.city,
         });
-        if (dbMatch?.centre) centre = dbMatch.centre;
+        if (!centre && dbMatch?.centre) centre = dbMatch.centre;
         if (!examTime && dbMatch?.time) {
           examTime = dbMatch.time;
         }
@@ -17425,16 +17486,8 @@ export const Actions = {
         }
         coords = coords ?? viaPayment.coords;
       }
-      if (!centre && !loadBalancer && args.testCenterName) {
-        centre = {
-          id: null,
-          name: args.testCenterName,
-          address: args.testCenterAddress ?? null,
-          city: args.testCenterCity ?? args.city,
-          latitude: null,
-          longitude: null,
-        };
-      }
+      // Never fill an unknown actual centre with the selected
+      // name — that masks a mismatch as a match.
 
       try {
         const inserted = await db
@@ -17486,24 +17539,43 @@ export const Actions = {
           db,
           user.id,
           "exam-booking",
-          `Reserved ${details.testCenterName ?? "exam"} on ${args.date} (Qiwa reservation ${remoteId}).`,
+          `Reserved ${centre?.name ?? details.testCenterName ?? "exam"} on ${args.date} (Qiwa reservation ${remoteId}).`,
         );
+        // Fresh load-balancer POST can assign another centre:
+        // stop before payment/credit and roll this reservation
+        // back in the catch below, naming both centres.
+        assertSelectedCentre(centre?.name ?? null, remoteId);
         return {
           ok: true as const,
           alreadyBooked: false,
           booking: (markSelectionRefUsed(requestArgs.selectionRef), await paccoBookingPublic(db, booking)),
         };
       } catch (e) {
+        const isCentreMismatch =
+          e instanceof Error && e.message.startsWith("Centre mismatch");
         // Roll the remote reservation back with Pacco's official
         // cancel endpoint (bare DELETE 404s on pending reservations
         // — proven live 2026-12-13), confirmed by cancel 2xx or a
         // list check, never assumed.
         const rel = await paccoReleaseProbeReservation(token, remoteId, {
-          cancelReason: "Booking save failed in VEO",
+          cancelReason: isCentreMismatch
+            ? "Qiwa assigned a different centre than selected"
+            : "Booking save failed in VEO",
           probe: false,
         });
         const saveError =
           e instanceof Error ? e.message : "unknown error";
+        if (isCentreMismatch) {
+          if (rel.released) {
+            await db
+              .update(schema.examBookings)
+              .set({ paymentStatus: "cancelled" })
+              .where(eq(schema.examBookings.bookingId, remoteId));
+          }
+          throw new Error(
+            `${saveError} ${rel.released ? "The mismatched reservation was cancelled again." : rel.warning}`,
+          );
+        }
         if (rel.released) {
           throw new Error(
             `Could not save the booking: ${saveError}. Qiwa reservation ${remoteId} was cancelled again.`,
@@ -18263,6 +18335,29 @@ export const Actions = {
           : undefined);
       if (updated) {
         const d = paccoReservationDetails(updated, booking.city ?? "");
+        if (centreSelectionMismatch(selection.testCenterName, d.testCenterName)) {
+          // Selected centre != Qiwa-assigned centre: revert the
+          // move, drop the pending row, never confirm/charge.
+          const revert = oldSessionId
+            ? await paccoCallApi(
+                "POST",
+                `/individual_labor_space/exam_reservations/${reservationId}/reschedule`,
+                { id: Number(reservationId), exam_session_id: oldSessionId, language_code: langToUse },
+                token,
+              )
+            : null;
+          await db
+            .delete(schema.reschedulePending)
+            .where(
+              and(
+                eq(schema.reschedulePending.veoUserId, user.id),
+                eq(schema.reschedulePending.reservationId, reservationId),
+              ),
+            );
+          throw new Error(
+            `Centre mismatch — selected ${selection.testCenterName}, but Qiwa assigned ${d.testCenterName?.trim() ? d.testCenterName : "no centre name"}. Reschedule confirm/charge hoi nai${revert && revert.status >= 200 && revert.status < 300 ? "; old session e revert kora hoiche" : "; revert confirm hoi nai, Qiwa te check koro"}.`,
+          );
+        }
         await db
           .update(schema.examBookings)
           .set({

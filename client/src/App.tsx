@@ -10085,23 +10085,21 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
   }
 
   const reserve = useMutation({
-    mutationFn: async () => {
-      // Capture the chosen centre/date at click time so onSuccess
-      // can verify Qiwa actually booked that centre before any
-      // automatic credit/payment step (a fresh load-balancer POST
-      // can be assigned a different centre by Qiwa).
+    mutationFn: async (preview: ResolvedBookingSession) => {
+      // Bind Reserve to the exact previewed session/centre/date.
+      // Mutable sessionId/displaySession state must never swap
+      // the selection between Review, Reserve preview and Confirm.
       const chosen = {
-        centreName:
-          displaySession?.testCenterName ?? testCenter?.name ?? null,
+        centreName: preview.testCenterName ?? null,
         date,
-        creditUnknown: selectedCreditUnknown,
+        creditUnknown: isCreditCentreUnknown(preview),
       };
       if (!(await balanceGate.check(rebookMode ? "reschedule" : "booking"))) {
         throw new Error("Insufficient fund");
       }
       const r = await api.paccoBookingReserve({
         token,
-        selectionRef: sessionId,
+        selectionRef: preview.id,
         credentialId: credentialId as number,
         languageCode: language,
         balanceFlow: rebookMode ? "reschedule" : "booking",
@@ -10133,16 +10131,12 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
       // The booking stays pending on Qiwa with its actual centre;
       // no automatic payment/credit step runs for it.
       const centreCheck = reserveCentreCheck(chosen, r.booking);
-      if (
-        r.booking.paymentStatus === "pending" &&
-        centreCheck !== "match" &&
-        !chosen.creditUnknown
-      ) {
+      if (centreCheck !== "match" && !chosen.creditUnknown) {
         setOk(null);
         setError(
           centreCheck === "mismatch"
-            ? `Booked on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa assigned ${centreDisplayName(r.booking.testCenterName)} on ${r.booking.availableDate ?? "—"} — not the chosen ${chosen.centreName ?? "centre"} on ${chosen.date}. Nothing was paid and no credit was used. Search again for the chosen centre.`
-            : `Booked on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa did not name the centre, so VEO cannot confirm it is the chosen ${chosen.centreName ?? "centre"}. Nothing was paid and no credit was used.`,
+            ? `Booked on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa assigned ${centreDisplayName(r.booking.testCenterName)} on ${r.booking.availableDate ?? "—"} — not the chosen ${chosen.centreName ?? "centre"} on ${chosen.date}. Payment/credit step theme geche. Search again for the exact centre.`
+            : `Booked on Qiwa (reservation ${r.booking.bookingId ?? "—"}), but Qiwa did not name the centre, so VEO cannot confirm it is the chosen ${chosen.centreName ?? "centre"}. Payment/credit step theme geche.`,
         );
         return;
       }
@@ -11008,7 +11002,7 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
             <PrimaryButton
               type="button"
               disabled={!sessionPreviewChecked || reserve.isPending}
-              onClick={() => reserve.mutate()}
+              onClick={() => reserve.mutate(sessionPreview)}
             >
               {reserve.isPending
                 ? "Reserving on Qiwa…"
@@ -11241,6 +11235,13 @@ function RescheduleBookingView({ token, onConfirmedBooking, onGoToPaymentRequest
     onSuccess: ({ r, args }) => {
       void queryClient.invalidateQueries({ queryKey: ["pacco-bookings"] });
       if (r.booking.paymentStatus === "paid") {
+        const paidCheck = reserveCentreCheck(
+          { centreName: args.centreName, date: args.date }, r.booking);
+        if (paidCheck !== "match" && !args.creditUnknown) {
+          setError(`Centre mismatch — selected ${args.centreName ?? "centre"} on ${args.date}, but Qiwa assigned ${centreDisplayName(r.booking.testCenterName)} on ${r.booking.availableDate ?? "—"} (reservation ${r.booking.bookingId ?? "—"}). Credit/confirm step theme geche.`);
+          setOk(null);
+          return;
+        }
         setOk(`Already booked and paid at ${centreDisplayName(r.booking.testCenterName)} (Qiwa reservation ${r.booking.bookingId ?? "—"}) — no credit was used.`);
         setError(null);
         onConfirmedBooking?.({ bookingId: r.booking.id, reservationId: r.booking.bookingId ?? null, credentialId });
