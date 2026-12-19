@@ -32,6 +32,13 @@ export interface BookingInfoCard {
   cancelled: boolean;
   visible: boolean;
   ticketAvailable: boolean;
+  // Internal paid-proof evidence: Qiwa itself issued a ticket for
+  // THIS reservation (ticket object/id on the row). Distinct from
+  // ticketAvailable, which also turns on for confirmed-status
+  // cards — a booked/scheduled status alone must never prove
+  // payment (free-booking bug 2026-12-19). Stripped before the
+  // browser response.
+  ticketEvidence: boolean;
   // Pass holei certificate download (user 2026-12-15); failed card
   // e ticket thakbe, certificate na. Server re-verifies the live
   // passed result + active certificate before show_pdf.
@@ -417,7 +424,7 @@ export function parseBookingInfoItem(item: unknown): BookingInfoCard {
   ].filter((o): o is Obj => o !== null);
   const paidPaymentStatuses = new Set([
     "successful", "success", "paid", "completed", "complete",
-    "credit", "reservation_credit", "credit_applied",
+    "credit_applied",
     "paid_by_credit", "paid_with_credit", "credit_used",
     "reservation_credit_used", "settled", "captured",
   ]);
@@ -452,18 +459,12 @@ export function parseBookingInfoItem(item: unknown): BookingInfoCard {
     truthy(reservation.used_reservation_credit) ||
     truthy(root.credit_used) ||
     truthy(root.reservation_credit_used) ||
-    paymentObjs.some((p) => {
-      const method = normStatus(
-        first(p.payment_method, p.method, p.type, p.payment_type),
-      );
-      const status = normStatus(
-        first(p.transaction_status, p.payment_status, p.status, p.state),
-      );
-      return (
-        /credit/.test(method) &&
-        !/pending|failed|declined|cancel|unpaid/.test(status)
-      );
-    });
+    // A credit payment METHOD alone proves nothing: a checkout /
+    // credit-apply attempt row can carry the method with a
+    // pending or empty status before any credit is consumed.
+    // Explicit credit_applied/credit_used statuses count via
+    // paidPaymentStatuses below.
+    false;
   const ticketObjs = [
     obj(reservation.ticket),
     obj(root.ticket),
@@ -696,6 +697,7 @@ export function parseBookingInfoItem(item: unknown): BookingInfoCard {
     confirmed,
     cancelled,
     visible: confirmed || cancelled,
+    ticketEvidence: hasTicketEvidence,
     ticketAvailable:
       Boolean(bookingNo) && (confirmed || (cancelled && hasTicketEvidence)),
     certificateAvailable:
@@ -738,6 +740,7 @@ export function mergeBookingInfoCard(
         ? base.testResult
         : extra.testResult,
     paid: base.paid || extra.paid,
+    ticketEvidence: base.ticketEvidence || extra.ticketEvidence,
     confirmed: false,
     cancelled: base.cancelled || extra.cancelled,
     visible: false,
@@ -841,7 +844,7 @@ export function bookingInfoPaidReservationIds(data: unknown): Set<string> {
         : arr(root?.data);
   const paidStatuses = new Set([
     "successful", "success", "paid", "completed", "complete",
-    "credit", "reservation_credit", "credit_applied",
+    "credit_applied",
     "paid_by_credit", "paid_with_credit", "credit_used",
     "reservation_credit_used", "settled", "captured",
   ]);
@@ -870,12 +873,6 @@ export function bookingInfoPaidReservationIds(data: unknown): Set<string> {
       payment.state,
       reservation.payment_status,
     ].map((v) => normStatus(str(v)));
-    const method = normStatus(
-      first(
-        payment.payment_method, payment.method, payment.type,
-        payment.payment_type,
-      ),
-    );
     const reservationStatus = normStatus(
       first(reservation.reservation_status, reservation.status),
     );
@@ -890,9 +887,11 @@ export function bookingInfoPaidReservationIds(data: unknown): Set<string> {
           payment.credit_id,
         ),
       ) ||
-      (/credit/.test(method) &&
-        !statuses.some((s) => /pending|failed|declined|cancel|unpaid/.test(s))) ||
-      ["confirmed", "booked", "scheduled", "paid", "completed"].includes(
+      // Credit method alone / booked-scheduled status alone is
+      // not payment proof (free-booking bug 2026-12-19): only an
+      // explicit paid/credit-applied status, paid flag, paid_at,
+      // credit id, or a paid/completed reservation counts.
+      ["paid", "completed"].includes(
         reservationStatus,
       );
     if (paidEvidence) out.add(reservationId);
@@ -952,7 +951,7 @@ export function bookingPaymentStateFromPayments(
         : arr(root?.data);
   const paidStatuses = new Set([
     "successful", "success", "paid", "completed", "complete",
-    "credit", "reservation_credit", "credit_applied",
+    "credit_applied",
     "paid_by_credit", "paid_with_credit", "credit_used",
     "reservation_credit_used", "settled", "captured",
   ]);
@@ -996,12 +995,6 @@ export function bookingPaymentStateFromPayments(
       payment.state,
       reservation.payment_status,
     ].map((v) => normStatus(str(v)));
-    const method = normStatus(
-      first(
-        payment.payment_method, payment.method, payment.type,
-        payment.payment_type,
-      ),
-    );
     const reservationStatus = first(
       reservation.reservation_status,
       reservation.status,
@@ -1017,11 +1010,7 @@ export function bookingPaymentStateFromPayments(
           payment.credit_id,
         ),
       ) ||
-      (/credit/.test(method) &&
-        !statuses.some((s) =>
-          /pending|failed|declined|cancel|unpaid/.test(s),
-        )) ||
-      ["confirmed", "booked", "scheduled", "paid", "completed"].includes(
+      ["paid", "completed"].includes(
         normStatus(reservationStatus),
       );
     const state: BookingPaymentState["state"] = paidEvidence
@@ -1140,11 +1129,17 @@ export function creditApplyProvenConfirmed(args: {
   if (!normalizeReservationId(args.reservationId)) return false;
   if (!validCentreName(args.centreName)) return false;
   if (args.creditsAfter === null) return false;
-  return Boolean(
-    args.creditsAfter === 0 ||
-      (args.creditsBefore !== null &&
-        args.creditsAfter < args.creditsBefore),
-  );
+  // Consumption must be real: a known balance must DROP. A
+  // candidate who already had 0 credits (before 0, after 0) has
+  // consumed nothing — the old after===0 clause proved a free
+  // booking for any started/hint credit watch on a zero-credit
+  // account. Only when the pre-apply balance could not be read
+  // does an accepted credit-use call ending at 0 count (the
+  // caller passes accepted only for a real 2xx credit-use call
+  // or its durable accepted marker, never a client hint).
+  if (args.creditsBefore !== null)
+    return args.creditsAfter < args.creditsBefore;
+  return args.creditsAfter === 0;
 }
 
 // Durable credit-apply evidence on the local exam_bookings row
@@ -1197,7 +1192,10 @@ export function parseCreditApplyMarker(
 // a bare pending row with no paid proof never proves.
 export function localBookingProvenPaid(args: {
   localPaymentStatus: string;
-  card?: Pick<BookingInfoCard, "confirmed" | "paid" | "cancelled"> | null;
+  card?: Pick<
+    BookingInfoCard,
+    "bookingNo" | "confirmed" | "paid" | "cancelled" | "ticketEvidence" | "status" | "testResult"
+  > | null;
   livePaymentState?: "paid" | "pending" | "failed" | "unknown" | null;
   creditProof?: boolean;
 }): boolean {
@@ -1209,8 +1207,7 @@ export function localBookingProvenPaid(args: {
   // nothing because none of the evidence below is present.
   return Boolean(
     args.localPaymentStatus === "paid" ||
-      args.card?.confirmed ||
-      args.card?.paid ||
+      (args.card ? bookingInfoCardPaidProof(args.card) : false) ||
       args.livePaymentState === "paid" ||
       args.creditProof,
   );
@@ -1221,11 +1218,62 @@ export function localBookingProvenPaid(args: {
 // paid/credit evidence, or an issued ticket on the detail. A bare
 // reserved draft (no evidence) and cancelled rows never count.
 export function bookingInfoDetailPaidEvidence(detail: unknown): boolean {
-  const card = parseBookingInfoItem(detail);
+  return bookingInfoCardPaidProof(parseBookingInfoItem(detail));
+}
+
+// Hard paid proof from one dashboard/detail card. Confirmed /
+// booked / scheduled STATUS alone is display state, not payment:
+// ticketAvailable turns on with confirmed status, so the old
+// confirmed && (paid || ticketAvailable) was circular and could
+// mark an unpaid reservation paid for free. Proof needs a paid
+// flag/evidence, an issued ticket for this reservation, a real
+// exam result, or a completed exam status.
+export function bookingInfoCardPaidProof(
+  card: Pick<
+    BookingInfoCard,
+    "bookingNo" | "paid" | "cancelled" | "ticketEvidence" | "status" | "testResult"
+  >,
+): boolean {
+  if (!card.bookingNo || card.cancelled) return false;
+  const status = normStatus(card.status);
+  if (/cancel|withdraw|expired|rejected|draft|void|refunded/.test(status))
+    return false;
   return Boolean(
-    card.bookingNo &&
-      !card.cancelled &&
-      card.confirmed &&
-      (card.paid || card.ticketAvailable),
+    card.paid ||
+      card.ticketEvidence ||
+      /^(passed|failed|pass|fail)$/i.test(card.testResult ?? "") ||
+      ["completed", "complete", "passed", "failed", "attended",
+        "exam_completed", "result_published"].includes(status),
   );
+}
+
+// Issued ticket for THIS reservation from a tickets-list read.
+// The list endpoint can ignore the reservation_id filter and
+// return the candidate's older tickets; an item with no
+// reservation id, or another reservation's id, proves nothing
+// for a new unpaid booking (free-booking bug 2026-12-19:
+// Session Load probe draft adopted, watcher saw an old ticket,
+// booking confirmed free before any card/credit). Exact
+// normalized reservation match + ticket id + non-bad status only.
+export function ticketIssuedForReservation(
+  items: unknown[],
+  reservationId: string,
+): boolean {
+  const wanted = normalizeReservationId(reservationId);
+  if (!wanted) return false;
+  return items.some((raw) => {
+    const item = obj(raw);
+    if (!item) return false;
+    const rid = normalizeReservationId(first(
+      obj(item.reservation)?.id,
+      obj(item.exam_reservation)?.id,
+      item.reservation_id,
+      item.exam_reservation_id,
+    ));
+    if (rid !== wanted) return false;
+    const status = normStatus(first(item.status, item.state));
+    if (/pending|cancel|withdraw|expired|rejected|draft|unpaid/.test(status))
+      return false;
+    return Boolean(first(item.id, item.ticket_id));
+  });
 }

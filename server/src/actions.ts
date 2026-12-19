@@ -44,6 +44,8 @@ import {
   bookingInfoPaginationState,
   bookingInfoPaidReservationIds,
   bookingInfoDetailPaidEvidence,
+  bookingInfoCardPaidProof,
+  ticketIssuedForReservation,
   bookingPaymentStateFromPayments,
   dedupeBookingInfoCards,
   filterConfirmedBookingInfoCards,
@@ -3518,11 +3520,6 @@ async function paccoPaymentStateForBooking(
     const detail = await paccoFetchReservation(token, reservationId);
     if (detail) {
       const root = paccoReservationRoot(detail);
-      const rStatus = (
-        paccStr(root.reservation_status) ??
-        paccStr(root.status) ??
-        ""
-      ).toLowerCase();
       if (reservationStatus === null) {
         reservationStatus =
           paccStr(root.reservation_status) ?? paccStr(root.status);
@@ -3532,7 +3529,9 @@ async function paccoPaymentStateForBooking(
       }
       if (
         root.paid === true ||
-        ["confirmed", "booked", "scheduled", "paid", "completed"].includes(rStatus) ||
+        // Booked/scheduled/confirmed status alone is not payment
+        // proof (free-booking bug 2026-12-19); detail proof needs
+        // paid flag, issued ticket, result or completed exam.
         bookingInfoDetailPaidEvidence(detail)
       ) {
         state = "paid";
@@ -3630,11 +3629,15 @@ async function paccoCreditProofForRow(
   opts: { creditAcceptedHint?: boolean; creditsNow?: number | null } = {},
 ): Promise<{ proven: boolean; centreName: string | null; creditsAfter: number | null }> {
   const marker = parseCreditApplyMarker(row.notes);
-  const accepted =
-    marker?.state === "accepted" ||
-    marker?.state === "started" ||
-    Boolean(opts.creditAcceptedHint);
-  if (!accepted || marker?.state === "failed" || row.paymentStatus === "cancelled")
+  // Only a durable accepted marker (written after Qiwa's 2xx
+  // credit-use answer) counts as acceptance. A "started" marker
+  // or the client-supplied creditAccepted hint proves nothing by
+  // itself — with a zero-credit account it confirmed bookings
+  // free. Started/hint rows can still prove via a real credit
+  // DROP against the marker's pre-apply balance below.
+  const accepted = marker?.state === "accepted";
+  const attempted = accepted || marker?.state === "started" || Boolean(opts.creditAcceptedHint);
+  if (!attempted || marker?.state === "failed" || row.paymentStatus === "cancelled")
     return { proven: false, centreName: row.testCenterName, creditsAfter: null };
   const creditsAfter =
     opts.creditsNow !== undefined
@@ -3647,10 +3650,14 @@ async function paccoCreditProofForRow(
         ).credits;
   const consumed =
     creditsAfter !== null &&
-    (creditsAfter === 0 ||
-      (marker?.creditsBefore !== null &&
-        marker?.creditsBefore !== undefined &&
-        creditsAfter < marker.creditsBefore));
+    ((marker?.creditsBefore !== null &&
+      marker?.creditsBefore !== undefined &&
+      creditsAfter < marker.creditsBefore) ||
+      // Accepted call + balance now 0 with no readable pre-apply
+      // balance; never for started/hint or known 0 -> 0.
+      (accepted &&
+        (marker?.creditsBefore === null || marker?.creditsBefore === undefined) &&
+        creditsAfter === 0));
   if (!consumed)
     return { proven: false, centreName: row.testCenterName, creditsAfter };
   // Centre + not-cancelled evidence from the live reservation
@@ -3670,6 +3677,9 @@ async function paccoCreditProofForRow(
   }
   return {
     proven: creditApplyProvenConfirmed({
+      // Started/hint + real drop proves (timeout acceptance);
+      // started/hint without a drop cannot reach here (consumed
+      // gate above), and known 0 -> 0 never proves.
       accepted: true,
       creditsBefore: marker?.creditsBefore ?? null,
       creditsAfter,
@@ -3705,20 +3715,10 @@ async function paccoTicketIssued(
     ...paccArr(paccObj(root?.data)?.tickets),
     ...(Array.isArray(list.data) ? list.data : []),
   ].map(paccObj).filter((x): x is PaccObj => x !== null);
-  const wanted = normalizeReservationId(reservationId);
-  return items.some((item) => {
-    const rid = normalizeReservationId(
-      paccIdStr(item.reservation_id) ??
-        paccIdStr(item.exam_reservation_id) ??
-        paccIdStr(paccObj(item.reservation)?.id) ??
-        paccIdStr(paccObj(item.exam_reservation)?.id),
-    );
-    if (rid && rid !== wanted) return false;
-    const status = (paccStr(item.status) ?? paccStr(item.state) ?? "").toLowerCase();
-    if (/pending|cancel|withdraw|expired|rejected|draft|unpaid/.test(status))
-      return false;
-    return Boolean(paccIdStr(item.id) ?? paccIdStr(item.ticket_id));
-  });
+  // Exact reservation match only: the tickets endpoint can
+  // ignore the filter and return older tickets, and an item
+  // without a reservation id proved a new unpaid booking free.
+  return ticketIssuedForReservation(items, reservationId);
 }
 
 // Load one saved credential the operator owns, with a usable token.
@@ -3816,7 +3816,7 @@ async function paccoTicketPdf(
               paccIdStr(paccObj(item.reservation)?.id) ??
               paccIdStr(paccObj(item.exam_reservation)?.id),
           );
-          return !rid || rid === wanted;
+          return rid === wanted;
         }) ?? null;
       if (first) ticketObjects.push(first);
       ticketId = paccIdStr(first?.id) ?? paccIdStr(first?.ticket_id);
@@ -17855,7 +17855,7 @@ export const Actions = {
           }
         }
         if (!expected?.cancelled) {
-          let provenPaid = Boolean(expected?.confirmed || expected?.paid);
+          let provenPaid = Boolean(expected && bookingInfoCardPaidProof(expected));
           if (!provenPaid) {
             const state = await paccoPaymentStateForBooking(cred.token as string, expectedReservationId);
             provenPaid = state.state === "paid";
@@ -17915,7 +17915,7 @@ export const Actions = {
         let provenPaid =
           row.identityExact &&
           localBookingProvenPaid({ localPaymentStatus: row.paymentStatus, card });
-        if (!provenPaid && card && (card.confirmed || card.paid)) provenPaid = true;
+        if (!provenPaid && card && bookingInfoCardPaidProof(card)) provenPaid = true;
         // Credit used = booking done: durable credit-apply marker
         // + consumed/0 credit + centre proves the card/ticket and
         // one deduction on reload, even when Qiwa's dashboard
@@ -18051,7 +18051,7 @@ export const Actions = {
       return {
         candidate: { id: cred.id, name: cred.name, passportNo: cred.passportNo },
         credits: credit.credits,
-        bookings: cards.map(({ occupationId: _id, ...rest }) => rest),
+        bookings: cards.map(({ occupationId: _id, ticketEvidence: _te, ...rest }) => rest),
         note,
       };
     },
@@ -18100,7 +18100,7 @@ export const Actions = {
           normalizeReservationId(r.bookingId) === reservationId &&
           (r.credentialId === null || identityCredIds.has(r.credentialId)),
       );
-      let provenPaid = Boolean(card?.confirmed && !card.cancelled);
+      let provenPaid = Boolean(card && bookingInfoCardPaidProof(card));
       // Credit used / locally recorded paid proves the ticket even
       // when Qiwa detail/payments still lag reserved/pending.
       if (!provenPaid && local && !card?.cancelled) {

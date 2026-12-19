@@ -8,6 +8,8 @@ import {
   bookingInfoPaginationState,
   bookingInfoPaidReservationIds,
   bookingInfoDetailPaidEvidence,
+  bookingInfoCardPaidProof,
+  ticketIssuedForReservation,
   bookingPaymentStateFromPayments,
   candidateIdentityMatches,
   creditApplyMarker,
@@ -408,7 +410,11 @@ describe("payment confirmation lag (confirmed booking must return)", () => {
   });
 
   test("detail booked/ticket evidence counts, bare reserved/cancelled does not", () => {
-    expect(bookingInfoDetailPaidEvidence({ id: 8, reservation_status: "booked", paid: false })).toBe(true);
+    // Booked/scheduled STATUS alone is not payment proof
+    // (free-booking bug 2026-12-19); paid/ticket/result is.
+    expect(bookingInfoDetailPaidEvidence({ id: 8, reservation_status: "booked", paid: false })).toBe(false);
+    expect(bookingInfoDetailPaidEvidence({ id: 8, reservation_status: "scheduled", paid: false })).toBe(false);
+    expect(bookingInfoDetailPaidEvidence({ id: 8, reservation_status: "booked", paid: true })).toBe(true);
     expect(bookingInfoDetailPaidEvidence({ id: 8, reservation_status: "reserved", paid: false, ticket: { id: 80 } })).toBe(true);
     expect(bookingInfoDetailPaidEvidence({ id: 8, reservation_status: "reserved", paid: false })).toBe(false);
     expect(bookingInfoDetailPaidEvidence({ id: 8, reservation_status: "canceled", paid: true, ticket: { id: 80 } })).toBe(false);
@@ -658,5 +664,103 @@ describe("local-row reconciliation (confirmed but no deduction/card, 2026-12-19)
     );
     // Credit-apply errors also keep a status watch.
     expect(app).toContain("Qiwa may have accepted the credit before the error/timeout");
+  });
+});
+
+describe("free booking automatic (2026-12-19): no proof, no confirm", () => {
+  test("old/other/no-reservation ticket never proves a new unpaid booking", () => {
+    // Session Load probe draft adopted -> watcher polls tickets:
+    // candidate's older ticket (or unfiltered list item without a
+    // reservation id) must not confirm the new booking free.
+    expect(ticketIssuedForReservation([{ id: 900 }], "6618696")).toBe(false);
+    expect(ticketIssuedForReservation(
+      [{ id: 900, reservation_id: 6201017 }], "6618696",
+    )).toBe(false);
+    expect(ticketIssuedForReservation(
+      [{ id: 900, reservation: { id: 6201017 } }, { id: 901 }],
+      "6618696",
+    )).toBe(false);
+    expect(ticketIssuedForReservation(
+      [{ id: 902, reservation_id: "06618696", status: "issued" }],
+      "6618696",
+    )).toBe(true);
+    expect(ticketIssuedForReservation(
+      [{ id: 902, reservation_id: 6618696, status: "pending" }],
+      "6618696",
+    )).toBe(false);
+  });
+
+  test("credit method/status-name/checkout row is not payment proof", () => {
+    for (const payment of [
+      { payable_id: 7, payment_method: "reservation_credit" },
+      { payable_id: 7, payment_method: "credit", status: "" },
+      { payable_id: 7, payment_status: "reservation_credit" },
+      { payable_id: 7, payment_status: "credit" },
+      { payable_id: 7, transaction_status: "pending", reservation: { id: 7, status: "scheduled" } },
+      { payable_id: 7, transaction_status: "pending", reservation: { id: 7, status: "booked" } },
+    ]) {
+      expect(bookingPaymentStateFromPayments({ payments: [payment] }, "7").state)
+        .not.toBe("paid");
+      expect(bookingInfoPaidReservationIds({ payments: [payment] }).has("7"))
+        .toBe(false);
+    }
+    // Real card/credit success still proves.
+    expect(bookingPaymentStateFromPayments(
+      { payments: [{ payable_id: 7, transaction_status: "successful" }] }, "7",
+    ).state).toBe("paid");
+    expect(bookingPaymentStateFromPayments(
+      { payments: [{ payable_id: 7, payment_method: "reservation_credit", status: "credit_applied" }] }, "7",
+    ).state).toBe("paid");
+    const card = parseBookingInfoItem({
+      id: 7, reservation_status: "reserved", paid: false,
+      payments: [{ payment_method: "reservation_credit" }],
+    });
+    expect(card.paid).toBe(false);
+    expect(bookingInfoCardPaidProof(card)).toBe(false);
+  });
+
+  test("zero-credit account: started/hint credit watch cannot confirm free", () => {
+    const centre = "Cumilla Technical Training Centre";
+    // Known 0 -> 0 consumed nothing, even if "accepted" claimed.
+    expect(creditApplyProvenConfirmed({
+      accepted: true, creditsBefore: 0, creditsAfter: 0,
+      reservationId: "6618696", centreName: centre,
+    })).toBe(false);
+    // Real drop proves; accepted call ending 0 with unreadable
+    // pre-balance proves; no drop does not.
+    expect(creditApplyProvenConfirmed({
+      accepted: true, creditsBefore: 2, creditsAfter: 1,
+      reservationId: "6618696", centreName: centre,
+    })).toBe(true);
+    expect(creditApplyProvenConfirmed({
+      accepted: true, creditsBefore: null, creditsAfter: 0,
+      reservationId: "6618696", centreName: centre,
+    })).toBe(true);
+    expect(creditApplyProvenConfirmed({
+      accepted: true, creditsBefore: 1, creditsAfter: 1,
+      reservationId: "6618696", centreName: centre,
+    })).toBe(false);
+    // Wiring: client hint / started marker is not acceptance.
+    const act = readFileSync(new URL("../src/actions.ts", import.meta.url), "utf8");
+    expect(act).toContain('const accepted = marker?.state === "accepted";');
+    expect(act).not.toContain("marker?.state === \"started\" ||\n    Boolean(opts.creditAcceptedHint)");
+    expect(act).toContain("ticketIssuedForReservation(items, reservationId)");
+    expect(act).toContain("return rid === wanted;");
+  });
+
+  test("booked/scheduled card alone does not mark local row paid", () => {
+    const card = parseBookingInfoItem({
+      id: 6618696, reservation_status: "scheduled", paid: false,
+    });
+    expect(card.confirmed).toBe(true); // dashboard display parity
+    expect(localBookingProvenPaid({
+      localPaymentStatus: "pending", card, livePaymentState: "pending",
+    })).toBe(false);
+    const paidCard = parseBookingInfoItem({
+      id: 6618696, reservation_status: "reserved", paid: false, ticket: { id: 42 },
+    });
+    expect(localBookingProvenPaid({
+      localPaymentStatus: "pending", card: paidCard, livePaymentState: "pending",
+    })).toBe(true);
   });
 });
