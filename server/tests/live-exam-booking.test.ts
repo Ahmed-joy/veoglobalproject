@@ -73,7 +73,8 @@ describe("live Exam Booking sessions only", () => {
     expect(exam).toContain("selectLoadedSession");
     expect(exam).toContain("setSessionPreview(displaySession)");
     expect(exam).toContain('"Reserve preview"');
-    expect(exam).toContain('title="Reserve preview — live session"');
+    expect(exam).toContain('"Native reschedule preview — live session"');
+    expect(exam).toContain('"Reserve preview — live session"');
     expect(exam).not.toContain("occupationCityCentreSessions");
     expect(exam).not.toContain("pacc_collect");
     expect(exam).not.toContain("mergedFiltered");

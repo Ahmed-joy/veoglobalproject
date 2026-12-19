@@ -9289,6 +9289,7 @@ function PaymentPanel({
 // show. New Appointment opens booking;
 // Back to Entries returns to the candidate list.
 type BookingInfoData = ApiResponse<typeof api, "paccoCandidateBookingInfo">;
+type NativeRescheduleTarget = { credentialId: number; reservationId: string };
 function fmtBookingInfoDate(iso: string | null): string {
   if (!iso) return "—";
   const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})/);
@@ -9302,12 +9303,13 @@ function BookingInfoField({ label, value, tone }: { label: string; value: string
     </div>
   );
 }
-function CandidateBookingInfo({ token, credentialId, data, pending, error, expectedReservationId, syncing, syncDelayed, onRetrySync, onNewAppointment, onBack, onGoToPaymentRequest }: {
+function CandidateBookingInfo({ token, credentialId, data, pending, error, expectedReservationId, syncing, syncDelayed, onRetrySync, onNewAppointment, onBack, onGoToPaymentRequest, onNativeReschedule }: {
   token: string; credentialId: number | null;
   data: BookingInfoData | undefined; pending: boolean; error: string | null;
   expectedReservationId?: string | null; syncing?: boolean; syncDelayed?: boolean;
   onRetrySync?: () => void;
   onNewAppointment: () => void; onBack: () => void; onGoToPaymentRequest?: () => void;
+  onNativeReschedule?: (reservationId: string) => void;
 }) {
   const serviceGate = useServiceBalanceGate(token);
   const queryClient = useQueryClient();
@@ -9400,11 +9402,16 @@ function CandidateBookingInfo({ token, credentialId, data, pending, error, expec
                 <BookingInfoField label="City" value={b.city ?? "—"} />
                 <BookingInfoField label="Test Result" value={b.testResult ?? "No Result"} tone={/fail/i.test(b.testResult ?? "") ? "text-red-600" : /pass/i.test(b.testResult ?? "") ? "text-emerald-600" : undefined} />
               </div>
-              {b.bookingNo && (b.ticketAvailable || b.certificateAvailable) ? (
+              {b.bookingNo && (b.ticketAvailable || b.certificateAvailable || b.nativeRescheduleEligible) ? (
                 <div className="mt-4 flex flex-wrap gap-2">
                   {b.ticketAvailable ? (
                     <button type="button" disabled={ticketBusy === `ticket:${b.bookingNo}`} onClick={() => void downloadPdf("ticket", b.bookingNo as string)} className="rounded-full bg-[#0b2a5b] px-4 py-2 text-sm font-extrabold text-white transition hover:brightness-125 disabled:opacity-60">
                       {ticketBusy === `ticket:${b.bookingNo}` ? "Ticket load hocche…" : "Download Ticket"}
+                    </button>
+                  ) : null}
+                  {b.nativeRescheduleEligible && onNativeReschedule ? (
+                    <button type="button" onClick={() => onNativeReschedule(b.bookingNo as string)} className="rounded-full bg-white px-4 py-2 text-sm font-extrabold text-[#0b2a5b] ring-1 ring-[#0b2a5b] transition hover:bg-blue-50">
+                      Reschedule date/language (no credit)
                     </button>
                   ) : null}
                   {b.certificateAvailable ? (
@@ -9423,7 +9430,7 @@ function CandidateBookingInfo({ token, credentialId, data, pending, error, expec
   );
 }
 
-function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confirmedTarget, onConfirmedTargetConsumed }: { token: string; onGoToReschedule?: () => void; onGoToPaymentRequest?: () => void; confirmedTarget?: ConfirmedBookingTarget | null; onConfirmedTargetConsumed?: () => void }) {
+function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confirmedTarget, onConfirmedTargetConsumed, nativeTarget, onNativeTargetConsumed }: { token: string; onGoToReschedule?: () => void; onGoToPaymentRequest?: () => void; confirmedTarget?: ConfirmedBookingTarget | null; onConfirmedTargetConsumed?: () => void; nativeTarget?: NativeRescheduleTarget | null; onNativeTargetConsumed?: () => void }) {
   const queryClient = useQueryClient();
   const balanceGate = useBookingBalanceGate(token);
   const [credentialId, setCredentialId] = useState<number | null>(confirmedTarget?.credentialId ?? null);
@@ -9478,6 +9485,12 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
     credits: number | null;
   } | null>(null);
   const [useCredit, setUseCredit] = useState(false);
+  const [nativeMode, setNativeMode] = useState<{
+    bookingId: number; reservationId: string; oldDate: string | null;
+    oldTime: string | null; oldCentre: string | null;
+  } | null>(null);
+  const [nativeBusy, setNativeBusy] = useState(false);
+  const [nativePendingConfirm, setNativePendingConfirm] = useState(false);
   // Explicit operator confirmation for the credit-centre-unknown
   // flow: centre is verified only after Reserve + credit.
   const [creditUnknownConfirmed, setCreditUnknownConfirmed] =
@@ -9987,7 +10000,7 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
     enabled: credentialId !== null,
   });
   const creditsAvailable = creditsQuery.data?.credits ?? null;
-  const creditContext = creditContextFor({
+  const creditContext = nativeMode ? false : creditContextFor({
     rebookMode: Boolean(rebookMode),
     useCredit,
     creditsAvailable,
@@ -10206,8 +10219,21 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
         date,
         creditUnknown: isCreditCentreUnknown(preview),
       };
-      if (!(await balanceGate.check(rebookMode ? "reschedule" : "booking"))) {
+      if (!(await balanceGate.check(nativeMode || rebookMode ? "reschedule" : "booking"))) {
         throw new Error("Insufficient fund");
+      }
+      if (nativeMode) {
+        if (!preview.testCenterName || !(preview.time || preview.startAt))
+          throw new Error("Centre/time live verified na — native reschedule hobe na.");
+        if (!nativePendingConfirm) {
+          await api.paccoBookingReschedule({
+            token, bookingId: nativeMode.bookingId,
+            newSelectionRef: preview.id, newDate: date, languageCode: language,
+          });
+          setNativePendingConfirm(true);
+        }
+        await api.paccoBookingConfirmReschedule({ token, bookingId: nativeMode.bookingId });
+        return { kind: "native" as const, reservationId: nativeMode.reservationId, bookingId: nativeMode.bookingId, chosen };
       }
       const r = await api.paccoBookingReserve({
         token,
@@ -10216,9 +10242,20 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
         languageCode: language,
         balanceFlow: rebookMode ? "reschedule" : "booking",
       });
-      return { r, chosen };
+      return { kind: "booking" as const, r, chosen };
     },
-    onSuccess: ({ r, chosen }) => {
+    onSuccess: (result) => {
+      if (result.kind === "native") {
+        setSessionPreview(null); setSessionPreviewChecked(false);
+        setNativeMode(null); setNativePendingConfirm(false);
+        setSessionId(""); setTestCenter(null); setResolvedSessions([]); resolveKeyRef.current = "";
+        setError(null);
+        setOk(`Native reschedule confirmed — booking ${result.reservationId}. Credit/card lage nai. Booking Info theke ticket download koro.`);
+        refreshBookings();
+        void openConfirmedBookingInfo({ bookingId: result.bookingId, reservationId: result.reservationId, credentialId });
+        return;
+      }
+      const { r, chosen } = result;
       setSessionPreview(null);
       setSessionPreviewChecked(false);
       setOk(
@@ -10496,6 +10533,34 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
     void queryClient.invalidateQueries({ queryKey: ["pacco-candidate-booking-info"] });
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
+  const startNativeReschedule = async (target: NativeRescheduleTarget) => {
+    if (nativeBusy) return;
+    if (!(await balanceGate.check("reschedule"))) return;
+    setNativeBusy(true); setError(null); setOk(null);
+    try {
+      const r = await api.paccoNativeReschedulePrepare({ token, credentialId: target.credentialId, reservationId: target.reservationId });
+      setCredentialId(r.credentialId);
+      setOccupation({ id: r.occupation.id, name: r.occupation.name, categoryId: r.occupation.categoryId } as BookingOccupation);
+      setCity(r.city); setCityCountryId(null);
+      setDate(""); setLanguage(r.languageCode ?? "");
+      setTestCenter(null); setSessionId(""); setResolvedSessions([]);
+      setRebookMode(null); setUseCredit(false); setCreditUnknownConfirmed(false);
+      setNativeMode({ bookingId: r.bookingId, reservationId: r.reservationId, oldDate: r.oldDate, oldTime: r.oldTime, oldCentre: r.oldCentre });
+      setConfirmedBooking(null); setBookingInfoOpen(false); setBookingOpen(true);
+      setOk("Native reschedule — sudhu date/language change hobe. Credit/card lagbe na; centre/time live verified session select koro.");
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    } catch (e) {
+      if (!balanceGate.showError(e)) setError(cleanBookingUiMessage(e instanceof Error ? e.message : "Native reschedule load hoi nai."));
+    } finally { setNativeBusy(false); }
+  };
+  useEffect(() => {
+    if (!nativeTarget) return;
+    onNativeTargetConsumed?.();
+    void startNativeReschedule(nativeTarget);
+    // Parent hands one target; consumed immediately.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nativeTarget]);
+
   // Successful Qiwa login: open the stepper directly for
   // that signed-in candidate. An unsaved/manual login has no saved
   // credential to book with — say so and stay on the candidates.
@@ -10577,7 +10642,8 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
             setBookingInfoNow(Date.now());
             void bookingInfo.refetch();
           }}
-          onNewAppointment={() => { void (async () => { if (!(await balanceGate.check(rebookMode ? "reschedule" : "booking"))) return; setConfirmedBooking(null); setBookingInfoOpen(false); setBookingOpen(true); window.scrollTo({ top: 0, behavior: "smooth" }); })(); }}
+          onNewAppointment={() => { void (async () => { if (!(await balanceGate.check(rebookMode ? "reschedule" : "booking"))) return; setNativeMode(null); setConfirmedBooking(null); setBookingInfoOpen(false); setBookingOpen(true); window.scrollTo({ top: 0, behavior: "smooth" }); })(); }}
+          onNativeReschedule={(reservationId) => { if (credentialId !== null) void startNativeReschedule({ credentialId, reservationId }); }}
           onBack={() => { setConfirmedBooking(null); setBookingInfoOpen(false); }}
         />
       ) : null}
@@ -10598,6 +10664,19 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
           ) : null}
         </div>
 
+      {nativeMode ? (
+        <div className="mb-5 rounded-2xl border border-[#0ea5e9] bg-[var(--accent-soft)] p-4">
+          <p className="text-[15px] font-black text-[#0b2a5b]">Native reschedule (no credit) — booking {nativeMode.reservationId}</p>
+          <p className="mt-1 text-sm font-semibold text-[var(--text)]">
+            Occupation/city locked. Sudhu new date + language select koro; centre/time live verified holei confirm hobe. Credit/card lagbe na, cancel o hobe na.
+            {nativeMode.oldDate ? ` Old: ${nativeMode.oldDate}${nativeMode.oldCentre ? ` · ${nativeMode.oldCentre}` : ""}.` : ""}
+          </p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {nativePendingConfirm ? <GhostButton onClick={() => { if (displaySession) reserve.mutate(displaySession); }}>Confirm native reschedule abar try koro</GhostButton> : null}
+            <GhostButton onClick={() => { setNativeMode(null); setNativePendingConfirm(false); setBookingOpen(false); setBookingInfoOpen(true); }}>Cancel native reschedule</GhostButton>
+          </div>
+        </div>
+      ) : null}
       {rebookMode ? (
         <div className="mb-5 rounded-2xl border border-[#0ea5e9] bg-[var(--accent-soft)] p-4">
           <p className="text-[15px] font-black text-[#0b2a5b]">
@@ -10624,7 +10703,7 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
             </GhostButton>
           </div>
         </div>
-      ) : creditsAvailable !== null && creditsAvailable > 0 ? (
+      ) : !nativeMode && creditsAvailable !== null && creditsAvailable > 0 ? (
         <div className="mb-5 rounded-2xl border border-[#0ea5e9] bg-[var(--accent-soft)] p-4">
           <p className="text-[15px] font-black text-[#0b2a5b]">
             Reservation credit available: {creditsAvailable}
@@ -10672,7 +10751,7 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
           </div>
         ) : (
           <div className="mt-4 grid gap-4 md:grid-cols-2">
-            <BookingSelectField label="Qiwa account*" icon="account" value={credentialId ?? ""} onChange={(e) => pickCredential(Number(e.target.value))}>
+            <BookingSelectField label="Qiwa account*" icon="account" value={credentialId ?? ""} disabled={Boolean(nativeMode)} onChange={(e) => pickCredential(Number(e.target.value))}>
                 {savedCreds.map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.name ? `${c.name} — ` : ""}
@@ -10684,7 +10763,8 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
               label="Occupation*"
               variant="booking"
               value={occupation?.id ?? ""}
-              options={occupations.data?.occupations ?? []}
+              options={occupation && !(occupations.data?.occupations ?? []).some((o) => o.id === occupation.id) ? [occupation, ...(occupations.data?.occupations ?? [])] : (occupations.data?.occupations ?? [])}
+              disabled={Boolean(nativeMode)}
               loading={occupations.isPending}
               onChange={pickOccupation}
             />
@@ -10705,7 +10785,7 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
                   setResolveRetry(0);
                   resolveKeyRef.current = "";
                 }}
-                disabled={!occupation || cities.isPending}
+                disabled={Boolean(nativeMode) || !occupation || cities.isPending}
               >
                 <option value="">
                   {!occupation
@@ -10714,6 +10794,7 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
                       ? "Loading cities…"
                       : "Select city"}
                 </option>
+                {city && !(cities.data?.cities ?? []).some((c) => c.city === city) ? <option value={city}>{city}</option> : null}
                 {cities.data?.cities.map((c) => (
                   <option key={c.city} value={c.city}>
                     {c.city}
@@ -10985,8 +11066,8 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
               }}
             >
               {reserve.isPending
-                ? "Reserving on Qiwa…"
-                : "Reserve preview"}
+                ? nativeMode ? "Rescheduling on Qiwa…" : "Reserving on Qiwa…"
+                : nativeMode ? "Reschedule preview" : "Reserve preview"}
             </PrimaryButton>
           </BookingReviewBox>
         ) : null}
@@ -11076,7 +11157,7 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
 
       {sessionPreview ? (
         <ListModal
-          title="Reserve preview — live session"
+          title={nativeMode ? "Native reschedule preview — live session" : "Reserve preview — live session"}
           onClose={() => {
             setSessionPreview(null);
             setSessionPreviewChecked(false);
@@ -11098,11 +11179,9 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
 .
           </p>
           <p className="mt-2 text-sm font-semibold text-[var(--text)]">
-            Confirm reserves this exact live Qiwa session and
-            verifies Qiwa booked this centre. Credit thakle centre
-            match holei credit apply hobe; credit na thakle payment
-            page khulbe, card operator nije dibe. Centre mismatch
-            hole VEO payment/credit er age theme jabe.
+            {nativeMode
+              ? "Confirm existing booking ta ei exact live centre/time session e native reschedule korbe — sudhu date/language change. Credit/card/cancel hobe na. Centre/time live verify na hole confirm/charge hobe na; success hole Booking Info ticket khulbe."
+              : "Confirm reserves this exact live Qiwa session and verifies Qiwa booked this centre. Credit thakle centre match holei credit apply hobe; credit na thakle payment page khulbe, card operator nije dibe. Centre mismatch hole VEO payment/credit er age theme jabe."}
           </p>
           <label className="mt-2 flex items-center gap-2 text-sm font-bold text-[var(--text)]">
             <input
@@ -11111,7 +11190,7 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
               checked={sessionPreviewChecked}
               onChange={(e) => setSessionPreviewChecked(e.target.checked)}
             />
-            I understand — reserve this live session
+            {nativeMode ? "I understand — native reschedule, no credit/card" : "I understand — reserve this live session"}
           </label>
           <div className="mt-3 flex flex-wrap gap-2">
             <PrimaryButton
@@ -11120,8 +11199,8 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
               onClick={() => reserve.mutate(sessionPreview)}
             >
               {reserve.isPending
-                ? "Reserving on Qiwa…"
-                : "Confirm Reserve"}
+                ? nativeMode ? "Rescheduling on Qiwa…" : "Reserving on Qiwa…"
+                : nativeMode ? "Confirm native reschedule" : "Confirm Reserve"}
             </PrimaryButton>
             <GhostButton
               onClick={() => {
@@ -11177,7 +11256,7 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
 // auto reveal stays internal. Credit is spent only on the preview
 // Confirm, never on viewing/loading sessions.
 
-function RescheduleBookingView({ token, onConfirmedBooking, onGoToPaymentRequest }: { token: string; onConfirmedBooking?: (target: ConfirmedBookingTarget) => void; onGoToPaymentRequest?: () => void }) {
+function RescheduleBookingView({ token, onConfirmedBooking, onGoToPaymentRequest, onNativeReschedule }: { token: string; onConfirmedBooking?: (target: ConfirmedBookingTarget) => void; onGoToPaymentRequest?: () => void; onNativeReschedule?: (target: NativeRescheduleTarget) => void }) {
   const queryClient = useQueryClient();
   const balanceGate = useBookingBalanceGate(token);
   useEffect(() => {
@@ -11199,6 +11278,7 @@ function RescheduleBookingView({ token, onConfirmedBooking, onGoToPaymentRequest
   const [, setStoredSessionId] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [ok, setOk] = useState<string | null>(null);
+  const [mode, setMode] = useState<"credit" | "native">("credit");
   const [preview, setPreview] = useState<{
     bookingId: number;
     reservationId: string | null;
@@ -11224,6 +11304,12 @@ function RescheduleBookingView({ token, onConfirmedBooking, onGoToPaymentRequest
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [creds.data, credentialId]);
 
+  const nativeBookings = useQuery({
+    queryKey: ["pacco-candidate-booking-info", token, credentialId, "native-reschedule"],
+    queryFn: () => api.paccoCandidateBookingInfo({ token, credentialId: credentialId as number, expectedReservationId: null }),
+    enabled: mode === "native" && credentialId !== null,
+    staleTime: 0,
+  });
   const categoryId = occupation?.categoryId ?? null;
   const occupations = useQuery({
     queryKey: ["pacco-booking-occupations", token, credentialId],
@@ -11518,6 +11604,36 @@ function RescheduleBookingView({ token, onConfirmedBooking, onGoToPaymentRequest
           <EmptyState text="No Qiwa account saved yet — log in a Qiwa account in Exam Booking first, then come back here for reschedule." />
         ) : (
           <>
+            <div className="mb-4 flex flex-wrap gap-2">
+              <PrimaryButton type="button" onClick={() => setMode("credit")}>Credit rebook</PrimaryButton>
+              <GhostButton onClick={() => setMode("native")}>Existing booking — date/language (no credit)</GhostButton>
+            </div>
+            {mode === "native" ? (
+              <div className="mb-4 rounded-2xl border border-[#0ea5e9] bg-[var(--accent-soft)] p-4">
+                <p className="text-[15px] font-black text-[#0b2a5b]">Native reschedule — credit/card lagbe na</p>
+                <p className="mt-1 text-sm font-semibold">Candidate select koro, eligible paid/confirmed future booking theke date/language change koro. Occupation/city locked thakbe; centre/time live verified session chara confirm hobe na.</p>
+                <div className="mt-3 max-w-md">
+                  <Field label="Candidate*">
+                    <select className={inputCls} value={credentialId ?? ""} onChange={(e) => setCredentialId(Number(e.target.value))}>
+                      {savedCreds.map((c) => <option key={c.id} value={c.id}>{c.name ? `${c.name} — ` : ""}{c.email} ({c.status})</option>)}
+                    </select>
+                  </Field>
+                </div>
+                {nativeBookings.isPending ? <p className="mt-3 text-sm font-semibold">Booking load hocche…</p> : nativeBookings.error ? <p className="mt-3 text-sm font-bold text-red-700">{cleanBookingUiMessage(nativeBookings.error instanceof Error ? nativeBookings.error.message : "Booking load hoi nai.")}</p> : (
+                  <div className="mt-3 grid gap-3 md:grid-cols-2">
+                    {(nativeBookings.data?.bookings ?? []).filter((b) => b.nativeRescheduleEligible).map((b) => (
+                      <div key={b.bookingNo} className="rounded-2xl bg-white p-4 ring-1 ring-[var(--border)]">
+                        <p className="font-black text-[#0b2a5b]">{b.occupation ?? "Booking"} · {b.bookingNo}</p>
+                        <p className="mt-1 text-sm font-semibold">{b.testDate ?? "—"}{b.testTime ? ` · ${b.testTime}` : ""}{b.testCenter ? ` · ${b.testCenter}` : ""}</p>
+                        <div className="mt-3"><PrimaryButton type="button" onClick={() => { if (credentialId !== null && b.bookingNo) onNativeReschedule?.({ credentialId, reservationId: b.bookingNo }); }}>Reschedule date/language</PrimaryButton></div>
+                      </div>
+                    ))}
+                    {(nativeBookings.data?.bookings ?? []).every((b) => !b.nativeRescheduleEligible) ? <p className="text-sm font-semibold">Ei candidate er eligible paid/confirmed future booking nai.</p> : null}
+                  </div>
+                )}
+              </div>
+            ) : null}
+            <div className={mode === "native" ? "hidden" : undefined}>
             <div className="grid gap-4 md:grid-cols-2">
               <Field label="Candidate*">
                 <select className={inputCls} value={credentialId ?? ""}
@@ -11557,7 +11673,7 @@ function RescheduleBookingView({ token, onConfirmedBooking, onGoToPaymentRequest
                 <div className="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3">
                   <p className="text-[15px] font-black text-red-700">No reservation credit</p>
                   <p className="text-sm font-semibold text-red-600">
-                    This candidate has no credit for {occupation.name} — reschedule booking needs a cancelled paid booking's credit. Use Exam Booking for a new booking. You can still load sessions to see centres in the session rows; no credit will be used.
+                    This candidate has no credit for {occupation.name}. Cancelled-slip credit rebook hobe na, kintu existing paid booking thakle upore “Existing booking — date/language (no credit)” theke native reschedule hobe. You can still load sessions to see centres; no credit will be used.
                   </p>
                 </div>
               )
@@ -11615,6 +11731,7 @@ function RescheduleBookingView({ token, onConfirmedBooking, onGoToPaymentRequest
                             <GhostButton onClick={resetDownstream}>Cancel</GhostButton>
             </div>
             {centreOptions.length>0?(<div className="mt-4"><Field label="Preferred Centre"><select className={inputCls} value={preferredCentre} onChange={(e)=>setPreferredCentre(e.target.value)}>{centreOptions.map(c=>(<option key={c.name} value={c.name}>{c.name}{c.address?` — ${c.address}`:""}</option>))}</select></Field></div>):null}
+            </div>
           </>
         )}
         <div className="mt-3 space-y-2">
@@ -12333,6 +12450,7 @@ function AgentPanel({
       : "dashboard",
   );
   const [confirmedTarget, setConfirmedTarget] = useState<ConfirmedBookingTarget | null>(null);
+  const [nativeTarget, setNativeTarget] = useState<NativeRescheduleTarget | null>(null);
 
   // Sub agents only ever see Exam Booking, Reschedule Booking and
   // SVP Registration (server refuses the rest too).
@@ -12382,9 +12500,9 @@ function AgentPanel({
       ) : view === "tutorial" ? (
         <TutorialView token={token} />
       ) : view === "examBooking" ? (
-        <ExamBookingView token={token} onGoToReschedule={() => setView("rescheduleBooking")} onGoToPaymentRequest={isSubAgent ? undefined : () => setView("payments")} confirmedTarget={confirmedTarget} onConfirmedTargetConsumed={() => setConfirmedTarget(null)} />
+        <ExamBookingView token={token} onGoToReschedule={() => setView("rescheduleBooking")} onGoToPaymentRequest={isSubAgent ? undefined : () => setView("payments")} confirmedTarget={confirmedTarget} onConfirmedTargetConsumed={() => setConfirmedTarget(null)} nativeTarget={nativeTarget} onNativeTargetConsumed={() => setNativeTarget(null)} />
       ) : view === "rescheduleBooking" ? (
-        <RescheduleBookingView token={token} onGoToPaymentRequest={isSubAgent ? undefined : () => setView("payments")} onConfirmedBooking={(target) => { setConfirmedTarget(target); setView("examBooking"); }} />
+        <RescheduleBookingView token={token} onGoToPaymentRequest={isSubAgent ? undefined : () => setView("payments")} onConfirmedBooking={(target) => { setConfirmedTarget(target); setView("examBooking"); }} onNativeReschedule={(target) => { setNativeTarget(target); setView("examBooking"); }} />
       ) : view === "registration" ? (
         <RegistrationView token={token} user={user} onGoToPaymentRequest={isSubAgent ? undefined : () => setView("payments")} />
       ) : view === "logs" ? (
@@ -12496,6 +12614,7 @@ function AdminPanel({
       : "sub",
   );
   const [confirmedTarget, setConfirmedTarget] = useState<ConfirmedBookingTarget | null>(null);
+  const [nativeTarget, setNativeTarget] = useState<NativeRescheduleTarget | null>(null);
 
   return (
     <PanelShell
@@ -12532,9 +12651,9 @@ function AdminPanel({
       ) : view === "noticesAdmin" ? (
         <NoticesPage token={token} />
       ) : view === "myExamBooking" ? (
-        <ExamBookingView token={token} onGoToReschedule={() => setView("myRescheduleBooking")} onGoToPaymentRequest={() => setView("myPayments")} confirmedTarget={confirmedTarget} onConfirmedTargetConsumed={() => setConfirmedTarget(null)} />
+        <ExamBookingView token={token} onGoToReschedule={() => setView("myRescheduleBooking")} onGoToPaymentRequest={() => setView("myPayments")} confirmedTarget={confirmedTarget} onConfirmedTargetConsumed={() => setConfirmedTarget(null)} nativeTarget={nativeTarget} onNativeTargetConsumed={() => setNativeTarget(null)} />
       ) : view === "myRescheduleBooking" ? (
-        <RescheduleBookingView token={token} onGoToPaymentRequest={() => setView("myPayments")} onConfirmedBooking={(target) => { setConfirmedTarget(target); setView("myExamBooking"); }} />
+        <RescheduleBookingView token={token} onGoToPaymentRequest={() => setView("myPayments")} onConfirmedBooking={(target) => { setConfirmedTarget(target); setView("myExamBooking"); }} onNativeReschedule={(target) => { setNativeTarget(target); setView("myExamBooking"); }} />
       ) : view === "myRegistration" ? (
         <RegistrationView token={token} user={user} onGoToPaymentRequest={() => setView("myPayments")} />
       ) : view === "myPayments" ? (

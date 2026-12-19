@@ -58,6 +58,7 @@ import {
   normalizeReservationId,
   mergeBookingInfoCard,
   parseBookingInfoItem,
+  nativeRescheduleEligibility,
   sortBookingInfoCards,
 } from "./booking-info";
 import { qiwaTicketFilename } from "./ticket-filename";
@@ -17688,7 +17689,9 @@ export const Actions = {
       credits: z.number().nullable(),
       bookings: z.array(z.object({
         bookingNo: z.string().nullable(), occupation: z.string().nullable(),
-        occupationCode: z.string().nullable(), status: z.string().nullable(),
+        occupationId: z.string().nullable(),
+        occupationCode: z.string().nullable(), languageCode: z.string().nullable(), status: z.string().nullable(),
+        nativeRescheduleEligible: z.boolean(), nativeRescheduleReason: z.string().nullable(),
         methodology: z.string().nullable(), online: z.boolean().nullable(),
         testDate: z.string().nullable(), testTime: z.string().nullable(),
         availableSeats: z.number().nullable(), testCenter: z.string().nullable(),
@@ -18053,7 +18056,11 @@ export const Actions = {
       return {
         candidate: { id: cred.id, name: cred.name, passportNo: cred.passportNo },
         credits: credit.credits,
-        bookings: cards.map(({ occupationId: _id, ticketEvidence: _te, ...rest }) => rest),
+        bookings: cards.map((card) => {
+          const { ticketEvidence: _te, ...rest } = card;
+          const e = nativeRescheduleEligibility(card, paccoDhakaToday());
+          return { ...rest, nativeRescheduleEligible: e.eligible, nativeRescheduleReason: e.reason };
+        }),
         note,
       };
     },
@@ -18269,9 +18276,137 @@ export const Actions = {
     },
   }),
 
+  paccoNativeReschedulePrepare: defineAction({
+    description:
+      "Prepare native (no-credit) reschedule of an existing paid/confirmed booking: live-reads the reservation, verifies paid/ticket proof + future eligibility, resolves occupation/category/city/language, and ensures an owned local row for paccoBookingReschedule. No credit, card, cancel or Qiwa move in this step; balance gate applies before starting.",
+    request: z.object({
+      token: tokenArg,
+      credentialId: z.number().int().positive(),
+      reservationId: z.string().trim().regex(/^\d+$/),
+    }),
+    response: z.object({
+      bookingId: z.number(),
+      reservationId: z.string(),
+      credentialId: z.number(),
+      occupation: z.object({ id: z.string(), name: z.string(), categoryId: z.number() }),
+      city: z.string(),
+      languageCode: z.string().nullable(),
+      oldDate: z.string().nullable(),
+      oldTime: z.string().nullable(),
+      oldCentre: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const db = ctx.db<typeof schema>();
+      await assertBookingBalance(db, user, "reschedule");
+      const cred = await paccoBookingCredential(ctx, user.id, args.credentialId);
+      const reservationId = normalizeReservationId(args.reservationId) as string;
+      const detail = await paccoFetchReservation(cred.token as string, reservationId);
+      if (!detail) throw new Error("Booking Qiwa theke load hoi nai — abar try koro.");
+      let card = parseBookingInfoItem(detail);
+      if (!card.bookingNo) card.bookingNo = reservationId;
+      if (card.bookingNo !== reservationId)
+        throw new Error("Qiwa onno booking return koreche — reschedule theme geche.");
+      let provenPaid = bookingInfoCardPaidProof(card);
+      if (!provenPaid) {
+        const state = await paccoPaymentStateForBooking(cred.token as string, reservationId);
+        provenPaid = state.state === "paid";
+      }
+      if (!provenPaid)
+        provenPaid = await paccoTicketIssued(cred.token as string, reservationId);
+      if (provenPaid) card = applyBookingInfoPaidEvidence(card);
+      const eligibility = nativeRescheduleEligibility(card, paccoDhakaToday());
+      if (!eligibility.eligible)
+        throw new Error(eligibility.reason ?? "Ei booking native reschedule hobe na.");
+
+      const root = paccoReservationRoot(detail);
+      const occObj = paccObj(root.occupation) ?? paccObj(detail.occupation) ?? {};
+      const detailCategory =
+        paccNum(occObj.category_id) ??
+        paccNum(paccObj(occObj.category)?.id) ??
+        paccNum(root.category_id);
+      const occupationRows = await db.select().from(schema.occupations);
+      const normName = (v: string | null | undefined) =>
+        (v ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+      const dbOcc = occupationRows.find(
+        (o) =>
+          (card.occupationId && o.paccId === card.occupationId) ||
+          (card.occupation && normName(o.name) === normName(card.occupation)),
+      );
+      const staticOcc = STATIC_CENTRE_SEARCH_OCCUPATIONS.find(
+        (o) =>
+          (card.occupationId && o.id === card.occupationId) ||
+          (card.occupation && normName(o.name) === normName(card.occupation)),
+      );
+      const occupationId = card.occupationId ?? dbOcc?.paccId ?? staticOcc?.id ?? null;
+      const occupationName = card.occupation ?? dbOcc?.name ?? staticOcc?.name ?? null;
+      const categoryId = detailCategory ?? dbOcc?.categoryId ?? staticOcc?.categoryId ?? null;
+      if (!occupationId || !occupationName || categoryId === null)
+        throw new Error("Booking er occupation/category Qiwa theke confirm hoi nai — Exam Booking e occupation load kore abar try koro.");
+
+      const sameUserCreds = await db.select().from(schema.qiwaCredentials)
+        .where(eq(schema.qiwaCredentials.userId, user.id));
+      const identityCredIds = new Set(
+        sameUserCreds
+          .filter((c) => c.id === cred.id || candidateIdentityMatches(c, cred))
+          .map((c) => c.id),
+      );
+      const localRows = await db.select().from(schema.examBookings)
+        .where(eq(schema.examBookings.veoUserId, user.id))
+        .orderBy(desc(schema.examBookings.id)).limit(100);
+      const existing = localRows.find(
+        (r) =>
+          normalizeReservationId(r.bookingId) === reservationId &&
+          (r.credentialId === null || identityCredIds.has(r.credentialId)),
+      );
+      const city = existing?.city ?? card.city;
+      if (!city) throw new Error("Booking er city Qiwa theke ashe nai — reschedule load hobe na.");
+      const languageCode = card.languageCode ?? existing?.examLanguage ?? null;
+      const values = {
+        credentialId: cred.id,
+        bookingId: reservationId,
+        occupation: occupationId,
+        city,
+        availableDate: card.testDate,
+        examLanguage: languageCode,
+        testCenterName: card.testCenter ?? existing?.testCenterName ?? null,
+        testCenterCity: existing?.testCenterCity ?? card.city,
+        examTime: card.testTime ?? existing?.examTime ?? null,
+        availableSeats: card.availableSeats ?? existing?.availableSeats ?? null,
+        paymentStatus: "paid",
+        // Keep the original flow until the native move succeeds:
+        // Booking Info reconciliation must not charge the reschedule
+        // fee merely for preparing/opening the booking.
+        balanceFlow: existing?.balanceFlow ?? "booking",
+      };
+      let bookingId: number;
+      if (existing) {
+        await db.update(schema.examBookings).set(values)
+          .where(eq(schema.examBookings.id, existing.id));
+        bookingId = existing.id;
+      } else {
+        const inserted = await db.insert(schema.examBookings)
+          .values({ veoUserId: user.id, ...values })
+          .returning({ id: schema.examBookings.id });
+        bookingId = inserted[0]!.id;
+      }
+      return {
+        bookingId,
+        reservationId,
+        credentialId: cred.id,
+        occupation: { id: occupationId, name: occupationName, categoryId },
+        city,
+        languageCode,
+        oldDate: card.testDate,
+        oldTime: card.testTime,
+        oldCentre: card.testCenter,
+      };
+    },
+  }),
+
   paccoBookingReschedule: defineAction({
     description:
-      "Moves a booking to a new session on Qiwa (POST /individual_labor_space/exam_reservations/{id}/reschedule {id, exam_session_id, language_code}, like Pacco's ReservedExamBookingController@reschedule) and saves a pending reschedule row — it stays pending until paccoBookingConfirmReschedule, and can be reverted with paccoBookingRevertReschedule.",
+      "Native no-credit reschedule: moves an existing paid/confirmed booking to a live-verified new session on Qiwa (POST /individual_labor_space/exam_reservations/{id}/reschedule {id, exam_session_id, language_code}) changing date/language only — no cancel, credit or card. Centre/time/date are live-verified after the move (mismatch/unverified reverts, no charge); stays pending until paccoBookingConfirmReschedule deducts the SVP Reservation fee once.",
     request: z.object({
       token: tokenArg,
       bookingId: z.number().int().positive(),
@@ -18323,7 +18458,16 @@ export const Actions = {
           "The Qiwa credential for this booking is gone — reschedule on the real Qiwa site.",
         );
       const token = cred.token;
-      const reservationId = booking.bookingId;
+      const reservationId = normalizeReservationId(booking.bookingId) as string;
+      if (
+        (selection.credentialId !== undefined && selection.credentialId !== booking.credentialId) ||
+        (selection.occupationId !== undefined && booking.occupation && selection.occupationId !== booking.occupation) ||
+        (selection.date !== undefined && requestArgs.newDate !== undefined && selection.date !== requestArgs.newDate) ||
+        (selection.languageCode !== undefined && requestArgs.languageCode !== undefined && selection.languageCode !== requestArgs.languageCode) ||
+        !selection.testCenterName
+      ) {
+        throw new Error("Selected session booking er sathe mile nai / centre live verified na — sessions abar search kore select koro. Reschedule hoi nai.");
+      }
       // Balance gate before the reschedule move (server-side).
       await assertBookingBalance(db, user, "reschedule");
 
@@ -18334,8 +18478,22 @@ export const Actions = {
         paccIdStr(old.exam_session_id) ??
         paccIdStr(paccObj(old.exam_session)?.id) ??
         booking.examSession;
+      let oldCard = parseBookingInfoItem(old);
+      if (!oldCard.bookingNo) oldCard.bookingNo = reservationId;
+      let oldPaid = bookingInfoCardPaidProof(oldCard);
+      if (!oldPaid) {
+        const state = await paccoPaymentStateForBooking(token, reservationId);
+        oldPaid = state.state === "paid";
+      }
+      if (!oldPaid) oldPaid = await paccoTicketIssued(token, reservationId);
+      if (oldPaid) oldCard = applyBookingInfoPaidEvidence(oldCard);
+      const eligibility = nativeRescheduleEligibility(oldCard, paccoDhakaToday());
+      if (!eligibility.eligible)
+        throw new Error(eligibility.reason ?? "Ei booking native reschedule hobe na.");
       const langToUse =
-        args.languageCode ?? paccStr(old.language_code) ?? booking.examLanguage ?? "en";
+        args.languageCode ?? selection.languageCode ?? oldCard.languageCode ?? booking.examLanguage;
+      if (!langToUse)
+        throw new Error("Exam language select koro — language chara native reschedule hobe na.");
 
       // Pending row (Pacco updateOrInsert on reschedule_pending).
       await db
@@ -18394,13 +18552,20 @@ export const Actions = {
       // only overwrite when Qiwa actually returned them — an empty
       // detail shape must not wipe the known centre/address/seats.
       const movedDate =
-        args.newDate ??
+        args.newDate ?? selection.date ??
         (updated
           ? paccoReservationDetails(updated, booking.city ?? "").startAt?.slice(0, 10)
           : undefined);
       if (updated) {
         const d = paccoReservationDetails(updated, booking.city ?? "");
-        if (centreSelectionMismatch(selection.testCenterName, d.testCenterName)) {
+        const updatedSessionId =
+          paccIdStr(d.sessionObj.id) ??
+          paccIdStr(paccObj(paccoReservationRoot(updated).exam_session)?.id);
+        const liveVerified =
+          Boolean(d.testCenterName && d.startAt) &&
+          (!updatedSessionId || updatedSessionId === args.newSessionId) &&
+          (!movedDate || d.startAt?.slice(0, 10) === movedDate);
+        if (!liveVerified || centreSelectionMismatch(selection.testCenterName, d.testCenterName)) {
           // Selected centre != Qiwa-assigned centre: revert the
           // move, drop the pending row, never confirm/charge.
           const revert = oldSessionId
@@ -18420,7 +18585,7 @@ export const Actions = {
               ),
             );
           throw new Error(
-            `Centre mismatch — selected ${selection.testCenterName}, but Qiwa assigned ${d.testCenterName?.trim() ? d.testCenterName : "no centre name"}. Reschedule confirm/charge hoi nai${revert && revert.status >= 200 && revert.status < 300 ? "; old session e revert kora hoiche" : "; revert confirm hoi nai, Qiwa te check koro"}.`,
+            `Centre/time live verify hoi nai — selected ${selection.testCenterName} ${movedDate ?? ""}, Qiwa assigned ${d.testCenterName?.trim() ? d.testCenterName : "no centre name"} ${d.startAt ?? ""}. Reschedule confirm/charge hoi nai${revert && revert.status >= 200 && revert.status < 300 ? "; old session e revert kora hoiche" : "; revert confirm hoi nai, Qiwa te check koro"}.`,
           );
         }
         await db
@@ -18437,8 +18602,11 @@ export const Actions = {
               d.testCenterName !== null
                 ? d.testCenterCity
                 : booking.testCenterCity,
-            city:
-              d.testCenterName !== null ? d.testCenterCity : booking.city,
+            // Search city stays the booking city; centre city is
+            // separate (Cumilla search can assign Brahmanbaria).
+            city: booking.city ?? d.testCenterCity,
+            examLanguage: langToUse,
+            paymentStatus: "paid",
             availableSeats:
               d.availableSeats > 0
                 ? d.availableSeats
@@ -18447,15 +18615,22 @@ export const Actions = {
             balanceFlow: "reschedule",
           })
           .where(eq(schema.examBookings.id, booking.id));
-      } else if (movedDate) {
-        await db
-          .update(schema.examBookings)
-          .set({
-            examSession: args.newSessionId,
-            availableDate: movedDate,
-            balanceFlow: "reschedule",
-          })
-          .where(eq(schema.examBookings.id, booking.id));
+      } else {
+        const revert = oldSessionId
+          ? await paccoCallApi(
+              "POST",
+              `/individual_labor_space/exam_reservations/${reservationId}/reschedule`,
+              { id: Number(reservationId), exam_session_id: oldSessionId, language_code: langToUse },
+              token,
+            )
+          : null;
+        await db.delete(schema.reschedulePending).where(and(
+          eq(schema.reschedulePending.veoUserId, user.id),
+          eq(schema.reschedulePending.reservationId, reservationId),
+        ));
+        throw new Error(
+          `Qiwa move er por centre/time live verify hoi nai. Reschedule confirm/charge hoi nai${revert && revert.status >= 200 && revert.status < 300 ? "; old session e revert kora hoiche" : "; revert confirm hoi nai, Qiwa te check koro"}.`,
+        );
       }
       const fresh = await db
         .select()
@@ -18474,7 +18649,7 @@ export const Actions = {
 
   paccoBookingConfirmReschedule: defineAction({
     description:
-      "Confirms a pending reschedule (flips the reschedule_pending row to confirmed, like Pacco's confirmReschedule).",
+      "Confirms a pending native reschedule only after live Qiwa detail proves the new session/centre/time and paid/ticket status; then deducts the SVP Reservation reschedule fee exactly once. Already-confirmed is idempotent; unverified stays pending with no charge.",
     request: z.object({
       token: tokenArg,
       bookingId: z.number().int().positive(),
@@ -18483,46 +18658,76 @@ export const Actions = {
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
       const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select()
-        .from(schema.examBookings)
-        .where(
-          and(
-            eq(schema.examBookings.id, args.bookingId),
-            eq(schema.examBookings.veoUserId, user.id),
-          ),
-        )
-        .limit(1);
+      const rows = await db.select().from(schema.examBookings)
+        .where(and(
+          eq(schema.examBookings.id, args.bookingId),
+          eq(schema.examBookings.veoUserId, user.id),
+        )).limit(1);
       const booking = rows[0];
-      if (!booking || !booking.bookingId)
-        throw new Error("Booking not found.");
-      const pending = await db
-        .select()
-        .from(schema.reschedulePending)
-        .where(
-          and(
-            eq(schema.reschedulePending.veoUserId, user.id),
-            eq(schema.reschedulePending.reservationId, booking.bookingId),
-          ),
-        )
-        .limit(1);
-      if (pending[0]?.status === "pending") {
-        await assertBookingBalance(db, user, "reschedule");
+      if (!booking || !booking.bookingId) throw new Error("Booking not found.");
+      const reservationId = normalizeReservationId(booking.bookingId) as string;
+      const pending = await db.select().from(schema.reschedulePending)
+        .where(and(
+          eq(schema.reschedulePending.veoUserId, user.id),
+          eq(schema.reschedulePending.reservationId, reservationId),
+        )).limit(1);
+      const pend = pending[0];
+      if (!pend) throw new Error("No pending reschedule for this booking.");
+      if (pend.status === "confirmed") return { ok: true as const };
+      await assertBookingBalance(db, user, "reschedule");
+      const cred = booking.credentialId
+        ? await paccoLoadCredential(ctx, user.id, booking.credentialId)
+        : null;
+      if (!cred || !cred.token)
+        throw new Error("The Qiwa credential for this booking is gone — reschedule confirm hobe na.");
+      const detail = await paccoFetchReservation(cred.token, reservationId);
+      if (!detail)
+        throw new Error("Qiwa theke rescheduled booking verify hoi nai — abar try koro, charge hoi nai.");
+      let card = parseBookingInfoItem(detail);
+      if (!card.bookingNo) card.bookingNo = reservationId;
+      let provenPaid = bookingInfoCardPaidProof(card);
+      if (!provenPaid) {
+        const state = await paccoPaymentStateForBooking(cred.token, reservationId);
+        provenPaid = state.state === "paid";
       }
-      await db
-        .update(schema.reschedulePending)
+      if (!provenPaid) provenPaid = await paccoTicketIssued(cred.token, reservationId);
+      if (provenPaid) card = applyBookingInfoPaidEvidence(card);
+      const d = paccoReservationDetails(detail, booking.city ?? "");
+      const liveSessionId =
+        paccIdStr(d.sessionObj.id) ??
+        paccIdStr(paccObj(paccoReservationRoot(detail).exam_session)?.id);
+      const eligibility = nativeRescheduleEligibility(card, paccoDhakaToday());
+      if (
+        !provenPaid || !eligibility.eligible || !d.testCenterName || !d.startAt ||
+        (pend.newSessionId && liveSessionId && liveSessionId !== pend.newSessionId)
+      ) {
+        throw new Error("Rescheduled centre/time/paid status live verify hoi nai — abar try koro, charge hoi nai.");
+      }
+      await db.update(schema.reschedulePending)
         .set({ status: "confirmed" })
-        .where(
-          and(
-            eq(schema.reschedulePending.veoUserId, user.id),
-            eq(schema.reschedulePending.reservationId, booking.bookingId),
-          ),
-        );
-      if (pending[0]) {
-        // Reschedule confirmed: deduct once per reservation+flow.
-        await chargeBookingBalance(db, user, booking.bookingId, "reschedule");
-        await logPaymentSuccess(db, user.id, booking);
-      }
+        .where(and(
+          eq(schema.reschedulePending.id, pend.id),
+          eq(schema.reschedulePending.status, "pending"),
+        ));
+      await db.update(schema.examBookings).set({
+        bookingId: reservationId,
+        credentialId: cred.id,
+        examSession: pend.newSessionId ?? booking.examSession,
+        availableDate: d.startAt.slice(0, 10),
+        examTime: d.startAt,
+        examLanguage: pend.languageCode ?? booking.examLanguage,
+        testCenterId: d.testCenterId ?? booking.testCenterId,
+        testCenterName: d.testCenterName,
+        testCenterAddress: d.testCenterAddress || booking.testCenterAddress,
+        testCenterCity: d.testCenterCity,
+        availableSeats: d.availableSeats > 0 ? d.availableSeats : booking.availableSeats,
+        paymentStatus: "paid",
+        balanceFlow: "reschedule",
+      }).where(eq(schema.examBookings.id, booking.id));
+      await chargeBookingBalance(db, user, reservationId, "reschedule");
+      const fresh = await db.select().from(schema.examBookings)
+        .where(eq(schema.examBookings.id, booking.id)).limit(1);
+      if (fresh[0]) await logPaymentSuccess(db, user.id, fresh[0]);
       return { ok: true as const };
     },
   }),

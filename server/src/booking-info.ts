@@ -15,6 +15,7 @@ export interface BookingInfoCard {
   occupation: string | null;
   occupationId: string | null;
   occupationCode: string | null;
+  languageCode: string | null;
   status: string | null;
   methodology: string | null;
   online: boolean | null;
@@ -641,6 +642,13 @@ export function parseBookingInfoItem(item: unknown): BookingInfoCard {
       reservation.occupation_key,
       session.occupation_code,
     ),
+    languageCode: first(
+      reservation.language_code,
+      reservation.exam_language,
+      session.language_code,
+      session.exam_language,
+      root.language_code,
+    ),
     status: title(statusRaw || null),
     methodology,
     online,
@@ -722,6 +730,7 @@ export function mergeBookingInfoCard(
     occupation: base.occupation ?? extra.occupation,
     occupationId: base.occupationId ?? extra.occupationId,
     occupationCode: base.occupationCode ?? extra.occupationCode,
+    languageCode: base.languageCode ?? extra.languageCode,
     // A detail read can carry the flipped confirmed/completed
     // status while the list row still says reserved/pending.
     status:
@@ -1276,4 +1285,29 @@ export function ticketIssuedForReservation(
       return false;
     return Boolean(first(item.id, item.ticket_id));
   });
+}
+
+
+// Native (no-credit) reschedule eligibility: an existing paid/
+// ticket-issued future booking can move date/language on Qiwa
+// without cancelling it for credit. Completed/result/cancelled/
+// unpaid/draft/past bookings never qualify in VEO; Qiwa's own
+// once-only / advance-notice rules remain the final authority and
+// its error is surfaced unchanged by the move action.
+export function nativeRescheduleEligibility(
+  card: Pick<BookingInfoCard, "bookingNo" | "confirmed" | "paid" | "cancelled" | "ticketEvidence" | "status" | "testResult" | "testDate">,
+  today: string,
+): { eligible: boolean; reason: string | null } {
+  if (!card.bookingNo) return { eligible: false, reason: "Booking number nai." };
+  if (card.cancelled) return { eligible: false, reason: "Cancelled booking native reschedule hobe na — credit rebook lagbe." };
+  const status = normStatus(card.status);
+  if (/complete|passed|failed|attended|withdraw|expired|rejected|draft|void|refunded/.test(status))
+    return { eligible: false, reason: "Ei booking er exam/result sesh — reschedule hobe na." };
+  if (card.testResult && !/^no result$/i.test(card.testResult))
+    return { eligible: false, reason: "Result asha booking reschedule hobe na." };
+  if (!card.confirmed || !bookingInfoCardPaidProof(card))
+    return { eligible: false, reason: "Sudhu paid/confirmed booking date/language reschedule hobe — payment/credit proof nai." };
+  if (!card.testDate) return { eligible: false, reason: "Booking date Qiwa theke ashe nai — abar try koro." };
+  if (card.testDate < today) return { eligible: false, reason: "Exam date par hoye geche — reschedule hobe na." };
+  return { eligible: true, reason: null };
 }

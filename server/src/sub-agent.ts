@@ -69,6 +69,7 @@ export const SUB_AGENT_ALLOWED_ACTIONS = new Set<string>([
   "paccoBookingTicket",
   // Reschedule Booking
   "paccoRescheduleOwnSessions",
+  "paccoNativeReschedulePrepare",
   "paccoBookingReschedule",
   "paccoBookingConfirmReschedule",
   "paccoBookingRevertReschedule",
