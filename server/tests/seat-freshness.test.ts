@@ -3,9 +3,12 @@ import { readFileSync } from "node:fs";
 import {
   buildOccupationCityCentreList, freshLearnedSeats,
   mergeVerifiedCentresOntoSessions, ADMIN_CENTRE_STORE_SOURCE,
+  normalizeAvailableSeats, learnedSessionSeats,
+  cachedSessionsNeedSeatRefresh, sessionNeedsLiveSeatCheck,
+  liveSeatCheckApplies,
 } from "../src/centre-search";
 import { buildLoadedExamSessions } from "../src/session-load";
-import { mergeCentreSessions } from "../../client/src/bookingList";
+import { mergeCentreSessions, liveSessionNeedsSeatCheck, matchLiveSessionAfterSeatCheck } from "../../client/src/bookingList";
 
 const now = Date.parse("2026-12-19T06:00:00Z");
 const today = "2026-12-19";
@@ -102,5 +105,55 @@ describe("loaded seat count follows live main server", () => {
     const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
     expect(app).toContain('"loaded-exam-sessions"');
     expect(app).toContain("seats stale/unknown");
+  });
+
+  test("nested live seat shapes parse; capacity alone does not", () => {
+    expect(normalizeAvailableSeats({ exam_session: { available_seats: 5 } })).toBe(5);
+    expect(normalizeAvailableSeats({ data: { remaining_seats: "7" } })).toBe(7);
+    expect(learnedSessionSeats({ exam_session: { seats_available: 3 } })).toBe(3);
+    expect(learnedSessionSeats({ capacity: 40 })).toBeNull();
+    expect(normalizeAvailableSeats(0)).toBeNull();
+  });
+
+  test("cache: resolved row with stale/missing seats needs live refresh", () => {
+    const row = { resolved: 1, availableSeats: 13, resolvedAt: now - 31 * 60_000 };
+    expect(cachedSessionsNeedSeatRefresh([row], now)).toBe(true);
+    expect(cachedSessionsNeedSeatRefresh([{ ...row, resolvedAt: now - 5 * 60_000 }], now)).toBe(false);
+    expect(cachedSessionsNeedSeatRefresh([{ resolved: 1, availableSeats: null, resolvedAt: now }], now)).toBe(true);
+    expect(cachedSessionsNeedSeatRefresh([{ resolved: 0, availableSeats: null, resolvedAt: now }], now)).toBe(false);
+  });
+
+  test("live seat check targets + centre mismatch guard", () => {
+    expect(sessionNeedsLiveSeatCheck({ resolved: true, availableSeats: null })).toBe(true);
+    expect(sessionNeedsLiveSeatCheck({ resolved: true, availableSeats: 4 })).toBe(false);
+    expect(sessionNeedsLiveSeatCheck({ resolved: false, availableSeats: 4 })).toBe(true);
+    expect(liveSeatCheckApplies("Bangladesh German TTC", "Bangladesh German TTC")).toBe(true);
+    expect(liveSeatCheckApplies("Bangladesh German TTC", "Arkan Al-Taameer")).toBe(false);
+    expect(liveSeatCheckApplies("Bangladesh German TTC", null)).toBe(true);
+    expect(liveSeatCheckApplies(null, "Arkan Al-Taameer")).toBe(true);
+  });
+
+  test("client select: unknown seats live-check, exact match seats win", () => {
+    const live = { id: "a", resolved: true, date: "2026-12-28", time: "09:30 AM - 05:30 PM", testCenterName: "Bangladesh German TTC", availableSeats: null } as any;
+    expect(liveSessionNeedsSeatCheck(live)).toBe(true);
+    expect(liveSessionNeedsSeatCheck({ ...live, availableSeats: 4 })).toBe(false);
+    const rows = [
+      { ...live, id: "b", testCenterName: "Arkan Al-Taameer", availableSeats: 37 },
+      { ...live, id: "c", availableSeats: 4 },
+    ];
+    expect(matchLiveSessionAfterSeatCheck(live, rows)?.availableSeats).toBe(4);
+    expect(matchLiveSessionAfterSeatCheck(live, [rows[0]])).toBeNull();
+  });
+
+  test("wiring: detail seat check, cache refresh, client select", () => {
+    const act = readFileSync(new URL("../src/actions.ts", import.meta.url), "utf8");
+    expect(act).toContain("rows.some(sessionNeedsLiveSeatCheck)");
+    expect(act).toContain("liveSeatCheckApplies(");
+    expect(act).toContain("cachedSessionsNeedSeatRefresh(rows, Date.now())");
+    expect(act).toContain("cachedSessionsNeedSeatRefresh(rows, now)");
+    const app = readFileSync(new URL("../../client/src/App.tsx", import.meta.url), "utf8");
+    expect(app).toContain("selectLiveSession");
+    expect(app).toContain("Live seat check hocche");
+    expect(app).toContain("seats unknown (Qiwa live count dey nai)");
   });
 });

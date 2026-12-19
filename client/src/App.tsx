@@ -112,6 +112,8 @@ import {
   liveExamSessionSelectable,
   loadedLiveMismatchNote,
   matchLoadedSessionToLive,
+  liveSessionNeedsSeatCheck,
+  matchLiveSessionAfterSeatCheck,
   mergeLoadedLiveSessions,
   type ConfirmedBookingTarget,
 } from "./bookingList";
@@ -10003,6 +10005,60 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
       setLoadedVerifyKey(null);
     }
   };
+  // Live session select with unknown seats: re-resolve live so the
+  // current seat count shows in the box/Review before Reserve
+  // Preview. Exact centre+time match only; seats still unknown is
+  // said plainly, never filled from the stale loaded count.
+  const selectLiveSession = async (live: (typeof bookingSessions)[number]) => {
+    if (!liveExamSessionSelectable(live, creditContext)) return;
+    setLoadedMismatch(false);
+    setCreditUnknownConfirmed(false);
+    if (
+      !liveSessionNeedsSeatCheck(live) ||
+      credentialId === null || occupation === null || categoryId === null ||
+      loadedVerifyKey || resolvePending
+    ) {
+      setSessionId(live.id);
+      setTestCenter(live.testCenterName ? { name: live.testCenterName, address: live.testCenterAddress, city: live.testCenterCity } : null);
+      return;
+    }
+    setLoadedVerifyKey(live.id);
+    setSessionId("");
+    setError(null);
+    setOk(`Live seat check hocche — ${live.testCenterName} · ${live.time ?? live.startAt}…`);
+    try {
+      const r = await api.paccoBookingResolveSessions({
+        token, credentialId, categoryId, occupationId: occupation.id,
+        city, date, languageCode: language, countryId: cityCountryId,
+        forceScanAll: true,
+      });
+      const liveRows = r.sessions.map((x) => ({ ...x, id: x.selectionRef }));
+      setResolvedSessions(liveRows);
+      void queryClient.invalidateQueries({ queryKey: ["loaded-exam-sessions"] });
+      void queryClient.invalidateQueries({ queryKey: ["occupation-city-centres"] });
+      setProbeBlock(r.probeBlocked ? { blocked: true, unknown: r.probeUnknown } : null);
+      setResolveError(null);
+      refreshBookings();
+      const matched = matchLiveSessionAfterSeatCheck(live, liveRows);
+      if (!matched) {
+        setLoadedMismatch(true);
+        setOk(null);
+        setError(`Not resolved — ${live.testCenterName} · ${live.time ?? live.startAt} live seat check e mile nai. Slip/payment/credit hobe na, Abar try koro.`);
+        return;
+      }
+      setSessionId(matched.id);
+      setTestCenter(matched.testCenterName ? { name: matched.testCenterName, address: matched.testCenterAddress, city: matched.testCenterCity } : null);
+      setOk(matched.availableSeats !== null
+        ? `Live verified — ${matched.testCenterName} · ${matched.time ?? matched.startAt} · ${matched.availableSeats} seats (live). Reserve Preview dao.`
+        : `Live verified — ${matched.testCenterName} · ${matched.time ?? matched.startAt} · seats unknown (Qiwa live count dey nai). Reserve Preview dao.`);
+    } catch (e) {
+      setLoadedMismatch(true);
+      setOk(null);
+      setError(`Not resolved — live seat check hoi nai (${e instanceof Error ? e.message : "live resolver failed"}). Slip/payment/credit hobe na, Abar try koro.`);
+    } finally {
+      setLoadedVerifyKey(null);
+    }
+  };
   const revealCentres = useMutation({
     mutationFn: async () =>
       await api.paccoRescheduleRevealCentres({
@@ -10676,7 +10732,7 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
                   <p className="mt-2 text-sm font-semibold text-[var(--dim)]">Qiwa live centre/time/seats load hocche…</p>
                 ) : displaySessions.length > 0 ? (
                   <div className="mt-3">
-                    <BookingSessionBoxes sessions={displaySessions.map((x) => ({ id: x.id, resolved: x.resolved, selectable: x.selectable && loadedVerifyKey === null && !resolvePending, creditCentreUnknown: x.creditCentreUnknown, time: x.time, startAt: x.startAt, testCenterName: x.testCenterName, testCenterAddress: x.testCenterAddress, testCenterCity: x.testCenterCity, availableSeats: x.availableSeats, badgeLabel: loadedVerifyKey === x.id ? "Live verify hocche…" : x.badge, metaLabel: x.meta, dateLabel: date }))} selectedId={sessionId} city={city} date={date} onSelect={(id) => { const x = displaySessions.find((y) => y.id === id); if (!x || !x.selectable) return; if (x.kind === "loaded") { void selectLoadedSession(x.id); return; } const live = x.live; if (!live || !liveExamSessionSelectable(live, creditContext)) return; setLoadedMismatch(false); setSessionId(live.id); setCreditUnknownConfirmed(false); setTestCenter(live.testCenterName ? { name: live.testCenterName, address: live.testCenterAddress, city: live.testCenterCity } : null); }} />
+                    <BookingSessionBoxes sessions={displaySessions.map((x) => ({ id: x.id, resolved: x.resolved, selectable: x.selectable && loadedVerifyKey === null && !resolvePending, creditCentreUnknown: x.creditCentreUnknown, time: x.time, startAt: x.startAt, testCenterName: x.testCenterName, testCenterAddress: x.testCenterAddress, testCenterCity: x.testCenterCity, availableSeats: x.availableSeats, badgeLabel: loadedVerifyKey === x.id ? "Live verify hocche…" : x.badge, metaLabel: x.meta, dateLabel: date }))} selectedId={sessionId} city={city} date={date} onSelect={(id) => { const x = displaySessions.find((y) => y.id === id); if (!x || !x.selectable) return; if (x.kind === "loaded") { void selectLoadedSession(x.id); return; } const live = x.live; if (!live) return; void selectLiveSession(live); }} />
                   </div>
                 ) : (
                   <p className="mt-2 text-sm font-semibold text-[var(--dim)]">Not resolved</p>
@@ -10820,8 +10876,8 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
                 label: "Seats",
                 value:
                   displaySession.availableSeats === null
-                    ? "—"
-                    : `${displaySession.availableSeats} seats`,
+                    ? "Seats unknown — live verify hobe"
+                    : `${displaySession.availableSeats} seats (live)`,
               },
               {
                 label: "Language",
@@ -10974,8 +11030,8 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
             {" · "}
             {date} · {sessionPreview.time ?? sessionPreview.startAt ?? "time after Reserve"}
             {sessionPreview.availableSeats !== null
-              ? ` · ${sessionPreview.availableSeats} seats`
-              : ""}
+              ? ` · ${sessionPreview.availableSeats} seats (live)`
+              : " · seats unknown"}
             {sessionPreview.testCenterAddress
               ? ` · ${sessionPreview.testCenterAddress}`
               : ""}

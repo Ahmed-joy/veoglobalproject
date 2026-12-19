@@ -126,7 +126,8 @@ import {
   ADMIN_CENTRE_STORE_LOCK_MS, filterAdminStoredCentres,
   adminStoredRowFresh, adminStoreCounters, adminStoreCreditGate,
   buildOccupationCityCentreList, filterCentreSessionsByDate,
-  normalizeAvailableSeats, freshLearnedSeats, STATIC_CENTRE_SEARCH_OCCUPATIONS,
+  normalizeAvailableSeats, freshLearnedSeats, cachedSessionsNeedSeatRefresh,
+  sessionNeedsLiveSeatCheck, liveSeatCheckApplies, STATIC_CENTRE_SEARCH_OCCUPATIONS,
 } from "./centre-search";
 import {
   collectedCentreRows, collectedOccupationNames,
@@ -3157,7 +3158,12 @@ function paccoAvailableSeats(s: PaccObj): number | null {
     normalizeAvailableSeats(s.seats_available) ??
     normalizeAvailableSeats(s.seats) ??
     normalizeAvailableSeats(s.remaining_seats) ??
-    normalizeAvailableSeats(s.remaining_seat_count)
+    normalizeAvailableSeats(s.remaining_seat_count) ??
+    normalizeAvailableSeats(s.seats_remaining) ??
+    normalizeAvailableSeats(s.available_count) ??
+    normalizeAvailableSeats(s.exam_session) ??
+    normalizeAvailableSeats(s.session) ??
+    normalizeAvailableSeats(s.data)
   );
 }
 
@@ -8127,30 +8133,41 @@ async function centerFinderRunFixSearchOnce(
     }
 
     // 4b. Session-detail read for still-unresolved placeholders
-    // (zip exam_sessions/{id} detail): real Qiwa centre/time/seats
-    // with no reservation, payment, hold, or credit. Bounded to
-    // the probe cap, sequential, stop on auth/limit. Coordinates
-    // from the detail are matched against known centres only.
+    // AND resolved rows with no current seat count (live seat
+    // check: centre learned from DB/cache/probe, seats stale or
+    // never read). Zip exam_sessions/{id} detail: real Qiwa
+    // centre/time/seats with no reservation, payment, hold, or
+    // credit. Bounded to the probe cap, sequential, unresolved
+    // first, stop on auth/limit. Coordinates from the detail are
+    // matched against known centres only. A detail naming a
+    // different centre than the row proves nothing about this
+    // row's seats and is never applied to it.
     let detailDiagnostic: string | null = null;
-    if (loadBalancer && rows.some((r) => !r.resolved)) {
+    if (loadBalancer && rows.some(sessionNeedsLiveSeatCheck)) {
       const detailDiags: string[] = [];
       let checked = 0;
-      for (const row of rows) {
-        if (row.resolved || checked >= PROBE_RESERVATION_MAX_PER_RUN)
-          continue;
+      const detailTargets = [
+        ...rows.filter((r) => !r.resolved),
+        ...rows.filter((r) => r.resolved && sessionNeedsLiveSeatCheck(r)),
+      ];
+      for (const row of detailTargets) {
+        if (checked >= PROBE_RESERVATION_MAX_PER_RUN) break;
         checked++;
         const detail = await paccoFetchSessionDetailCentre(
           token,
           row.sessionId,
         );
         detailDiags.push(detail.diagnostic);
-        if (detail.centre) {
+        const seatCheckApplies = liveSeatCheckApplies(
+          row.centerName, detail.centre?.name,
+        );
+        if (detail.centre && seatCheckApplies) {
           row.centerId = detail.centre.id;
           row.centerName = detail.centre.name;
           row.centerAddress = detail.centre.address;
           row.centerCity = detail.centre.city ?? null;
           row.source = "session_detail";
-        } else if (detail.coords) {
+        } else if (detail.coords && !row.centerName) {
           const dbMatch = await paccoCentreFromDatabase(db, {
             sessionId: row.sessionId,
             coords: detail.coords,
@@ -8164,13 +8181,23 @@ async function centerFinderRunFixSearchOnce(
             row.source = "database_coordinates";
           }
         }
-        row.examTime = row.examTime ?? detail.time;
-        row.startAt = row.startAt ?? detail.startAt;
-        row.availableSeats = normalizeAvailableSeats(detail.seats) ?? row.availableSeats;
+        if (seatCheckApplies) {
+          row.examTime = row.examTime ?? detail.time;
+          row.startAt = row.startAt ?? detail.startAt;
+          // Live count wins (a drop shows); a successful live
+          // read with no count leaves seats unknown, never the
+          // stale count. A failed read proves nothing and keeps
+          // any still-fresh DB count.
+          if (detail.status >= 200 && detail.status < 300)
+            row.availableSeats = normalizeAvailableSeats(detail.seats);
+          else
+            row.availableSeats =
+              normalizeAvailableSeats(detail.seats) ?? row.availableSeats;
+        }
         row.resolved = Boolean(
           row.centerName && (row.examTime || row.startAt),
         );
-        if (row.centerName || detail.numericSessionId) {
+        if (seatCheckApplies && (row.centerName || detail.numericSessionId)) {
           await paccoLearnCentreSession(db, {
             numericSessionId: detail.numericSessionId,
             placeholderToken: /^\d+$/.test(row.sessionId)
@@ -15913,7 +15940,10 @@ export const Actions = {
       const rows = await centerFinderReadCache(db, user.id, args);
       const now = Date.now();
       const newest = rows.reduce((m, r) => Math.max(m, r.resolvedAt ?? 0), 0);
-      const fresh = rows.length > 0 && now - newest < CENTER_FINDER_STALE_MS;
+      const fresh =
+        rows.length > 0 &&
+        now - newest < CENTER_FINDER_STALE_MS &&
+        !cachedSessionsNeedSeatRefresh(rows, now);
       if (fresh) {
         const cached = await centerFinderToResult(db, user.id, cred, args, rows, {
           stale: false,
@@ -16193,7 +16223,9 @@ export const Actions = {
       const rows = await centerFinderReadCache(db, user.id, finderArgs);
       const newest = rows.reduce((m, r) => Math.max(m, r.resolvedAt ?? 0), 0);
       const fresh =
-        rows.length > 0 && Date.now() - newest < CENTER_FINDER_STALE_MS;
+        rows.length > 0 &&
+        Date.now() - newest < CENTER_FINDER_STALE_MS &&
+        !cachedSessionsNeedSeatRefresh(rows, Date.now());
       // Cache-served resolution creates no drafts (e.g. centre was
       // learned by a Find Exam Center search whose probes were
       // cancelled). Reserve can only adopt a kept draft, so when a

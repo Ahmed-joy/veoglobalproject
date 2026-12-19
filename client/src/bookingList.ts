@@ -753,6 +753,53 @@ export function matchLoadedSessionToLive<T extends LiveExamSessionLike>(
   )[0]!;
 }
 
+/**
+ * Selecting a resolved live session whose seat count is unknown
+ * (stale loaded/DB count hidden, or Qiwa gave none) must live-check
+ * current seats before Reserve Preview. Credit-centre-unknown and
+ * unresolved rows keep their existing flows.
+ */
+export function liveSessionNeedsSeatCheck<T extends LiveExamSessionLike>(
+  s: T,
+): boolean {
+  return Boolean(
+    s.resolved &&
+      s.testCenterName &&
+      !isCreditCentreUnknown(s) &&
+      !isStoredCollectedSession(s) &&
+      normalizeSeatCount(s.availableSeats) === null,
+  );
+}
+
+/**
+ * After the seat live-check re-resolve, the selected session is the
+ * exact centre + start-time live row (same rule as loaded verify);
+ * its seat count is the current live count, or unknown when Qiwa
+ * still gives none — never the stale loaded count.
+ */
+export function matchLiveSessionAfterSeatCheck<T extends LiveExamSessionLike>(
+  selected: T,
+  liveSessions: T[],
+): T | null {
+  if (!selected.testCenterName) return null;
+  return matchLoadedSessionToLive(
+    {
+      selectionRef: selected.id,
+      searchCity: "",
+      centreName: selected.testCenterName,
+      centreCity: selected.testCenterCity ?? null,
+      centreAddress: selected.testCenterAddress ?? null,
+      date: (selected.date ?? "").slice(0, 10),
+      time: selected.time ?? selected.startAt ?? "",
+      availableSeats: null,
+      language: null,
+      loadedLabel: "",
+      fresh: false,
+    },
+    liveSessions,
+  );
+}
+
 export function loadedLiveMismatchNote(
   loaded: LoadedExamSessionLike,
   liveSessions: LiveExamSessionLike[],

@@ -95,9 +95,21 @@ export function normalizeAvailableSeats(v: unknown): number | null {
   if (v && typeof v === "object" && !Array.isArray(v)) {
     const o = v as Record<string, unknown>;
     return (
+      normalizeAvailableSeats(o.available_seats) ??
+      normalizeAvailableSeats(o.available_seat_count) ??
+      normalizeAvailableSeats(o.seats_available) ??
+      normalizeAvailableSeats(o.remaining_seats) ??
+      normalizeAvailableSeats(o.remaining_seat_count) ??
+      normalizeAvailableSeats(o.seats_remaining) ??
+      normalizeAvailableSeats(o.available_count) ??
       normalizeAvailableSeats(o.available) ??
       normalizeAvailableSeats(o.remaining) ??
-      normalizeAvailableSeats(o.count)
+      normalizeAvailableSeats(o.count) ??
+      // Nested live shapes: reservation/payment detail carries the
+      // count under exam_session, session detail under data.
+      normalizeAvailableSeats(o.exam_session) ??
+      normalizeAvailableSeats(o.session) ??
+      normalizeAvailableSeats(o.data)
     );
   }
   const n =
@@ -128,6 +140,47 @@ export function freshLearnedSeats(
   return age >= -5 * 60 * 1000 && age <= LEARNED_SEATS_FRESH_MS
     ? normalized
     : null;
+}
+
+// Resolver cache rows are centre-fresh for hours, but seat counts
+// only inside the 30-minute window. A cached resolved row whose
+// seats are missing/stale must re-run the live resolver (subject
+// to the rerun guard) instead of serving "seats stale/unknown"
+// for the whole cache window with no live check.
+export function cachedSessionsNeedSeatRefresh(
+  rows: { resolved?: boolean | number | null; availableSeats?: number | null; resolvedAt?: number | null }[],
+  now: number,
+): boolean {
+  return rows.some(
+    (r) =>
+      Boolean(r.resolved) &&
+      freshLearnedSeats(r.availableSeats, r.resolvedAt, now) === null,
+  );
+}
+
+// Live seat check target: unresolved rows (centre hunt) plus
+// resolved rows with no current seat count. A resolved centre
+// learned from DB/cache/probe often carries no live count; the
+// read-only session-detail read is how its current seats are
+// checked without a booking/payment/credit step.
+export function sessionNeedsLiveSeatCheck(row: {
+  resolved: boolean;
+  availableSeats: number | null;
+}): boolean {
+  return !row.resolved || normalizeAvailableSeats(row.availableSeats) === null;
+}
+
+// Apply one live session-detail read to a resolver row. Seats are
+// taken only when the detail centre is unnamed or exactly the
+// row's centre — a detail naming another centre proves nothing
+// about this row's seats (selected-centre mismatch guard).
+export function liveSeatCheckApplies(
+  rowCentre: string | null | undefined,
+  detailCentre: string | null | undefined,
+): boolean {
+  const row = (rowCentre ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+  const detail = (detailCentre ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+  return !row || !detail || row === detail;
 }
 
 // Merge occupation options: cache wins, then learned, then
@@ -1969,7 +2022,12 @@ export function learnedSessionSeats(
     normalizeAvailableSeats(s.seats_available) ??
     normalizeAvailableSeats(s.seats) ??
     normalizeAvailableSeats(s.remaining_seats) ??
-    normalizeAvailableSeats(s.remaining_seat_count)
+    normalizeAvailableSeats(s.remaining_seat_count) ??
+    normalizeAvailableSeats(s.seats_remaining) ??
+    normalizeAvailableSeats(s.available_count) ??
+    normalizeAvailableSeats(s.exam_session) ??
+    normalizeAvailableSeats(s.session) ??
+    normalizeAvailableSeats(s.data)
   );
 }
 
