@@ -65,7 +65,19 @@ describe("Qiwa login autofill off", () => {
     expect(panel).toContain('name="qiwa-candidate-email"');
     expect(panel).toContain('name="qiwa-candidate-password"');
     expect(panel).toContain("readOnly={autofillLocked}");
-    expect(panel).toContain("onFocus={() => setAutofillLocked(false)}");
+    // Mobile keyboard: readonly must clear synchronously on tap
+    // (pointerdown/touchstart, before focus), not only in onFocus.
+    expect(panel).toContain("el.readOnly = false;");
+    expect(panel).toContain(
+      "onPointerDown={(e) => unlockAutofill(e.currentTarget)}",
+    );
+    expect(panel).toContain(
+      "onTouchStart={(e) => unlockAutofill(e.currentTarget)}",
+    );
+    expect(panel).toContain(
+      "onFocus={(e) => unlockAutofill(e.currentTarget)}",
+    );
+    expect(panel).not.toContain("onFocus={() => setAutofillLocked(false)}");
     expect(panel).toContain('data-lpignore="true"');
     expect(panel).toContain('data-1p-ignore="true"');
     expect(panel).not.toContain('autoComplete="email"');
@@ -99,7 +111,14 @@ describe("VEO account autofill off", () => {
 
     expect(app).toContain("function useAutofillLock()");
     expect(app).toContain("readOnly: locked");
-    expect(app).toContain("onFocus: () => setLocked(false)");
+    expect(app).toContain("el.readOnly = false;");
+    expect(app).toContain("onPointerDown:");
+    expect(app).toContain("onTouchStart:");
+    expect(app).toContain("unlock(e.currentTarget)");
+    expect(app).not.toContain("onFocus: () => setLocked(false)");
+    // 16px input text on phones avoids focus auto-zoom keyboard delay.
+    expect(app).toContain("touch-manipulation");
+    expect(app).toContain("text-base font-semibold");
     expect(app).toContain('autoCapitalize: "none"');
     expect(app).toContain("spellCheck: false");
     expect(app).toContain('"data-lpignore": "true"');

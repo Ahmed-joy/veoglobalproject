@@ -4,7 +4,9 @@ import {
   useState,
   type CSSProperties,
   type FormEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
+  type TouchEvent as ReactTouchEvent,
 } from "react";
 import {
 useMutation,
@@ -210,12 +212,14 @@ function Field({
   );
 }
 
+// 16px on phones: smaller input text makes mobile browsers auto-zoom
+// on focus, which delays the keyboard opening.
 const inputCls =
-  "w-full rounded-xl border border-[var(--border)] bg-white px-3 py-2 text-[15px] font-semibold text-[var(--text)] outline-none focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent-soft)]";
+  "w-full touch-manipulation rounded-xl border border-[var(--border)] bg-white px-3 py-2 text-base font-semibold text-[var(--text)] outline-none focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent-soft)] sm:text-[15px]";
 
 // Pill inputs for the VEO GLOBAL login / create-account card.
 const authInputCls =
-  "w-full rounded-full border border-[var(--border)] bg-white px-5 py-3 text-[15px] font-semibold text-[var(--text)] outline-none transition focus:border-[#0b2a5b] focus:ring-2 focus:ring-[#0b2a5b]/30";
+  "w-full touch-manipulation rounded-full border border-[var(--border)] bg-white px-5 py-3 text-base font-semibold text-[var(--text)] outline-none focus:border-[#0b2a5b] focus:ring-2 focus:ring-[#0b2a5b]/30 sm:text-[15px]";
 
 // Format check only (server normalizes/validates again). No SMS
 // verification is configured or claimed.
@@ -233,15 +237,31 @@ function accountDisplayId(u: { phoneNumber?: string | null }): string {
 }
 
 // VEO account fields must not be browser/password-manager autofilled.
-// Each field stays read-only until the operator focuses that field;
-// manual typing and paste then work normally.
+// Each field stays read-only until the operator taps that field.
+// The unlock must happen synchronously on pointerdown/touchstart,
+// before focus: mobile browsers decide whether to open the keyboard
+// from the readonly state at tap time, so unlocking only in onFocus
+// (a React state update + re-render) left the keyboard closed or
+// late on the first tap. Clearing readOnly directly on the DOM node
+// here makes the same tap focus an editable field; the state update
+// keeps React in sync for later renders. Manual typing and paste
+// then work normally, and fields still start empty.
 function useAutofillLock() {
   const [locked, setLocked] = useState(true);
+  const unlock = (el: HTMLInputElement) => {
+    el.readOnly = false;
+    setLocked(false);
+  };
   return {
     reset: () => setLocked(true),
     props: {
       readOnly: locked,
-      onFocus: () => setLocked(false),
+      onPointerDown: (e: ReactPointerEvent<HTMLInputElement>) =>
+        unlock(e.currentTarget),
+      onTouchStart: (e: ReactTouchEvent<HTMLInputElement>) =>
+        unlock(e.currentTarget),
+      onFocus: (e: { currentTarget: HTMLInputElement }) =>
+        unlock(e.currentTarget),
       autoCapitalize: "none" as const,
       spellCheck: false,
       "data-lpignore": "true",
@@ -447,8 +467,8 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
   return (
     <div className="relative flex min-h-screen items-center justify-center overflow-hidden px-4 py-10 [background:linear-gradient(135deg,#0a1f45_0%,#0b2a5b_55%,#123a75_100%)]">
       {/* decorative navy glow + shapes */}
-      <div aria-hidden="true" className="pointer-events-none absolute -left-24 -top-24 h-80 w-80 rounded-full bg-[#0ea5e9]/30 blur-3xl" />
-      <div aria-hidden="true" className="pointer-events-none absolute -bottom-32 -right-20 h-96 w-96 rounded-full bg-[#0ea5e9]/25 blur-3xl" />
+      <div aria-hidden="true" className="pointer-events-none absolute -left-24 -top-24 hidden h-80 w-80 rounded-full bg-[#0ea5e9]/30 blur-3xl sm:block" />
+      <div aria-hidden="true" className="pointer-events-none absolute -bottom-32 -right-20 hidden h-96 w-96 rounded-full bg-[#0ea5e9]/25 blur-3xl sm:block" />
       <div aria-hidden="true" className="pointer-events-none absolute right-[12%] top-[10%] hidden h-24 w-24 rounded-[22px] bg-white/10 ring-1 ring-white/20 sm:block" />
       <div aria-hidden="true" className="pointer-events-none absolute bottom-[12%] left-[10%] hidden h-16 w-16 rounded-full border-[10px] border-[#0ea5e9]/40 sm:block" />
 
@@ -550,7 +570,7 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
           </p>
         </div>
 
-        <div className="rounded-[28px] bg-white/95 p-6 shadow-[0_24px_60px_rgba(4,12,32,0.45)] ring-1 ring-white/40 backdrop-blur sm:p-8">
+        <div className="rounded-[28px] bg-white/95 p-6 shadow-[0_24px_60px_rgba(4,12,32,0.45)] ring-1 ring-white/40 sm:p-8 sm:backdrop-blur">
           <div
             role="tablist"
             aria-label="Login or create account"
@@ -1824,10 +1844,17 @@ function QiwaLoginPanel({
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   // Qiwa candidate id/pass must never auto-fill. Fields start empty
-  // on every mount and stay read-only until the operator focuses
-  // one, which discourages browser/password-manager autofill while
+  // on every mount and stay read-only until the operator taps one,
+  // which discourages browser/password-manager autofill while
   // keeping manual typing, the eye toggle and OTP buttons intact.
+  // Unlock synchronously on pointerdown/touchstart (before focus)
+  // and clear readOnly on the DOM node itself: unlocking only in
+  // onFocus made mobile keyboards open late/not at all on first tap.
   const [autofillLocked, setAutofillLocked] = useState(true);
+  const unlockAutofill = (el: HTMLInputElement) => {
+    el.readOnly = false;
+    setAutofillLocked(false);
+  };
   const [showPassword, setShowPassword] = useState(false);
   const [otp, setOtp] = useState("");
   const [secondsLeft, setSecondsLeft] = useState(120);
@@ -2334,9 +2361,13 @@ function QiwaLoginPanel({
                 autoCapitalize="none"
                 spellCheck={false}
                 readOnly={autofillLocked}
-                onFocus={() => setAutofillLocked(false)}
+                onPointerDown={(e) => unlockAutofill(e.currentTarget)}
+                onTouchStart={(e) => unlockAutofill(e.currentTarget)}
+                onFocus={(e) => unlockAutofill(e.currentTarget)}
                 data-lpignore="true"
                 data-1p-ignore="true"
+                data-bwignore="true"
+                data-form-type="other"
               />
             </Field>
             <Field label="Password">
@@ -2352,9 +2383,13 @@ function QiwaLoginPanel({
                   autoCapitalize="none"
                   spellCheck={false}
                   readOnly={autofillLocked}
-                  onFocus={() => setAutofillLocked(false)}
+                  onPointerDown={(e) => unlockAutofill(e.currentTarget)}
+                  onTouchStart={(e) => unlockAutofill(e.currentTarget)}
+                  onFocus={(e) => unlockAutofill(e.currentTarget)}
                   data-lpignore="true"
                   data-1p-ignore="true"
+                  data-bwignore="true"
+                  data-form-type="other"
                 />
                 <button
                   type="button"
