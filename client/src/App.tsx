@@ -9912,6 +9912,11 @@ function ExamBookingView({ token, onGoToReschedule, onGoToPaymentRequest, confir
         forceScanAll: true, loadedRef: loaded.selectionRef,
       });
       setResolvedSessions(r.sessions.map((x) => ({ ...x, id: x.selectionRef })));
+      // Live verify updated stored centre/seats server-side:
+      // refetch loaded + candidate-free lists so no stale seat
+      // count stays on screen.
+      void queryClient.invalidateQueries({ queryKey: ["loaded-exam-sessions"] });
+      void queryClient.invalidateQueries({ queryKey: ["occupation-city-centres"] });
       setProbeBlock(r.probeBlocked ? { blocked: true, unknown: r.probeUnknown } : null);
       setResolveError(null);
       refreshBookings();
@@ -11353,7 +11358,7 @@ function RescheduleBookingView({ token, onConfirmedBooking, onGoToPaymentRequest
                 {storedCentres.isPending ? <p className="mt-1 text-sm font-semibold text-[var(--dim)]">Loading…</p> : null}
                 {mergedCentre.sessions.length > 0 ? (<>
                   <div className="mt-3 max-w-xs"><Field label="Date filter"><select className={inputCls} value={storedDateFilter} onChange={(e)=>{const next=e.target.value; setStoredDateFilter(next); setStoredSessionId(""); setSessionId(""); if(next && next!==date){setDate(next); setSessions([]); setCentreOptions([]); setPreferredCentre("");}}}><option value="">All dates ({mergedCentre.sessions.length})</option>{mergedCentre.dates.map(d=>(<option key={d.date} value={d.date}>{d.date} ({d.count})</option>))}</select></Field></div>
-                  <div className="mt-3 grid gap-3 md:grid-cols-2">{mergedFiltered.map((x)=>(<button key={x.id} type="button" onClick={()=>{const collectedOnly=x.collectedOnly&&!x.liveSelectionRef; setStoredSessionId(collectedOnly?"":(x.storedSelectionRef ?? "")); setSessionId(collectedOnly?"":x.id); setStoredDateFilter(x.date); if(x.testCenterName) setPreferredCentre(x.testCenterName); if(x.date!==date){setDate(x.date); setSessions([]); setCentreOptions([]);}}} className={`veo-choice-card rounded-2xl border p-4 text-left ${sessionId===x.id?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{x.testCenterName ?? "Centre after Reserve"}</b><p className="text-sm font-semibold">{x.date} · {x.time ?? "time verify hobe"}{x.testCenterCity ? ` · ${x.testCenterCity}` : ""}{x.availableSeats!==null?` · ${x.availableSeats} seats`:""}</p></button>))}</div>
+                  <div className="mt-3 grid gap-3 md:grid-cols-2">{mergedFiltered.map((x)=>(<button key={x.id} type="button" onClick={()=>{const collectedOnly=x.collectedOnly&&!x.liveSelectionRef; setStoredSessionId(collectedOnly?"":(x.storedSelectionRef ?? "")); setSessionId(collectedOnly?"":x.id); setStoredDateFilter(x.date); if(x.testCenterName) setPreferredCentre(x.testCenterName); if(x.date!==date){setDate(x.date); setSessions([]); setCentreOptions([]);}}} className={`veo-choice-card rounded-2xl border p-4 text-left ${sessionId===x.id?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{x.testCenterName ?? "Centre after Reserve"}</b><p className="text-sm font-semibold">{x.date} · {x.time ?? "time verify hobe"}{x.testCenterCity ? ` · ${x.testCenterCity}` : ""}{x.availableSeats!==null?` · ${x.availableSeats} seats`:" · seats stale/unknown"}</p></button>))}</div>
                   {selectedMerged ? (<div className="mt-3"><PrimaryButton type="button" disabled={!hasCredit || !language || reserveForPreview.isPending} onClick={()=>reserveForPreview.mutate({selectionRef:selectedMerged.selectionRef,date:selectedMerged.date,city,centreName:selectedMerged.testCenterName ?? (preferredCentre || null),centreAddress:selectedMerged.testCenterAddress ?? centreOptions.find(c=>c.name===preferredCentre)?.address ?? null,seats:selectedMerged.availableSeats,creditUnknown:!selectedMerged.testCenterName})}>{reserveForPreview.isPending?"Reserving…":"Reserve — preview (live centre verify)"}</PrimaryButton></div>) : null}
                 </>) : null}
               </div>
@@ -11602,7 +11607,7 @@ function NoLoginCentreSearch({ token }: { token: string }) {
           <h4 className="text-[15px] font-black text-[var(--text)]">Centre sessions — sob date</h4>
           {mergedCentre.sessions.length > 0 ? (<>
             <div className="mt-3 max-w-xs"><Field label="Date filter"><select className={inputCls} value={centreDateFilter} onChange={(e)=>{setCentreDateFilter(e.target.value); setSelectedCentreSession("");}}><option value="">All dates ({mergedCentre.sessions.length})</option>{mergedCentre.dates.map(d=>(<option key={d.date} value={d.date}>{d.date} ({d.count})</option>))}</select></Field></div>
-            <div className="mt-3 grid gap-3 md:grid-cols-2">{centreFiltered.map((x)=>(<button key={x.id} type="button" onClick={()=>setSelectedCentreSession(x.id)} className={`veo-choice-card rounded-2xl border p-4 text-left ${selectedCentreSession===x.id?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{x.testCenterName ?? "Centre after Reserve"}</b><p className="text-sm font-semibold">{x.date} · {x.time ?? "time verify hobe"}{x.testCenterCity ? ` · ${x.testCenterCity}` : ""}{x.availableSeats!==null?` · ${x.availableSeats} seats`:""}</p></button>))}</div>
+            <div className="mt-3 grid gap-3 md:grid-cols-2">{centreFiltered.map((x)=>(<button key={x.id} type="button" onClick={()=>setSelectedCentreSession(x.id)} className={`veo-choice-card rounded-2xl border p-4 text-left ${selectedCentreSession===x.id?"border-[#0b2a5b] bg-blue-50":"border-[var(--border)] bg-white"}`}><b>{x.testCenterName ?? "Centre after Reserve"}</b><p className="text-sm font-semibold">{x.date} · {x.time ?? "time verify hobe"}{x.testCenterCity ? ` · ${x.testCenterCity}` : ""}{x.availableSeats!==null?` · ${x.availableSeats} seats`:" · seats stale/unknown"}</p></button>))}</div>
             {selectedCentre ? (<div className="mt-3 rounded-xl border border-[var(--border)] bg-blue-50 px-4 py-3 text-sm font-semibold">Booking preview: <b>{selectedCentre.testCenterName}</b> · {selectedCentre.date} · {selectedCentre.time ?? "time verify hobe"}.</div>) : null}
           </>) : null}
         </div>
@@ -12021,7 +12026,7 @@ function CenterFinderView({
                             </td>
                             <td className="py-2 font-semibold">
                               {s.availableSeats === null
-                                ? "—"
+                                ? "stale/unknown"
                                 : s.availableSeats}
                             </td>
                           </tr>

@@ -7,7 +7,7 @@ import {
 import { buildOccupationCityCentreList } from "../src/centre-search";
 
 const rows = collectedCentreRows();
-const atCollect = Date.parse("2026-12-16T14:00:00Z");
+const atCollect = Date.parse("2026-12-16T13:35:00Z");
 const today = "2026-12-16";
 
 describe("collected 27 sessions (2026-12-16 PACC collect)", () => {
@@ -51,7 +51,7 @@ describe("collected 27 sessions (2026-12-16 PACC collect)", () => {
     expect(plumber.sessions).toHaveLength(1);
     expect(plumber.sessions[0]).toMatchObject({
       centreName: "Technical Training Center, Sylhet", date: "2026-12-28",
-      time: "12:00 PM", availableSeats: 9, source: "pacc_collect", fresh: true, city: null,
+      time: "12:00 PM", availableSeats: null, source: "pacc_collect", fresh: false, city: null,
     });
     expect(search({ occupationId: "collected:welder", categoryId: null, city: "Dhaka", occupationName: "Welder" }).sessions).toHaveLength(2);
     expect(search({ occupationId: "collected:street-clean-worker", categoryId: null, city: "Dhaka", occupationName: "Street clean worker" }).sessions).toHaveLength(5);
@@ -79,7 +79,7 @@ describe("collected 27 sessions (2026-12-16 PACC collect)", () => {
       session: "123456", testCenterName: "Arkan Al-Taameer for professional classification - Dhaka",
       occupationId: "2061", categoryId: 159, city: "Dhaka", searchCity: "Dhaka",
       date: "2026-12-28", time: "12:00 PM - 08:00 PM", language: "LOABB",
-      availableSeats: 4, source: null, updatedAt: atCollect - 3600_000,
+      availableSeats: 4, source: null, updatedAt: atCollect - 10 * 60_000,
     };
     const merged = buildOccupationCityCentreList([...rows, live as any],
       { occupationId: "2061", categoryId: 159, city: "Dhaka", occupationName: "Load and Unload Worker" },

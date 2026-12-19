@@ -2,14 +2,14 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { buildOccupationCityCentreList, filterCentreSessionsByDate, adminStoreCreditGate, ADMIN_CENTRE_STORE_SOURCE } from "../src/centre-search";
 const today="2026-12-14", now=Date.parse("2026-12-14T10:00:00Z");
-const row=(o:any={})=>({session:"1",testCenterName:"Bangladesh German TTC",occupationId:"2061",categoryId:159,city:"Dhaka",date:"2026-12-28",time:"09:30",language:"LOABB",availableSeats:5,source:ADMIN_CENTRE_STORE_SOURCE,updatedAt:now-3600_000,...o});
+const row=(o:any={})=>({session:"1",testCenterName:"Bangladesh German TTC",occupationId:"2061",categoryId:159,city:"Dhaka",date:"2026-12-28",time:"09:30",language:"LOABB",availableSeats:5,source:ADMIN_CENTRE_STORE_SOURCE,updatedAt:now-10*60_000,...o});
 describe("occupation+city centre date filter",()=>{
  test("all dates show, date filter, provenance age",()=>{
   const r=buildOccupationCityCentreList([row(),row({session:"2",date:"2026-12-29",testCenterName:"Arkan",time:"12:00"}),row({session:"3",date:"2026-12-28",time:"14:00"})],{occupationId:"2061",categoryId:159,city:"Dhaka"},now,today);
   expect(r.sessions.map(s=>s.sessionId)).toEqual(["1","3","2"]);
   expect(r.dates).toEqual([{date:"2026-12-28",count:2},{date:"2026-12-29",count:1}]);
   expect(filterCentreSessionsByDate(r.sessions,"2026-12-29").map(s=>s.centreName)).toEqual(["Arkan"]);
-  expect(r.sessions[0]).toMatchObject({source:"admin_store",ageHours:1,fresh:true});
+  expect(r.sessions[0]).toMatchObject({source:"admin_store",fresh:true,availableSeats:5});
  });
  test("past imported other hidden, stale collected shows fresh false",()=>{
   const r=buildOccupationCityCentreList([row({date:"2026-12-13"}),row({session:"2",updatedAt:now-25*3600_000}),row({session:"3",source:"verified_import"}),row({session:"4",city:"Khulna"}),row({session:"5",occupationId:"9999",categoryId:999})],{occupationId:"2061",categoryId:159,city:"Dhaka"},now,today);
@@ -176,7 +176,7 @@ describe("date select centre live resolver (collect-charai)",()=>{
 import { searchCityMatchesRow, verifiedRowMatchesSearch, mergeVerifiedCentresOntoSessions } from "../src/centre-search";
 describe("Brahmanbaria centre under Cumilla search (22 Dec Offices)",()=>{
  const q={occupationId:"2063",categoryId:160,city:"Cumilla"};
- const base={occupationId:"2063",categoryId:160,date:"2026-12-22",language:"OFFBB",source:null,updatedAt:now-3600_000};
+ const base={occupationId:"2063",categoryId:160,date:"2026-12-22",language:"OFFBB",source:null,updatedAt:now-10*60_000};
  test("legacy row city=Brahmanbaria (no search_city) shows under Cumilla",()=>{
   const r=buildOccupationCityCentreList([
    {...base,session:"21",testCenterName:"Brahmanbaria Technical Training Centre",city:"Brahmanbaria",time:"06:30 AM - 02:30 PM",availableSeats:9},

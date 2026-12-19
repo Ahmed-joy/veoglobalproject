@@ -600,7 +600,7 @@ export function BookingSessionBoxes({
             : null;
         const seats =
           seatCount === null
-            ? "Seats: —"
+            ? "Seats stale/unknown — live verify hobe"
             : `${seatCount} seat${seatCount === 1 ? "" : "s"} available`;
 
         return (

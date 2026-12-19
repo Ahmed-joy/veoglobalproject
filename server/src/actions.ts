@@ -239,11 +239,18 @@ function browserNote(note: string | null | undefined): string | null {
   const clean = sanitizeBrowserError(note);
   return clean.length > 500 ? `${clean.slice(0, 497).trim()}…` : clean;
 }
-function loadedAgeLabel(ageHours: number | null, fresh: boolean): string {
-  if (ageHours === null) return "Admin loaded";
-  if (ageHours < 1) return "Admin loaded · just now";
-  if (ageHours < 24) return `Admin loaded · ${Math.round(ageHours)}h ago`;
-  return `Admin loaded · ${Math.round(ageHours / 24)}d ago${fresh ? "" : " · seats stale"}`;
+function loadedAgeLabel(
+  ageHours: number | null,
+  fresh: boolean,
+  availableSeats?: number | null,
+): string {
+  const stale = fresh && availableSeats !== null && availableSeats !== undefined
+    ? ""
+    : " · seats stale/unknown";
+  if (ageHours === null) return `Admin loaded${stale}`;
+  if (ageHours < 1) return `Admin loaded · just now${stale}`;
+  if (ageHours < 24) return `Admin loaded · ${Math.round(ageHours)}h ago${stale}`;
+  return `Admin loaded · ${Math.round(ageHours / 24)}d ago${stale}`;
 }
 type BrowserContextArgs = {
   credentialId?: number;
@@ -444,7 +451,7 @@ function browserLoadedSession(
     time: row.time,
     availableSeats: row.availableSeats,
     language: row.language,
-    loadedLabel: loadedAgeLabel(row.ageHours, row.fresh),
+    loadedLabel: loadedAgeLabel(row.ageHours, row.fresh, row.availableSeats),
     fresh: row.fresh,
   };
 }
@@ -5076,7 +5083,7 @@ async function paccoCentreFromDatabase(
           city: row.city ?? args.city ?? null,
         }),
         time: row.time ?? "—",
-        seats: freshLearnedSeats(row.availableSeats, row.updatedAt, Date.now()),
+        seats: freshLearnedSeats(row.availableSeats, row.seatsUpdatedAt ?? row.updatedAt, Date.now()),
         numericSessionId,
         placeholderToken,
         source: "database",
@@ -5086,7 +5093,7 @@ async function paccoCentreFromDatabase(
       partial = {
         centre: null,
         time: row.time ?? "—",
-        seats: freshLearnedSeats(row.availableSeats, row.updatedAt, Date.now()),
+        seats: freshLearnedSeats(row.availableSeats, row.seatsUpdatedAt ?? row.updatedAt, Date.now()),
         numericSessionId,
         placeholderToken,
         source: "database",
@@ -5116,7 +5123,7 @@ async function paccoCentreFromDatabase(
           : null),
       seats:
         partial?.seats ??
-        freshLearnedSeats(booking.availableSeats, booking.updatedAt, Date.now()),
+        freshLearnedSeats(booking.availableSeats, booking.createdAt, Date.now()),
       numericSessionId: partial?.numericSessionId ?? null,
       placeholderToken: partial?.placeholderToken ?? null,
       source: "database_booking",
@@ -5221,6 +5228,11 @@ async function paccoLearnCentreSession(
     date?: string | null;
     time?: string | null;
     seats?: number | null;
+    // False when seats/centre came from VEO's own DB or a saved
+    // draft, not this live Qiwa read: retaining them must not
+    // refresh the seat observation time.
+    seatsLive?: boolean;
+    centreLive?: boolean;
     languageCode?: string | null;
     source?: string | null;
   },
@@ -5288,12 +5300,26 @@ async function paccoLearnCentreSession(
     // centre's time/seats pairing.
     time: args.time ?? (centreChanged ? null : (existing?.time ?? null)),
     language: args.languageCode ?? existing?.language ?? null,
-    // Centre learned without a seat count: the old count is
-    // stale, not current availability — clear it instead of
-    // presenting it as live. Partial (centre-less) learns keep it.
+    // Live seat count wins and stamps seatsUpdatedAt. A live
+    // centre read with no seat count clears the old count (it
+    // may belong to a fuller session). DB/draft-derived learns
+    // retain the old count WITH its old observation time, so
+    // they can never make stale seats look fresh again.
     availableSeats:
-      normalizeAvailableSeats(args.seats) ??
-      (centreLearned ? null : normalizeAvailableSeats(existing?.availableSeats)),
+      args.seatsLive !== false && normalizeAvailableSeats(args.seats) !== null
+        ? normalizeAvailableSeats(args.seats)
+        : centreLearned && args.centreLive !== false
+          ? null
+          : normalizeAvailableSeats(existing?.availableSeats),
+    seatsUpdatedAt:
+      args.seatsLive !== false && normalizeAvailableSeats(args.seats) !== null
+        ? Date.now()
+        : centreLearned && args.centreLive !== false
+          ? null
+          : (existing?.seatsUpdatedAt ??
+            (existing?.availableSeats !== null && existing?.availableSeats !== undefined
+              ? (existing.updatedAt?.getTime() ?? null)
+              : null)),
     source: args.source ?? existing?.source ?? null,
     // Freshness must move on re-learn (drizzle default only
     // fires on insert, so age/fresh checks used creation time).
@@ -5441,7 +5467,7 @@ async function paccoVerifiedDbSessions(
       centerCity: centre.city ?? null,
       examTime: row.time,
       startAt: null,
-      availableSeats: freshLearnedSeats(row.availableSeats, row.updatedAt, Date.now()),
+      availableSeats: freshLearnedSeats(row.availableSeats, row.seatsUpdatedAt ?? row.updatedAt, Date.now()),
       reservationId: null,
     });
     if (out.length >= 60) break;
@@ -5499,7 +5525,7 @@ async function paccoVerifiedCentreRows(
   const out: z.infer<typeof paccoVerifiedCentreShape>[] = [];
   const seen = new Set<string>();
   // Newest learning first so dedup keeps the freshest row per session.
-  const sorted = [...rows].sort((a, b) => b.id - a.id);
+  const sorted = [...rows].sort((a, b) => (b.updatedAt?.getTime() ?? 0) - (a.updatedAt?.getTime() ?? 0) || b.id - a.id);
   for (const row of sorted) {
     if (!/^\d+$/.test(row.session)) continue;
     // Live data only: never serve imported/old database rows.
@@ -5534,7 +5560,7 @@ async function paccoVerifiedCentreRows(
       centerCity: centre.city ?? null,
       date: row.date,
       time: row.time ?? "—",
-      availableSeats: freshLearnedSeats(row.availableSeats, row.updatedAt, Date.now()),
+      availableSeats: freshLearnedSeats(row.availableSeats, row.seatsUpdatedAt ?? row.updatedAt, Date.now()),
       language: row.language,
       source: row.source ?? null,
     });
@@ -5779,7 +5805,7 @@ async function paccoVerifiedMergeRows(
   const seen = new Set<string>();
   // Newest learning first so dedup keeps the freshest row per session.
   const candidates = [...rows]
-    .sort((a, b) => b.id - a.id)
+    .sort((a, b) => (b.updatedAt?.getTime() ?? 0) - (a.updatedAt?.getTime() ?? 0) || b.id - a.id)
     .filter((row) => {
       if (!/^\d+$/.test(row.session)) return false;
       if (row.source === "imported_database" || row.source === "verified_import")
@@ -5813,7 +5839,7 @@ async function paccoVerifiedMergeRows(
       centerCity: centre.city ?? null,
       date: row.date as string,
       time: row.time ?? "—",
-      availableSeats: freshLearnedSeats(row.availableSeats, row.updatedAt, Date.now()),
+      availableSeats: freshLearnedSeats(row.availableSeats, row.seatsUpdatedAt ?? row.updatedAt, Date.now()),
       language: row.language,
       source: row.source ?? null,
       categoryId: row.categoryId ?? null,
@@ -6901,6 +6927,9 @@ type ProbeState = {
   centreSource: ProbeReservationResult["centreSource"];
   numericSessionId: string | null;
   time: string | null; startAt: string | null; seats: number | null;
+  // True only when seats came from a live Qiwa read in this probe
+  // (create/detail/payment/temporary), not the learned DB.
+  seatsLive: boolean;
   coords: { lat: number; lng: number } | null;
   durationMinutes: number | null; durationRaw: number | null;
   createPresence: { centre: boolean; time: boolean; seats: boolean };
@@ -6944,6 +6973,7 @@ async function paccoProbeCreatePhase(args: ProbeState["args"]): Promise<ProbeSta
   let time = parsedCreate?.time ?? null;
   let startAt = parsedCreate?.startAt ?? null;
   let seats = parsedCreate?.availableSeats ?? null;
+  let seatsLive = normalizeAvailableSeats(seats) !== null;
   let coords = paccoCoordsFromReservationShape(post.data);
 
   // Priority 1: DB by numeric session id overrides create centre.
@@ -6961,7 +6991,10 @@ async function paccoProbeCreatePhase(args: ProbeState["args"]): Promise<ProbeSta
       centreSource = "probe_database";
     }
     time = time ?? dbMatch?.time ?? null;
-    seats = seats ?? dbMatch?.seats ?? null;
+    if (seats === null && dbMatch?.seats !== null && dbMatch?.seats !== undefined) {
+      seats = dbMatch.seats;
+      seatsLive = false;
+    }
   }
 
   // Priority 2: exact placeholder token / bookings / coordinates /
@@ -6985,7 +7018,10 @@ async function paccoProbeCreatePhase(args: ProbeState["args"]): Promise<ProbeSta
           : "probe_database";
     }
     time = time ?? dbMatch?.time ?? null;
-    seats = seats ?? dbMatch?.seats ?? null;
+    if (seats === null && dbMatch?.seats !== null && dbMatch?.seats !== undefined) {
+      seats = dbMatch.seats;
+      seatsLive = false;
+    }
     numericSessionId = numericSessionId ?? dbMatch?.numericSessionId ?? null;
   }
 
@@ -7000,6 +7036,7 @@ async function paccoProbeCreatePhase(args: ProbeState["args"]): Promise<ProbeSta
     time,
     startAt,
     seats,
+    seatsLive,
     coords,
     durationMinutes: parsedCreate?.durationMinutes ?? null,
     durationRaw: parsedCreate?.durationRaw ?? null,
@@ -7052,7 +7089,10 @@ async function paccoProbeDetailPhase(state: ProbeState): Promise<void> {
   }
   state.time = detail.time ?? state.time;
   state.startAt = detail.startAt ?? state.startAt;
-  state.seats = normalizeAvailableSeats(detail.seats) ?? state.seats;
+  if (normalizeAvailableSeats(detail.seats) !== null) {
+    state.seats = normalizeAvailableSeats(detail.seats);
+    state.seatsLive = true;
+  }
   state.coords = state.coords ?? detail.coords;
 }
 
@@ -7146,7 +7186,10 @@ async function paccoProbeTemporaryPhase(
     state.numericSessionId ?? preview.numericSessionId;
   state.time = state.time ?? preview.time;
   state.startAt = state.startAt ?? preview.startAt;
-  state.seats = state.seats ?? preview.seats;
+  if (normalizeAvailableSeats(preview.seats) !== null) {
+    state.seats = normalizeAvailableSeats(preview.seats);
+    state.seatsLive = true;
+  }
   state.coords = state.coords ?? preview.coords;
   return (
     preview.status === 401 ||
@@ -7181,7 +7224,10 @@ async function paccoProbePaymentPhase(state: ProbeState): Promise<void> {
   state.numericSessionId = state.numericSessionId ?? viaPayment.numericSessionId;
   state.time = viaPayment.time ?? state.time;
   state.startAt = viaPayment.startAt ?? state.startAt;
-  state.seats = normalizeAvailableSeats(viaPayment.seats) ?? state.seats;
+  if (normalizeAvailableSeats(viaPayment.seats) !== null) {
+    state.seats = normalizeAvailableSeats(viaPayment.seats);
+    state.seatsLive = true;
+  }
   state.coords = state.coords ?? viaPayment.coords;
 }
 
@@ -7222,6 +7268,8 @@ async function paccoProbeFinishPhase(
       date: args.date,
       time,
       seats,
+      seatsLive: state.seatsLive,
+      centreLive: centreSource !== "probe_database",
       languageCode: args.languageCode ?? null,
     });
   }
@@ -7688,7 +7736,10 @@ async function centerFinderToResult(
     centerCity: r.centerCity,
     examTime: r.examTime,
     startAt: r.startAt,
-    availableSeats: r.availableSeats,
+    // Cached resolver seats are only current inside the seat
+    // freshness window; older cache shows centre/time with
+    // seats stale/unknown until a live resolve updates them.
+    availableSeats: freshLearnedSeats(r.availableSeats, r.resolvedAt, Date.now()),
     reservationId: r.reservationId,
   }));
   if (
@@ -7748,7 +7799,7 @@ async function centerFinderApplyDatabase(
       row.source = "database";
     }
     row.examTime = row.examTime ?? match.time;
-    row.availableSeats = row.availableSeats ?? match.seats;
+    row.availableSeats = normalizeAvailableSeats(row.availableSeats) ?? match.seats;
     row.resolved = Boolean(
       row.centerName && (row.examTime || row.startAt),
     );
@@ -7942,7 +7993,7 @@ async function centerFinderRunFixSearchOnce(
         }
         row.examTime = row.examTime ?? detail.time;
         row.startAt = row.startAt ?? detail.startAt;
-        row.availableSeats = row.availableSeats ?? detail.seats;
+        row.availableSeats = normalizeAvailableSeats(detail.seats) ?? row.availableSeats;
         row.resolved = Boolean(
           row.centerName && (row.examTime || row.startAt),
         );
@@ -7968,7 +8019,9 @@ async function centerFinderRunFixSearchOnce(
             city: args.city,
             date: args.date,
             time: row.examTime,
-            seats: row.availableSeats,
+            seats: detail.seats,
+            seatsLive: true,
+            centreLive: Boolean(detail.centre),
             languageCode: args.languageCode ?? null,
           });
         }
@@ -8268,7 +8321,8 @@ async function centerFinderRunFixSearchOnce(
             row.examTime = probe.session.time ?? row.examTime;
             row.startAt = probe.session.startAt ?? row.startAt;
             row.availableSeats =
-              probe.session.availableSeats ?? row.availableSeats;
+              normalizeAvailableSeats(probe.session.availableSeats) ??
+              row.availableSeats;
           }
           row.resolved = Boolean(
             row.centerName && (row.examTime || row.startAt),
@@ -8990,12 +9044,34 @@ async function adminStoreRunClaimedCombo(
     // Save only what this live run actually read, with full
     // provenance. Centre city stays in test_centers; searchCity
     // is the Qiwa search hub and never filters by centre city.
+    const seatsFromDb =
+      live.source === "database" ||
+      live.source === "database_coordinates" ||
+      live.source === "database_booking" ||
+      live.source === "verified_database" ||
+      live.source === "verified_database_date_city" ||
+      live.source === "single_city_center";
+    const liveSeats = normalizeAvailableSeats(live.availableSeats);
     await db.update(schema.examSessions).set({
       source: ADMIN_CENTRE_STORE_SOURCE,
       occupationId: combo.occupationId, categoryId: combo.categoryId,
       city: combo.city, searchCity: combo.city, date: combo.examDate,
       testCenterName: live.centerName, time: live.examTime ?? live.startAt,
-      availableSeats: normalizeAvailableSeats(live.availableSeats),
+      // A count this run read live replaces the stored count
+      // (seat drop shows) and stamps seatsUpdatedAt. A count
+      // borrowed from the DB keeps its old observation time;
+      // a live centre read with no count clears stale seats.
+      availableSeats: seatsFromDb
+        ? normalizeAvailableSeats(row.availableSeats)
+        : liveSeats,
+      seatsUpdatedAt: seatsFromDb
+        ? (row.seatsUpdatedAt ??
+          (row.availableSeats !== null
+            ? (row.updatedAt?.getTime() ?? null)
+            : null))
+        : liveSeats !== null
+          ? Date.now()
+          : null,
       language: probeLanguage.code, updatedAt: new Date(),
     }).where(eq(schema.examSessions.id, row.id));
     saved++;
@@ -15249,7 +15325,7 @@ export const Actions = {
 
   takamolCentreSearch: defineAction({
     description:
-      "No-Qiwa-login centre search for Takamol Center, t2hub style (user 2026-12-13 23:38 +06): occupation + date + city gives session cards (date, time, centre name, address, seats as last verified, session id), exact date first, no ID login for the searcher. Reads verified DB sessions; on an exact-date miss, if the operator configured a reveal candidate (saved candidate without credit, confirmed once in Reschedule/Verified section), auto-runs the bounded multi-date scan with it (zero-credit checked, probe-block checked, probes released, shared probe budget/caps unchanged, no credit/card), then re-reads and shows sessions. Without a reveal candidate the note says to set one once; verified/imported sessions still show. Plus Qiwa public test_centers list fallback (name/address only). Seats are only real learned seats, labelled last verified; nothing invented.",
+      "No-Qiwa-login centre search for Takamol Center, t2hub style (user 2026-12-13 23:38 +06): occupation + date + city gives session cards (date, time, centre name, address, seats only when live-verified within 30 minutes, session id), exact date first, no ID login for the searcher. Reads verified DB sessions; on an exact-date miss, if the operator configured a reveal candidate (saved candidate without credit, confirmed once in Reschedule/Verified section), auto-runs the bounded multi-date scan with it (zero-credit checked, probe-block checked, probes released, shared probe budget/caps unchanged, no credit/card), then re-reads and shows sessions. Without a reveal candidate the note says to set one once; verified/imported sessions still show. Plus Qiwa public test_centers list fallback (name/address only). Older seat counts are hidden as stale/unknown; nothing invented.",
     request: z.object({
       token: z.string().min(1),
       occupationId: z.string().trim().min(1).max(50),
@@ -15547,6 +15623,17 @@ export const Actions = {
       if (args.countryId != null) params.country_id = args.countryId;
       const fetched = await paccoFetchSessionsResilient(cred.token as string, params, { maxPages: 2, maxSessions: 200, retryEmpty: true });
       const sessions = fetched.sessions.map(paccoSessionToOut).filter((x): x is PaccoSessionOut => x !== null);
+      // Any live session read updates stored seats: a main-server
+      // seat drop must replace the loaded count, not sit behind it.
+      for (const raw of fetched.sessions) {
+        const id = paccIdStr(raw.id);
+        if (!id) continue;
+        try {
+          await paccoSaveSession(db, raw, id, args.occupationId, args.languageCode, null, args.categoryId, args.city);
+        } catch {
+          // Cache failure must not block the live list.
+        }
+      }
       let availableRows: LearnedCentreRow[] = [];
       try {
         const items = await paccoFetchAvailableDates(cred.token as string, buildAvailableDatesParams({ categoryId: args.categoryId, countryId: args.countryId ?? 78, date: args.date, today: new Date().toISOString().slice(0,10) }));
@@ -15558,6 +15645,29 @@ export const Actions = {
         const r = await paccoCallApi("GET", `/visitor_space/test_centers?country_id=${args.countryId ?? 78}&city=${encodeURIComponent(args.city)}&per_page=100`, null, null, { retries: 0, timeoutMs: 15_000 });
         if (r.status >= 200 && r.status < 300) publicRows = parsePublicTestCenters(r.data, args.city);
       } catch { publicRows = []; }
+      for (const r of availableRows) {
+        if (!r.learnable) continue;
+        const numeric = /^\d+$/.test(r.sessionId);
+        try {
+          await paccoLearnCentreSession(db, {
+            numericSessionId: numeric ? r.sessionId : null,
+            placeholderToken: r.token ?? (numeric ? null : r.sessionId),
+            centre: {
+              id: r.centerId, name: r.centerName, address: r.centerAddress,
+              city: r.centerCity, latitude: r.latitude, longitude: r.longitude,
+            },
+            coords: r.latitude !== null && r.longitude !== null
+              ? { lat: r.latitude, lng: r.longitude }
+              : null,
+            categoryId: args.categoryId, occupationId: args.occupationId,
+            city: args.city, date: r.date, time: r.time,
+            seats: r.availableSeats, seatsLive: true, centreLive: true,
+            languageCode: args.languageCode, source: r.source,
+          });
+        } catch {
+          // Cache failure must not block the live list.
+        }
+      }
       const storedRows: LearnedCentreRow[] = filterAdminStoredCentres(await db.select().from(schema.examSessions), { occupationId: args.occupationId, categoryId: args.categoryId, city: args.city, date: args.date }, Date.now(), paccoDhakaToday()).map(r => ({ sessionId: r.session, token: null, learnable: true, centerId: null, centerName: r.testCenterName!, centerAddress: null, centerCity: r.searchCity ? null : r.city, date: r.date!, time: r.time, availableSeats: r.availableSeats, city: r.searchCity ?? r.city ?? args.city, categoryId: r.categoryId, occupationId: r.occupationId, latitude: null, longitude: null, source: ADMIN_CENTRE_STORE_SOURCE }));
       const built = buildRescheduleOwnSystem({ sessions, publicCentres: mergePublicCentres(dbCentres, publicRows), availableRows, storedRows, date: args.date, city: args.city, languageCode: args.languageCode });
       const note = storedRows.length
@@ -16535,6 +16645,8 @@ export const Actions = {
                 ? paccoSessionTime({ start_at: draft.examTime })
                 : null,
               seats: draft.availableSeats,
+              seatsLive: false,
+              centreLive: false,
               languageCode: args.languageCode,
             });
           }
@@ -16632,6 +16744,8 @@ export const Actions = {
                 ? paccoSessionTime({ start_at: booking.examTime })
                 : null,
               seats: booking.availableSeats,
+              seatsLive: false,
+              centreLive: false,
               languageCode: args.languageCode,
             });
           }
@@ -16848,6 +16962,7 @@ export const Actions = {
         details.availableSeats > 0
           ? details.availableSeats
           : (args.availableSeats ?? details.availableSeats);
+      let availableSeatsLive = details.availableSeats > 0;
 
       if (numericSessionId) {
         const dbMatch = await paccoCentreFromDatabase(db, {
@@ -16887,8 +17002,9 @@ export const Actions = {
         numericSessionId =
           numericSessionId ?? viaPayment.numericSessionId;
         examTime = examTime ?? viaPayment.startAt ?? viaPayment.time;
-        if (!availableSeats && viaPayment.seats) {
+        if (viaPayment.seats) {
           availableSeats = viaPayment.seats;
+          availableSeatsLive = true;
         }
         coords = coords ?? viaPayment.coords;
       }
@@ -16945,7 +17061,8 @@ export const Actions = {
           city: args.city,
           date: args.date,
           time: details.time ?? paccoSessionTime({ start_at: examTime ?? "" }),
-          seats: availableSeats,
+          seats: availableSeatsLive ? availableSeats : null,
+          seatsLive: true,
           languageCode: args.languageCode,
         });
         await logActivity(

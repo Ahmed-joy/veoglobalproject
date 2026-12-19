@@ -588,8 +588,10 @@ export function mergeCentreSessions(args: {
       hit.testCenterName = s.testCenterName ?? hit.testCenterName;
       hit.testCenterAddress = s.testCenterAddress ?? hit.testCenterAddress;
       hit.testCenterCity = s.testCenterCity ?? hit.testCenterCity;
-      hit.availableSeats =
-        normalizeSeatCount(s.availableSeats) ?? hit.availableSeats;
+      // Exact live match: only the live seat count may show.
+      // If this live read carried no count, the stored count is
+      // stale/unknown — never keep presenting it as current.
+      hit.availableSeats = normalizeSeatCount(s.availableSeats);
       hit.resolved = hit.resolved || s.resolved;
       hit.creditCentreUnknown = false;
       continue;

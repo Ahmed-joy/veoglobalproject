@@ -391,6 +391,10 @@ export const examSessions = sqliteTable("exam_sessions", {
   time: text("time"),
   language: text("language"),
   availableSeats: integer("available_seats"),
+  // Epoch ms when available_seats was last read from Qiwa live.
+  // Separate from updated_at so a centre/mapping re-learn cannot
+  // refresh an old seat count; display hides seats after 30 min.
+  seatsUpdatedAt: integer("seats_updated_at"),
   // How this row was learned: verified_import for operator-seeded /
   // pasted verified-centers rows (2026-12-13), null for scanner /
   // probe / booking learning.

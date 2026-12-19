@@ -20,7 +20,7 @@
 //   guessed from the search city (a Dhaka search can assign a
 //   Tangail/Shariatpur centre).
 // - Seats are as collected; the centre list hides them after
-//   the 24h freshness window, and booking/reschedule still
+//   the 30-minute seat freshness window, and booking/reschedule still
 //   live-verifies centre before payment/credit — if the main
 //   server seat count dropped, the live count is what shows.
 

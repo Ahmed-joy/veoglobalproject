@@ -15,7 +15,6 @@
 // centre search only, never admin-loaded and never bookable here.
 
 import {
-  ADMIN_CENTRE_STORE_FRESH_MS,
   ADMIN_CENTRE_STORE_SOURCE,
   freshLearnedSeats,
 } from "./centre-search";
@@ -39,6 +38,7 @@ export type LoadedSessionRowLike = {
   time: string | null;
   language: string | null;
   availableSeats: number | null;
+  seatsUpdatedAt?: Date | number | null;
   source: string | null;
   updatedAt: Date | number | null;
 };
@@ -116,13 +116,19 @@ function toLoaded(
     time: row.time.trim(),
     // Stale seat counts are hidden; centre/time may still show
     // until the exam date passes, labelled by collected age.
-    availableSeats: freshLearnedSeats(row.availableSeats, row.updatedAt, now),
+    availableSeats: freshLearnedSeats(
+      row.availableSeats,
+      row.seatsUpdatedAt ?? row.updatedAt,
+      now,
+    ),
     language: row.language?.trim() || null,
     source: ADMIN_LOADED_SOURCE,
     collectedAt: t === null ? null : new Date(t).toISOString(),
     ageHours,
+    // fresh = seat count still inside the 30-minute window.
+    // Centre/time may show longer, labelled seats stale/unknown.
     fresh:
-      t !== null && now - t >= 0 && now - t <= ADMIN_CENTRE_STORE_FRESH_MS,
+      freshLearnedSeats(row.availableSeats, row.seatsUpdatedAt ?? row.updatedAt, now) !== null,
   };
 }
 

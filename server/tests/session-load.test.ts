@@ -31,7 +31,7 @@ const row = (o: Record<string, unknown> = {}) => ({
   language: "LOABB",
   availableSeats: 13,
   source: "admin_centre_store",
-  updatedAt: now - 3600_000,
+  updatedAt: now - 10 * 60_000,
   ...o,
 });
 const q = {
@@ -86,7 +86,7 @@ describe("admin session load -> agent live verify", () => {
   });
 
   test("stale loaded seats hidden, past dates expire, groups count", () => {
-    const stale = row({ updatedAt: now - 25 * 3600_000 });
+    const stale = row({ updatedAt: now - 31 * 60_000 });
     const loaded = buildLoadedExamSessions([stale] as never, q, now, today);
     expect(loaded[0]?.availableSeats).toBeNull();
     expect(loaded[0]?.fresh).toBe(false);

@@ -110,10 +110,11 @@ export function normalizeAvailableSeats(v: unknown): number | null {
   return Math.floor(n);
 }
 
-// A learned seat count older than the freshness window is stale:
+// Seat counts move as bookings fill, so a learned count older
+// than 30 minutes is stale:
 // centre/time may still show, but the seat claim must not be
 // presented as current availability.
-export const LEARNED_SEATS_FRESH_MS = 24 * 60 * 60 * 1000;
+export const LEARNED_SEATS_FRESH_MS = 30 * 60 * 1000;
 export function freshLearnedSeats(
   seats: number | null | undefined,
   updatedAt: Date | number | null | undefined,
@@ -402,12 +403,12 @@ export function mergePublicCentres(
 // option — occupation + date + city gives SESSIONS showing
 // centre name + seats, no ID login for the searcher. Results
 // are session cards: date, time, centre name, address, seats
-// (only real learned seats, labelled last verified), session
+// (only recently live-verified seats; older counts stale/unknown), session
 // id — exact-date sessions first, then nearby future dates
 // labelled with their own dates.
 export type CentreSessionCard = VerifiedCentreRow & {
   exactDate: boolean;
-  // "7 seats · last verified" or null — seats are never
+  // "7 seats · live verified recently", or stale/unknown — seats are never
   // invented; unknown/zero seats show no seat claim at all.
   seatsLabel: string | null;
 };
@@ -437,7 +438,9 @@ export function toSessionCards(
         availableSeats: seats,
         exactDate: r.date === date,
         seatsLabel:
-          seats !== null ? `${seats} seats · last verified` : null,
+          seats !== null
+            ? `${seats} seats · live verified recently`
+            : "seats stale/unknown — live verify hobe",
       };
     })
     .sort((a, b) =>
@@ -480,7 +483,7 @@ export function centreSearchNote(args: {
 }): string {
   let base: string;
   if (args.exactCount > 0) {
-    base = `${args.exactCount} verified centre session(s) for ${args.date} in ${args.city} — verified earlier by a booking/reschedule search, no Qiwa login used. Seats are as last verified and may have changed.`;
+    base = `${args.exactCount} verified centre session(s) for ${args.date} in ${args.city} — verified earlier by a booking/reschedule search, no Qiwa login used. Seat counts older than 30 minutes are hidden as stale/unknown until live verify.`;
   } else if (args.nearbyCount > 0) {
     base = `No verified centre yet for ${args.date} in ${args.city}. Nearby verified dates are shown below with their own dates. Centres appear here after a booking/reschedule search verifies them; nothing is invented and no Qiwa login was used.`;
   } else if (args.publicCount > 0) {
@@ -917,7 +920,10 @@ export function mergeVerifiedCentresOntoSessions<T extends MergeableSession>(
       centerAddress: v.centerAddress ?? s.centerAddress,
       centerCity: v.centerCity ?? s.centerCity,
       examTime: time,
-      availableSeats: normalizeAvailableSeats(v.availableSeats) ?? normalizeAvailableSeats(s.availableSeats),
+      // A seat count read on this live session wins over a
+      // stored verified row; stored seats only fill a live read
+      // that carried none (and were freshness-filtered upstream).
+      availableSeats: normalizeAvailableSeats(s.availableSeats) ?? normalizeAvailableSeats(v.availableSeats),
       resolved,
       source: resolved
         ? source
@@ -2586,6 +2592,10 @@ export type AdminStoredCentreRow = {
   categoryId: number | null; city: string | null; searchCity?: string | null;
   centreCity?: string | null; centreAddress?: string | null; date: string | null;
   time: string | null; language: string | null; availableSeats: number | null;
+  // When the seat count itself was last read live. Separate from
+  // updatedAt: a later centre/mapping learn must not make an old
+  // seat count look fresh again.
+  seatsUpdatedAt?: Date | number | null;
   source: string | null; updatedAt: Date | number | null;
 };
 export function adminStoredRowFresh(row: AdminStoredCentreRow, now: number, today: string): boolean {
@@ -2612,7 +2622,7 @@ export function filterAdminStoredCentres(rows: AdminStoredCentreRow[], q: { occu
     if (seen.has(r.session)) return false;
     seen.add(r.session);
     return true;
-  }).map(r => ({ ...r, availableSeats: freshLearnedSeats(r.availableSeats, r.updatedAt, now) }))
+  }).map(r => ({ ...r, availableSeats: freshLearnedSeats(r.availableSeats, r.seatsUpdatedAt ?? r.updatedAt, now) }))
     .sort((a, b) => (a.time ?? "").localeCompare(b.time ?? ""));
 }
 export type AdminStoreCandidate = { id: number; status: string; hasToken: boolean; credits: number | null; lockedUntil: number | null };
@@ -2697,7 +2707,7 @@ export function buildOccupationCityCentreList(
     if (r.source === "verified_import" || r.source === "imported_database") continue;
     const isAdmin = r.source === ADMIN_CENTRE_STORE_SOURCE;
     // Collected rows stay visible in candidate-free search even
-    // after the 24h freshness window (user: sob session show);
+    // after the seat freshness window (user: sob session show);
     // fresh=false + stale seats hidden, and booking/reschedule
     // still live-verifies before payment/credit.
     if (seen.has(r.session)) continue;
@@ -2715,11 +2725,13 @@ export function buildOccupationCityCentreList(
       centreAddress: r.centreAddress?.trim() || null,
       city: r.centreCity?.trim() || (r.searchCity ? null : (r.city?.trim() || null)),
       date: r.date, time: r.time,
-      // Stale learned seats are not current availability.
-      availableSeats: freshLearnedSeats(r.availableSeats, r.updatedAt, now),
+      // Stale learned seats are not current availability: hide
+      // the count after the 30-minute seat freshness window.
+      availableSeats: freshLearnedSeats(r.availableSeats, r.seatsUpdatedAt ?? r.updatedAt, now),
       language: r.language,
       source: isAdmin ? "admin_store" : (r.source ?? "live_learned"),
-      ageHours, fresh: ageHours !== null && ageHours <= 24,
+      ageHours,
+      fresh: freshLearnedSeats(r.availableSeats, r.seatsUpdatedAt ?? r.updatedAt, now) !== null,
     });
   }
   const startMins = (t: string | null) => {

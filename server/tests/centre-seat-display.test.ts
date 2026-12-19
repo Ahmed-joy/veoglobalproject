@@ -13,7 +13,7 @@ const today = "2026-12-15";
 const q = { occupationId: "2063", categoryId: 160, city: "Cumilla" };
 const base = {
   occupationId: "2063", categoryId: 160, date: "2026-12-22",
-  language: "OFFBB", source: null, updatedAt: now - 3600_000,
+  language: "OFFBB", source: null, updatedAt: now - 10 * 60_000,
 };
 
 describe("centre + seat display audit", () => {
@@ -32,8 +32,8 @@ describe("centre + seat display audit", () => {
   });
 
   test("stale learned seats hidden, fresh seats kept", () => {
-    expect(freshLearnedSeats(9, now - 3600_000, now)).toBe(9);
-    expect(freshLearnedSeats(9, now - 25 * 3600_000, now)).toBeNull();
+    expect(freshLearnedSeats(9, now - 29 * 60_000, now)).toBe(9);
+    expect(freshLearnedSeats(9, now - 31 * 60_000, now)).toBeNull();
     expect(freshLearnedSeats(9, null, now)).toBeNull();
     const r = buildOccupationCityCentreList([
       { ...base, session: "61", testCenterName: "Noakhali Technical Training Centre", city: "Cumilla", searchCity: "Cumilla", centreCity: "Noakhali", centreAddress: "Begumganj, Noakhali", time: "04:30 AM", availableSeats: 3, updatedAt: now - 30 * 3600_000 },
@@ -49,8 +49,8 @@ describe("centre + seat display audit", () => {
 
   test("search city never shown as centre city; freshest duplicate wins", () => {
     const r = buildOccupationCityCentreList([
-      { ...base, session: "71", testCenterName: "Noakhali Technical Training Centre", city: "Cumilla", searchCity: "Cumilla", centreCity: null, time: "04:30 AM", availableSeats: 13, updatedAt: now - 20 * 3600_000 },
-      { ...base, session: "71", testCenterName: "Noakhali Technical Training Centre", city: "Cumilla", searchCity: "Cumilla", centreCity: "Noakhali", time: "04:30 AM", availableSeats: 2, updatedAt: now - 3600_000 },
+      { ...base, session: "71", testCenterName: "Noakhali Technical Training Centre", city: "Cumilla", searchCity: "Cumilla", centreCity: null, time: "04:30 AM", availableSeats: 13, updatedAt: now - 20 * 60_000 },
+      { ...base, session: "71", testCenterName: "Noakhali Technical Training Centre", city: "Cumilla", searchCity: "Cumilla", centreCity: "Noakhali", time: "04:30 AM", availableSeats: 2, updatedAt: now - 10 * 60_000 },
     ] as any, q, now, today);
     expect(r.sessions).toHaveLength(1);
     expect(r.sessions[0]).toMatchObject({ city: "Noakhali", availableSeats: 2 });
@@ -103,7 +103,9 @@ describe("centre + seat display audit", () => {
 
   test("wiring: live payment wins, learn keeps centre city, freshness bumps", () => {
     const act = readFileSync(new URL("../src/actions.ts", import.meta.url), "utf8");
-    expect(act).toContain("state.seats = normalizeAvailableSeats(viaPayment.seats) ?? state.seats;");
+    expect(act).toContain("state.seatsLive = true;");
+    expect(act).toContain("seatsLive: state.seatsLive");
+    expect(act).toContain("seatsUpdatedAt");
     expect(act).toContain("city: args.centre.city ?? null,");
     expect(act).toContain("city: m.testCenterCity,");
     expect(act).toContain("city: r.centerCity,");
